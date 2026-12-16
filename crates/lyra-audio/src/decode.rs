@@ -13,10 +13,11 @@ use symphonia::core::{
         AudioCodecParameters, AudioDecoder,
         well_known::{CODEC_ID_AAC, CODEC_ID_ALAC},
     },
-    formats::{FormatReader, TrackType, probe::Hint},
-    io::MediaSourceStream,
+    errors::Error as SymphoniaError,
+    formats::{FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
+    io::{MediaSource, MediaSourceStream},
     packet::Packet,
-    units::{Duration, Timestamp},
+    units::{Duration, Time, Timestamp},
 };
 use symphonia::default::codecs::{AacDecoder, AlacDecoder};
 
@@ -140,12 +141,22 @@ impl Handoff {
 
 impl Decoder {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_at(path, Elapsed::ZERO)
+    }
+
+    /// [`open`](Self::open), starting at `start`.
+    pub fn open_at(path: impl AsRef<Path>, start: Elapsed) -> Result<Self> {
         let file = File::open(path)?;
         if !file.metadata()?.is_file() {
             return Err(Error::Source("expected a regular audio file"));
         }
-        let input = MediaSourceStream::new(Box::new(file), Default::default());
-        let reader = symphonia::default::get_probe().probe(
+        Self::media(Box::new(file), start)
+    }
+
+    /// Decodes an audio file in any supported container, from `start`.
+    pub(crate) fn media(source: Box<dyn MediaSource>, start: Elapsed) -> Result<Self> {
+        let input = MediaSourceStream::new(source, Default::default());
+        let mut reader = symphonia::default::get_probe().probe(
             &Hint::new(),
             input,
             Default::default(),
@@ -162,7 +173,30 @@ impl Decoder {
         let decoder =
             symphonia::default::get_codecs().make_audio_decoder(params, &Default::default())?;
         let track = audio.id;
-        Self::new(Packets::File { reader, track }, decoder)
+        let time_base = audio.time_base;
+        let mut early = Elapsed::ZERO;
+        if !start.is_zero() {
+            let time = i64::try_from(start.as_secs())
+                .ok()
+                .and_then(|secs| Time::try_new(secs, start.subsec_nanos()))
+                .ok_or(Error::Source("invalid start position"))?;
+            let seeked = reader.seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(track),
+                },
+            )?;
+            // A seek lands on the packet before `start`.
+            let units = seeked.required_ts.get() - seeked.actual_ts.get();
+            early = time_base
+                .and_then(|base| base.calc_time(Timestamp::new(units.max(0))))
+                .and_then(|time| Elapsed::try_from_secs_f64(time.as_secs_f64()).ok())
+                .unwrap_or_default();
+        }
+        let mut decoder = Self::new(Packets::File { reader, track }, decoder)?;
+        decoder.skip = time_to_frames(early, decoder.format.rate);
+        Ok(decoder)
     }
 
     /// Decodes ALAC packets from `source`. `cookie` is the ALACSpecificConfig: the 24-byte
@@ -305,8 +339,21 @@ impl Decoder {
                 };
                 self.discard = Some(own.saturating_add(std::mem::take(&mut self.skip)));
             }
-            let buf = self.decoder.decode(&packet)?;
-            if buf.spec().rate() != self.format.rate || buf.spec().channels().count() != 2 {
+            let buf = match self.decoder.decode(&packet) {
+                Ok(buf) => buf,
+                // One damaged frame in somebody's own file should not end the song.
+                Err(SymphoniaError::DecodeError(e))
+                    if matches!(self.packets, Packets::File { .. }) =>
+                {
+                    log::debug!("skipping a damaged packet: {e}");
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let channels = buf.spec().channels().count();
+            // Apple's streams are always stereo; people's own files can be mono.
+            let mono = channels == 1 && matches!(self.packets, Packets::File { .. });
+            if buf.spec().rate() != self.format.rate || (channels != 2 && !mono) {
                 return Err(Error::Source("expected stereo at a constant sample rate"));
             }
             let frames = buf.frames();
@@ -317,6 +364,9 @@ impl Decoder {
             }
             self.samples.resize(buf.samples_interleaved(), 0);
             buf.copy_to_slice_interleaved(&mut self.samples);
+            if mono {
+                self.samples = self.samples.iter().flat_map(|&s| [s, s]).collect();
+            }
             if drop > 0 {
                 self.samples.drain(..drop * 2);
             }

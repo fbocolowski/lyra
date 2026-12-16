@@ -12,7 +12,7 @@ mod recent;
 
 use adapt::{Live, Renditions, Supervisor};
 pub use downloads::{download_store, media_cache};
-use lyra_audio::{Decoder, Equalizer, Output, Player, PlayerState as AudioState};
+use lyra_audio::{Decoder, Equalizer, Handoff, Output, Player, PlayerState as AudioState};
 use lyra_core::{
     AudioOutputDevice, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
     LosslessStatus, OutputKind, Playback, PlayerState, PlayerStatus, QualityPref, Result,
@@ -20,8 +20,9 @@ use lyra_core::{
 };
 use lyra_fairplay::{Account, Decryptor, FairPlay, Paths};
 use lyra_stream::{
+    library::{LibraryFile, is_library_id},
     meter::Meter,
-    stream::{AudioStream, Codec, Track as StreamTrack, Want, WeakCanceller},
+    stream::{AudioStream, Canceller, Codec, Track as StreamTrack, Want, WeakCanceller},
 };
 use recent::Recent;
 use std::{
@@ -318,6 +319,18 @@ impl Drop for Retiree {
     }
 }
 
+/// A track ready to play, before its player starts.
+struct Opened {
+    decoder: Decoder,
+    quality: StreamQuality,
+    want: Want,
+    track: StreamTrack,
+    renditions: Renditions,
+    cancels: Arc<Cancels>,
+    /// What a [`Supervisor`] needs. None when the track has one rendition.
+    supervised: Option<(Arc<FairPlay>, Handoff, Canceller)>,
+}
+
 /// Transport commands never wait on the work they replace. Each bumps `track_gen` and/or
 /// `seek_gen` under the `state` lock and returns; slow catalog, FairPlay and stream work
 /// runs without a lock held, and an opener whose stamp is superseded gives up instead of
@@ -337,6 +350,8 @@ pub struct NativePlayback {
     settings: Mutex<Settings>,
     resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
+    /// The library file played last, for seeks. Locked after `recent`.
+    library: Mutex<Option<(String, LibraryFile)>>,
 }
 
 impl Default for NativePlayback {
@@ -382,6 +397,7 @@ impl NativePlayback {
             }),
             resolved: Arc::default(),
             recent: Arc::default(),
+            library: Mutex::default(),
         }
     }
 
@@ -500,66 +516,21 @@ impl NativePlayback {
         let mut device_check = DeviceCheck::start(lock(&self.settings).device.is_some(), || {
             lyra_audio::output_devices().ok()
         });
-        let fairplay = match self.account().and_then(|a| wait_fairplay(&a, superseded)) {
-            Ok(Some(fp)) => fp,
-            Ok(None) => return Ok(estimated),
-            Err(e) => {
-                self.clear_opening(stamp);
-                return Err(if renditions.track.is_downloaded() {
-                    stream_err(lyra_stream::Error::DownloadKey)
-                } else {
-                    playback_open_error(e)
-                });
-            }
-        };
-        let start_secs = start.as_secs_f64();
-        // A fresh resolution must never reuse the rejected prebuffer.
-        let mut head = start
-            .is_zero()
-            .then(|| adapt::take_head(&self.resolved, id, renditions.desired))
-            .flatten();
         let replay_generation = replay.as_ref().map(|r| r.generation);
-        let attempt = |renditions: Renditions| {
-            let agent = self.agent.clone();
-            let decryptor = fairplay.decryptor();
-            // Dropping this cancels key warm-ups even on a rejected first attempt.
-            let cancel = Cancel {
-                keys: decryptor.canceller(),
-                download: None,
-            };
-            let head = head.take();
-            let opened = off_thread(
-                "lyra-stream-open",
-                Some(lyra_fairplay::FFI_STACK_SIZE),
-                superseded,
-                move |_| {
-                    let (want, track, renditions, head) = match head {
-                        Some(h) => (h.want, h.track, h.renditions, Some(h.download)),
-                        None => {
-                            let mut renditions = renditions;
-                            let (want, track) =
-                                renditions.pick_start(&agent, Meter::global().estimate());
-                            (want, track, renditions, None)
-                        }
-                    };
-                    AudioStream::open_with(&agent, &track, decryptor, start_secs, head)
-                        .map(|stream| (want, track, renditions, stream))
-                },
-            )?;
-            Some(match opened {
-                Ok(result) => result.map(|out| (out, cancel)),
-                Err(e) => Err(lyra_stream::Error::Io(std::io::Error::other(e))),
-            })
+        let opened = if renditions.track.is_library_file() {
+            self.open_library_file(id, renditions, start, stamp, replay)
+        } else {
+            self.open_stream(id, renditions, start, stamp, replay)
         };
-        let opened = open_with_refresh(
-            id,
+        let Opened {
+            decoder,
+            quality,
+            want,
+            track,
             renditions,
-            replay,
-            superseded,
-            Resolver::lookup,
-            attempt,
-        );
-        let ((want, track, renditions, stream), mut cancel) = match opened {
+            cancels,
+            supervised,
+        } = match opened {
             None => return Ok(estimated),
             Some(Ok(opened)) => opened,
             Some(Err(e)) => {
@@ -567,22 +538,6 @@ impl NativePlayback {
                 return Err(e);
             }
         };
-        let quality = stream_quality(&track, &stream);
-        let download = stream.canceller();
-        cancel.download = Some(download.downgrade());
-
-        if superseded() {
-            return Ok(quality);
-        }
-
-        let mut decoder = match Decoder::apple(stream) {
-            Ok(d) => d,
-            Err(e) => {
-                self.clear_opening(stamp);
-                return Err(audio_err(e));
-            }
-        };
-        let handoff = decoder.handoff();
         let mut devices: Option<CheckedDevices> = None;
         // Start only once every retired player is gone. New players retire only under the
         // state lock, so none can start retiring while this one starts.
@@ -631,25 +586,26 @@ impl NativePlayback {
                 return Err(audio_err(e));
             }
         };
-        let cancels = Cancels::with(cancel);
         let live = Arc::new(Mutex::new(Live {
             want,
             track,
             quality: quality.clone(),
             renditions,
         }));
-        Supervisor {
-            agent: self.agent.clone(),
-            fairplay,
-            live: live.clone(),
-            handoff,
-            cancels: cancels.clone(),
-            offset: start,
-            duration,
-            download,
-            prefetched: self.resolved.clone(),
+        if let Some((fairplay, handoff, download)) = supervised {
+            Supervisor {
+                agent: self.agent.clone(),
+                fairplay,
+                live: live.clone(),
+                handoff,
+                cancels: cancels.clone(),
+                offset: start,
+                duration,
+                download,
+                prefetched: self.resolved.clone(),
+            }
+            .spawn();
         }
-        .spawn();
         *state = PlaybackState::Active(Current {
             id: id.to_owned(),
             live,
@@ -659,6 +615,178 @@ impl NativePlayback {
             duration,
         });
         Ok(quality)
+    }
+
+    /// Opens an encrypted Apple Music stream at `start`. None once superseded.
+    fn open_stream(
+        &self,
+        id: &str,
+        renditions: Renditions,
+        start: Duration,
+        stamp: OpenStamp,
+        replay: Option<Resolver>,
+    ) -> Option<Result<Opened>> {
+        let superseded = || self.is_superseded(stamp);
+        let fairplay = match self.account().and_then(|a| wait_fairplay(&a, superseded)) {
+            Ok(Some(fp)) => fp,
+            Ok(None) => return None,
+            Err(e) => {
+                return Some(Err(if renditions.track.is_downloaded() {
+                    stream_err(lyra_stream::Error::DownloadKey)
+                } else {
+                    playback_open_error(e)
+                }));
+            }
+        };
+        let start_secs = start.as_secs_f64();
+        // A fresh resolution must never reuse the rejected prebuffer.
+        let mut head = start
+            .is_zero()
+            .then(|| adapt::take_head(&self.resolved, id, renditions.desired))
+            .flatten();
+        let attempt = |renditions: Renditions| {
+            let agent = self.agent.clone();
+            let decryptor = fairplay.decryptor();
+            // Dropping this cancels key warm-ups even on a rejected first attempt.
+            let cancel = Cancel {
+                keys: decryptor.canceller(),
+                download: None,
+            };
+            let head = head.take();
+            let opened = off_thread(
+                "lyra-stream-open",
+                Some(lyra_fairplay::FFI_STACK_SIZE),
+                superseded,
+                move |_| {
+                    let (want, track, renditions, head) = match head {
+                        Some(h) => (h.want, h.track, h.renditions, Some(h.download)),
+                        None => {
+                            let mut renditions = renditions;
+                            let (want, track) =
+                                renditions.pick_start(&agent, Meter::global().estimate());
+                            (want, track, renditions, None)
+                        }
+                    };
+                    AudioStream::open_with(&agent, &track, decryptor, start_secs, head)
+                        .map(|stream| (want, track, renditions, stream))
+                },
+            )?;
+            Some(match opened {
+                Ok(result) => result.map(|out| (out, cancel)),
+                Err(e) => Err(lyra_stream::Error::Io(std::io::Error::other(e))),
+            })
+        };
+        let opened = open_with_refresh(
+            id,
+            renditions,
+            replay,
+            superseded,
+            Resolver::lookup,
+            attempt,
+        )?;
+        let ((want, track, renditions, stream), mut cancel) = match opened {
+            Ok(opened) => opened,
+            Err(e) => return Some(Err(e)),
+        };
+        let quality = stream_quality(&track, &stream);
+        let download = stream.canceller();
+        cancel.download = Some(download.downgrade());
+        if superseded() {
+            return None;
+        }
+        let mut decoder = match Decoder::apple(stream) {
+            Ok(d) => d,
+            Err(e) => return Some(Err(audio_err(e))),
+        };
+        let handoff = decoder.handoff();
+        Some(Ok(Opened {
+            decoder,
+            quality,
+            want,
+            track,
+            renditions,
+            cancels: Cancels::with(cancel),
+            supervised: Some((fairplay, handoff, download)),
+        }))
+    }
+
+    /// Opens a library song Apple serves as a plain file: no FairPlay, one rendition, and
+    /// nothing for a [`Supervisor`] to switch. None once superseded.
+    fn open_library_file(
+        &self,
+        id: &str,
+        renditions: Renditions,
+        start: Duration,
+        stamp: OpenStamp,
+        replay: Option<Resolver>,
+    ) -> Option<Result<Opened>> {
+        let superseded = || self.is_superseded(stamp);
+        // Seeks and device changes reopen the track: keep its file.
+        let kept = lock(&self.library)
+            .as_ref()
+            .filter(|(kept, _)| kept == id)
+            .map(|(_, file)| file.clone());
+        let (want, track) = (renditions.want, renditions.track.clone());
+        let file = match kept {
+            Some(file) => file,
+            None => {
+                let generation = lock(&self.recent).generation;
+                let attempt = |renditions: Renditions| {
+                    let agent = self.agent.clone();
+                    let downloaded =
+                        off_thread("lyra-library-file", None, superseded, move |abandoned| {
+                            LibraryFile::download(&agent, &renditions.track, || {
+                                abandoned.load(Ordering::Acquire)
+                            })
+                        })?;
+                    match downloaded {
+                        Ok(result) => result.transpose(),
+                        Err(e) => Some(Err(lyra_stream::Error::Io(std::io::Error::other(e)))),
+                    }
+                };
+                let downloaded = open_with_refresh(
+                    id,
+                    renditions.clone(),
+                    replay,
+                    superseded,
+                    Resolver::lookup,
+                    attempt,
+                )?;
+                let file = match downloaded {
+                    Ok(file) => file,
+                    Err(e) => return Some(Err(e)),
+                };
+                log::info!("library file {id}: {} KiB downloaded", file.len() >> 10);
+                let recent = lock(&self.recent);
+                if recent.generation == generation {
+                    *lock(&self.library) = Some((id.to_owned(), file.clone()));
+                }
+                file
+            }
+        };
+        let decoder = match off_thread("lyra-library-open", None, superseded, move |_| {
+            Decoder::library(&file, start)
+        })? {
+            Ok(Ok(decoder)) => decoder,
+            Ok(Err(e)) => return Some(Err(audio_err(e))),
+            Err(e) => return Some(Err(Error::Engine(e))),
+        };
+        let format = decoder.format();
+        log::info!("library file {id}: {} at {} Hz", format.codec, format.rate);
+        Some(Ok(Opened {
+            quality: StreamQuality {
+                codec: format.codec.into(),
+                sample_rate: Some(format.rate),
+                bit_depth: None,
+                bitrate_kbps: None,
+            },
+            decoder,
+            want,
+            track,
+            renditions,
+            cancels: Arc::default(),
+            supervised: None,
+        }))
     }
 
     fn clear_opening(&self, stamp: OpenStamp) {
@@ -1114,6 +1242,7 @@ impl NativePlayback {
                     Ok(t) => (want, t),
                     Err(e)
                         if want != Want::Aac
+                            && !is_library_id(&id)
                             && !matches!(e, Error::Unauthorized)
                             && !abandoned.load(Ordering::Acquire) =>
                     {
@@ -1137,6 +1266,11 @@ impl NativePlayback {
                     return Err(e);
                 }
             };
+        let mut resolved = resolved;
+        if resolved.is_library_file() {
+            // Only the library says how long its files are.
+            resolved.song.duration_ms = track.duration_ms;
+        }
         let renditions = Renditions::new(want_for(quality), want, resolved);
         self.open(
             &track.id,
@@ -1241,6 +1375,7 @@ impl NativePlayback {
     fn forget_resolved(&self) {
         let mut recent = lock(&self.recent);
         recent.clear();
+        *lock(&self.library) = None;
         let mut cache = lock(&self.resolved);
         cache.generation += 1;
         cache.tracks.clear();

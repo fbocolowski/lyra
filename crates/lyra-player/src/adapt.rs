@@ -547,6 +547,10 @@ pub(super) fn next_to_buffer(
     }
     let id = cache.next.as_ref()?;
     let track = cache.tracks.get(&(id.clone(), desired))?;
+    // A library file downloads whole when it plays.
+    if track.is_library_file() {
+        return None;
+    }
     Some((cache.generation, id.clone(), track.clone()))
 }
 

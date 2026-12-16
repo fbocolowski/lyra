@@ -9,6 +9,7 @@ use crate::{
     cbcs,
     fmp4::{self, Init},
     hls::{self, AacVariant, AlacVariant, CbcsMedia},
+    library,
     media::Source,
     meter::{Meter, Window},
 };
@@ -176,6 +177,9 @@ impl Track {
         want: Want,
         device_hls: impl FnOnce(&str) -> Option<String>,
     ) -> Result<Track> {
+        if library::is_library_id(id) {
+            return library::resolve(agent, developer_token, media_user_token, id);
+        }
         Self::resolve_with_playlists(
             agent,
             developer_token,
@@ -277,6 +281,11 @@ impl Track {
             media,
             aac: None,
         })
+    }
+
+    /// Whether this is a library song Apple serves as a plain file (see [`library`]).
+    pub fn is_library_file(&self) -> bool {
+        library::is_library_id(&self.song.id)
     }
 
     /// Whether this track plays from a pinned download on disk.

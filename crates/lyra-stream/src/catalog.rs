@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::{Error, Result};
 
 const MAX_BODY_BYTES: u64 = 4 << 20;
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Song {
@@ -165,7 +165,7 @@ fn parse_song(id: &str, body: &[u8]) -> Result<Song> {
 }
 
 /// Visible ASCII only, so a token can never break or inject a header.
-fn header_safe(value: &str) -> bool {
+pub(crate) fn header_safe(value: &str) -> bool {
     value.bytes().all(|b| b.is_ascii_graphic())
 }
 

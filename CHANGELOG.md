@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Songs uploaded to iCloud Music Library that have no Apple Music version now play, instead of failing with "invalid song id". AAC, ALAC and MP3 files are supported.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

@@ -36,6 +36,38 @@ impl Decoder {
             lyra_stream::stream::Codec::Aac => Decoder::aac(&config, Box::new(stream)),
         }
     }
+
+    /// Decodes a file from the user's library, from `start`.
+    pub fn library(
+        file: &lyra_stream::library::LibraryFile,
+        start: std::time::Duration,
+    ) -> Result<Self> {
+        Decoder::media(Box::new(LibrarySource(file.reader())), start)
+    }
+}
+
+struct LibrarySource(lyra_stream::library::LibraryReader);
+
+impl std::io::Read for LibrarySource {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(out)
+    }
+}
+
+impl std::io::Seek for LibrarySource {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+impl symphonia::core::io::MediaSource for LibrarySource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.0.file_len())
+    }
 }
 
 use std::path::Path;

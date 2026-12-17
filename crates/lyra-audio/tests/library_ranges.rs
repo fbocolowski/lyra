@@ -28,6 +28,10 @@ struct Server {
 
 impl Server {
     fn start(bytes: Vec<u8>) -> Self {
+        Self::serve(bytes, true)
+    }
+
+    fn serve(bytes: Vec<u8>, ranges: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let stamp = std::time::SystemTime::now()
@@ -71,6 +75,16 @@ impl Server {
                 let start = start.parse::<usize>().unwrap();
                 let end = (last.parse::<usize>().unwrap() + 1).min(bytes.len());
                 log.lock().unwrap().push(start..end);
+                if !ranges {
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    )
+                    .unwrap();
+                    socket.write_all(&bytes).unwrap();
+                    continue;
+                }
                 let response = format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     end - 1,
@@ -166,8 +180,7 @@ fn starts_at_the_head_and_seeks_to_a_distant_range() {
     );
 }
 
-#[test]
-fn mp4_reads_its_tail_index_before_playing_without_fetching_the_middle() {
+fn mp4_with_tail_index() -> (Vec<u8>, usize) {
     let fixture = include_bytes!("fixtures/aac-loud.m4a");
     let mdat = fixture
         .windows(4)
@@ -184,6 +197,22 @@ fn mp4_reads_its_tail_index_before_playing_without_fetching_the_middle() {
     file[mdat..mdat + 4].copy_from_slice(&((moov - mdat + padding) as u32).to_be_bytes());
     file.resize(moov + padding, 0);
     file.extend(&fixture[moov..]);
+    (file, moov + padding)
+}
+
+#[test]
+fn mp4_tail_index_plays_from_one_full_response_when_ranges_are_ignored() {
+    let (file, _) = mp4_with_tail_index();
+    let server = Server::serve(file, false);
+    let mut decoder = server.decoder(Duration::ZERO);
+    assert_eq!(decoder.format().codec, "aac");
+    assert!(!decoder.next_block().unwrap().unwrap().is_empty());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn mp4_reads_its_tail_index_before_playing_without_fetching_the_middle() {
+    let (file, index) = mp4_with_tail_index();
     let server = Server::start(file);
 
     let mut decoder = server.decoder(Duration::ZERO);
@@ -192,7 +221,6 @@ fn mp4_reads_its_tail_index_before_playing_without_fetching_the_middle() {
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests[0].start, 0);
     // Symphonia can start the tail request before the atom to fill its seekback buffer.
-    let index = moov + padding;
     let tail = index - (128 << 10);
     assert!(
         requests

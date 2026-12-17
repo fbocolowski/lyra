@@ -11,6 +11,13 @@ use crate::{
     hls::CbcsMedia,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum Request {
+    Stream,
+    FileRange,
+    WholeFile,
+}
+
 pub(crate) struct Source {
     url: String,
     asset: Option<Asset>,
@@ -58,11 +65,22 @@ impl Source {
     }
 
     pub fn open(&self, agent: &ureq::Agent, at: u64, stop: Option<u64>) -> Result<Piece> {
-        self.open_piece(agent, at, stop, false)
+        self.open_piece(agent, at, stop, Request::Stream)
     }
 
-    pub fn open_file_range(&self, agent: &ureq::Agent, at: u64, stop: u64) -> Result<Piece> {
-        self.open_piece(agent, at, Some(stop), true)
+    pub fn open_file_range(
+        &self,
+        agent: &ureq::Agent,
+        at: u64,
+        stop: u64,
+        sequential: bool,
+    ) -> Result<Piece> {
+        let request = if sequential {
+            Request::WholeFile
+        } else {
+            Request::FileRange
+        };
+        self.open_piece(agent, at, Some(stop), request)
     }
 
     fn open_piece(
@@ -70,8 +88,9 @@ impl Source {
         agent: &ureq::Agent,
         at: u64,
         stop: Option<u64>,
-        plain_file: bool,
+        kind: Request,
     ) -> Result<Piece> {
+        let plain_file = kind != Request::Stream;
         if self.url.starts_with("file:") {
             let path = url::Url::parse(&self.url)
                 .ok()
@@ -123,10 +142,12 @@ impl Source {
         if plain_file {
             request = request.header("User-Agent", crate::catalog::USER_AGENT);
         }
-        if let Some(end) = stop {
-            request = request.header("Range", format!("bytes={at}-{}", end - 1));
-        } else if at > 0 {
-            request = request.header("Range", format!("bytes={at}-"));
+        if kind != Request::WholeFile {
+            if let Some(end) = stop {
+                request = request.header("Range", format!("bytes={at}-{}", end - 1));
+            } else if at > 0 {
+                request = request.header("Range", format!("bytes={at}-"));
+            }
         }
         let response = request.call()?;
         let headers = response.headers();
@@ -136,11 +157,7 @@ impl Source {
             .and_then(|s| s.parse::<u64>().ok());
         let status = response.status().as_u16();
         let (end, total) = match status {
-            200 if at == 0
-                && (!plain_file || length.zip(stop).is_some_and(|(n, end)| n <= end)) =>
-            {
-                (length, length)
-            }
+            200 if plain_file || at == 0 => (length, length),
             206 => {
                 let invalid_range = |message| {
                     if plain_file {
@@ -176,12 +193,21 @@ impl Source {
                 "media length changed or is shorter than its playlist",
             ));
         }
+        // A full response always starts at zero, even after a nonzero seek.
+        let whole_file = plain_file && status == 200;
+        let at = if whole_file { 0 } else { at };
         let writer = self
             .asset
             .as_ref()
             .filter(|asset| asset.enabled())
             .zip(total)
             .map(|(asset, total)| asset.writer(at, total));
+        if whole_file {
+            let mut piece = Piece::new(response.into_body().into_reader(), at, end, total, writer)
+                .over_network();
+            piece.whole_file = true;
+            return Ok(piece);
+        }
         let end = match (stop, end) {
             (Some(stop), Some(end)) => Some(stop.min(end)),
             (stop, end) => stop.or(end),
@@ -235,6 +261,7 @@ pub(crate) struct Piece {
     pub total: Option<u64>,
     writer: Option<Writer>,
     network: bool,
+    pub whole_file: bool,
 }
 
 impl Piece {
@@ -252,6 +279,7 @@ impl Piece {
             total,
             writer,
             network: false,
+            whole_file: false,
         }
     }
 
@@ -263,6 +291,16 @@ impl Piece {
     /// Whether the bytes come from the network, not a pin or the cache.
     pub fn is_network(&self) -> bool {
         self.network
+    }
+
+    pub fn position(&self) -> u64 {
+        self.at
+    }
+
+    pub fn flush_cache(&mut self) {
+        if let Some(writer) = &mut self.writer {
+            writer.flush();
+        }
     }
 
     pub fn is_last(&self) -> bool {

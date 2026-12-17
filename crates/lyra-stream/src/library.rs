@@ -106,12 +106,14 @@ fn track(id: &str, url: String) -> Track {
 }
 
 /// A seekable view of a plain CDN file backed by the shared sparse media cache.
-/// The active response streams into the decoder. Seeking discards that response
-/// and the next read fetches at the new offset.
+/// Keep a full response open across seeks when the CDN ignores Range. Reads
+/// behind its cursor come from the cache, forward seeks fill the missing bytes.
 pub struct LibraryReader {
     source: Source,
     agent: ureq::Agent,
     piece: Option<Piece>,
+    whole: Option<Piece>,
+    sequential: bool,
     cancelled: Box<dyn Fn() -> bool + Send + Sync>,
     len: u64,
     at: u64,
@@ -138,7 +140,7 @@ impl LibraryReader {
         let mut failures = 0;
         let piece = loop {
             check_cancelled(&*cancelled)?;
-            match source.open_file_range(&agent, 0, RANGE_BYTES) {
+            match source.open_file_range(&agent, 0, RANGE_BYTES, false) {
                 Ok(piece) => break piece,
                 Err(e) if retryable_range(&e) && failures + 1 < ATTEMPTS => {
                     std::thread::sleep(crate::RETRY_DELAYS[failures as usize]);
@@ -151,25 +153,57 @@ impl LibraryReader {
             .total
             .filter(|len| (1..=MAX_FILE_BYTES).contains(len))
             .ok_or_else(|| Error::Unavailable("library file has no usable byte length".into()))?;
-        Ok(Self {
+        let mut reader = Self {
             source,
             agent,
-            piece: Some(piece),
+            piece: None,
+            whole: None,
+            sequential: false,
             cancelled,
             len,
             at: 0,
-        })
+        };
+        reader.install(piece);
+        Ok(reader)
     }
 
     pub fn file_len(&self) -> u64 {
         self.len
     }
 
-    fn next_piece(&self) -> io::Result<Piece> {
+    fn install(&mut self, piece: Piece) {
+        if piece.whole_file {
+            self.sequential = true;
+            self.whole = Some(piece);
+        } else {
+            self.piece = Some(piece);
+        }
+    }
+
+    fn read_piece(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.piece.is_none() && self.whole.as_ref().is_none_or(|p| p.position() > self.at) {
+            self.next_piece()?;
+        }
+        if let Some(piece) = &mut self.piece {
+            return piece.read(out);
+        }
+        let whole = self.whole.as_mut().expect("installed a full response");
+        if whole.position() < self.at {
+            let mut buf = [0; 32 << 10];
+            while whole.position() < self.at {
+                check_cancelled(&*self.cancelled)?;
+                let n = (self.at - whole.position()).min(buf.len() as u64) as usize;
+                whole.read(&mut buf[..n])?;
+            }
+        }
+        whole.read(out)
+    }
+
+    fn next_piece(&mut self) -> io::Result<()> {
         let stop = (self.at + RANGE_BYTES).min(self.len);
         let piece = self
             .source
-            .open_file_range(&self.agent, self.at, stop)
+            .open_file_range(&self.agent, self.at, stop, self.sequential)
             .map_err(io::Error::other)?;
         if piece.total != Some(self.len) {
             return Err(io::Error::new(
@@ -177,7 +211,8 @@ impl LibraryReader {
                 "library file length changed",
             ));
         }
-        Ok(piece)
+        self.install(piece);
+        Ok(())
     }
 }
 
@@ -196,15 +231,7 @@ impl Read for LibraryReader {
         let mut failures = 0;
         loop {
             check_cancelled(&*self.cancelled)?;
-            let result = match &mut self.piece {
-                Some(piece) => piece.read(out),
-                None => self.next_piece().and_then(|mut piece| {
-                    let result = piece.read(out);
-                    self.piece = Some(piece);
-                    result
-                }),
-            };
-            match result {
+            match self.read_piece(out) {
                 Ok(0) => self.piece = None,
                 Ok(n) => {
                     self.at += n as u64;
@@ -212,6 +239,7 @@ impl Read for LibraryReader {
                 }
                 Err(e) => {
                     self.piece = None;
+                    self.whole = None;
                     failures += 1;
                     let retry = e
                         .get_ref()
@@ -246,6 +274,11 @@ impl Seek for LibraryReader {
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         if self.at != at {
             self.piece = None;
+            if let Some(whole) = &mut self.whole
+                && at < whole.position()
+            {
+                whole.flush_cache();
+            }
             self.at = at;
         }
         Ok(self.at)
@@ -335,6 +368,75 @@ mod tests {
             }
         });
         (url, worker)
+    }
+
+    fn full_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn full_body_streams_through_forward_and_backward_seeks() {
+        let body = format!(
+            "head{}mdat{}moov",
+            "a".repeat(RANGE_BYTES as usize),
+            "b".repeat(123)
+        );
+        let (url, worker) = server(vec![(
+            format!("0-{}", RANGE_BYTES - 1),
+            full_response(&body),
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let asset = crate::cache::Asset::in_dir(dir.path().into(), &url, 1);
+        let source = Source::new(url, 1, false)
+            .unwrap()
+            .with_asset(asset.clone());
+        let mut reader = LibraryReader::from_source(
+            ureq::Agent::new_with_defaults(),
+            source,
+            Box::new(|| false),
+        )
+        .unwrap();
+        assert_eq!(reader.file_len(), body.len() as u64);
+        let mut bytes = [0; 4];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"head");
+        reader.seek(SeekFrom::Start(RANGE_BYTES + 4)).unwrap();
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"mdat");
+        reader.rewind().unwrap();
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"head");
+        reader.seek(SeekFrom::End(-4)).unwrap();
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"moov");
+        reader.seek(SeekFrom::Start(RANGE_BYTES)).unwrap();
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"aaaa");
+        worker.join().unwrap();
+        assert_eq!(asset.trim(u64::MAX).unwrap(), body.len() as u64);
+    }
+
+    #[test]
+    fn a_nonzero_range_can_also_return_the_entire_file() {
+        let (url, worker) = server(vec![
+            (format!("0-{}", RANGE_BYTES - 1), "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/12\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhead".into()),
+            ("8-11".into(), full_response("headbodytail")),
+        ]);
+        let source = Source::new(url, 1, false).unwrap();
+        let mut reader = LibraryReader::from_source(
+            ureq::Agent::new_with_defaults(),
+            source,
+            Box::new(|| false),
+        )
+        .unwrap();
+        reader.seek(SeekFrom::Start(8)).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"tail");
+        worker.join().unwrap();
     }
 
     #[test]

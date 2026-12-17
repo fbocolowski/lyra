@@ -516,24 +516,43 @@ fn track_composer(value: &Value) -> Option<String> {
     }
 }
 
-/// Library songs are played by catalog id: `playParams.catalogId`, else `playParams.id`.
+/// Library songs are played by catalog id: `playParams.reportingId` when it is one,
+/// else `playParams.catalogId`, else the `catalog` relationship, else `playParams.id`
+/// (an `i.…` id for songs uploaded to iCloud Music Library with no catalog match).
+///
+/// `catalogId` is the id the song had when it was added to the library and is never
+/// updated. When a label re-releases an album, the old id stops existing in the catalog
+/// and `GET /v1/catalog/{storefront}/songs/{id}` answers 404, while `reportingId` names
+/// the current release (the one Apple Music on the web plays and reports). The
+/// `catalog` relationship does not help here: Apple returns it empty for such songs.
 fn track_id(value: &Value) -> Option<String> {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     if kind.starts_with("library-") {
-        if let Some(id) = json_str(&value["attributes"]["playParams"]["catalogId"]) {
+        let params = &value["attributes"]["playParams"];
+        if let Some(id) = json_str(&params["reportingId"]).filter(|id| is_catalog_id(id)) {
             return Some(id);
         }
-        if let Some(id) = json_str(&value["attributes"]["playParams"]["id"]) {
+        if let Some(id) = json_str(&params["catalogId"]) {
             return Some(id);
         }
+        // Before `playParams.id`: every library song has one (`i.…`), so a song that only
+        // has its catalog match in the relationship would otherwise never reach it.
         if let Some(id) = value
             .pointer("/relationships/catalog/data/0/id")
             .and_then(json_str)
         {
             return Some(id);
         }
+        if let Some(id) = json_str(&params["id"]) {
+            return Some(id);
+        }
     }
     json_str(value.get("id")?)
+}
+
+/// Catalog adamIds are all digits; library ids (`i.…`) and others are not.
+fn is_catalog_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn map_album_list(value: &Value) -> Vec<Album> {
@@ -1112,9 +1131,9 @@ mod tests {
     }
 
     #[test]
-    fn library_song_uses_catalog_id() {
+    fn library_song_plays_its_catalog_id() {
         let tracks = library_tracks_from_response(&load("library_song.json"));
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.len(), 6);
         assert_eq!(tracks[0].id, "617154367");
         assert_ne!(tracks[0].id, "i.librarySong");
         assert!(tracks[0].in_library);
@@ -1123,6 +1142,24 @@ mod tests {
         assert_eq!(tracks[0].track_number, Some(8));
         assert_eq!(tracks[1].id, "999000111");
         assert_ne!(tracks[1].id, "i.other");
+    }
+
+    #[test]
+    fn library_song_prefers_reporting_id_over_stale_catalog_id() {
+        let tracks = library_tracks_from_response(&load("library_song.json"));
+        // A re-released song keeps its old `catalogId`, which now answers 404.
+        assert_eq!(tracks[2].id, "1887716036");
+        // A reportingId that is not a catalog id is ignored.
+        assert_eq!(tracks[3].id, "123456789");
+    }
+
+    #[test]
+    fn library_song_without_catalog_id_uses_its_catalog_match_then_its_library_id() {
+        let tracks = library_tracks_from_response(&load("library_song.json"));
+        // Matched by Apple Music: play the catalog stream, not the uploaded file.
+        assert_eq!(tracks[4].id, "1440857781");
+        // Uploaded with no match: the library id is all there is to play.
+        assert_eq!(tracks[5].id, "i.upload");
     }
 
     #[test]

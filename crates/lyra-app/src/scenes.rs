@@ -1,6 +1,7 @@
 //! Headless snapshot scenes (`lyra --scene <name> --snap ...`).
 
 use crate::app::{Appearance, DrmUi, LibTab, Load, Lyra, Page, Panel};
+use crate::queue::Start;
 use crate::sort::SongSort;
 use crate::ui::mini::MiniStyle;
 
@@ -415,7 +416,7 @@ pub static SCENES: &[Scene] = &[
         {
             tr.duration_ms = 3_723_000;
         }
-        s.play_album("album-0", 1, false);
+        s.play_album("album-0", Start::Track(1));
         s.seek_ms(3_678_000.0);
     }),
     ("focus-rings", |s| {
@@ -481,6 +482,6 @@ fn first_album(s: &Lyra) -> Option<String> {
 /// Plays the first album at `at_ms` (headless runs these inline).
 fn playing(s: &mut Lyra, at_ms: f64) {
     s.load_album("album-0");
-    s.play_album("album-0", 1, false);
+    s.play_album("album-0", Start::Track(1));
     s.seek_ms(at_ms);
 }

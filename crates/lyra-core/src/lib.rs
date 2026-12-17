@@ -19,6 +19,9 @@ pub mod downloads;
 pub mod mock;
 mod mock_art;
 
+/// Desktop entry basename, window class and themed icon name (packaging/lyra.desktop).
+pub const DESKTOP_ID: &str = "lyra";
+
 // ── Credentials ──────────────────────────────────────────────────────────────
 
 /// The web-player credential pair Apple Music API calls and [`Playback`] need.

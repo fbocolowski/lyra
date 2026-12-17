@@ -641,7 +641,7 @@ fn sign_in_code(s: &Lyra, w: f32, t: Theme) -> El {
                 }),
         )
         .child(
-            text("The code goes to your trusted devices. If you don't have one nearby, Apple can text it to your trusted phone number.")
+            text("The code appears on your trusted Apple devices after you tap Allow. If it doesn't, turn on Airplane Mode on your iPhone, then open Settings, tap your name, then Sign-In & Security, and tap Get Verification Code.")
                 .font(theme::SMALL)
                 .color(t.text3)
                 .w_full()

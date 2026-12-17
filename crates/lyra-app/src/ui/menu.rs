@@ -7,6 +7,7 @@ use rune::{Align, Color, Drag, El, Phase, PopupItem, PopupMenu, Side, Tx, col, e
 
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
+use crate::queue::Start;
 use crate::share;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{Tint, glass, ic};
@@ -72,7 +73,7 @@ fn item_if(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
 pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
     let mut lines = match target {
         MenuTarget::Track { track, playlist } => {
-            let queueable = s.station.is_none();
+            let queueable = s.queue.station().is_none();
             let mut v = vec![
                 item_if("next", "Play Next", queueable),
                 item_if("last", "Play Last", queueable),
@@ -117,7 +118,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
         }
         MenuTarget::Album(id) => {
             let ready = s.albums.get(id).and_then(Load::ready);
-            let queueable = s.station.is_none();
+            let queueable = s.queue.station().is_none();
             let mut v = vec![
                 item("play", "Play"),
                 item("shuffle", "Shuffle"),
@@ -319,8 +320,10 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         }
         ("next", _) => s.play_next(tracks_for(s, target)),
         ("last", _) => s.play_last(tracks_for(s, target)),
-        ("play" | "shuffle", MenuTarget::Album(a)) => s.play_album(a, 0, id == "shuffle"),
-        ("play" | "shuffle", MenuTarget::Playlist(p)) => s.play_playlist(p, 0, id == "shuffle"),
+        ("play", MenuTarget::Album(a)) => s.play_album(a, Start::Play),
+        ("shuffle", MenuTarget::Album(a)) => s.play_album(a, Start::Shuffle),
+        ("play", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Play),
+        ("shuffle", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Shuffle),
         ("fav", MenuTarget::Track { track, .. }) => s.toggle_favorite(track),
         ("add-lib", MenuTarget::Track { track, .. }) => s.add_track_to_library(track),
         ("add-lib", MenuTarget::Album(id)) => s.add_album_to_library(id),

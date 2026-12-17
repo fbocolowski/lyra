@@ -73,21 +73,30 @@ if [ "$PREFIX" != "/" ]; then
     PREFIX="${PREFIX%/}"
 fi
 
+# Respect the XDG data home for user installs. Other prefixes own their share tree.
+DATA_DIR="$PREFIX/share"
+if [[ "$PREFIX" == "$HOME/.local" && ${XDG_DATA_HOME:-} == /* ]]; then
+    DATA_DIR="$XDG_DATA_HOME"
+fi
+
 if [ "$UNINSTALL" -eq 1 ]; then
     echo "Uninstalling Lyra from $PREFIX ..."
     rm -rf "$PREFIX/lib/lyra"
     rm -f "$PREFIX/bin/lyra"
-    rm -f "$PREFIX/share/applications/lyra.desktop"
-    rm -f "$PREFIX/share/icons/hicolor/scalable/apps/lyra.svg"
-    for sz in 64 128 256 512; do
-        rm -f "$PREFIX/share/icons/hicolor/${sz}x${sz}/apps/lyra.png"
+    # Older installs used <prefix>/share even when XDG_DATA_HOME was set.
+    for data in "$DATA_DIR" "$PREFIX/share"; do
+        rm -f "$data/applications/lyra.desktop"
+        rm -f "$data/icons/hicolor/scalable/apps/lyra.svg"
+        for sz in 64 128 256 512; do
+            rm -f "$data/icons/hicolor/${sz}x${sz}/apps/lyra.png"
+        done
+        if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$data/applications" ]; then
+            update-desktop-database "$data/applications" 2>/dev/null || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d "$data/icons/hicolor" ]; then
+            gtk-update-icon-cache -f -t "$data/icons/hicolor" 2>/dev/null || true
+        fi
     done
-    if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$PREFIX/share/applications" ]; then
-        update-desktop-database "$PREFIX/share/applications" 2>/dev/null || true
-    fi
-    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d "$PREFIX/share/icons/hicolor" ]; then
-        gtk-update-icon-cache -f -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
-    fi
     echo "Lyra has been uninstalled from $PREFIX."
     echo "Your settings and session data in ~/.config/lyra were left untouched."
     exit 0

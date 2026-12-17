@@ -6,7 +6,7 @@ use lyra_core::{Item, PlayerState, PlayerStatus, QualityPref, StreamQuality, Tra
 use rune::Tx;
 
 use super::{LibTab, Load, Lyra, Page, Panel, PendingPlay};
-use crate::queue::Repeat;
+use crate::queue::{Repeat, Start};
 
 /// Status polls that fail in a row before the transport is shown as stopped.
 const STATUS_FAILURES: u8 = 3;
@@ -14,51 +14,43 @@ const STATUS_FAILURES: u8 = 3;
 impl Lyra {
     // ── Playback ────────────────────────────────────────────────────────────
 
-    pub fn play_tracks(&mut self, tracks: Vec<Track>, start: usize, shuffle: bool) {
+    pub fn play_tracks(&mut self, tracks: Vec<Track>, start: Start) {
         self.pending_play = None;
-        self.note_search_in_use();
-        self.leave_station();
-        self.replace_queue(tracks, start, shuffle);
-    }
-
-    pub(super) fn replace_queue(&mut self, tracks: Vec<Track>, start: usize, shuffle: bool) {
         if tracks.is_empty() {
             return;
         }
+        self.note_search_in_use();
+        self.station_notice = None;
         self.reset_recommendations();
-        let repeat = self.queue.repeat;
-        self.queue.set(tracks, start, shuffle);
-        self.queue.repeat = repeat;
+        self.queue.set(tracks, start);
         self.start_current(0);
     }
 
     /// Plays an album, loading it first when its tracks are not here yet (a card's play
     /// button or context menu on a shelf the user has not opened).
-    pub fn play_album(&mut self, id: &str, start: usize, shuffle: bool) {
+    pub fn play_album(&mut self, id: &str, start: Start) {
         if let Some(a) = self.albums.get(id).and_then(Load::ready) {
             let tracks = a.tracks.clone();
-            self.play_tracks(tracks, start, shuffle);
+            self.play_tracks(tracks, start);
             return;
         }
         self.pending_play = Some(PendingPlay::Album {
             id: id.to_string(),
             start,
-            shuffle,
         });
         self.load_album(id);
     }
 
     /// Plays a playlist, loading it first when its tracks are not here yet.
-    pub fn play_playlist(&mut self, id: &str, start: usize, shuffle: bool) {
+    pub fn play_playlist(&mut self, id: &str, start: Start) {
         if let Some(p) = self.playlists.get(id).and_then(Load::ready) {
             let tracks = p.tracks.clone();
-            self.play_tracks(tracks, start, shuffle);
+            self.play_tracks(tracks, start);
             return;
         }
         self.pending_play = Some(PendingPlay::Playlist {
             id: id.to_string(),
             start,
-            shuffle,
         });
         self.load_playlist(id);
     }
@@ -67,50 +59,44 @@ impl Lyra {
     /// A failed load drops the request.
     pub(super) fn resume_pending_play(&mut self) {
         let ready = match &self.pending_play {
-            Some(PendingPlay::Album { id, .. }) => match self.albums.get(id) {
-                Some(Load::Ready(_)) => true,
+            Some(PendingPlay::Album { id, start }) => match self.albums.get(id) {
                 Some(Load::Loading) => return,
-                _ => false,
+                Some(Load::Ready(album)) => Some((album.tracks.clone(), *start)),
+                _ => None,
             },
-            Some(PendingPlay::Playlist { id, .. }) => match self.playlists.get(id) {
-                Some(Load::Ready(_)) => true,
+            Some(PendingPlay::Playlist { id, start }) => match self.playlists.get(id) {
                 Some(Load::Loading) => return,
-                _ => false,
+                Some(Load::Ready(playlist)) => Some((playlist.tracks.clone(), *start)),
+                _ => None,
             },
-            None => return,
+            Some(PendingPlay::Station { .. }) | None => return,
         };
-        let Some(pending) = self.pending_play.take() else {
-            return;
-        };
-        if !ready {
-            return;
-        }
-        match pending {
-            PendingPlay::Album { id, start, shuffle } => self.play_album(&id, start, shuffle),
-            PendingPlay::Playlist { id, start, shuffle } => self.play_playlist(&id, start, shuffle),
+        self.pending_play = None;
+        if let Some((tracks, start)) = ready {
+            self.play_tracks(tracks, start);
         }
     }
 
     /// Queues `tracks` after the current song (or plays them when nothing is queued).
     pub fn play_next(&mut self, tracks: Vec<Track>) {
-        if self.station.is_some() {
+        if self.queue.station().is_some() {
             return;
         }
         if self.queue.current().is_none() {
-            return self.play_tracks(tracks, 0, false);
+            return self.play_tracks(tracks, Start::Track(0));
         }
         self.queue.play_next(tracks);
         self.refill_recommendations();
         self.prefetch();
     }
 
-    /// Queues `tracks` at the end (or plays them when nothing is queued).
+    /// Adds `tracks` after other manual requests, before any remaining shuffled songs.
     pub fn play_last(&mut self, tracks: Vec<Track>) {
-        if self.station.is_some() {
+        if self.queue.station().is_some() {
             return;
         }
         if self.queue.current().is_none() {
-            return self.play_tracks(tracks, 0, false);
+            return self.play_tracks(tracks, Start::Track(0));
         }
         self.queue.play_last(tracks);
         self.refill_recommendations();
@@ -264,7 +250,12 @@ impl Lyra {
                         .find(|i| matches!(i, Item::Album(_)))
                 {
                     let id = a.id.clone();
-                    self.play_album(&id, 0, false);
+                    let start = if self.queue.shuffle() {
+                        Start::Shuffle
+                    } else {
+                        Start::Play
+                    };
+                    self.play_album(&id, start);
                 }
             }
         }
@@ -298,7 +289,7 @@ impl Lyra {
     }
 
     pub fn jump_upcoming(&mut self, k: usize) {
-        if self.station.is_some() {
+        if self.queue.station().is_some() {
             return;
         }
         if self.queue.jump_upcoming(k).is_some() {
@@ -470,10 +461,10 @@ impl Lyra {
     }
 
     pub fn toggle_shuffle(&mut self) {
-        if self.station.is_some() {
+        if self.queue.station().is_some() {
             return;
         }
-        let on = !self.queue.shuffle;
+        let on = !self.queue.shuffle();
         self.reset_recommendations();
         self.queue.set_shuffle(on);
         self.refill_recommendations();
@@ -482,7 +473,7 @@ impl Lyra {
     }
 
     pub fn cycle_repeat(&mut self) {
-        if self.station.is_some() {
+        if self.queue.station().is_some() {
             return;
         }
         self.reset_recommendations();
@@ -493,7 +484,7 @@ impl Lyra {
     }
 
     pub fn repeat(&self) -> Repeat {
-        self.queue.repeat
+        self.queue.repeat()
     }
 
     pub(super) fn prefetch(&mut self) {
@@ -711,8 +702,10 @@ mod tests {
     #[test]
     fn card_play_loads_an_unopened_album_then_plays_it() {
         let mut app = player();
+        app.toggle_shuffle();
         app.albums.clear();
-        app.play_album("album-0", 0, false);
+        app.play_album("album-0", Start::Play);
+        assert!(!app.queue.shuffle());
         assert!(app.pending_play.is_none());
         let first = app
             .albums
@@ -726,14 +719,49 @@ mod tests {
     }
 
     #[test]
+    fn shuffle_waits_for_the_collection_without_selecting_a_track() {
+        let mut app = player();
+        app.albums.insert("album-0".into(), Load::Loading);
+        app.play_album("album-0", Start::Shuffle);
+        assert!(matches!(
+            app.pending_play,
+            Some(PendingPlay::Album {
+                start: Start::Shuffle,
+                ..
+            })
+        ));
+
+        app.playlists.insert("pl-0".into(), Load::Loading);
+        app.play_playlist("pl-0", Start::Shuffle);
+        assert!(matches!(
+            app.pending_play,
+            Some(PendingPlay::Playlist {
+                start: Start::Shuffle,
+                ..
+            })
+        ));
+        app.playlists
+            .insert("pl-0".into(), Load::Ready(lyra_core::mock::playlist(0)));
+        app.resume_pending_play();
+        assert!(app.queue.shuffle());
+        assert!(app.queue.current().is_some());
+        app.play_playlist("pl-0", Start::Track(4));
+        assert!(app.queue.shuffle());
+        assert_eq!(app.queue.current().unwrap().id, app.queue.track_ids()[4]);
+        assert_eq!(app.queue.remaining(), app.queue.track_ids().len() - 1);
+        app.play_playlist("pl-0", Start::Play);
+        assert!(!app.queue.shuffle());
+        assert_eq!(app.queue.current().unwrap().id, app.queue.track_ids()[0]);
+    }
+
+    #[test]
     fn a_later_play_replaces_a_waiting_card_play() {
         let mut app = player();
         app.pending_play = Some(PendingPlay::Album {
             id: "album-0".into(),
-            start: 0,
-            shuffle: false,
+            start: Start::Play,
         });
-        app.play_tracks(vec![song("a", 1000)], 0, false);
+        app.play_tracks(vec![song("a", 1000)], Start::Track(0));
         assert!(app.pending_play.is_none());
     }
 
@@ -749,7 +777,7 @@ mod tests {
     #[test]
     fn disconnected_output_freezes_the_playbar_and_notifies_once() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         let paused = PlayerStatus {
             state: PlayerState::Paused,
             position: Duration::from_secs(8),
@@ -772,6 +800,44 @@ mod tests {
         assert_eq!(app.progress.position_ms(app.clock), 8000.0);
     }
 
+    /// Whether a windowed app holds system sleep off now. Headless (`sync`) never does.
+    fn keeps_awake(app: &mut Lyra) -> bool {
+        app.sync = false;
+        app.sync_keep_awake();
+        app.sync = true;
+        app.keep_awake.held()
+    }
+
+    #[test]
+    fn playing_keeps_the_computer_awake_until_paused_stopped_or_done() {
+        let mut app = player();
+        app.autoplay = false;
+        assert!(!keeps_awake(&mut app));
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(0),
+        );
+        assert!(keeps_awake(&mut app));
+        app.toggle_play();
+        assert!(!keeps_awake(&mut app), "paused");
+        app.toggle_play();
+        assert!(keeps_awake(&mut app));
+
+        app.on_status(app.play_seq, Ok(ended(180_000)));
+        assert!(keeps_awake(&mut app), "the next song started");
+        app.on_status(app.play_seq, Ok(ended(180_000)));
+        assert_eq!(app.status.state, PlayerState::Ended);
+        assert!(!keeps_awake(&mut app), "end of the queue");
+
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.stop_playback();
+        assert!(!keeps_awake(&mut app), "stopped");
+
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.sync_keep_awake();
+        assert!(!app.keep_awake.held(), "headless renders never hold");
+    }
+
     fn ended(dur: u64) -> PlayerStatus {
         PlayerStatus {
             state: PlayerState::Ended,
@@ -785,12 +851,18 @@ mod tests {
     #[test]
     fn natural_end_advances_and_repeat_one_replays() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000), song("b", 180_000)], 0, false);
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(0),
+        );
         app.on_status(app.play_seq, Ok(ended(180_000)));
         assert_eq!(app.now.as_ref().unwrap().id, "b");
 
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000), song("b", 180_000)], 0, false);
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(0),
+        );
         app.cycle_repeat();
         app.cycle_repeat();
         assert_eq!(app.repeat(), Repeat::One);
@@ -804,8 +876,7 @@ mod tests {
         let mut app = player();
         app.play_tracks(
             vec![song("a", 180_000), song("b", 180_000), song("c", 180_000)],
-            2,
-            false,
+            Start::Track(2),
         );
         app.cycle_repeat();
         assert_eq!(app.repeat(), Repeat::All);
@@ -820,7 +891,10 @@ mod tests {
     #[test]
     fn previous_on_the_first_song_seeks_instead_of_reloading() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000), song("b", 180_000)], 0, false);
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(0),
+        );
         app.clock = 10.0;
         app.progress.sync(2_000.0, 180_000.0, true, app.clock);
         let seq = app.play_seq;
@@ -838,7 +912,10 @@ mod tests {
         assert!(app.progress.position_ms(app.clock) < 1.0);
 
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000), song("b", 180_000)], 1, false);
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(1),
+        );
         app.clock = 1.0;
         app.progress.sync(1_000.0, 180_000.0, true, app.clock);
         app.prev();
@@ -848,7 +925,7 @@ mod tests {
     #[test]
     fn scrubbing_back_from_the_end_resumes_there() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         app.on_status(app.play_seq, Ok(ended(180_000)));
         assert_eq!(app.status.state, PlayerState::Ended);
         app.seek_ms(40_000.0);
@@ -864,7 +941,10 @@ mod tests {
     #[test]
     fn late_end_after_a_seek_does_not_skip() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000), song("b", 180_000)], 0, false);
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(0),
+        );
         app.seek_ms(12_000.0);
         app.on_status(app.play_seq, Ok(ended(180_000)));
         assert_eq!(
@@ -882,7 +962,10 @@ mod tests {
     #[test]
     fn stop_is_not_undone_by_a_late_status() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000), song("b", 180_000)], 0, false);
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(0),
+        );
         let seq = app.play_seq;
         app.stop_playback();
         app.on_status(
@@ -976,7 +1059,7 @@ mod tests {
     #[test]
     fn pause_and_seek_during_load_survive_the_session_opening() {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         assert_eq!(app.status.state, PlayerState::Loading);
         app.toggle_play();
         assert_eq!(app.status.state, PlayerState::Paused);
@@ -988,7 +1071,7 @@ mod tests {
         );
 
         let mut app = Lyra::new(Backend::mock(), Saved::default());
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         app.seek_ms(8_000.0);
         app.finish_play(app.play_seq, 0, Ok(StreamQuality::default()));
         assert_eq!(app.status.state, PlayerState::Playing);
@@ -1002,7 +1085,10 @@ mod tests {
     #[test]
     fn paused_scrub_to_the_end_does_not_skip() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000), song("b", 180_000)], 0, false);
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 180_000)],
+            Start::Track(0),
+        );
         app.toggle_play();
         assert_eq!(app.status.state, PlayerState::Paused);
         app.seek_ms(180_000.0);
@@ -1029,7 +1115,7 @@ mod tests {
     #[test]
     fn repeated_status_failures_stop_the_transport() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         assert_eq!(app.status.state, PlayerState::Playing);
         let seq = app.play_seq;
         let down = || Err(lyra_core::Error::Network("down".into()));

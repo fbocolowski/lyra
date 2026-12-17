@@ -10,6 +10,7 @@ use lyra_core::{
 use rune::Tx;
 
 use super::{Load, Lyra, Page};
+use crate::queue::Start;
 use crate::ui::menu::MenuTarget;
 
 #[derive(Default)]
@@ -225,14 +226,14 @@ impl Lyra {
         );
     }
 
-    pub fn play_download(&mut self, pin: &Pin, start: usize) {
+    pub fn play_download(&mut self, pin: &Pin, start: Start) {
         if let Some(collection) = self
             .downloads
             .collections
             .ready()
             .and_then(|items| items.iter().find(|c| &c.pin == pin))
         {
-            self.play_tracks(collection.tracks.clone(), start, false);
+            self.play_tracks(collection.tracks.clone(), start);
         }
     }
 

@@ -8,6 +8,7 @@ use super::{
 use crate::{
     app::{Load, Lyra},
     icons,
+    queue::Start,
     theme::{self, Theme},
 };
 
@@ -101,7 +102,7 @@ pub fn page(s: &Lyra, width: f32, t: Theme) -> El {
                     true,
                     None,
                     t,
-                    move |s| s.play_download(&pin, i),
+                    move |s| s.play_download(&pin, Start::Track(i)),
                 ));
             }
             body = body.child(songs);
@@ -134,7 +135,7 @@ fn collection_row(s: &Lyra, collection: &Collection, index: usize, t: Theme) -> 
     };
     let mut actions = row().center_y().gap(8.0).child(
         secondary_btn(&format!("download-play-{index}"), None, "Play", t)
-            .on_press(move |s: &mut Lyra| s.play_download(&play, 0)),
+            .on_press(move |s: &mut Lyra| s.play_download(&play, Start::Play)),
     );
     if !s.downloads.busy() {
         actions = actions.child(

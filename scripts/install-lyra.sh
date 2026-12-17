@@ -12,6 +12,7 @@
 #   <prefix>/bin/lyra                                   symlink -> ../lib/lyra/lyra
 #   <prefix>/share/applications/lyra.desktop            desktop entry
 #   <prefix>/share/icons/hicolor/*/apps/lyra.{png,svg}  application icons
+# For ~/.local, XDG_DATA_HOME overrides <prefix>/share.
 #
 # Uninstall removes exactly what was installed and never touches user data in
 # ~/.config/lyra.
@@ -80,53 +81,82 @@ if [ "$PREFIX" != "/" ]; then
     PREFIX="${PREFIX%/}"
 fi
 
+# Respect the XDG data home for user installs. Other prefixes own their share tree.
+LEGACY_DATA_DIR="$PREFIX/share"
+DATA_DIR="$LEGACY_DATA_DIR"
+if [[ "$PREFIX" == "$HOME/.local" && ${XDG_DATA_HOME:-} == /* ]]; then
+    DATA_DIR="$XDG_DATA_HOME"
+fi
+
 LIB_DIR="$PREFIX/lib/lyra"
 BIN_DIR="$PREFIX/bin"
-APPS_DIR="$PREFIX/share/applications"
-ICON_THEME_DIR="$PREFIX/share/icons/hicolor"
+APPS_DIR="$DATA_DIR/applications"
+ICON_THEME_DIR="$DATA_DIR/icons/hicolor"
 ICON_SIZES=(64 128 256 512)
+
+# Removes Lyra's desktop entry and icons from one share tree, refreshes its
+# caches, and prunes the directories this script created there.
+remove_data_assets() {
+    local data="$1"
+    local apps="$data/applications"
+    local icons="$data/icons/hicolor"
+
+    rm -f "$apps/lyra.desktop"
+    rm -f "$icons/scalable/apps/lyra.svg"
+    for sz in "${ICON_SIZES[@]}"; do
+        rm -f "$icons/${sz}x${sz}/apps/lyra.png"
+    done
+
+    if [ -d "$apps" ]; then
+        if [ -n "$(find "$apps" -maxdepth 1 -type f -name '*.desktop' -print -quit 2>/dev/null)" ]; then
+            if command -v update-desktop-database >/dev/null 2>&1; then
+                update-desktop-database "$apps" 2>/dev/null || true
+            fi
+        else
+            rm -f "$apps/mimeinfo.cache"
+        fi
+    fi
+
+    if [ -d "$icons" ]; then
+        if [ -n "$(find "$icons" -type f ! -name 'icon-theme.cache' -print -quit 2>/dev/null)" ]; then
+            if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+                gtk-update-icon-cache -f -t "$icons" 2>/dev/null || true
+            fi
+        else
+            rm -f "$icons/icon-theme.cache"
+        fi
+    fi
+
+    # Prune empty directories without touching non-empty shared ones.
+    for sz in "${ICON_SIZES[@]}"; do
+        rmdir "$icons/${sz}x${sz}/apps" 2>/dev/null || true
+        rmdir "$icons/${sz}x${sz}" 2>/dev/null || true
+    done
+    rmdir "$icons/scalable/apps" 2>/dev/null || true
+    rmdir "$icons/scalable" 2>/dev/null || true
+    rmdir "$icons" 2>/dev/null || true
+    rmdir "$data/icons" 2>/dev/null || true
+    rmdir "$apps" 2>/dev/null || true
+}
+
+# Installs before XDG_DATA_HOME was honoured put the desktop entry and icons
+# under <prefix>/share. Clean that tree too when it is no longer the target,
+# so an upgrade or uninstall never leaves a stale launcher behind.
+remove_legacy_data_assets() {
+    if [ "${LEGACY_DATA_DIR%/}" != "${DATA_DIR%/}" ] \
+        && [ -f "$LEGACY_DATA_DIR/applications/lyra.desktop" ]; then
+        remove_data_assets "$LEGACY_DATA_DIR"
+    fi
+}
 
 do_uninstall() {
     echo "Uninstalling Lyra from $PREFIX ..."
 
     rm -rf "$LIB_DIR"
     rm -f "$BIN_DIR/lyra"
-    rm -f "$APPS_DIR/lyra.desktop"
-    rm -f "$ICON_THEME_DIR/scalable/apps/lyra.svg"
-    for sz in "${ICON_SIZES[@]}"; do
-        rm -f "$ICON_THEME_DIR/${sz}x${sz}/apps/lyra.png"
-    done
+    remove_data_assets "$DATA_DIR"
+    remove_legacy_data_assets
 
-    if [ -d "$APPS_DIR" ]; then
-        if [ -n "$(find "$APPS_DIR" -maxdepth 1 -type f -name '*.desktop' -print -quit 2>/dev/null)" ]; then
-            if command -v update-desktop-database >/dev/null 2>&1; then
-                update-desktop-database "$APPS_DIR" 2>/dev/null || true
-            fi
-        else
-            rm -f "$APPS_DIR/mimeinfo.cache"
-        fi
-    fi
-
-    if [ -d "$ICON_THEME_DIR" ]; then
-        if [ -n "$(find "$ICON_THEME_DIR" -type f ! -name 'icon-theme.cache' -print -quit 2>/dev/null)" ]; then
-            if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-                gtk-update-icon-cache -f -t "$ICON_THEME_DIR" 2>/dev/null || true
-            fi
-        else
-            rm -f "$ICON_THEME_DIR/icon-theme.cache"
-        fi
-    fi
-
-    # Prune empty directories created under $PREFIX without touching non-empty shared dirs.
-    for sz in "${ICON_SIZES[@]}"; do
-        rmdir "$ICON_THEME_DIR/${sz}x${sz}/apps" 2>/dev/null || true
-        rmdir "$ICON_THEME_DIR/${sz}x${sz}" 2>/dev/null || true
-    done
-    rmdir "$ICON_THEME_DIR/scalable/apps" 2>/dev/null || true
-    rmdir "$ICON_THEME_DIR/scalable" 2>/dev/null || true
-    rmdir "$ICON_THEME_DIR" 2>/dev/null || true
-    rmdir "$PREFIX/share/icons" 2>/dev/null || true
-    rmdir "$APPS_DIR" 2>/dev/null || true
     rmdir "$PREFIX/share" 2>/dev/null || true
     rmdir "$PREFIX/lib" 2>/dev/null || true
     rmdir "$BIN_DIR" 2>/dev/null || true
@@ -244,8 +274,25 @@ chmod +x "$LIB_DIR/lyra"
 # dependencies such as libhybris-core.so resolve automatically.
 ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lyra"
 
-# Desktop entry
-install -m 644 "$PKG_DIR/lyra.desktop" "$APPS_DIR/lyra.desktop"
+# An older install may have put its launcher under <prefix>/share.
+remove_legacy_data_assets
+
+# The desktop session and portal may not have the user's shell PATH. Quote
+# the absolute launcher for Exec, then escape backslashes for the key file.
+launcher="$(cd "$BIN_DIR" && pwd)/lyra"
+if [[ "$launcher" == *[=%]* || "$launcher" == *[$'\r\n']* ]]; then
+    echo "note: unusual prefix, using PATH to find lyra in the desktop session" >&2
+    install -m 644 "$PKG_DIR/lyra.desktop" "$APPS_DIR/lyra.desktop"
+else
+    quoted="$(printf '%s' "$launcher" | sed 's/["`$\\]/\\&/g; s/\\/\\\\/g')"
+    while IFS= read -r line; do
+        if [[ "$line" == Exec=* ]]; then
+            printf 'Exec="%s" %%U\n' "$quoted"
+        else
+            printf '%s\n' "$line"
+        fi
+    done < "$PKG_DIR/lyra.desktop" | install -m 644 /dev/stdin "$APPS_DIR/lyra.desktop"
+fi
 
 # Hicolor icons (scalable SVG + 64/128/256/512 PNGs)
 install -m 644 "$PKG_DIR/lyra.svg" "$ICON_THEME_DIR/scalable/apps/lyra.svg"
@@ -280,6 +327,11 @@ echo "Lyra installed to $LIB_DIR"
 echo "  Launcher : $BIN_DIR/lyra"
 echo "  Desktop  : $APPS_DIR/lyra.desktop"
 echo "  Icons    : $ICON_THEME_DIR"
+
+case ":${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:" in
+    *":${DATA_DIR%/}:"*|*":${DATA_DIR%/}/:"*) ;;
+    *) echo "Note: add $DATA_DIR to XDG_DATA_DIRS in your desktop session so it can find Lyra." ;;
+esac
 
 case ":${PATH:-}:" in
     *":$BIN_DIR:"*) ;;

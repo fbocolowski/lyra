@@ -292,6 +292,7 @@ mod tests {
     use super::*;
     use crate::app::{Panel, Saved};
     use crate::backend::Backend;
+    use crate::queue::Start;
 
     fn player() -> Lyra {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
@@ -311,7 +312,7 @@ mod tests {
     #[test]
     fn glide_crosses_cue_without_a_jump_and_finishes_on_the_anchor() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         app.panel = Panel::Lyrics;
         let mut tx = Tx::default();
         let mut samples = Vec::new();
@@ -337,7 +338,7 @@ mod tests {
     #[test]
     fn word_animation_follows_seek_pause_and_reduced_motion() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         app.panel = Panel::Lyrics;
         app.seek_ms(4_100.0);
         assert_eq!(app.lyric_line, Some(1));
@@ -352,7 +353,7 @@ mod tests {
     #[test]
     fn hidden_lyrics_skip_line_commits_and_catch_up_when_opened() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         let mut tx = Tx::default();
         assert!(!app.tick(4.1, &mut tx));
         assert_eq!(app.lyric_line, None);
@@ -365,7 +366,7 @@ mod tests {
     #[test]
     fn hand_scroll_defers_lyric_follow_until_it_expires() {
         let mut app = player();
-        app.play_tracks(vec![song("a", 180_000)], 0, false);
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         app.panel = Panel::Lyrics;
         app.clock = 1.0;
         app.progress.sync(1_000.0, 180_000.0, true, 1.0);

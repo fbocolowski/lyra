@@ -158,10 +158,12 @@ fn card_size(w: f32) -> (f32, f32) {
 fn station_card(s: &Lyra, station: &Station, w: f32, t: Theme) -> El {
     let id = station.id.clone();
     let playing = s
-        .station
-        .as_ref()
+        .queue
+        .station()
         .is_some_and(|session| session.station.id == station.id);
-    let subtitle = if station.is_stream() {
+    let subtitle = if s.station_loading(&station.id) {
+        "Loading…"
+    } else if station.is_stream() {
         "Live"
     } else if playing {
         "Playing"

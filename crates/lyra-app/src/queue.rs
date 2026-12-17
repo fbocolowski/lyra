@@ -1,7 +1,9 @@
 //! The play queue: an ordered list of tracks, a cursor, shuffle and repeat. Pure data, no I/O.
 
+use crate::station::StationSession;
 use lyra_core::Track;
 use std::collections::{HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Repeat {
@@ -21,6 +23,20 @@ impl Repeat {
     }
 }
 
+/// How a new queue starts. Shuffle and repeat are session settings.
+/// A track click keeps the current mode and pins that song. The paired collection
+/// buttons explicitly choose listed order (Play) or a random first song (Shuffle).
+/// Stations suspend both modes until the next non-station queue.
+/// While shuffled, Play Next and Play Last prepend or append to the manual requests
+/// immediately after the current song. Repeat All reshuffles the entire collection
+/// including those requests, avoiding an immediate replay across cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    Track(usize),
+    Play,
+    Shuffle,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Queue {
     tracks: Vec<Track>,
@@ -30,30 +46,80 @@ pub struct Queue {
     order: Vec<usize>,
     /// Position in `order`.
     pos: Option<usize>,
-    pub shuffle: bool,
+    /// Exclusive end of manual requests in the current shuffled order.
+    manual_end: usize,
+    /// Only a committed station session can suspend the user's playback modes.
+    station: Option<StationSession>,
+    shuffle: bool,
     pub repeat: Repeat,
     seed: u64,
 }
 
 impl Queue {
-    /// Replaces the queue with `tracks`, starting at `start` (shuffled after it when `shuffle`).
-    pub fn set(&mut self, tracks: Vec<Track>, start: usize, shuffle: bool) {
+    pub fn station(&self) -> Option<&StationSession> {
+        self.station.as_ref()
+    }
+
+    pub fn station_mut(&mut self) -> Option<&mut StationSession> {
+        self.station.as_mut()
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shuffle && self.station.is_none()
+    }
+
+    pub fn repeat(&self) -> Repeat {
+        if self.station.is_some() {
+            Repeat::Off
+        } else {
+            self.repeat
+        }
+    }
+
+    pub fn set(&mut self, tracks: Vec<Track>, start: Start) {
+        self.station = None;
+        let selected = match start {
+            Start::Track(index) => Some(index),
+            Start::Play => {
+                self.shuffle = false;
+                None
+            }
+            Start::Shuffle => {
+                self.shuffle = true;
+                None
+            }
+        };
+        self.replace_tracks(tracks, selected);
+    }
+
+    pub fn set_station(&mut self, session: StationSession, tracks: Vec<Track>) {
+        self.station = Some(session);
+        self.replace_tracks(tracks, None);
+    }
+
+    fn replace_tracks(&mut self, tracks: Vec<Track>, selected: Option<usize>) {
         self.suggested.clear();
         self.tracks = tracks;
-        self.shuffle = shuffle;
-        let start = start.min(self.tracks.len().saturating_sub(1));
+        self.reset_order(selected);
+    }
+
+    fn reset_order(&mut self, start: Option<usize>) {
+        self.manual_end = 0;
         self.order = (0..self.tracks.len()).collect();
         if self.tracks.is_empty() {
             self.pos = None;
             return;
         }
-        if shuffle {
-            self.order.retain(|&i| i != start);
-            self.shuffle_order();
-            self.order.insert(0, start);
+        let start = start.map(|i| i.min(self.tracks.len() - 1));
+        if self.shuffle() {
+            if let Some(i) = start {
+                self.order.swap(0, i);
+            }
+            let skip = usize::from(start.is_some());
+            shuffle_indices(&mut self.order[skip..], &mut self.seed, self.tracks.len());
             self.pos = Some(0);
         } else {
-            self.pos = Some(start);
+            self.pos = Some(start.unwrap_or(0));
         }
     }
 
@@ -103,12 +169,12 @@ impl Queue {
         let Some(p) = self.pos else { return false };
         p + 1 < self.order.len()
             || !self.suggested.is_empty()
-            || (self.repeat != Repeat::Off && !self.order.is_empty())
+            || (self.repeat() != Repeat::Off && !self.order.is_empty())
     }
 
     pub fn can_prev(&self) -> bool {
         let Some(p) = self.pos else { return false };
-        p > 0 || (self.repeat == Repeat::All && !self.order.is_empty())
+        p > 0 || (self.repeat() == Repeat::All && !self.order.is_empty())
     }
 
     /// The next track for the Next button: wraps under `Repeat::All` and `Repeat::One`.
@@ -116,15 +182,15 @@ impl Queue {
         let p = self.pos?;
         if p + 1 < self.order.len() {
             self.pos = Some(p + 1);
-        } else if self.repeat != Repeat::Off {
-            if self.shuffle {
+        } else if self.repeat() != Repeat::Off {
+            if self.shuffle() {
                 self.reshuffle_after_current()?;
             } else {
                 self.pos = Some(0);
             }
         } else {
             let track = self.suggested.pop_front()?;
-            self.play_last(vec![track]);
+            self.insert_at(self.order.len(), vec![track]);
             self.pos = Some(p + 1);
         }
         self.current()
@@ -137,7 +203,7 @@ impl Queue {
         let p = self.pos?;
         if p > 0 {
             self.pos = Some(p - 1);
-        } else if self.repeat == Repeat::All && self.order.len() > 1 {
+        } else if self.repeat() == Repeat::All && self.order.len() > 1 {
             self.pos = Some(self.order.len() - 1);
         } else {
             return None;
@@ -147,7 +213,7 @@ impl Queue {
 
     /// What plays when the current track ends on its own.
     pub fn on_ended(&mut self) -> Option<&Track> {
-        if self.repeat == Repeat::One {
+        if self.repeat() == Repeat::One {
             return self.current();
         }
         self.next()
@@ -163,7 +229,7 @@ impl Queue {
             .take(n)
             .map(|&i| self.tracks[i].clone())
             .collect();
-        if self.repeat == Repeat::Off {
+        if self.repeat() == Repeat::Off {
             out.extend(self.suggested.iter().take(n - out.len()).cloned());
             return out;
         }
@@ -172,7 +238,7 @@ impl Queue {
         }
         // Repeat one replays the current song when it ends. Show that when nothing else follows,
         // so Up Next is not empty on the last track of a looping song.
-        if self.repeat == Repeat::One {
+        if self.repeat() == Repeat::One {
             if out.is_empty()
                 && let Some(cur) = self.current()
             {
@@ -182,7 +248,7 @@ impl Queue {
         }
         // Repeat all. A shuffled cycle does not wrap this order: the song that just finished
         // is reshuffled to the end of a new cycle, so listing `order[0..]` would be a lie.
-        if self.shuffle {
+        if self.shuffle() {
             if out.is_empty()
                 && let Some((order, pos, _)) = self.planned_shuffle()
             {
@@ -219,13 +285,13 @@ impl Queue {
             return self.current();
         }
         let into = k - after;
-        match self.repeat {
+        match self.repeat() {
             Repeat::Off => {
                 if into >= self.suggested.len() {
                     return None;
                 }
                 let reached = self.suggested.drain(..=into).collect();
-                self.play_last(reached);
+                self.insert_at(self.order.len(), reached);
                 self.pos = Some(p + 1 + k);
                 self.current()
             }
@@ -236,7 +302,7 @@ impl Queue {
                     None
                 }
             }
-            Repeat::All if self.shuffle => {
+            Repeat::All if self.shuffle() => {
                 if after != 0 {
                     return None;
                 }
@@ -245,6 +311,7 @@ impl Queue {
                 if dest >= order.len() {
                     return None;
                 }
+                self.manual_end = 0;
                 self.order = order;
                 self.seed = seed;
                 self.pos = Some(dest);
@@ -269,46 +336,44 @@ impl Queue {
     /// Puts `tracks` right after the current one, in the order given. The same song may already
     /// be queued: each copy is its own entry.
     pub fn play_next(&mut self, tracks: Vec<Track>) {
-        self.remove_promoted(&tracks);
         let at = self.pos.map_or(self.order.len(), |p| p + 1);
-        let start = self.tracks.len();
-        self.tracks.extend(tracks);
-        self.order.splice(at..at, start..self.tracks.len());
+        if self.shuffle() {
+            self.manual_end = self.manual_end.max(at) + tracks.len();
+        }
+        self.insert_at(at, tracks);
     }
 
     pub fn track_ids(&self) -> Vec<String> {
         self.tracks.iter().map(|track| track.id.clone()).collect()
     }
 
-    /// Adds `tracks` at the end of the queue, in the order given.
+    /// Append to the manual queue before resuming the shuffled collection.
     pub fn play_last(&mut self, tracks: Vec<Track>) {
+        let at = if self.shuffle() {
+            let end = self.manual_end.max(self.pos.map_or(0, |p| p + 1));
+            self.manual_end = end + tracks.len();
+            end
+        } else {
+            self.order.len()
+        };
+        self.insert_at(at, tracks);
+    }
+
+    fn insert_at(&mut self, at: usize, tracks: Vec<Track>) {
         self.remove_promoted(&tracks);
         let start = self.tracks.len();
         self.tracks.extend(tracks);
-        self.order.extend(start..self.tracks.len());
+        self.order.splice(at..at, start..self.tracks.len());
     }
 
     /// Turns shuffle on or off, keeping the current track playing.
     pub fn set_shuffle(&mut self, on: bool) {
-        if on == self.shuffle {
+        if self.station.is_some() || on == self.shuffle {
             return;
         }
         self.shuffle = on;
         let Some(p) = self.pos else { return };
-        let cur = self.order[p];
-        if on {
-            self.order = (0..self.tracks.len()).filter(|&i| i != cur).collect();
-            self.shuffle_order();
-            self.order.insert(0, cur);
-            self.pos = Some(0);
-        } else {
-            self.order = (0..self.tracks.len()).collect();
-            self.pos = Some(cur);
-        }
-    }
-
-    fn shuffle_order(&mut self) {
-        shuffle_indices(&mut self.order, &mut self.seed, self.tracks.len());
+        self.reset_order(Some(self.order[p]));
     }
 
     /// New shuffle cycle after `current` finishes. The song that just ended sits at index 0 so
@@ -335,6 +400,7 @@ impl Queue {
 
     fn reshuffle_after_current(&mut self) -> Option<usize> {
         let (order, pos, seed) = self.planned_shuffle()?;
+        self.manual_end = 0;
         self.order = order;
         self.seed = seed;
         self.pos = Some(pos);
@@ -345,7 +411,7 @@ impl Queue {
 fn shuffle_indices(order: &mut [usize], seed: &mut u64, track_len: usize) {
     // xorshift64*: deterministic per queue, plenty for a playlist.
     if *seed == 0 {
-        *seed = 0x9E37_79B9_7F4A_7C15 ^ (track_len as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
+        *seed = RandomState::new().hash_one(track_len).max(1);
     }
     for i in (1..order.len()).rev() {
         *seed ^= *seed >> 12;
@@ -359,6 +425,13 @@ fn shuffle_indices(order: &mut [usize], seed: &mut u64, track_len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seeded_queue(seed: u64) -> Queue {
+        Queue {
+            seed,
+            ..Queue::default()
+        }
+    }
 
     fn tracks(n: usize) -> Vec<Track> {
         (0..n)
@@ -375,7 +448,7 @@ mod tests {
     #[test]
     fn plays_in_order_and_stops_at_the_end() {
         let mut q = Queue::default();
-        q.set(tracks(3), 1, false);
+        q.set(tracks(3), Start::Track(1));
         assert_eq!(id(&q), "t1");
         assert_eq!(q.next().unwrap().id, "t2");
         assert!(q.next().is_none());
@@ -385,7 +458,7 @@ mod tests {
     #[test]
     fn repeat_all_wraps_and_repeat_one_replays() {
         let mut q = Queue::default();
-        q.set(tracks(2), 1, false);
+        q.set(tracks(2), Start::Track(1));
         q.repeat = Repeat::All;
         assert_eq!(q.next().unwrap().id, "t0");
         q.repeat = Repeat::One;
@@ -393,9 +466,60 @@ mod tests {
     }
 
     #[test]
+    fn shuffle_all_varies_the_first_track_and_visits_every_track_once() {
+        let mut first = HashSet::new();
+        for seed in 1..=16 {
+            let mut q = seeded_queue(seed);
+            q.set(tracks(8), Start::Shuffle);
+            assert!(q.shuffle());
+            first.insert(id(&q).to_owned());
+            let mut played = vec![id(&q).to_owned()];
+            while let Some(track) = q.next() {
+                played.push(track.id.clone());
+            }
+            played.sort();
+            assert_eq!(played, q.track_ids());
+        }
+        assert!(first.len() > 1, "shuffle always started with {first:?}");
+    }
+
+    #[test]
+    fn shuffle_respects_an_explicit_first_track() {
+        let mut q = seeded_queue(1);
+        q.set_shuffle(true);
+        q.set(tracks(8), Start::Track(0));
+        assert_eq!(id(&q), "t0");
+        q.set(tracks(8), Start::Track(3));
+        assert_eq!(id(&q), "t3");
+        assert!(q.shuffle());
+        assert_eq!(q.remaining(), 7);
+        q.set(tracks(1), Start::Track(0));
+        assert!(q.shuffle(), "a single search result keeps the mode");
+        q.set(tracks(8), Start::Play);
+        assert!(!q.shuffle());
+        assert_eq!(q.order, (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn manual_requests_precede_the_rest_of_the_shuffle() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(5), Start::Shuffle);
+        let tail = q.upcoming(4);
+        q.play_last(tracks(8)[5..7].to_vec());
+        q.play_next(vec![tracks(9)[8].clone()]);
+        q.play_last(vec![tracks(8)[7].clone()]);
+        for expected in ["t8", "t5", "t6", "t7"] {
+            assert_eq!(q.next().unwrap().id, expected);
+        }
+        assert_eq!(q.upcoming(4), tail);
+        assert!(q.shuffle());
+    }
+
+    #[test]
     fn shuffle_keeps_the_current_track_and_visits_every_track_once() {
-        let mut q = Queue::default();
-        q.set(tracks(8), 3, true);
+        let mut q = seeded_queue(1);
+        q.set(tracks(8), Start::Track(3));
+        q.set_shuffle(true);
         assert_eq!(id(&q), "t3");
         let mut seen = vec![q.current().unwrap().id.clone()];
         while let Some(t) = q.next() {
@@ -410,8 +534,8 @@ mod tests {
 
     #[test]
     fn autoplay_uses_the_last_ten_in_play_order() {
-        let mut q = Queue::default();
-        q.set(tracks(15), 0, false);
+        let mut q = seeded_queue(1);
+        q.set(tracks(15), Start::Track(0));
         assert_eq!(
             q.autoplay_seeds(),
             (5..15).map(|i| format!("t{i}")).collect::<Vec<_>>()
@@ -430,7 +554,7 @@ mod tests {
     #[test]
     fn upcoming_lists_what_follows() {
         let mut q = Queue::default();
-        q.set(tracks(4), 1, false);
+        q.set(tracks(4), Start::Track(1));
         let up: Vec<_> = q.upcoming(2).into_iter().map(|t| t.id).collect();
         assert_eq!(up, ["t2", "t3"]);
     }
@@ -438,7 +562,7 @@ mod tests {
     #[test]
     fn play_next_and_play_last_queue_copies_around_the_current_track() {
         let mut q = Queue::default();
-        q.set(tracks(3), 1, false);
+        q.set(tracks(3), Start::Track(1));
         let extra = tracks(1);
         q.play_next(extra.clone());
         q.play_last(extra.clone());
@@ -455,7 +579,7 @@ mod tests {
         assert!(!q.can_next());
         assert!(!q.can_prev());
 
-        q.set(tracks(2), 0, false);
+        q.set(tracks(2), Start::Track(0));
         assert!(q.can_next());
         assert!(!q.can_prev());
 
@@ -467,7 +591,7 @@ mod tests {
         assert!(q.can_next());
         assert!(q.can_prev());
 
-        q.set(tracks(2), 0, false);
+        q.set(tracks(2), Start::Track(0));
         q.repeat = Repeat::All;
         assert!(q.can_next());
         assert!(q.can_prev());
@@ -480,7 +604,7 @@ mod tests {
     #[test]
     fn previous_at_the_start_does_not_pretend_to_move() {
         let mut q = Queue::default();
-        q.set(tracks(3), 0, false);
+        q.set(tracks(3), Start::Track(0));
         assert!(q.prev().is_none());
         assert_eq!(id(&q), "t0");
 
@@ -491,13 +615,13 @@ mod tests {
     #[test]
     fn repeat_all_jump_follows_the_wrap_up_next_shows() {
         let mut q = Queue::default();
-        q.set(tracks(3), 2, false);
+        q.set(tracks(3), Start::Track(2));
         q.repeat = Repeat::All;
         let up: Vec<_> = q.upcoming(2).into_iter().map(|t| t.id).collect();
         assert_eq!(up, ["t0", "t1"]);
         assert_eq!(q.jump_upcoming(0).unwrap().id, "t0");
 
-        q.set(tracks(3), 2, false);
+        q.set(tracks(3), Start::Track(2));
         q.repeat = Repeat::All;
         assert_eq!(q.jump_upcoming(1).unwrap().id, "t1");
         assert!(
@@ -510,7 +634,7 @@ mod tests {
     #[test]
     fn repeat_one_on_the_last_track_shows_itself_as_next() {
         let mut q = Queue::default();
-        q.set(tracks(2), 1, false);
+        q.set(tracks(2), Start::Track(1));
         q.repeat = Repeat::One;
         let up: Vec<_> = q.upcoming(2).into_iter().map(|t| t.id).collect();
         assert_eq!(up, ["t1"]);
@@ -520,8 +644,8 @@ mod tests {
 
     #[test]
     fn shuffle_repeat_plays_every_track_each_cycle_and_up_next_matches() {
-        let mut q = Queue::default();
-        q.set(tracks(5), 0, true);
+        let mut q = seeded_queue(1);
+        q.set(tracks(5), Start::Shuffle);
         q.repeat = Repeat::All;
         for _ in 0..4 {
             q.next().unwrap();

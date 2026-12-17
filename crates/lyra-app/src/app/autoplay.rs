@@ -37,7 +37,7 @@ impl Lyra {
     pub(super) fn refill_recommendations(&mut self) {
         let missing = TARGET.saturating_sub(self.queue.suggestion_count());
         if !self.autoplay
-            || self.station.is_some()
+            || self.queue.station().is_some()
             || self.repeat() != Repeat::Off
             || self.recommendations.loading
             || self.recommendations.exhausted
@@ -117,6 +117,7 @@ impl Lyra {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::Start;
     use crate::{app::Saved, backend::Backend};
     use lyra_core::Track;
 
@@ -175,7 +176,7 @@ mod tests {
     #[test]
     fn late_page_advances_an_ended_song_and_filters_duplicates() {
         let mut app = player();
-        app.play_tracks(vec![seed()], 0, false);
+        app.play_tracks(vec![seed()], Start::Track(0));
         app.reset_recommendations();
         app.recommendations.loading = true;
         app.status.state = PlayerState::Ended;
@@ -196,7 +197,7 @@ mod tests {
     #[test]
     fn single_song_refills_and_manual_choices_go_first() {
         let mut app = player();
-        app.play_tracks(vec![seed()], 0, false);
+        app.play_tracks(vec![seed()], Start::Track(0));
         let initial = app.queue.upcoming(30);
         assert!(initial.len() > 2);
         assert!(initial.iter().all(|t| t.id != seed().id));
@@ -222,10 +223,10 @@ mod tests {
     #[test]
     fn disabled_autoplay_and_stale_responses_cannot_extend_a_new_queue() {
         let mut app = player();
-        app.play_tracks(vec![seed()], 0, false);
+        app.play_tracks(vec![seed()], Start::Track(0));
         let old = app.recommendations.generation;
         app.toggle_autoplay();
-        app.play_tracks(vec![seed()], 0, false);
+        app.play_tracks(vec![seed()], Start::Track(0));
         assert!(!app.apply_recommendations(
             old,
             Ok((

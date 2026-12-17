@@ -8,6 +8,7 @@ use rune::{Color, El, col, el, row, text, text_input};
 
 use crate::app::{LibTab, Load, Lyra};
 use crate::icons;
+use crate::queue::Start;
 use crate::sort::{self, AlbumSort, ArtistSort, SongSort};
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ItemRef, ic, icon_btn};
@@ -162,7 +163,7 @@ fn song_table(s: &Lyra, all: &[Track], indices: Arc<[usize]>, w: f32, t: Theme) 
                 if let Some(lib) = s.lib_songs.ready() {
                     let queue: Vec<Track> =
                         order.iter().filter_map(|&k| lib.get(k).cloned()).collect();
-                    s.play_tracks(queue, i, false);
+                    s.play_tracks(queue, Start::Track(i));
                 }
             },
         ));
@@ -508,7 +509,7 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                 true,
                 None,
                 t,
-                move |s: &mut Lyra| s.play_tracks((*all).clone(), i, false),
+                move |s: &mut Lyra| s.play_tracks((*all).clone(), Start::Track(i)),
             ));
         }
         column = column.child(kit::section_title("Songs", t)).child(songs);

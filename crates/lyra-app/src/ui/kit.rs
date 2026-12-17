@@ -13,6 +13,7 @@ use rune::{
 
 use crate::app::{Lyra, Page};
 use crate::icons;
+use crate::queue::Start;
 use crate::theme::{self, Theme};
 
 // ── Liquid Glass ─────────────────────────────────────────────────────────────
@@ -518,18 +519,18 @@ impl CardAction {
             Self::Playlist(id) => s.go_from(Page::Playlist(id.clone()), matched),
             Self::Artist(id) => s.go_from(Page::Artist(id.clone()), matched),
             Self::Station(st) => s.open_station((**st).clone()),
-            Self::Track(t) => s.play_tracks(vec![(**t).clone()], 0, false),
+            Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
 
     /// The hover play button: starts playback in place instead of opening the item.
     fn play(&self, s: &mut Lyra) {
         match self {
-            Self::Album(id) => s.play_album(id, 0, false),
-            Self::Playlist(id) => s.play_playlist(id, 0, false),
+            Self::Album(id) => s.play_album(id, Start::Play),
+            Self::Playlist(id) => s.play_playlist(id, Start::Play),
             Self::Artist(id) => s.go(Page::Artist(id.clone())),
             Self::Station(st) => s.open_station((**st).clone()),
-            Self::Track(t) => s.play_tracks(vec![(**t).clone()], 0, false),
+            Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
 }

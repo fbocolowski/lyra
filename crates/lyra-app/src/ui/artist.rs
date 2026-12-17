@@ -10,6 +10,7 @@ use rune::{Color, El, ScrollSpec, col, el, row, text};
 
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
+use crate::queue::Start;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ItemRef, accent_btn, artwork, ic, rise, section_title};
 use crate::ui::pages::{self, failed};
@@ -174,22 +175,22 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, w: f32, t: Theme) ->
     if !artist.top_songs.is_empty() {
         let play = artist.top_songs.clone();
         let shuffle = artist.top_songs.clone();
-        caption = caption.child(
-            row()
-                .key("artist-actions")
-                .w_full()
-                .flex_wrap()
-                .gap(10.0)
-                .pt(8.0)
-                .child(
-                    accent_btn("artist-play", Some(&icons::PLAY), "Play", t)
-                        .on_press(move |s: &mut Lyra| s.play_tracks(play.clone(), 0, false)),
-                )
-                .child(
-                    shuffle_btn(t)
-                        .on_press(move |s: &mut Lyra| s.play_tracks(shuffle.clone(), 0, true)),
-                ),
-        );
+        caption =
+            caption.child(
+                row()
+                    .key("artist-actions")
+                    .w_full()
+                    .flex_wrap()
+                    .gap(10.0)
+                    .pt(8.0)
+                    .child(
+                        accent_btn("artist-play", Some(&icons::PLAY), "Play", t)
+                            .on_press(move |s: &mut Lyra| s.play_tracks(play.clone(), Start::Play)),
+                    )
+                    .child(shuffle_btn(t).on_press(move |s: &mut Lyra| {
+                        s.play_tracks(shuffle.clone(), Start::Shuffle)
+                    })),
+            );
     }
     el().key("artist-hero")
         .w_full()
@@ -317,7 +318,7 @@ fn song(s: &Lyra, all: &Arc<Vec<Track>>, track: &Track, i: usize, t: Theme) -> E
         false,
         None,
         t,
-        move |s: &mut Lyra| s.play_tracks((*all).clone(), i, false),
+        move |s: &mut Lyra| s.play_tracks((*all).clone(), Start::Track(i)),
     )
 }
 

@@ -8,6 +8,7 @@ use rune::{Color, El, GrowthSpec, ScrollSpec, Transition, col, el, row, text, te
 
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
+use crate::queue::Start;
 use crate::theme::{self, Theme, fmt_time, fmt_total, parse_hex};
 use crate::ui::artist;
 use crate::ui::browse;
@@ -599,7 +600,7 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             false,
             None,
             t,
-            move |s: &mut Lyra| s.play_tracks(vec![selected.clone()], 0, false),
+            move |s: &mut Lyra| s.play_tracks(vec![selected.clone()], Start::Track(0)),
         ));
     }
     r.child(list)
@@ -626,7 +627,7 @@ fn hero(
     h: Hero<'_>,
     width: f32,
     t: Theme,
-    on_play: impl Fn(&mut Lyra, bool) + Clone + 'static,
+    on_play: impl Fn(&mut Lyra, Start) + Clone + 'static,
     on_add: impl Fn(&mut Lyra) + 'static,
 ) -> El {
     let stacked = width < 580.0;
@@ -712,12 +713,12 @@ fn hero(
         .child(
             accent_btn("hero-play", Some(&icons::PLAY), "Play", t)
                 .min_w(if width < 520.0 { 88.0 } else { 112.0 })
-                .on_press(move |s: &mut Lyra| play(s, false)),
+                .on_press(move |s: &mut Lyra| play(s, Start::Play)),
         )
         .child(
             accent_btn("hero-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
                 .min_w(if width < 520.0 { 88.0 } else { 112.0 })
-                .on_press(move |s: &mut Lyra| on_play(s, true)),
+                .on_press(move |s: &mut Lyra| on_play(s, Start::Shuffle)),
         )
         .child(super::library::hero_library(h.in_library, t, on_add))
         .child(menu::more_button(
@@ -1052,8 +1053,8 @@ fn track_scroller(
                     },
                     t,
                     move |s: &mut Lyra| match &p {
-                        Page::Album(id) => s.play_album(&id.clone(), i, false),
-                        Page::Playlist(id) => s.play_playlist(&id.clone(), i, false),
+                        Page::Album(id) => s.play_album(&id.clone(), Start::Track(i)),
+                        Page::Playlist(id) => s.play_playlist(&id.clone(), Start::Track(i)),
                         _ => {}
                     },
                 )
@@ -1258,7 +1259,7 @@ fn album_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Th
                 },
                 w,
                 t,
-                move |s, shuffle| s.play_album(&page_id, 0, shuffle),
+                move |s, start| s.play_album(&page_id, start),
                 move |s| s.add_album_to_library(&aid_add),
             );
             let mut foot = col().key("album-footer").w_full().pt(20.0).gap(4.0).child(
@@ -1326,7 +1327,7 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
                 },
                 w,
                 t,
-                move |s, shuffle| s.play_playlist(&pid, 0, shuffle),
+                move |s, start| s.play_playlist(&pid, start),
                 move |s| s.add_playlist_to_library(&pid_add),
             );
             let foot = col()

@@ -71,8 +71,8 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
         .items_center()
         .opacity(
             if s.now.is_some()
-                || s.station
-                    .as_ref()
+                || s.queue
+                    .station()
                     .is_some_and(|session| session.station.is_stream())
             {
                 1.0
@@ -82,8 +82,8 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
         )
         .child(bar_transport(s, show_secondary, t))
         .child(
-            if s.station
-                .as_ref()
+            if s.queue
+                .station()
                 .is_some_and(|session| session.station.is_stream())
             {
                 bar_live_note(t)
@@ -202,8 +202,8 @@ fn bar_now(s: &Lyra, t: Theme) -> El {
         .center_y();
     let Some(tr) = s.now.as_ref() else {
         if let Some(session) = s
-            .station
-            .as_ref()
+            .queue
+            .station()
             .filter(|session| session.station.is_stream())
         {
             return left.child(station_hold(s, &session.station, side, t));
@@ -273,7 +273,7 @@ fn bar_now(s: &Lyra, t: Theme) -> El {
 }
 
 fn now_subtitle(s: &Lyra, tr: &Track) -> String {
-    if let Some(session) = &s.station {
+    if let Some(session) = s.queue.station() {
         format!("Station · {}", session.station.name)
     } else {
         format!("{} — {}", tr.artist, tr.album)
@@ -334,7 +334,7 @@ pub(super) fn play_glyph(playing: bool, size: f32, color: Color) -> El {
 fn bar_transport(s: &Lyra, show_secondary: bool, t: Theme) -> El {
     let playing = s.is_playing();
     let has = s.now.is_some();
-    let shuffle = s.queue.shuffle;
+    let shuffle = s.queue.shuffle();
     let repeat = s.repeat();
     let rep_icon = if repeat == Repeat::One {
         &icons::REPEAT_ONE
@@ -691,7 +691,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         .color(hdr_color)
         .grow(1.0),
     );
-    if s.station.is_none() {
+    if s.queue.station().is_none() {
         let label = if s.autoplay {
             "Turn off Autoplay"
         } else {
@@ -713,7 +713,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     let up = s.queue.upcoming(30);
     let explicit = s.queue.remaining();
     if up.is_empty() {
-        if s.now.is_some() && s.station.is_none() {
+        if s.now.is_some() && s.queue.station().is_none() {
             let message = if !s.autoplay {
                 "Turn on Autoplay to hear similar songs."
             } else if s.recommendations.loading {
@@ -762,13 +762,18 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
             .color(hdr_color)
             .px(8.0)
             .pt(14.0)
-            .pb(if s.station.is_some() { 0.0 } else { 6.0 })
+            .pb(if s.queue.station().is_some() {
+                0.0
+            } else {
+                6.0
+            })
     };
-    let suggestions = s.station.is_none() && s.repeat() == Repeat::Off && up.len() > explicit;
+    let suggestions =
+        s.queue.station().is_none() && s.repeat() == Repeat::Off && up.len() > explicit;
     if !suggestions || explicit > 0 {
         c = c.child(section("Playing next"));
     }
-    if s.station.is_some() {
+    if s.queue.station().is_some() {
         let note = if on_dark {
             Color::WHITE.alpha(0.55)
         } else {
@@ -897,7 +902,7 @@ fn queue_row(
                 s.panel = Panel::None;
                 s.go_to_current(tx);
             });
-    } else if let Some(k) = k.filter(|_| s.station.is_none()) {
+    } else if let Some(k) = k.filter(|_| s.queue.station().is_none()) {
         r = r
             .role("button")
             .label(tr.title.as_str())
@@ -1013,8 +1018,8 @@ pub fn fullscreen(
     let Some(tr) = s.now.as_ref() else {
         let mut held = root.child(fs_top_bar(s, chrome_lead, chrome_trail, t));
         if let Some(session) = s
-            .station
-            .as_ref()
+            .queue
+            .station()
             .filter(|session| session.station.is_stream())
         {
             held = held.child(fs_live(s, &session.station, w, h, t));
@@ -1380,7 +1385,7 @@ fn fs_progress(s: &Lyra, w: f32) -> El {
 
 fn fs_transport(s: &Lyra) -> El {
     let playing = s.is_playing();
-    let shuffle = s.queue.shuffle;
+    let shuffle = s.queue.shuffle();
     let repeat = s.repeat();
     let rep_icon = if repeat == Repeat::One {
         &icons::REPEAT_ONE

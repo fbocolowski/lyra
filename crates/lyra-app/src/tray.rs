@@ -128,9 +128,9 @@ pub struct TrayController {
 impl TrayController {
     pub fn start(handle: AppHandle<Lyra>) -> Option<Self> {
         let initial = TrayState::default();
-        let spec = TraySpec::new("lyra", "Lyra", build_icon())
+        let spec = TraySpec::new(lyra_core::DESKTOP_ID, "Lyra", build_icon())
             .tooltip(initial.tooltip())
-            .icon_name("lyra")
+            .icon_name(lyra_core::DESKTOP_ID)
             .menu(build_menu(&initial));
 
         let tray = match Tray::new(spec, move |ev| match ev {

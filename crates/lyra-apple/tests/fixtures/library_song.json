@@ -24,7 +24,10 @@
           "textColor1": "ffffff",
           "textColor2": "eeeeee"
         },
-        "audioTraits": ["lossless", "atmos"]
+        "audioTraits": [
+          "lossless",
+          "atmos"
+        ]
       }
     },
     {
@@ -36,6 +39,84 @@
         "playParams": {
           "id": "999000111",
           "kind": "song"
+        }
+      }
+    },
+    {
+      "id": "i.reissued",
+      "type": "library-songs",
+      "attributes": {
+        "name": "Easier to Love You",
+        "artistName": "Porter Robinson",
+        "playParams": {
+          "id": "i.reissued",
+          "kind": "song",
+          "isLibrary": true,
+          "reporting": true,
+          "catalogId": "1740856730",
+          "reportingId": "1887716036"
+        }
+      },
+      "relationships": {
+        "catalog": {
+          "data": []
+        }
+      }
+    },
+    {
+      "id": "i.oddReporting",
+      "type": "library-songs",
+      "attributes": {
+        "name": "Odd Reporting",
+        "artistName": "Someone",
+        "playParams": {
+          "id": "i.oddReporting",
+          "kind": "song",
+          "catalogId": "123456789",
+          "reportingId": "i.oddReporting"
+        }
+      }
+    },
+    {
+      "id": "i.matchedUpload",
+      "type": "library-songs",
+      "attributes": {
+        "name": "Matched Upload",
+        "artistName": "Someone",
+        "playParams": {
+          "id": "i.matchedUpload",
+          "kind": "song",
+          "isLibrary": true,
+          "reporting": false
+        }
+      },
+      "relationships": {
+        "catalog": {
+          "data": [
+            {
+              "id": "1440857781",
+              "type": "songs"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "i.upload",
+      "type": "library-songs",
+      "attributes": {
+        "name": "Home Recording",
+        "artistName": "Me",
+        "playParams": {
+          "id": "i.upload",
+          "kind": "song",
+          "isLibrary": true,
+          "reporting": false
+        }
+      },
+      "relationships": {
+        "catalog": {
+          "data": []
         }
       }
     }

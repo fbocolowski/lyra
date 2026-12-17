@@ -46,6 +46,21 @@ assert_drm_payload() {
     assert_stubs "$dir/android-stubs"
 }
 
+assert_desktop() {
+    local data="$1" launcher="$2" sz
+    local entry="$data/applications/lyra.desktop" icons="$data/icons/hicolor"
+    grep -Fxq "Exec=$launcher %U" "$entry" || fail "wrong launcher in $entry"
+    grep -Fxq 'StartupWMClass=lyra' "$entry" || fail "wrong window class in $entry"
+    grep -Fxq 'Icon=lyra' "$entry" || fail "wrong icon in $entry"
+    [ -s "$icons/scalable/apps/lyra.svg" ] || fail "missing SVG in $icons"
+    for sz in 64 128 256 512; do
+        [ -s "$icons/${sz}x${sz}/apps/lyra.png" ] || fail "missing $sz px icon in $icons"
+    done
+    if command -v desktop-file-validate >/dev/null 2>&1; then
+        desktop-file-validate "$entry"
+    fi
+}
+
 assert_no_proprietary() {
     local root="$1"
     local name found
@@ -113,6 +128,7 @@ prefix_src="$WORK/prefix-src"
 bash "$REPO/scripts/install-lyra.sh" --prefix "$prefix_src" --src "$payload"
 [ -x "$prefix_src/lib/lyra/fetch-fairplay-libs.sh" ] || fail "installed helper path changed"
 assert_drm_payload "$prefix_src/lib/lyra"
+assert_desktop "$prefix_src/share" "\"$prefix_src/bin/lyra\""
 run_helper "$prefix_src/lib/lyra/fetch-fairplay-libs.sh" "install"
 
 echo "==> package tarball and AppImage from fake payload"
@@ -137,10 +153,28 @@ tar -xzf "$tar_file" -C "$WORK/tar-root"
 test -x "$WORK/tar-root/lyra/fetch-fairplay-libs.sh" || fail "tarball omitted helper"
 assert_no_proprietary "$WORK/tar-root/lyra"
 assert_drm_payload "$WORK/tar-root/lyra"
-prefix_tar="$WORK/prefix-tar"
-bash "$WORK/tar-root/lyra/install.sh" --prefix "$prefix_tar"
+prefix_tar="$WORK/user home/.local"
+data_home="$WORK/user data"
+HOME="$WORK/user home" XDG_DATA_HOME="$data_home" bash "$WORK/tar-root/lyra/install.sh"
+assert_desktop "$data_home" "\"$prefix_tar/bin/lyra\""
+if python3 -c 'from gi.repository import Gio' 2>/dev/null; then
+    # Match the host portal's lookup with the user bin directory absent from PATH.
+    XDG_DATA_HOME="$data_home" python3 - "$data_home" <<'PY'
+from gi.repository import Gio
+from pathlib import Path
+import sys
+
+entry = Gio.DesktopAppInfo.new("lyra.desktop")
+assert Path(entry.get_filename()) == Path(sys.argv[1]) / "applications/lyra.desktop"
+assert entry.get_startup_wm_class() == "lyra"
+assert "lyra" in entry.get_icon().get_names()
+PY
+fi
 assert_drm_payload "$prefix_tar/lib/lyra"
 run_helper "$prefix_tar/lib/lyra/fetch-fairplay-libs.sh" "tarball"
+HOME="$WORK/user home" XDG_DATA_HOME="$data_home" bash "$REPO/install.sh" --uninstall
+[ ! -e "$data_home/applications/lyra.desktop" ] || fail "uninstall left desktop entry"
+[ ! -e "$data_home/icons/hicolor/scalable/apps/lyra.svg" ] || fail "uninstall left icon"
 
 echo "==> inspect AppImage without launching it"
 extract="$WORK/appimage"
@@ -157,6 +191,9 @@ if [ "$extracted" -eq 0 ]; then
     (cd "$extract" && "$appimage" --appimage-extract >/dev/null)
 fi
 app_lib="$extract/squashfs-root/usr/lib/lyra"
+assert_desktop "$extract/squashfs-root/usr/share" lyra
+cmp "$extract/squashfs-root/lyra.desktop" "$extract/squashfs-root/usr/share/applications/lyra.desktop"
+cmp "$extract/squashfs-root/.DirIcon" "$extract/squashfs-root/lyra.png"
 [ -x "$app_lib/fetch-fairplay-libs.sh" ] || fail "AppImage omitted helper"
 assert_drm_payload "$app_lib"
 assert_no_proprietary "$app_lib"

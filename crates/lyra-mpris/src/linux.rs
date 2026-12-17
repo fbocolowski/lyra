@@ -113,7 +113,7 @@ impl MediaPlayer2 {
 
     #[zbus(property(emits_changed_signal = "const"))]
     fn desktop_entry(&self) -> &'static str {
-        "lyra"
+        lyra_core::DESKTOP_ID
     }
 
     #[zbus(property(emits_changed_signal = "const"))]

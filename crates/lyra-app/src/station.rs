@@ -15,6 +15,7 @@ pub const LIVE_NOTICE: &str = "Live radio isn't playable yet.";
 #[derive(Clone, Debug, PartialEq)]
 pub struct StationSession {
     pub station: Station,
+    pub generation: u64,
     pub next_offset: usize,
     pub has_more: bool,
     pub loading: bool,
@@ -39,6 +40,7 @@ mod tests {
     use super::*;
     use crate::app::{Lyra, Saved};
     use crate::backend::Backend;
+    use crate::queue::Start;
     use lyra_core::Catalog;
 
     fn track(id: &str) -> Track {
@@ -79,7 +81,7 @@ mod tests {
         let mut app = mock_app();
         app.go(crate::app::Page::Radio);
         app.play_station("ra.pop");
-        let session = app.station.as_ref().expect("session");
+        let session = app.queue.station().expect("session");
         assert_eq!(session.station.name, "Pop Station");
         assert!(!session.station.is_stream());
         assert!(session.has_more);
@@ -89,7 +91,7 @@ mod tests {
         assert!(app.station_notice.is_none());
 
         app.toggle_shuffle();
-        assert!(!app.queue.shuffle, "a station does not shuffle");
+        assert!(!app.queue.shuffle(), "a station does not shuffle");
         let queued = app.queue.track_ids().len();
         app.play_next(vec![track("intruder")]);
         assert_eq!(
@@ -106,11 +108,69 @@ mod tests {
             "the queue should gain a page once two songs remain, len {}",
             app.queue.track_ids().len()
         );
-        assert!(app.station.as_ref().is_some_and(|s| s.next_offset > 8));
+        assert!(app.queue.station().is_some_and(|s| s.next_offset > 8));
 
         app.load_album("album-0");
-        app.play_album("album-0", 0, false);
-        assert!(app.station.is_none(), "playing an album leaves the station");
+        app.play_album("album-0", Start::Track(0));
+        assert!(
+            app.queue.station().is_none(),
+            "playing an album leaves the station"
+        );
+    }
+
+    #[test]
+    fn failed_station_switch_keeps_the_active_station_and_modes() {
+        for id in ["ra.pop", "ra.am1"] {
+            let mut app = mock_app();
+            app.toggle_shuffle();
+            app.cycle_repeat();
+            app.play_station(id);
+            let before = app.queue.station().cloned().unwrap();
+            let songs = app.queue.track_ids();
+            let now = app.now.clone();
+
+            app.open_station(Station {
+                id: "missing".into(),
+                ..Station::default()
+            });
+            assert_eq!(app.station_notice.as_deref(), Some("not found"));
+            assert_eq!(app.queue.station(), Some(&before));
+            assert_eq!(app.queue.track_ids(), songs);
+            assert_eq!(app.now, now);
+            app.toggle_shuffle();
+            app.cycle_repeat();
+            assert!(!app.queue.shuffle());
+            assert_eq!(app.repeat(), crate::queue::Repeat::Off);
+            if before.station.is_stream() {
+                app.toggle_play();
+                assert!(app.now.is_none());
+            } else {
+                for _ in 0..songs.len() - 2 {
+                    app.next();
+                }
+                assert!(app.queue.track_ids().len() > songs.len());
+            }
+            app.play_album("album-0", Start::Track(0));
+            assert!(app.queue.shuffle());
+            assert_eq!(app.repeat(), crate::queue::Repeat::All);
+        }
+    }
+
+    #[test]
+    fn stations_suspend_and_restore_playback_modes() {
+        for id in ["ra.pop", "ra.am1"] {
+            let mut app = mock_app();
+            app.toggle_shuffle();
+            app.cycle_repeat();
+            app.play_station(id);
+            assert!(!app.queue.shuffle());
+            assert_eq!(app.repeat(), crate::queue::Repeat::Off);
+            app.toggle_shuffle();
+            app.cycle_repeat();
+            app.play_tracks(vec![track("chosen")], Start::Track(0));
+            assert!(app.queue.shuffle());
+            assert_eq!(app.repeat(), crate::queue::Repeat::All);
+        }
     }
 
     #[test]
@@ -121,8 +181,8 @@ mod tests {
         for _ in 0..48 {
             let upcoming = app.queue.upcoming(64).len();
             let ended = app
-                .station
-                .as_ref()
+                .queue
+                .station()
                 .is_some_and(|session| !session.has_more && !session.loading && upcoming <= 2);
             if ended {
                 break;
@@ -134,8 +194,8 @@ mod tests {
             }
         }
         let session = app
-            .station
-            .as_ref()
+            .queue
+            .station()
             .expect("the station stays up after the last page");
         assert!(!session.has_more);
         assert!(!session.loading);
@@ -149,7 +209,7 @@ mod tests {
         let mut app = mock_app();
         app.go(crate::app::Page::Radio);
         app.play_station("ra.am1");
-        let session = app.station.as_ref().expect("held");
+        let session = app.queue.station().expect("held");
         assert!(session.station.is_stream());
         assert!(app.now.is_none());
         assert_eq!(app.queue.track_ids().len(), 0);
@@ -173,21 +233,21 @@ mod tests {
         };
         app.create_station_from_song(&song);
         assert_eq!(
-            app.station.as_ref().map(|s| s.station.name.as_str()),
+            app.queue.station().map(|s| s.station.name.as_str()),
             Some("Neon Tides Radio")
         );
         assert!(app.now.is_some());
 
         app.create_station_from_artist("artist-2");
         assert_eq!(
-            app.station.as_ref().map(|s| s.station.name.as_str()),
+            app.queue.station().map(|s| s.station.name.as_str()),
             Some("The Satellites Radio")
         );
 
         app.load_album("album-1");
         app.create_station_from_album("album-1");
         assert_eq!(
-            app.station.as_ref().map(|s| s.station.name.as_str()),
+            app.queue.station().map(|s| s.station.name.as_str()),
             Some("Aurelie Vance Radio")
         );
     }
@@ -205,7 +265,7 @@ mod tests {
         };
         app.open_item(&lyra_core::Item::Station(track_station), "m".into());
         assert_eq!(
-            app.station.as_ref().map(|s| s.station.id.as_str()),
+            app.queue.station().map(|s| s.station.id.as_str()),
             Some("ra.pop")
         );
         assert!(app.now.is_some());

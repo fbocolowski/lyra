@@ -807,6 +807,7 @@ fn breath_dots(key: &str, size: f32, lit: bool, color: Color, reduced: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::Start;
     use lyra_core::LyricWord;
 
     fn line() -> LyricLine {
@@ -990,7 +991,7 @@ mod tests {
             duration_ms: 180_000,
             ..Default::default()
         };
-        s.play_tracks(vec![track], 0, false);
+        s.play_tracks(vec![track], Start::Track(0));
         let lines: Vec<LyricLine> = (0..40)
             .map(|i| LyricLine {
                 start_ms: i * 4000,

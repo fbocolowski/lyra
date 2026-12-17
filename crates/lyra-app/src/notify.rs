@@ -146,7 +146,7 @@ fn send_freedesktop(be: &Backend, last_id: &AtomicU32, notice: &TrackNotice) -> 
     .map_err(|e| e.to_string())?;
 
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
-    hints.insert("desktop-entry", Value::from("lyra"));
+    hints.insert("desktop-entry", Value::from(lyra_core::DESKTOP_ID));
     hints.insert("category", Value::from("x-gnome.music"));
     hints.insert("transient", Value::from(true));
 
@@ -180,7 +180,7 @@ fn send_freedesktop(be: &Backend, last_id: &AtomicU32, notice: &TrackNotice) -> 
             &(
                 "Lyra",
                 replaces_id,
-                "audio-x-generic",
+                lyra_core::DESKTOP_ID,
                 notice.title.as_str(),
                 notice.body.as_str(),
                 actions,

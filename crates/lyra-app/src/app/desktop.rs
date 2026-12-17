@@ -194,6 +194,15 @@ impl Lyra {
             tx.set_title(title);
         }
         self.sync_tray();
+        self.sync_keep_awake();
+    }
+
+    /// Holds automatic suspend off while a song plays. Runs once per frame from `poll`, after every
+    /// state change of the turn, so a song ending and the next one starting keep one hold.
+    /// Headless renders never take one.
+    pub(super) fn sync_keep_awake(&mut self) {
+        let want = !self.sync && crate::keep_awake::wants_awake(self.status.state);
+        self.keep_awake.set(want);
     }
 
     pub(super) fn sync_tray(&mut self) {

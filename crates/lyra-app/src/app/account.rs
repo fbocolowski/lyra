@@ -319,7 +319,8 @@ impl Lyra {
         let Some(track) = self.now.as_ref() else {
             return;
         };
-        if !self.lossless_upgrade_pending
+        if lyra_core::is_library_song_id(&track.id)
+            || !self.lossless_upgrade_pending
             || self
                 .quality
                 .as_ref()
@@ -1252,6 +1253,22 @@ mod tests {
             duration_ms: 240_000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn fairplay_restore_does_not_reopen_an_aac_upload() {
+        let (mut app, fake) = with_drm(restoring_fake());
+        app.pref = QualityPref::HiResLossless;
+        app.play_tracks(vec![long_track("i.Uploaded")], 0, false);
+        assert_eq!(app.quality.as_ref().unwrap().codec, "aac");
+        assert!(app.lossless_upgrade_pending);
+
+        set_drm(&fake, drm_state(true, "FairPlay ready"));
+        app.clock = 40.0;
+        app.poll_drm_restore();
+        assert!(app.lossless_active());
+        assert_eq!(fake.plays.lock().unwrap().len(), 1);
+        assert_eq!(app.quality.as_ref().unwrap().codec, "aac");
     }
 
     #[test]

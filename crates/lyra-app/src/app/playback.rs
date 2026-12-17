@@ -666,6 +666,15 @@ impl Lyra {
             changed = true;
         }
         let ended = st.state == PlayerState::Ended;
+        if st.state == PlayerState::Error
+            && self.status.state != PlayerState::Error
+            && self
+                .now
+                .as_ref()
+                .is_some_and(|track| lyra_core::is_library_song_id(&track.id))
+        {
+            self.show_toast("Could not play this uploaded song");
+        }
         self.status = st;
         self.sync_mpris();
         if ended && !self.ended_handled {

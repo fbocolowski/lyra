@@ -36,8 +36,8 @@ impl AppleMusic {
     /// Apple documents no unfavorite call on this resource. There is also no
     /// documented favorites read, so a favorite-id query is not provided.
     pub fn set_favorite_song(&self, catalog_id: &str, favorite: bool) -> lyra_core::Result<()> {
-        self.require_user()?;
         let request = favorite_song_request(catalog_id)?;
+        self.require_user()?;
         if !favorite {
             return Err(lyra_core::Error::Other(
                 "unfavorite is not in the public Apple Music favorites API".into(),
@@ -49,7 +49,7 @@ impl AppleMusic {
 
 fn favorite_song_request(catalog_id: &str) -> lyra_core::Result<FavoriteSongRequest> {
     let id = catalog_id.trim();
-    if id.is_empty() {
+    if id.is_empty() || lyra_core::is_library_song_id(id) {
         return Err(lyra_core::Error::NotFound);
     }
     let encoded = encode_segment(id);
@@ -73,7 +73,7 @@ impl AppleMusic {
 mod tests {
     use super::*;
     use crate::AppleMusic;
-    use lyra_core::Credentials;
+    use lyra_core::{Catalog, Credentials};
 
     const FAVORITE_SONG_FIXTURE: &str =
         "POST https://amp-api.music.apple.com/v1/me/favorites?ids[songs]=907242702";
@@ -124,6 +124,23 @@ mod tests {
         );
         let missing = signed_in.set_favorite_song("  ", true).unwrap_err();
         assert!(matches!(missing, lyra_core::Error::NotFound));
+    }
+
+    #[test]
+    fn catalog_lyrics_and_favorites_reject_an_upload_before_requests() {
+        let client = AppleMusic::new(Credentials::default());
+        assert!(matches!(
+            client.lyrics("i.Uploaded"),
+            Err(lyra_core::Error::NotFound)
+        ));
+        assert!(matches!(
+            client.set_favorite_song("i.Uploaded", true),
+            Err(lyra_core::Error::NotFound)
+        ));
+        assert!(matches!(
+            favorite_song_request(" i.Uploaded "),
+            Err(lyra_core::Error::NotFound)
+        ));
     }
 
     #[test]

@@ -1225,6 +1225,9 @@ impl Catalog for AppleMusic {
     }
 
     fn lyrics(&self, track_id: &str) -> lyra_core::Result<Lyrics> {
+        if lyra_core::is_library_song_id(track_id) {
+            return Err(lyra_core::Error::NotFound);
+        }
         let sf = self.storefront()?;
         let id = path_id(track_id)?;
         if let Some(cached) = self.cached_lyrics(&sf, &id) {

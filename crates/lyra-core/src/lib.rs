@@ -549,6 +549,11 @@ pub enum QualityPref {
     HiResLossless,
 }
 
+/// Whether an ID names a song in the user's library instead of the catalog.
+pub fn is_library_song_id(id: &str) -> bool {
+    id.starts_with("i.")
+}
+
 /// What actually plays, for the quality badge.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamQuality {

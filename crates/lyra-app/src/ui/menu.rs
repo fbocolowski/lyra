@@ -77,13 +77,14 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 item_if("next", "Play Next", queueable),
                 item_if("last", "Play Last", queueable),
                 Line::Sep,
-                item(
+                item_if(
                     "fav",
                     if s.is_favorite(track) {
                         "Undo Favourite"
                     } else {
                         "Favourite"
                     },
+                    s.can_favorite(track),
                 ),
                 item("station", "Create Station"),
             ];
@@ -181,13 +182,14 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             if let Some(track) = &s.now {
                 v.push(item("now-playing", "Full-Screen Now Playing"));
                 v.push(Line::Sep);
-                v.push(item(
+                v.push(item_if(
                     "fav",
                     if s.is_favorite(track) {
                         "Undo Favourite"
                     } else {
                         "Favourite"
                     },
+                    s.can_favorite(track),
                 ));
                 if track.album_id.is_some() || track.artist_id.is_some() {
                     v.push(Line::Sep);

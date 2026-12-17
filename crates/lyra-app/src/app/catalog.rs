@@ -176,24 +176,28 @@ impl Lyra {
         }
     }
 
+    pub fn can_favorite(&self, track: &Track) -> bool {
+        let id = track.id.trim();
+        !id.is_empty() && !lyra_core::is_library_song_id(id)
+    }
+
     /// Whether this session has marked the track's catalog id as a favourite.
     ///
     /// Cloud state cannot be read: Apple documents no favorites GET. A song favorited
     /// only in Apple Music, and not toggled here, reports false.
     pub fn is_favorite(&self, track: &Track) -> bool {
         let id = track.id.trim();
-        !id.is_empty() && self.favorites.contains(id)
+        self.can_favorite(track) && self.favorites.contains(id)
     }
 
     /// Flips the favourite mark immediately, then syncs `POST /v1/me/favorites` off the
     /// UI thread. A failed call (including unfavorite, which the public API does not
     /// document) puts the mark back.
     pub fn toggle_favorite(&mut self, track: &Track) {
-        let id = track.id.trim();
-        if id.is_empty() {
+        if !self.can_favorite(track) {
             return;
         }
-        let id = id.to_string();
+        let id = track.id.trim().to_owned();
         let favorite = !self.favorites.contains(&id);
         let epoch = {
             let n = self.favorite_gen.entry(id.clone()).or_default();
@@ -1105,6 +1109,38 @@ mod tests {
         );
         lyra.toggle_favorite(&Track::default());
         assert!(lyra.favorites.is_empty());
+    }
+
+    #[test]
+    fn upload_does_not_change_favorites_or_offer_the_action() {
+        use crate::ui::menu::{Line, MenuTarget, lines};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        let track = Track {
+            id: "i.Uploaded".into(),
+            ..Track::default()
+        };
+        app.favorites.insert(track.id.clone());
+        assert!(!app.is_favorite(&track));
+        app.toggle_favorite(&track);
+        assert!(app.favorites.contains(&track.id));
+        assert!(app.favorite_gen.is_empty());
+
+        let target = MenuTarget::Track {
+            track: Box::new(track.clone()),
+            playlist: None,
+        };
+        app.now = Some(track);
+        for target in [target, MenuTarget::Player] {
+            assert!(lines(&app, &target).iter().any(|line| matches!(
+                line,
+                Line::Item {
+                    id: "fav",
+                    enabled: false,
+                    ..
+                }
+            )));
+        }
     }
 
     #[test]

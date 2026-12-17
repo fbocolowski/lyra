@@ -55,11 +55,12 @@ impl Codec {
     }
 }
 
-/// The variant [`Track::resolve`] picked from the master playlist.
+/// What Apple serves for a song. A plain file’s codec is known once it is probed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Selected {
     Alac(AlacVariant),
     Aac(AacVariant),
+    File { url: String },
 }
 
 impl Selected {
@@ -67,13 +68,15 @@ impl Selected {
         match self {
             Selected::Alac(v) => &v.url,
             Selected::Aac(v) => &v.url,
+            Selected::File { url } => url,
         }
     }
 
-    pub fn codec(&self) -> Codec {
+    pub fn codec(&self) -> Option<Codec> {
         match self {
-            Selected::Alac(_) => Codec::Alac,
-            Selected::Aac(_) => Codec::Aac,
+            Selected::Alac(_) => Some(Codec::Alac),
+            Selected::Aac(_) => Some(Codec::Aac),
+            Selected::File { .. } => None,
         }
     }
 }
@@ -94,7 +97,7 @@ pub struct TrackFormat {
 pub struct Track {
     pub song: Song,
     pub variant: Selected,
-    pub media: CbcsMedia,
+    pub media: Option<CbcsMedia>,
     /// The master's stereo AAC variant when `variant` is lossless: what
     /// [`Track::aac_alternate`] plays when the network cannot carry lossless.
     pub aac: Option<AacVariant>,
@@ -132,11 +135,15 @@ impl Track {
             self.song.enhanced_hls.as_deref(),
             Some(self.variant.url()),
             self.aac.as_ref().map(|v| v.url.as_str()),
-            Some(self.media.file_url.as_str()),
+            self.media.as_ref().map(|media| media.file_url.as_str()),
         ]
         .into_iter()
         .flatten()
-        .chain(self.media.key_uris.iter().map(String::as_str))
+        .chain(
+            self.media
+                .iter()
+                .flat_map(|media| media.key_uris.iter().map(String::as_str)),
+        )
         .filter(|url| url.contains('?'))
         .filter_map(url_expiry)
         .min()
@@ -235,7 +242,7 @@ impl Track {
                         log::info!(
                             "upgraded {} via device HLS master ({:?} → {:?})",
                             song.id,
-                            chosen.as_ref().map(|(variant, _)| variant.codec()),
+                            chosen.as_ref().and_then(|(variant, _)| variant.codec()),
                             dev_var.codec()
                         );
                         chosen = Some((dev_var, dev_master));
@@ -256,12 +263,12 @@ impl Track {
             })
         })?;
         let media = hls::fetch_media(agent, variant.url())?;
-        let aac = aac.filter(|_| variant.codec() == Codec::Alac);
+        let aac = aac.filter(|_| variant.codec() == Some(Codec::Alac));
         Ok((
             Track {
                 song,
                 variant,
-                media,
+                media: Some(media),
                 aac,
             },
             master,
@@ -278,38 +285,41 @@ impl Track {
         Ok(Track {
             song: self.song.clone(),
             variant: Selected::Aac(variant),
-            media,
+            media: Some(media),
             aac: None,
         })
     }
 
     /// Whether this is a library song Apple serves as a plain file (see [`library`]).
     pub fn is_library_file(&self) -> bool {
-        library::is_library_id(&self.song.id)
+        matches!(self.variant, Selected::File { .. })
     }
 
     /// Whether this track plays from a pinned download on disk.
     pub fn is_downloaded(&self) -> bool {
-        self.media.file_url.starts_with("file:")
+        self.media
+            .as_ref()
+            .is_some_and(|media| media.file_url.starts_with("file:"))
     }
 
     /// Whether the opening of the file (from byte 0) plays without the network: a pinned
     /// download, or bytes in the media cache.
     pub fn is_opening_cached(&self) -> bool {
-        Source::media(&self.media).is_ok_and(|source| source.is_stored_at(0))
+        match (&self.variant, &self.media) {
+            (Selected::File { url }, _) => Source::new(url.clone(), 1, true),
+            (_, Some(media)) => Source::media(media),
+            _ => return false,
+        }
+        .is_ok_and(|source| source.is_stored_at(0))
     }
 
     /// Average media bitrate in bits per second, from the file's byte ranges and
     /// declared duration. None when the playlist does not say.
     pub fn bits_per_sec(&self) -> Option<f64> {
-        let secs = self
-            .media
-            .durations
-            .iter()
-            .filter(|d| **d > 0.0)
-            .sum::<f64>();
-        let first = self.media.ranges.first()?.0;
-        let &(last, len) = self.media.ranges.last()?;
+        let media = self.media.as_ref()?;
+        let secs = media.durations.iter().filter(|d| **d > 0.0).sum::<f64>();
+        let first = media.ranges.first()?.0;
+        let &(last, len) = media.ranges.last()?;
         let bytes = (last + len).checked_sub(first)?;
         (secs > 0.0 && bytes > 0).then(|| bytes as f64 * 8.0 / secs)
     }
@@ -317,17 +327,19 @@ impl Track {
     /// Opens the track's FairPlay key in the background (see [`SampleDecryptor::warm_key`]),
     /// so its first encrypted segment decrypts without waiting on the key server.
     pub fn warm_key<D: SampleDecryptor>(&self, decryptor: &D) {
-        warm_track_key(decryptor, &self.media, &self.song.id);
+        if let Some(media) = &self.media {
+            warm_track_key(decryptor, media, &self.song.id);
+        }
     }
 
-    pub fn codec(&self) -> Codec {
+    pub fn codec(&self) -> Option<Codec> {
         self.variant.codec()
     }
 
     /// Codec and labelled format of the chosen variant.
-    pub fn format(&self) -> TrackFormat {
+    pub fn format(&self) -> Option<TrackFormat> {
         let nonzero = |v: u32| (v != 0).then_some(v);
-        match &self.variant {
+        Some(match &self.variant {
             Selected::Alac(v) => TrackFormat {
                 codec: Codec::Alac,
                 sample_rate: nonzero(v.rate),
@@ -340,12 +352,13 @@ impl Track {
                 bits: None,
                 bitrate_kbps: nonzero(v.bitrate_kbps),
             },
-        }
+            Selected::File { .. } => return None,
+        })
     }
 
     /// The file's own length wins over the catalog's: it is where the stream ends.
     pub fn duration_ms(&self) -> u64 {
-        match self.media.duration_ms() {
+        match self.media.as_ref().map_or(0, CbcsMedia::duration_ms) {
             0 => self.song.duration_ms,
             ms => ms,
         }
@@ -793,10 +806,11 @@ impl<D: SampleDecryptor> AudioStream<D> {
         start_secs: f64,
         head: Option<Download>,
     ) -> Result<AudioStream<D>> {
-        let media = track.media.clone();
+        let Some((media, codec)) = track.media.clone().zip(track.codec()) else {
+            return Err(Error::Unavailable("expected an Apple Music stream".into()));
+        };
         let source = Source::media(&media)?;
         let adam_id = track.song.id.clone();
-        let codec = track.codec();
         let read_ahead = playback_read_ahead(track.bits_per_sec());
         let (mut segment, mut segment_start) = media.segment_for(start_secs);
         // Opening a license and decrypting a packet use the same native lock.

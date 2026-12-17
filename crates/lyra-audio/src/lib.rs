@@ -39,10 +39,13 @@ impl Decoder {
 
     /// Decodes a file from the user's library, from `start`.
     pub fn library(
-        file: &lyra_stream::library::LibraryFile,
+        reader: lyra_stream::library::LibraryReader,
         start: std::time::Duration,
     ) -> Result<Self> {
-        Decoder::media(Box::new(LibrarySource(file.reader())), start)
+        Decoder::media(Box::new(LibrarySource(reader)), start, true).map_err(|e| match e {
+            Error::Decode(symphonia::core::errors::Error::IoError(e)) => Error::Io(e),
+            other => other,
+        })
     }
 }
 

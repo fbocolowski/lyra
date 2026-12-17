@@ -1,4 +1,4 @@
-//! Verified sparse ranges of immutable, encrypted CDN assets.
+//! Verified sparse ranges of immutable CDN assets.
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -287,6 +287,16 @@ pub(crate) struct Asset {
 }
 
 impl Asset {
+    #[cfg(test)]
+    pub(crate) fn in_dir(root: PathBuf, url: &str, minimum: u64) -> Self {
+        Self::new(Cache { root }, url, minimum).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim(&self, limit: u64) -> io::Result<u64> {
+        self.cache.trim(limit)
+    }
+
     pub fn system(url: &str, minimum: u64) -> Option<Self> {
         let cache = Cache::system()?;
         Self::new(cache, url, minimum)
@@ -323,6 +333,7 @@ impl Asset {
             total,
             buf: Vec::new(),
             epoch: CLEARED.load(Ordering::Relaxed),
+            failed: false,
         }
     }
 
@@ -337,11 +348,12 @@ pub(crate) struct Writer {
     total: u64,
     buf: Vec<u8>,
     epoch: u64,
+    failed: bool,
 }
 
 impl Writer {
     pub fn save(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
+        while !bytes.is_empty() && !self.failed {
             let head = bytes.len().min(BLOCK - self.buf.len());
             self.buf.extend_from_slice(&bytes[..head]);
             bytes = &bytes[head..];
@@ -355,10 +367,11 @@ impl Writer {
         if self.buf.is_empty() {
             return;
         }
-        let _ = self
+        self.failed = self
             .asset
             .cache
-            .write(&self.asset.key, self.at, self.total, &self.buf, self.epoch);
+            .write(&self.asset.key, self.at, self.total, &self.buf, self.epoch)
+            .is_err();
         self.at += self.buf.len() as u64;
         self.buf.clear();
     }

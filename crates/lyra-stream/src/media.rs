@@ -1,4 +1,4 @@
-//! One readable piece of the encrypted asset, from a pin, a verified range or the CDN.
+//! One readable range of a media asset, from a pin, the cache or the CDN.
 
 use std::{
     fs::File,
@@ -58,6 +58,20 @@ impl Source {
     }
 
     pub fn open(&self, agent: &ureq::Agent, at: u64, stop: Option<u64>) -> Result<Piece> {
+        self.open_piece(agent, at, stop, false)
+    }
+
+    pub fn open_file_range(&self, agent: &ureq::Agent, at: u64, stop: u64) -> Result<Piece> {
+        self.open_piece(agent, at, Some(stop), true)
+    }
+
+    fn open_piece(
+        &self,
+        agent: &ureq::Agent,
+        at: u64,
+        stop: Option<u64>,
+        plain_file: bool,
+    ) -> Result<Piece> {
         if self.url.starts_with("file:") {
             let path = url::Url::parse(&self.url)
                 .ok()
@@ -106,6 +120,9 @@ impl Source {
             (stop, None) | (None, stop) => stop,
         };
         let mut request = agent.get(&self.url).header("Accept-Encoding", "identity");
+        if plain_file {
+            request = request.header("User-Agent", crate::catalog::USER_AGENT);
+        }
         if let Some(end) = stop {
             request = request.header("Range", format!("bytes={at}-{}", end - 1));
         } else if at > 0 {
@@ -119,17 +136,28 @@ impl Source {
             .and_then(|s| s.parse::<u64>().ok());
         let status = response.status().as_u16();
         let (end, total) = match status {
-            200 if at == 0 => (length, length),
+            200 if at == 0
+                && (!plain_file || length.zip(stop).is_some_and(|(n, end)| n <= end)) =>
+            {
+                (length, length)
+            }
             206 => {
+                let invalid_range = |message| {
+                    if plain_file {
+                        Error::Io(io::Error::new(io::ErrorKind::InvalidData, message))
+                    } else {
+                        invalid(message)
+                    }
+                };
                 let range = headers
                     .get("content-range")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default();
                 let (_, end, total) = content_range(range)
                     .filter(|&(start, end, _)| start == at && stop.is_none_or(|stop| end <= stop))
-                    .ok_or_else(|| invalid("server returned an invalid byte range"))?;
+                    .ok_or_else(|| invalid_range("server returned an invalid byte range"))?;
                 if length.is_some_and(|len| len != end - at) {
-                    return Err(invalid("content length and byte range disagree"));
+                    return Err(invalid_range("content length and byte range disagree"));
                 }
                 (Some(end), total)
             }
@@ -201,7 +229,7 @@ fn content_range(range: &str) -> Option<(u64, u64, Option<u64>)> {
 }
 
 pub(crate) struct Piece {
-    reader: Box<dyn Read>,
+    reader: Box<dyn Read + Send + Sync>,
     at: u64,
     end: Option<u64>,
     pub total: Option<u64>,
@@ -211,7 +239,7 @@ pub(crate) struct Piece {
 
 impl Piece {
     fn new(
-        reader: impl Read + 'static,
+        reader: impl Read + Send + Sync + 'static,
         at: u64,
         end: Option<u64>,
         total: Option<u64>,

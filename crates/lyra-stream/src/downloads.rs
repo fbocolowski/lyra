@@ -268,17 +268,17 @@ fn save_pack(
         .write(true)
         .create_new(true)
         .open(staging.path().join(MEDIA))?;
-    if !track
-        .media
-        .key_uris
-        .iter()
-        .any(|key| key.starts_with("skd://"))
-    {
+    let Some((media, codec)) = track.media.as_ref().zip(track.codec()) else {
+        return Err(Error::Unavailable(
+            "Only catalog streams support downloads.".into(),
+        ));
+    };
+    if !media.key_uris.iter().any(|key| key.starts_with("skd://")) {
         return Err(Error::Unavailable(
             "This rendition has no FairPlay key.".into(),
         ));
     }
-    let source = Source::media(&track.media)?;
+    let source = Source::media(media)?;
     let mut offset = 0;
     let mut hash = Sha256::new();
     let mut buf = vec![0; 64 << 10];
@@ -323,7 +323,7 @@ fn save_pack(
     }
     file.rewind()?;
     let (_, init) = fmp4::Reader::new(&mut file)?;
-    if init.tenc.is_none() || init.codec != track.codec().fourcc() {
+    if init.tenc.is_none() || init.codec != codec.fourcc() {
         return Err(Error::Unavailable(
             "This download is not a supported encrypted rendition.".into(),
         ));
@@ -332,9 +332,10 @@ fn save_pack(
     let Track {
         mut song,
         mut variant,
-        mut media,
+        media,
         ..
     } = track;
+    let mut media = media.expect("checked stream media");
     song.enhanced_hls = None;
     for entry in &mut master.variants {
         entry.url = sanitized_url(&entry.url);
@@ -342,6 +343,7 @@ fn save_pack(
     match &mut variant {
         Selected::Alac(a) => a.url = sanitized_url(&a.url),
         Selected::Aac(a) => a.url = sanitized_url(&a.url),
+        Selected::File { .. } => unreachable!("checked stream codec"),
     }
     media.file_url = sanitized_url(&media.file_url);
     let receipt = Receipt {
@@ -377,7 +379,8 @@ fn load_pack(path: &Path) -> Result<Track> {
     let receipt: Receipt = read_json(File::open(path.join("song.json"))?)?;
     let media_path = path.join(MEDIA);
     let mut file = File::open(&media_path)?;
-    if receipt.media.key_uris.len() != receipt.media.ranges.len()
+    if receipt.variant.codec().is_none()
+        || receipt.media.key_uris.len() != receipt.media.ranges.len()
         || !receipt
             .media
             .key_uris
@@ -408,7 +411,7 @@ fn load_pack(path: &Path) -> Result<Track> {
     Ok(Track {
         song: receipt.song,
         variant: receipt.variant,
-        media,
+        media: Some(media),
         // A download plays as it was saved: no lighter rendition to fall back to.
         aac: None,
     })

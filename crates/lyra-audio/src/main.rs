@@ -194,7 +194,13 @@ fn open_apple(
         |song_id| fairplay.hls_url(song_id),
     )?;
     eprintln!("track resolved in {} ms", t.elapsed().as_millis());
-    let f = track.format();
+    let Some(f) = track.format() else {
+        let reader = lyra_stream::library::LibraryReader::open(agent, &track, || false)?;
+        return Ok(Some(Decoder::library(
+            reader,
+            std::time::Duration::try_from_secs_f64(start)?,
+        )?));
+    };
     let label = match (f.sample_rate, f.bits, f.bitrate_kbps) {
         (Some(rate), Some(bits), _) => format!("{rate} Hz / {bits} bit"),
         (_, _, Some(kbps)) => format!("{kbps} kbps"),

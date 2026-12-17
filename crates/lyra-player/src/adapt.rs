@@ -1,21 +1,20 @@
 //! Quality that follows the network. A lossless play starts lossless unless the connection
 //! measured lately is too slow for it (and its opening is not cached); then it starts on
 //! AAC and switches up a few seconds in once the link allows. Mid-track it switches down
-//! when its download falls behind, and back up once the connection recovers. While a track plays, the opening of
-//! the next one downloads ahead so it starts without waiting on the network.
+//! when its download falls behind, and back up once the connection recovers.
 //!
 //! Switches go through [`Handoff`]: the new rendition opens at the decoder's position and
 //! takes over at a block boundary, seamlessly when both share a sample rate. Hi-Res
 //! (88.2–192 kHz) and AAC (44.1 kHz) differ, so those switches reopen the output: a
 //! short gap.
 
-use crate::{Cancel, Cancels, Prefetched, lock, stream_quality};
+use crate::{Cancel, Cancels, lock, stream_quality};
 use lyra_audio::{Decoder, Handoff};
 use lyra_core::StreamQuality;
 use lyra_fairplay::FairPlay;
 use lyra_stream::{
     meter::{Estimate, Meter},
-    stream::{AudioStream, Canceller, Codec, Download, Track as StreamTrack, Want},
+    stream::{AudioStream, Canceller, Codec, Track as StreamTrack, Want},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -62,10 +61,6 @@ const DOWN_WAIT: Duration = Duration::from_secs(10);
 const TAKE_WAIT: Duration = Duration::from_secs(15);
 /// A try that could not start waits this long.
 const RETRY: Duration = Duration::from_secs(5);
-/// The next track's opening downloaded ahead.
-const PREBUFFER: Duration = Duration::from_secs(5);
-/// Keep the active stream well above the switch-down threshold while fetching the next.
-const PREBUFFER_MARGIN: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(500);
 /// Lossless a lossless play leads with: the new rendition opens a moment after the
 /// decoder's position.
@@ -152,11 +147,13 @@ impl Renditions {
 }
 
 /// Bits per second, from the file, else from its labelled format.
-fn bitrate(track: &StreamTrack) -> f64 {
+pub(super) fn bitrate(track: &StreamTrack) -> f64 {
     if let Some(bps) = track.bits_per_sec() {
         return bps;
     }
-    let format = track.format();
+    let Some(format) = track.format() else {
+        return 0.0;
+    };
     match format.codec {
         Codec::Aac => f64::from(format.bitrate_kbps.unwrap_or(256)) * 1000.0,
         // ALAC compresses to roughly 60 % of PCM.
@@ -236,26 +233,7 @@ pub(crate) struct Live {
     pub track: StreamTrack,
     pub quality: StreamQuality,
     pub renditions: Renditions,
-}
-
-/// The opening of the next track, downloading ahead.
-pub(crate) struct Head {
-    pub id: String,
-    pub desired: Want,
-    pub want: Want,
-    pub track: StreamTrack,
-    pub renditions: Renditions,
-    pub download: Download,
-    _warmup: Cancel,
-}
-
-/// Takes the head downloaded for `id`, when it was downloaded for the same setting.
-/// Any other head is dropped, stopping its download.
-pub(crate) fn take_head(prefetched: &Mutex<Prefetched>, id: &str, desired: Want) -> Option<Head> {
-    lock(prefetched)
-        .head
-        .take()
-        .filter(|h| h.id == id && h.desired == desired)
+    pub download: Option<Canceller>,
 }
 
 /// Watches one player's stream on its own thread (see the module docs).
@@ -270,7 +248,6 @@ pub(crate) struct Supervisor {
     pub duration: Duration,
     /// The download of the stream playing now.
     pub download: Canceller,
-    pub prefetched: Arc<Mutex<Prefetched>>,
 }
 
 impl Supervisor {
@@ -289,7 +266,6 @@ impl Supervisor {
         let mut retry_at = started;
         let mut backoff = PROBE_BACKOFF;
         let mut next_probe = started + backoff;
-        let mut prebuffered = None;
         // A play that started on AAC goes up as soon as the link allows.
         let mut cooldown = FIRST_UP;
         while !self.cancels.is_stopped() {
@@ -309,11 +285,6 @@ impl Supervisor {
             let decoded = self.handoff.decoded();
             let ahead = (!self.download.is_complete())
                 .then(|| secs(self.download.buffered() as f64 * 8.0 / bps_now));
-            if ahead.is_none_or(|d| d >= PREBUFFER_MARGIN)
-                && decoded >= SETTLE.min(self.duration.saturating_sub(self.offset))
-            {
-                self.prebuffer_next(&mut prebuffered);
-            }
             let now = Instant::now();
             if !adaptive || now < retry_at {
                 continue;
@@ -433,6 +404,7 @@ impl Supervisor {
         live.want = want;
         live.track = track;
         live.quality = quality;
+        live.download = Some(download.clone());
         drop(live);
         self.download = download;
         true
@@ -483,75 +455,6 @@ impl Supervisor {
             thread::sleep(Duration::from_millis(100));
         }
     }
-
-    /// Starts downloading the opening of the track `prefetch` said plays next, in the
-    /// rendition it would start on, and opens its key.
-    fn prebuffer_next(&self, attempted: &mut Option<u64>) {
-        let desired = lock(&self.live).renditions.desired;
-        let (generation, id, track) = {
-            let cache = lock(&self.prefetched);
-            let Some(next) = next_to_buffer(&cache, desired, *attempted) else {
-                return;
-            };
-            next
-        };
-        *attempted = Some(generation);
-        let mut renditions = Renditions::new(desired, desired, track);
-        let (want, track) = renditions.pick_start(&self.agent, Meter::global().estimate());
-        if self.cancels.is_stopped() || lock(&self.prefetched).generation != generation {
-            return;
-        }
-        let init = track.media.ranges.first().map_or(0, |r| r.0);
-        let ahead = bitrate(&track) / 8.0 * PREBUFFER.as_secs_f64();
-        let cap = usize::try_from(init)
-            .unwrap_or(0)
-            .saturating_add(ahead as usize);
-        let download = match Download::start_media(self.agent.clone(), &track.media, 0, cap) {
-            Ok(download) => download,
-            Err(e) => {
-                log::debug!("cannot download {id} ahead: {e}");
-                return;
-            }
-        };
-        let decryptor = self.fairplay.decryptor();
-        let warmup = Cancel {
-            keys: decryptor.canceller(),
-            download: None,
-        };
-        track.warm_key(&decryptor);
-        log::debug!("downloading the opening of {id} ahead");
-        let mut cache = lock(&self.prefetched);
-        if cache.generation == generation && !self.cancels.is_stopped() && cache.head.is_none() {
-            cache.head = Some(Head {
-                _warmup: warmup,
-                id,
-                desired,
-                want,
-                track,
-                renditions,
-                download,
-            });
-        }
-    }
-}
-
-/// Only mark a generation attempted once the next song has resolved. Its
-/// catalog request may finish long after a cached current song downloads.
-pub(super) fn next_to_buffer(
-    cache: &Prefetched,
-    desired: Want,
-    attempted: Option<u64>,
-) -> Option<(u64, String, StreamTrack)> {
-    if attempted == Some(cache.generation) || cache.head.is_some() {
-        return None;
-    }
-    let id = cache.next.as_ref()?;
-    let track = cache.tracks.get(&(id.clone(), desired))?;
-    // A library file downloads whole when it plays.
-    if track.is_library_file() {
-        return None;
-    }
-    Some((cache.generation, id.clone(), track.clone()))
 }
 
 fn secs(s: f64) -> Duration {

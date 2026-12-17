@@ -11,13 +11,13 @@ use std::{
 use symphonia::core::{
     codecs::audio::{
         AudioCodecParameters, AudioDecoder,
-        well_known::{CODEC_ID_AAC, CODEC_ID_ALAC},
+        well_known::{CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_MP3},
     },
-    errors::Error as SymphoniaError,
+    errors::{Error as SymphoniaError, SeekErrorKind},
     formats::{FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
     io::{MediaSource, MediaSourceStream},
     packet::Packet,
-    units::{Duration, Time, Timestamp},
+    units::{Duration, Time, TimeBase, Timestamp},
 };
 use symphonia::default::codecs::{AacDecoder, AlacDecoder};
 
@@ -45,6 +45,7 @@ enum Packets {
     File {
         reader: Box<dyn FormatReader>,
         track: u32,
+        time_base: Option<TimeBase>,
     },
     Source(Box<dyn PacketSource>),
 }
@@ -52,7 +53,7 @@ enum Packets {
 impl Packets {
     fn next(&mut self) -> Result<Option<Packet>> {
         match self {
-            Packets::File { reader, track } => {
+            Packets::File { reader, track, .. } => {
                 while let Some(packet) = reader.next_packet()? {
                     if packet.track_id == *track {
                         return Ok(Some(packet));
@@ -84,6 +85,7 @@ pub struct Decoder {
     /// Audio output before the current rate began.
     base: Elapsed,
     handoff: Option<Handoff>,
+    damage: FileDamage,
 }
 
 /// One block of decoded audio.
@@ -150,11 +152,15 @@ impl Decoder {
         if !file.metadata()?.is_file() {
             return Err(Error::Source("expected a regular audio file"));
         }
-        Self::media(Box::new(file), start)
+        Self::media(Box::new(file), start, false)
     }
 
     /// Decodes an audio file in any supported container, from `start`.
-    pub(crate) fn media(source: Box<dyn MediaSource>, start: Elapsed) -> Result<Self> {
+    pub(crate) fn media(
+        source: Box<dyn MediaSource>,
+        start: Elapsed,
+        remote: bool,
+    ) -> Result<Self> {
         let input = MediaSourceStream::new(source, Default::default());
         let mut reader = symphonia::default::get_probe().probe(
             &Hint::new(),
@@ -180,13 +186,22 @@ impl Decoder {
                 .ok()
                 .and_then(|secs| Time::try_new(secs, start.subsec_nanos()))
                 .ok_or(Error::Source("invalid start position"))?;
-            let seeked = reader.seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time,
-                    track_id: Some(track),
-                },
-            )?;
+            let target = || SeekTo::Time {
+                time,
+                track_id: Some(track),
+            };
+            // Exact seeking in a raw MP3 scans packets from the beginning.
+            // Over the network, start at its estimated byte position when possible.
+            let seeked = if remote && params.codec == CODEC_ID_MP3 {
+                match reader.seek(SeekMode::Coarse, target()) {
+                    Err(SymphoniaError::SeekError(
+                        SeekErrorKind::Unseekable | SeekErrorKind::OutOfRange,
+                    )) => reader.seek(SeekMode::Accurate, target()),
+                    result => result,
+                }
+            } else {
+                reader.seek(SeekMode::Accurate, target())
+            }?;
             // A seek lands on the packet before `start`.
             let units = seeked.required_ts.get() - seeked.actual_ts.get();
             early = time_base
@@ -194,7 +209,14 @@ impl Decoder {
                 .and_then(|time| Elapsed::try_from_secs_f64(time.as_secs_f64()).ok())
                 .unwrap_or_default();
         }
-        let mut decoder = Self::new(Packets::File { reader, track }, decoder)?;
+        let mut decoder = Self::new(
+            Packets::File {
+                reader,
+                track,
+                time_base,
+            },
+            decoder,
+        )?;
         decoder.skip = time_to_frames(early, decoder.format.rate);
         Ok(decoder)
     }
@@ -254,12 +276,28 @@ impl Decoder {
             frames: 0,
             base: Elapsed::ZERO,
             handoff: None,
+            damage: FileDamage::default(),
         })
     }
 
     /// The format of the source playing now (see [`Handoff`]).
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// ALAC's source precision, from the magic cookie accepted by the decoder.
+    pub fn alac_bit_depth(&self) -> Option<u32> {
+        let params = self.decoder.codec_params();
+        if params.codec != CODEC_ID_ALAC {
+            return None;
+        }
+        let mut cookie = params.extra_data.as_deref()?;
+        for header in [b"frma", b"alac"] {
+            if cookie.get(4..8) == Some(header) {
+                cookie = cookie.get(12..)?;
+            }
+        }
+        cookie.get(5).copied().map(u32::from)
     }
 
     /// The handle to swap this decoder's source from another thread.
@@ -299,6 +337,7 @@ impl Decoder {
         // Drops the old source (and its download) here, on the decoding thread.
         self.packets = next.packets;
         self.decoder = next.decoder;
+        self.damage = next.damage;
         self.discard = None;
         handoff.0.switches.fetch_add(1, Ordering::AcqRel);
         log::info!(
@@ -323,7 +362,10 @@ impl Decoder {
             self.take_handoff();
             let packet = match self.packets.next() {
                 Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    self.damage.check_eof()?;
+                    return Ok(None);
+                }
                 // The source failed, maybe cancelled for the offer waiting to replace it.
                 Err(e) => {
                     if self.take_handoff() {
@@ -339,33 +381,47 @@ impl Decoder {
                 };
                 self.discard = Some(own.saturating_add(std::mem::take(&mut self.skip)));
             }
-            let buf = match self.decoder.decode(&packet) {
-                Ok(buf) => buf,
-                // One damaged frame in somebody's own file should not end the song.
-                Err(SymphoniaError::DecodeError(e))
-                    if matches!(self.packets, Packets::File { .. }) =>
+            let is_file = matches!(self.packets, Packets::File { .. });
+            let decoded = self.decoder.decode(&packet).and_then(|buf| {
+                if is_file && buf.frames() == 0 && packet.dur.get() != 0 {
+                    return Err(SymphoniaError::DecodeError("empty audio packet"));
+                }
+                Ok(buf)
+            });
+            let frames = match decoded {
+                Ok(buf) => {
+                    let channels = buf.spec().channels().count();
+                    let mono = channels == 1 && is_file;
+                    if buf.spec().rate() != self.format.rate || (channels != 2 && !mono) {
+                        return Err(Error::Source("expected stereo at a constant sample rate"));
+                    }
+                    let frames = buf.frames();
+                    self.damage.decoded(frames);
+                    self.samples.resize(buf.samples_interleaved(), 0);
+                    buf.copy_to_slice_interleaved(&mut self.samples);
+                    if mono {
+                        stereo_from_mono(&mut self.samples);
+                    }
+                    frames
+                }
+                Err(e)
+                    if let Packets::File { time_base, .. } = self.packets
+                        && damaged_packet(&e) =>
                 {
-                    log::debug!("skipping a damaged packet: {e}");
-                    continue;
+                    let frames = self
+                        .damage
+                        .silence(packet.dur, time_base, self.format.rate)?;
+                    log::debug!("concealing a damaged packet with {frames} silent frames: {e}");
+                    self.samples.clear();
+                    self.samples.resize(frames * 2, 0);
+                    frames
                 }
                 Err(e) => return Err(e.into()),
             };
-            let channels = buf.spec().channels().count();
-            // Apple's streams are always stereo; people's own files can be mono.
-            let mono = channels == 1 && matches!(self.packets, Packets::File { .. });
-            if buf.spec().rate() != self.format.rate || (channels != 2 && !mono) {
-                return Err(Error::Source("expected stereo at a constant sample rate"));
-            }
-            let frames = buf.frames();
             let drop = self.discard.unwrap_or(0).min(frames as u64) as usize;
             self.discard = self.discard.map(|d| d - drop as u64);
             if frames == drop {
                 continue;
-            }
-            self.samples.resize(buf.samples_interleaved(), 0);
-            buf.copy_to_slice_interleaved(&mut self.samples);
-            if mono {
-                self.samples = self.samples.iter().flat_map(|&s| [s, s]).collect();
             }
             if drop > 0 {
                 self.samples.drain(..drop * 2);
@@ -383,6 +439,73 @@ impl Decoder {
     }
 }
 
+fn damaged_packet(error: &SymphoniaError) -> bool {
+    matches!(error, SymphoniaError::DecodeError(_))
+        || matches!(error, SymphoniaError::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
+fn stereo_from_mono(samples: &mut Vec<i32>) {
+    let frames = samples.len();
+    samples.resize(frames * 2, 0);
+    for at in (0..frames).rev() {
+        let sample = samples[at];
+        samples[at * 2] = sample;
+        samples[at * 2 + 1] = sample;
+    }
+}
+
+// Eight consecutive packets cover roughly 0.2 s of AAC/MP3 or 0.74 s of
+// typical CD-rate ALAC. Conceal isolated damage and fail on sustained corruption.
+const MAX_DAMAGED_PACKETS: u8 = 8;
+
+#[derive(Default)]
+struct FileDamage {
+    consecutive: u8,
+    decoded_audio: bool,
+}
+
+impl FileDamage {
+    fn decoded(&mut self, frames: usize) {
+        if frames > 0 {
+            self.consecutive = 0;
+            self.decoded_audio = true;
+        }
+    }
+
+    fn check_eof(&self) -> Result<()> {
+        if self.consecutive != 0 && !self.decoded_audio {
+            return Err(SymphoniaError::DecodeError("audio file has no decodable packets").into());
+        }
+        Ok(())
+    }
+
+    fn silence(
+        &mut self,
+        duration: Duration,
+        time_base: Option<TimeBase>,
+        rate: u32,
+    ) -> Result<usize> {
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive >= MAX_DAMAGED_PACKETS {
+            return Err(
+                SymphoniaError::DecodeError("too many damaged audio packets in a row").into(),
+            );
+        }
+        // Packet duration excludes any trim, and uses container timebase units.
+        let base = time_base.ok_or(SymphoniaError::DecodeError(
+            "damaged packet has no timebase",
+        ))?;
+        let samples = u128::from(duration.get()) * u128::from(base.numer.get()) * u128::from(rate);
+        let scale = u128::from(base.denom.get());
+        let frames = (samples + scale / 2) / scale;
+        // Fits any supported ALAC frame, while bounding allocations from corrupt metadata.
+        if frames > u128::from(rate) * 10 {
+            return Err(SymphoniaError::DecodeError("invalid damaged packet duration").into());
+        }
+        Ok(frames as usize)
+    }
+}
+
 fn frames_to_time(frames: u64, rate: u32) -> Elapsed {
     let nanos = u128::from(frames) * 1_000_000_000 / u128::from(rate.max(1));
     Elapsed::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
@@ -392,4 +515,100 @@ fn time_to_frames(time: Elapsed, rate: u32) -> u64 {
     // Nearest frame: `decoded` was floored to whole nanoseconds.
     let frames = (time.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000;
     u64::try_from(frames).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const FILE: &[u8] = include_bytes!("../tests/fixtures/44100-16.m4a");
+
+    fn file_decoder(bytes: Vec<u8>) -> Decoder {
+        Decoder::media(Box::new(Cursor::new(bytes)), Elapsed::ZERO, false).unwrap()
+    }
+
+    fn corrupt_alac_packets(count: usize) -> Vec<u8> {
+        let mut bytes = FILE.to_vec();
+        let index = |name: &[u8]| FILE.windows(4).position(|window| window == name).unwrap();
+        let mut packet = index(b"mdat") + 4;
+        let sizes = index(b"stsz") + 16;
+        for size in FILE[sizes..].as_chunks::<4>().0.iter().take(count) {
+            // Set the ALAC element tag to the unsupported CCE tag.
+            bytes[packet] = 0b0100_0000;
+            packet += u32::from_be_bytes(*size) as usize;
+        }
+        bytes
+    }
+
+    #[test]
+    fn damaged_file_packet_emits_silence_and_keeps_its_place() {
+        let mut original = file_decoder(FILE.to_vec());
+        let count = original.next_block().unwrap().unwrap().len();
+        let mut damaged = file_decoder(corrupt_alac_packets(1));
+        let samples = damaged.next_block().unwrap().unwrap();
+        assert_eq!(samples.len(), count);
+        assert!(samples.iter().all(|&sample| sample == 0));
+        assert_eq!(damaged.decoded(), original.decoded());
+        assert_eq!(
+            damaged.next_block().unwrap(),
+            original.next_block().unwrap()
+        );
+        assert!(damaged.next_block().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_short_fully_corrupt_file_fails_instead_of_ending() {
+        let mut damaged = file_decoder(corrupt_alac_packets(2));
+        for _ in 0..2 {
+            assert!(damaged.next_block().unwrap().is_some());
+        }
+        assert!(
+            damaged
+                .next_block()
+                .unwrap_err()
+                .to_string()
+                .contains("no decodable packets")
+        );
+    }
+
+    #[test]
+    fn eight_consecutive_failures_are_fatal_and_a_good_packet_resets_the_count() {
+        let mut damage = FileDamage::default();
+        let base = TimeBase::try_new(1, 1000);
+        for _ in 1..MAX_DAMAGED_PACKETS {
+            assert_eq!(
+                damage.silence(Duration::new(25), base, 48_000).unwrap(),
+                1200
+            );
+        }
+        damage.decoded(1);
+        for _ in 1..MAX_DAMAGED_PACKETS {
+            assert!(damage.silence(Duration::new(25), base, 48_000).is_ok());
+        }
+        assert!(damage.silence(Duration::new(25), base, 48_000).is_err());
+    }
+
+    #[test]
+    fn stream_errors_do_not_turn_into_silence() {
+        struct FailingStream;
+
+        impl PacketSource for FailingStream {
+            fn next_packet(
+                &mut self,
+            ) -> std::result::Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Err(lyra_stream::Error::Decrypt("test key rejected".into()).into())
+            }
+        }
+
+        let mut decoder = Decoder::aac(&[0x12, 0x10], Box::new(FailingStream)).unwrap();
+        let Err(Error::Stream(error)) = decoder.next_block() else {
+            panic!("stream error was replaced");
+        };
+        assert!(matches!(
+            error.downcast_ref::<lyra_stream::Error>(),
+            Some(lyra_stream::Error::Decrypt(message)) if message == "test key rejected"
+        ));
+    }
 }

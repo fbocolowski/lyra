@@ -1133,13 +1133,13 @@ fn test_track(file_url: String) -> Track {
             bits: 16,
         }),
         aac: None,
-        media: CbcsMedia {
+        media: Some(CbcsMedia {
             file_url,
             key_uris: vec!["test-key".into()],
             durations: vec![14.952],
             ranges: vec![],
             init_range: None,
-        },
+        }),
     }
 }
 
@@ -1172,7 +1172,8 @@ fn playback_reaches_prefill_packets_before_the_rest_of_the_fragment_arrives() {
     let split = file.len() - (plain.len() - 2) * 15_000;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut track = test_track(format!("http://{}/song", listener.local_addr().unwrap()));
-    track.media.key_uris = vec![lyra_stream::hls::PREFETCH_KEY.into(), "test-key".into()];
+    track.media.as_mut().unwrap().key_uris =
+        vec![lyra_stream::hls::PREFETCH_KEY.into(), "test-key".into()];
     let (release, gate) = mpsc::channel();
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
@@ -1198,7 +1199,12 @@ fn playback_reaches_prefill_packets_before_the_rest_of_the_fragment_arrives() {
     let warmups = decryptor.warmups.clone();
     let agent = ureq::Agent::new_with_defaults();
     // Keep synthetic packets out of the user's disk cache.
-    let body = Download::start(agent.clone(), track.media.file_url.clone(), 0).unwrap();
+    let body = Download::start(
+        agent.clone(),
+        track.media.as_ref().unwrap().file_url.clone(),
+        0,
+    )
+    .unwrap();
     let mut stream = AudioStream::open_with(&agent, &track, decryptor, 0.0, Some(body)).unwrap();
     for (i, expected) in plain.iter().enumerate() {
         assert_eq!(stream.next_packet().unwrap().as_ref(), Some(expected));

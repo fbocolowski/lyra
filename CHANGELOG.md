@@ -11,6 +11,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Uploaded songs play as they download and count toward the media cache limit. Seeks fetch only the ranges they need when the server supports them. Otherwise Lyra reads ahead and caches the intervening audio. Lyra prebuffers the next song after an upload too.
 
 ### Fixed
+- If an upload link expires during playback or a seek, Lyra requests a fresh link once and resumes at the same byte.
 - Uploaded songs show their actual codec and ALAC bit depth. Damaged packets preserve playback position, and sustained corruption shows a playback error.
 - Lyra skips catalog lyrics, favourite actions, and lossless upgrades for uploads without a catalog match.
 - Songs uploaded to iCloud Music Library that have no Apple Music version now play, instead of failing with "invalid song id". AAC, ALAC and MP3 files are supported.

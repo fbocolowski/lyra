@@ -608,10 +608,8 @@ impl NativePlayback {
             .spawn();
         }
         Prebuffer {
-            agent: self.agent.clone(),
-            account: self.account.clone(),
+            resolver: self.resolver(),
             fairplay,
-            prefetched: self.resolved.clone(),
             live: live.clone(),
             decoded: handoff,
             cancels: cancels.clone(),
@@ -732,29 +730,24 @@ impl NativePlayback {
         replay: Option<Resolver>,
     ) -> Option<Result<Opened>> {
         let superseded = || self.is_superseded(stamp);
-        let attempt = |renditions: Renditions| {
-            let agent = self.agent.clone();
-            let cancels = Arc::<Cancels>::default();
-            let reader_cancels = cancels.clone();
-            let opened = off_thread("lyra-library-open", None, superseded, move |abandoned| {
-                let abandoned = abandoned.clone();
-                let reader = LibraryReader::open(agent, &renditions.track, move || {
+        // The reader handles rejected URLs during both probing and playback.
+        // Retrying the entire open here would refresh a rejected URL twice.
+        let resolver = replay.unwrap_or_else(|| self.resolver());
+        let cancels = Arc::<Cancels>::default();
+        let reader_cancels = cancels.clone();
+        let opened = off_thread("lyra-library-open", None, superseded, move |abandoned| {
+            let abandoned = abandoned.clone();
+            let reader =
+                resolver.library_reader(&renditions.track, renditions.want, move || {
                     abandoned.load(Ordering::Acquire) || reader_cancels.is_stopped()
                 })?;
-                let decoder = Decoder::library(reader, start).map_err(library_open_error)?;
-                Ok((decoder, renditions, cancels))
-            })?;
-            Some(opened.unwrap_or_else(|e| Err(lyra_stream::Error::Io(std::io::Error::other(e)))))
-        };
-        let opened = open_with_refresh(
-            id,
-            renditions,
-            replay,
-            superseded,
-            Resolver::lookup,
-            attempt,
-        )?;
-        let (decoder, renditions, cancels) = match opened {
+            let decoder = Decoder::library(reader, start).map_err(library_open_error)?;
+            Ok((decoder, renditions))
+        })?;
+        let (decoder, renditions) = match opened
+            .map_err(Error::Engine)
+            .and_then(|r| r.map_err(stream_err))
+        {
             Ok(opened) => opened,
             Err(e) => return Some(Err(e)),
         };
@@ -807,6 +800,7 @@ impl NativePlayback {
 }
 
 /// Everything a catalog lookup needs, owned so it can run on its own thread.
+#[derive(Clone)]
 struct Resolver {
     agent: lyra_stream::Agent,
     creds: Credentials,
@@ -855,6 +849,24 @@ impl Resolver {
         Ok((track, cached))
     }
 
+    fn library_reader(
+        self,
+        track: &StreamTrack,
+        want: Want,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> lyra_stream::Result<LibraryReader> {
+        LibraryReader::open_with_refresh(self.agent.clone(), track, cancelled, move |agent, id| {
+            let unauthorized = |_| lyra_stream::Error::Status(401);
+            self.recent()
+                .map_err(unauthorized)?
+                .remove(&(id.to_owned(), want));
+            let (dev, user, _) = tokens(self.creds.clone(), &self.account).map_err(unauthorized)?;
+            let url = lyra_stream::library::lookup_url(agent, &dev, &user, id)?;
+            drop(self.recent().map_err(unauthorized)?);
+            Ok(url)
+        })
+    }
+
     fn lookup(&self, id: &str, want: Want, abandoned: &AtomicBool) -> Result<StreamTrack> {
         let (dev, mut_, storefront) = tokens(self.creds.clone(), &self.account)?;
         StreamTrack::resolve_with_device_hls(
@@ -887,7 +899,6 @@ fn open_with_refresh<T>(
 ) -> Option<Result<T>> {
     let desired = renditions.desired;
     let want = renditions.want;
-    let duration_ms = renditions.track.song.duration_ms;
     let (resolver, error) = match (replay, open(renditions)?) {
         (Some(resolver), Err(e)) if e.is_url_rejected() => (resolver, e),
         (_, result) => return Some(result.map_err(stream_err)),
@@ -907,15 +918,12 @@ fn open_with_refresh<T>(
         drop(resolver.recent()?);
         Ok((resolver, key, track))
     })?;
-    let (resolver, key, mut track) = match refreshed.map_err(Error::Engine).and_then(|r| r) {
+    let (resolver, key, track) = match refreshed.map_err(Error::Engine).and_then(|r| r) {
         Ok(out) => out,
         Err(e) => return Some(Err(e)),
     };
     if superseded() {
         return None;
-    }
-    if track.is_library_file() {
-        track.song.duration_ms = duration_ms;
     }
     let fresh = Renditions::new(desired, want, track.clone());
     let result = open(fresh)?.map_err(stream_err);
@@ -2297,15 +2305,15 @@ mod tests {
         assert_eq!(track_quality(&upload), StreamQuality::default());
 
         let mut decoder = Decoder::open(path).unwrap();
+        let resolver = NativePlayback::with_account(None).resolver();
+        *lock(&resolver.resolved) = Prefetched {
+            next: Some(next.song.id.clone()),
+            tracks: [((next.song.id.clone(), Want::Aac), next)].into(),
+            ..Default::default()
+        };
         let task = Prebuffer {
-            agent: lyra_stream::agent(),
-            account: Arc::default(),
+            resolver,
             fairplay: None,
-            prefetched: Arc::new(Mutex::new(Prefetched {
-                next: Some(next.song.id.clone()),
-                tracks: [((next.song.id.clone(), Want::Aac), next)].into(),
-                ..Default::default()
-            })),
             live: Arc::new(Mutex::new(Live {
                 want: Want::Aac,
                 quality: track_quality(&upload),
@@ -2322,13 +2330,13 @@ mod tests {
         assert!(attempted.is_none(), "the active player needs a head start");
         decoder.next_block().unwrap().unwrap();
         task.prepare_next(&mut attempted);
-        let mut head = prebuffer::take_head(&task.prefetched, "1", Want::Aac).unwrap();
+        let mut head = prebuffer::take_head(&task.resolver.resolved, "1", Want::Aac).unwrap();
         let mut bytes = [0; 8];
         head.download.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes[4..], b"ftyp");
         task.prepare_next(&mut attempted);
         assert!(
-            lock(&task.prefetched).head.is_none(),
+            lock(&task.resolver.resolved).head.is_none(),
             "prepared once per queue generation"
         );
     }

@@ -195,7 +195,14 @@ fn open_apple(
     )?;
     eprintln!("track resolved in {} ms", t.elapsed().as_millis());
     let Some(f) = track.format() else {
-        let reader = lyra_stream::library::LibraryReader::open(agent, &track, || false)?;
+        let reader = lyra_stream::library::LibraryReader::open_with_refresh(
+            agent,
+            &track,
+            || false,
+            move |agent, id| {
+                lyra_stream::library::lookup_url(agent, &developer_token, &media_user_token, id)
+            },
+        )?;
         return Ok(Some(Decoder::library(
             reader,
             std::time::Duration::try_from_secs_f64(start)?,

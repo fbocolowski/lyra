@@ -11,11 +11,9 @@ use crate::{
     hls::CbcsMedia,
 };
 
-#[derive(Clone, Copy, PartialEq)]
 enum Request {
     Stream,
-    FileRange,
-    WholeFile,
+    File { sequential: bool, refreshed: bool },
 }
 
 pub(crate) struct Source {
@@ -68,17 +66,27 @@ impl Source {
         self.open_piece(agent, at, stop, Request::Stream)
     }
 
+    pub fn refresh_file_url(&mut self, url: String) {
+        if crate::cache::asset_url(&self.url) != crate::cache::asset_url(&url)
+            && let Some(asset) = &self.asset
+        {
+            asset.discard();
+            self.asset = asset.for_url(&url);
+        }
+        self.url = url;
+    }
+
     pub fn open_file_range(
         &self,
         agent: &ureq::Agent,
         at: u64,
         stop: u64,
         sequential: bool,
+        refreshed: bool,
     ) -> Result<Piece> {
-        let request = if sequential {
-            Request::WholeFile
-        } else {
-            Request::FileRange
+        let request = Request::File {
+            sequential,
+            refreshed,
         };
         self.open_piece(agent, at, Some(stop), request)
     }
@@ -90,7 +98,13 @@ impl Source {
         stop: Option<u64>,
         kind: Request,
     ) -> Result<Piece> {
-        let plain_file = kind != Request::Stream;
+        let (plain_file, sequential, refreshed) = match kind {
+            Request::Stream => (false, false, false),
+            Request::File {
+                sequential,
+                refreshed,
+            } => (true, sequential, refreshed),
+        };
         if self.url.starts_with("file:") {
             let path = url::Url::parse(&self.url)
                 .ok()
@@ -116,7 +130,8 @@ impl Source {
             .asset
             .as_ref()
             .map_or_else(Default::default, |asset| asset.lookup(at));
-        if let Some((bytes, skip)) = hit.bytes {
+        // A new signature needs a network response to verify the file length.
+        if !refreshed && let Some((bytes, skip)) = hit.bytes {
             let end = stop.map_or(at + (bytes.len() - skip) as u64, |end| {
                 end.min(at + (bytes.len() - skip) as u64)
             });
@@ -130,7 +145,7 @@ impl Source {
                 None,
             ));
         }
-        if hit.total == Some(at) {
+        if !refreshed && hit.total == Some(at) {
             return Ok(Piece::new(io::empty(), at, Some(at), hit.total, None));
         }
 
@@ -142,7 +157,7 @@ impl Source {
         if plain_file {
             request = request.header("User-Agent", crate::catalog::USER_AGENT);
         }
-        if kind != Request::WholeFile {
+        if !sequential {
             if let Some(end) = stop {
                 request = request.header("Range", format!("bytes={at}-{}", end - 1));
             } else if at > 0 {
@@ -180,7 +195,8 @@ impl Source {
             }
             status => return Err(Error::Status(status)),
         };
-        if total.is_some_and(|total| total < self.minimum)
+        let truncated = total.is_some_and(|total| total < self.minimum);
+        if truncated
             || hit
                 .total
                 .zip(total)
@@ -189,9 +205,11 @@ impl Source {
             if let Some(asset) = &self.asset {
                 asset.discard();
             }
-            return Err(invalid(
-                "media length changed or is shorter than its playlist",
-            ));
+            if !refreshed || truncated {
+                return Err(invalid(
+                    "media length changed or is shorter than its playlist",
+                ));
+            }
         }
         // A full response always starts at zero, even after a nonzero seek.
         let whole_file = plain_file && status == 200;

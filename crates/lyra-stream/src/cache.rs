@@ -311,6 +311,10 @@ impl Asset {
         })
     }
 
+    pub fn for_url(&self, url: &str) -> Option<Self> {
+        Self::new(self.cache.clone(), url, self.minimum)
+    }
+
     pub fn lookup(&self, at: u64) -> Lookup {
         if LIMIT.load(Ordering::Relaxed) == 0 {
             return Lookup::default();

@@ -1,14 +1,13 @@
 //! Prepare the next queue entry while the current player has audio to spare.
 
 use crate::{
-    Cancel, Cancels, Prefetched,
+    Cancel, Cancels, Prefetched, Resolver,
     adapt::{Live, Renditions, bitrate},
     lock,
 };
 use lyra_audio::{Decoder, Handoff};
-use lyra_fairplay::{Account, FairPlay};
+use lyra_fairplay::FairPlay;
 use lyra_stream::{
-    library::LibraryReader,
     meter::Meter,
     stream::{Download, Track, Want},
 };
@@ -45,10 +44,8 @@ pub(crate) fn take_head(prefetched: &Mutex<Prefetched>, id: &str, desired: Want)
 }
 
 pub(crate) struct Prebuffer {
-    pub agent: lyra_stream::Agent,
-    pub account: Arc<Mutex<Option<Arc<Account>>>>,
+    pub resolver: Resolver,
     pub fairplay: Option<Arc<FairPlay>>,
-    pub prefetched: Arc<Mutex<Prefetched>>,
     pub live: Arc<Mutex<Live>>,
     pub decoded: Handoff,
     pub cancels: Arc<Cancels>,
@@ -96,28 +93,31 @@ impl Prebuffer {
             live.renditions.desired
         };
 
-        let next = next_to_buffer(&lock(&self.prefetched), desired, *attempted);
+        let next = next_to_buffer(&lock(&self.resolver.resolved), desired, *attempted);
         let Some((generation, id, track)) = next else {
             return;
         };
         *attempted = Some(generation);
         if track.is_library_file() {
-            self.warm_file(generation, track);
+            self.warm_file(generation, desired, track);
         } else {
             self.prepare_stream(generation, id, desired, track);
         }
     }
 
-    fn warm_file(&self, generation: u64, track: Track) {
+    fn warm_file(&self, generation: u64, desired: Want, track: Track) {
         let cancels = self.cancels.clone();
-        let prefetched = self.prefetched.clone();
+        let prefetched = self.resolver.resolved.clone();
         let key = track.song.id.clone();
         let result = (|| {
             // Let the demuxer locate the index and read the first playable bytes.
             // Dropping the reader commits those verified ranges to the shared cache.
-            let reader = LibraryReader::open(self.agent.clone(), &track, move || {
-                cancels.is_stopped() || lock(&prefetched).generation != generation
-            })?;
+            let reader = self
+                .resolver
+                .clone()
+                .library_reader(&track, desired, move || {
+                    cancels.is_stopped() || lock(&prefetched).generation != generation
+                })?;
             let mut decoder = Decoder::library(reader, Duration::ZERO)?;
             while decoder.decoded() < FILE_LEAD && decoder.next_block()?.is_some() {}
             Ok::<_, Box<dyn std::error::Error>>(())
@@ -129,11 +129,11 @@ impl Prebuffer {
 
     fn prepare_stream(&self, generation: u64, id: String, desired: Want, track: Track) {
         let mut renditions = Renditions::new(desired, desired, track);
-        let (want, track) = renditions.pick_start(&self.agent, Meter::global().estimate());
+        let (want, track) = renditions.pick_start(&self.resolver.agent, Meter::global().estimate());
         let Some(media) = track.media.as_ref() else {
             return;
         };
-        if self.cancels.is_stopped() || lock(&self.prefetched).generation != generation {
+        if self.cancels.is_stopped() || lock(&self.resolver.resolved).generation != generation {
             return;
         }
         let init = media.ranges.first().map_or(0, |r| r.0);
@@ -141,7 +141,7 @@ impl Prebuffer {
         let cap = usize::try_from(init)
             .unwrap_or(0)
             .saturating_add(ahead as usize);
-        let download = match Download::start_media(self.agent.clone(), media, 0, cap) {
+        let download = match Download::start_media(self.resolver.agent.clone(), media, 0, cap) {
             Ok(download) => download,
             Err(e) => {
                 log::debug!("cannot download {id} ahead: {e}");
@@ -149,7 +149,7 @@ impl Prebuffer {
             }
         };
         let fairplay = self.fairplay.clone().or_else(|| {
-            lock(&self.account)
+            lock(&self.resolver.account)
                 .as_ref()
                 .and_then(|account| account.fairplay())
         });
@@ -162,7 +162,7 @@ impl Prebuffer {
             track.warm_key(&decryptor);
             cancel
         });
-        let mut cache = lock(&self.prefetched);
+        let mut cache = lock(&self.resolver.resolved);
         if cache.generation == generation && !self.cancels.is_stopped() && cache.head.is_none() {
             log::debug!("downloading the opening of {id} ahead");
             cache.head = Some(Head {

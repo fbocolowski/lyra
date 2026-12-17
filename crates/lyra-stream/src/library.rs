@@ -356,6 +356,21 @@ mod tests {
     }
 
     #[test]
+    fn unmatched_upload_reaches_library_auth_before_catalog_validation() {
+        let result = Track::resolve(
+            &ureq::Agent::new_with_defaults(),
+            "dev",
+            "",
+            "us",
+            "i.upload",
+            crate::stream::Want::Aac,
+        );
+        assert!(
+            matches!(result, Err(Error::Catalog(reason)) if reason == "invalid media-user-token")
+        );
+    }
+
+    #[test]
     fn finds_the_file_in_the_answer() {
         let body = br#"{"songList":[{"songId":"-1","assets":[{"URL":"https://a.test/f?x=1"}]}]}"#;
         let found = track("i.a", parse_asset("i.a", body).unwrap());
@@ -430,10 +445,14 @@ mod tests {
                     .take_while(|line| !line.is_empty())
                     .collect();
                 assert_eq!(headers[0], format!("get {path} http/1.1"));
-                assert!(
-                    headers.contains(&format!("range: bytes={range}")),
-                    "{headers:?}"
-                );
+                if range.is_empty() {
+                    assert!(!headers.iter().any(|h| h.starts_with("range:")));
+                } else {
+                    assert!(
+                        headers.contains(&format!("range: bytes={range}")),
+                        "{headers:?}"
+                    );
+                }
                 socket.write_all(reply.as_bytes()).unwrap();
             }
         });
@@ -558,6 +577,30 @@ mod tests {
         assert_eq!(&bytes, b"aaaa");
         worker.join().unwrap();
         assert_eq!(asset.trim(u64::MAX).unwrap(), body.len() as u64);
+    }
+
+    #[test]
+    fn uncached_rewind_does_not_request_ranges_again() {
+        let (url, worker) = server(vec![
+            (format!("0-{}", RANGE_BYTES - 1), full_response("headtail")),
+            (String::new(), full_response("headtail")),
+        ]);
+        let source = Source::new(url, 1, false).unwrap();
+        let mut reader = LibraryReader::from_source(
+            ureq::Agent::new_with_defaults(),
+            source,
+            Box::new(|| false),
+            None,
+        )
+        .unwrap();
+        let mut bytes = [0; 4];
+        reader.seek(SeekFrom::End(-4)).unwrap();
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"tail");
+        reader.rewind().unwrap();
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"head");
+        worker.join().unwrap();
     }
 
     #[test]

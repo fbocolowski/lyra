@@ -1602,6 +1602,57 @@ mod tests {
     }
 
     #[test]
+    fn upload_stays_loading_until_its_head_arrives() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+        let mut playback = NativePlayback::with_account(None);
+        playback.agent = lyra_stream::Agent::new_with_defaults();
+        let playback = Arc::new(playback);
+        let player = playback.clone();
+        let worker = thread::spawn(move || {
+            let upload = Track {
+                id: "i.upload".into(),
+                ..song()
+            };
+            player.play_resolving(&upload, QualityPref::High, 0, move |_, id, _, _| {
+                let mut track = resolved_track();
+                track.song.id = id.to_owned();
+                track.variant = lyra_stream::stream::Selected::File { url: url.clone() };
+                track.media = None;
+                Ok(track)
+            })
+        });
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < PROMPT =>
+                {
+                    thread::sleep(POLL)
+                }
+                Err(e) => panic!("missing upload request: {e}"),
+            }
+        };
+        socket.set_read_timeout(Some(PROMPT)).unwrap();
+        let mut lines = BufReader::new(&socket).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "GET /upload HTTP/1.1");
+        assert_eq!(playback.status().unwrap().state, PlayerState::Loading);
+        // Finish without needing a real audio output.
+        socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(playback.status().unwrap().state, PlayerState::Idle);
+    }
+
+    #[test]
     fn catalog_failure_clears_the_loading_state() {
         let playback = NativePlayback::with_account(None);
         let result =

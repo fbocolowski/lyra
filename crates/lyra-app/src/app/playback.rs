@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use lyra_core::play::EndReason;
 use lyra_core::{Item, PlayerState, PlayerStatus, QualityPref, StreamQuality, Track};
 use rune::Tx;
 
@@ -11,19 +12,58 @@ use crate::queue::{Repeat, Start};
 /// Status polls that fail in a row before the transport is shown as stopped.
 const STATUS_FAILURES: u8 = 3;
 
+// Headless runs can return from Rune without an interactive quit. The normal
+// quit hook already took the history, so this cannot wait on the worker twice.
+impl Drop for Lyra {
+    fn drop(&mut self) {
+        self.close_history();
+    }
+}
+
 impl Lyra {
+    pub fn toggle_listening_history(&mut self) {
+        self.listening_history = !self.listening_history;
+        self.configure_history();
+        self.save_soon();
+    }
+
+    pub(super) fn configure_history(&mut self) {
+        #[cfg(feature = "real")]
+        if let Some(history) = &mut self.history {
+            self.play_tracker = Default::default();
+            history.configure(self.listening_history, &self.settings.creds);
+        }
+    }
+
+    pub(crate) fn close_history(&mut self) {
+        self.finish_history(EndReason::Exit);
+        #[cfg(feature = "real")]
+        if let Some(history) = self.history.take() {
+            history.close();
+        }
+    }
+
+    pub(super) fn finish_history(&mut self, reason: EndReason) {
+        #[cfg(feature = "real")]
+        if let Some(history) = &mut self.history {
+            history.finish(self.play_tracker.finish(reason));
+        }
+        #[cfg(not(feature = "real"))]
+        let _ = reason;
+    }
+
     // ── Playback ────────────────────────────────────────────────────────────
 
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: Start) {
         self.pending_play = None;
-        if tracks.is_empty() {
+        if !self.queue.set(tracks, start) {
+            self.show_toast("No songs are available to play.");
             return;
         }
         self.note_search_in_use();
         self.station_notice = None;
         self.reset_recommendations();
-        self.queue.set(tracks, start);
-        self.start_current(0);
+        self.start_current(EndReason::SkipForward);
     }
 
     /// Plays an album, loading it first when its tracks are not here yet (a card's play
@@ -79,32 +119,43 @@ impl Lyra {
 
     /// Queues `tracks` after the current song (or plays them when nothing is queued).
     pub fn play_next(&mut self, tracks: Vec<Track>) {
-        if self.queue.station().is_some() {
-            return;
-        }
-        if self.queue.current().is_none() {
-            return self.play_tracks(tracks, Start::Track(0));
-        }
-        self.queue.play_next(tracks);
-        self.refill_recommendations();
-        self.prefetch();
+        self.enqueue(tracks, true);
     }
 
     /// Adds `tracks` after other manual requests, before any remaining shuffled songs.
     pub fn play_last(&mut self, tracks: Vec<Track>) {
+        self.enqueue(tracks, false);
+    }
+
+    fn enqueue(&mut self, tracks: Vec<Track>, next: bool) {
         if self.queue.station().is_some() {
             return;
         }
+        let Some(first) = tracks.iter().position(Track::playable) else {
+            self.show_toast("No songs are available to play.");
+            return;
+        };
         if self.queue.current().is_none() {
-            return self.play_tracks(tracks, Start::Track(0));
+            return self.play_tracks(tracks, Start::Track(first));
         }
-        self.queue.play_last(tracks);
+        if next {
+            self.queue.play_next(tracks);
+        } else {
+            self.queue.play_last(tracks);
+        }
         self.refill_recommendations();
         self.prefetch();
     }
 
-    /// Plays the queue's current track from `start_ms`.
-    pub(super) fn start_current(&mut self, start_ms: u64) {
+    /// A new queue item can replace a playing song before its final poll,
+    /// even when both items have the same ID.
+    pub(super) fn start_current(&mut self, reason: EndReason) {
+        self.finish_history(reason);
+        self.open_current_at(0);
+    }
+
+    /// Quality changes reopen the same play, even at position zero.
+    pub(super) fn open_current_at(&mut self, start_ms: u64) {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
@@ -152,7 +203,7 @@ impl Lyra {
     /// Applies the answer from `play()`. A pause or seek that landed while the session was
     /// opening must win: otherwise the song starts at the old spot after the user already
     /// paused or scrubbed.
-    fn finish_play(
+    pub(super) fn finish_play(
         &mut self,
         seq: u64,
         start_ms: u64,
@@ -190,10 +241,40 @@ impl Lyra {
                     self.maybe_upgrade_to_lossless();
                 }
             }
+            Err(e @ lyra_core::Error::SongUnavailable) => {
+                self.show_toast(e.to_string());
+                let paused = self.status.state == PlayerState::Paused;
+                let next = self.queue.skip_unavailable().cloned();
+                if next.is_some() && !paused {
+                    self.start_current(EndReason::SkipForward);
+                    self.maybe_refill_station();
+                    return true;
+                }
+                // The engine never opened a session. Invalidate pending polls
+                // and leave the surviving selection ready for an explicit Play.
+                self.play_seq += 1;
+                self.now = next;
+                self.quality = None;
+                self.status = PlayerStatus::default();
+                self.progress = Default::default();
+                if !paused {
+                    self.maybe_refill_station();
+                    if self.queue.can_next() {
+                        // Headless backends can finish a refill inline.
+                        self.next();
+                    } else if self.recommendations.loading
+                        || self.queue.station().is_some_and(|s| s.loading)
+                    {
+                        self.status.state = PlayerState::Ended;
+                        self.wait_for_recommendations();
+                    }
+                }
+            }
             Err(e) => {
                 self.note_session_error(&e);
                 log::warn!("play failed: {e}");
                 self.show_toast(e.to_string());
+                self.finish_history(EndReason::Other);
                 self.status.state = PlayerState::Error;
             }
         }
@@ -232,9 +313,9 @@ impl Lyra {
                 let d = self.progress.duration_ms();
                 // Scrubbing back from the end and pressing play should resume there, not restart.
                 if d > 0.0 && pos + 50.0 < d {
-                    self.start_current(pos as u64);
+                    self.open_current_at(pos as u64);
                 } else {
-                    self.start_current(0);
+                    self.start_current(EndReason::SkipForward);
                 }
             }
             PlayerState::Idle | PlayerState::Error => {
@@ -242,7 +323,7 @@ impl Lyra {
                     return;
                 }
                 if self.queue.current().is_some() {
-                    self.start_current(0);
+                    self.start_current(EndReason::SkipForward);
                 } else if let Some(Load::Ready(shelves)) = Some(&self.home)
                     && let Some(Item::Album(a)) = shelves
                         .iter()
@@ -266,7 +347,7 @@ impl Lyra {
             return;
         }
         if self.queue.next().is_some() {
-            self.start_current(0);
+            self.start_current(EndReason::SkipForward);
             self.maybe_refill_station();
         }
     }
@@ -280,7 +361,7 @@ impl Lyra {
             return;
         }
         if self.queue.prev().is_some() {
-            self.start_current(0);
+            self.start_current(EndReason::SkipBackward);
         } else if self.progress.position_ms(self.clock) > 0.0 {
             // First song, or repeat does not wrap: restart in place. Reopening the session
             // flashes Loading for the song that is already on screen.
@@ -293,7 +374,7 @@ impl Lyra {
             return;
         }
         if self.queue.jump_upcoming(k).is_some() {
-            self.start_current(0);
+            self.start_current(EndReason::SkipForward);
         }
     }
 
@@ -448,6 +529,7 @@ impl Lyra {
     }
 
     pub fn stop_playback(&mut self) {
+        self.finish_history(EndReason::Stop);
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
         self.play_seq += 1;
         self.status_failures = 0;
@@ -598,6 +680,7 @@ impl Lyra {
                 let at = self.progress.position_ms(self.clock);
                 self.progress
                     .sync(at, self.progress.duration_ms(), false, self.clock);
+                self.finish_history(EndReason::Other);
                 self.status.state = PlayerState::Error;
                 self.show_toast(err.to_string());
                 self.sync_mpris();
@@ -616,6 +699,7 @@ impl Lyra {
                 let pos = self.progress.position_ms(self.clock);
                 self.progress
                     .sync(pos, self.progress.duration_ms(), false, self.clock);
+                self.finish_history(EndReason::Other);
                 self.status.state = PlayerState::Error;
                 self.sync_mpris();
                 return true;
@@ -656,6 +740,15 @@ impl Lyra {
             self.show_toast(format!("Paused because {device} disconnected"));
             changed = true;
         }
+        // Only accepted polls describe what actually played. Prefetch, stale
+        // responses and the optimistic transport state must never count.
+        #[cfg(feature = "real")]
+        if self.listening_history
+            && self.settings.creds.signed_in()
+            && let (Some(history), Some(track)) = (&mut self.history, &self.now)
+        {
+            self.play_tracker.tick(track, &st, &mut [history]);
+        }
         let ended = st.state == PlayerState::Ended;
         if st.state == PlayerState::Error
             && self.status.state != PlayerState::Error
@@ -671,7 +764,7 @@ impl Lyra {
         if ended && !self.ended_handled {
             self.ended_handled = true;
             if self.queue.on_ended().is_some() {
-                self.start_current(0);
+                self.start_current(EndReason::Natural);
                 self.maybe_refill_station();
             } else {
                 self.wait_for_recommendations();
@@ -740,15 +833,20 @@ mod tests {
                 ..
             })
         ));
-        app.playlists
-            .insert("pl-0".into(), Load::Ready(lyra_core::mock::playlist(0)));
+        let playlist = lyra_core::mock::playlist(0);
+        let playable = playlist
+            .tracks
+            .iter()
+            .filter(|track| track.playable())
+            .count();
+        app.playlists.insert("pl-0".into(), Load::Ready(playlist));
         app.resume_pending_play();
         assert!(app.queue.shuffle());
         assert!(app.queue.current().is_some());
         app.play_playlist("pl-0", Start::Track(4));
         assert!(app.queue.shuffle());
         assert_eq!(app.queue.current().unwrap().id, app.queue.track_ids()[4]);
-        assert_eq!(app.queue.remaining(), app.queue.track_ids().len() - 1);
+        assert_eq!(app.queue.remaining(), playable - 1);
         app.play_playlist("pl-0", Start::Play);
         assert!(!app.queue.shuffle());
         assert_eq!(app.queue.current().unwrap().id, app.queue.track_ids()[0]);
@@ -772,6 +870,62 @@ mod tests {
             duration_ms: dur,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn unavailable_play_requests_leave_the_active_song_alone() {
+        let mut app = player();
+        let blocked = Track {
+            availability: lyra_core::Availability::Unavailable,
+            ..song("x", 0)
+        };
+        app.play_last(vec![blocked.clone(), song("ok", 1000)]);
+        let seq = app.play_seq;
+        app.play_tracks(vec![blocked.clone()], Start::Shuffle);
+        app.play_next(vec![blocked]);
+        assert_eq!(app.now.as_ref().unwrap().id, "ok");
+        assert_eq!(app.play_seq, seq);
+        assert_eq!(
+            app.toast.as_ref().unwrap().text,
+            "No songs are available to play."
+        );
+    }
+
+    #[test]
+    fn catalog_rejection_skips_once_but_other_errors_stay_on_the_song() {
+        let mut app = player();
+        app.autoplay = false;
+        app.queue.repeat = Repeat::One;
+        app.play_tracks(vec![song("a", 1000), song("b", 1000)], Start::Play);
+        let seq = app.play_seq;
+        app.finish_play(seq, 0, Err(lyra_core::Error::SongUnavailable));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.toast.take().unwrap().text, "This song is unavailable.");
+        assert!(!app.finish_play(seq, 0, Err(lyra_core::Error::SongUnavailable)));
+        app.finish_play(app.play_seq, 0, Err(lyra_core::Error::NotFound));
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert!(app.queue.current().unwrap().playable());
+        app.finish_play(
+            app.play_seq,
+            0,
+            Err(lyra_core::Error::Engine("output".into())),
+        );
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert_eq!(app.queue.current().unwrap().id, "b");
+        app.finish_play(app.play_seq, 0, Err(lyra_core::Error::SongUnavailable));
+        assert!(app.queue.current().is_none());
+        assert!(!app.is_playing());
+    }
+
+    #[test]
+    fn rejecting_the_last_song_does_not_restore_the_previous_song() {
+        let mut app = player();
+        app.autoplay = false;
+        app.play_tracks(vec![song("a", 1000), song("b", 1000)], Start::Play);
+        app.next();
+        app.finish_play(app.play_seq, 0, Err(lyra_core::Error::SongUnavailable));
+        assert!(app.now.is_none());
+        assert_eq!(app.status.state, PlayerState::Idle);
     }
 
     #[test]

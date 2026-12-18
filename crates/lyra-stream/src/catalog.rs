@@ -109,7 +109,7 @@ fn fetch_song(
 fn status_error(status: u16, id: &str, storefront: &str) -> Error {
     match status {
         401 | 403 => Error::Catalog("unauthorized".into()),
-        404 => Error::Unavailable(format!("song {id} in storefront {storefront}")),
+        404 => Error::SongUnavailable(format!("song {id} in storefront {storefront}")),
         status => Error::Status(status),
     }
 }
@@ -118,7 +118,7 @@ fn parse_song(id: &str, body: &[u8]) -> Result<Song> {
     let json: Value =
         serde_json::from_slice(body).map_err(|_| Error::Catalog("invalid JSON response".into()))?;
     let Some(data) = json.get("data").and_then(|d| d.get(0)) else {
-        return Err(Error::Unavailable(format!(
+        return Err(Error::SongUnavailable(format!(
             "song {id} not in catalog response"
         )));
     };
@@ -126,6 +126,9 @@ fn parse_song(id: &str, body: &[u8]) -> Result<Song> {
         .get("attributes")
         .filter(|a| a.is_object())
         .ok_or_else(|| Error::Catalog("song without attributes".into()))?;
+    if !attrs["playParams"].is_object() {
+        return Err(Error::SongUnavailable(id.to_string()));
+    }
     let text = |key: &str| {
         attrs
             .get(key)
@@ -174,7 +177,7 @@ mod tests {
     use super::*;
 
     const SONG: &str = r#"{"data":[{"id":"1440833098","type":"songs","attributes":{
-        "name":"Song","artistName":"Artist","albumName":"Album","durationInMillis":245123,
+        "playParams":{"id":"1440833098","kind":"song"},"name":"Song","artistName":"Artist","albumName":"Album","durationInMillis":245123,
         "audioTraits":["atmos","lossless","hi-res-lossless","lossy-stereo","spatial"],
         "extendedAssetUrls":{"plus":"https://x/p.m3u8","enhancedHls":"https://aod.itunes.apple.com/P/m.m3u8"}}}]}"#;
 
@@ -223,13 +226,17 @@ mod tests {
 
     #[test]
     fn sparse_and_missing_fields() {
-        let s = parse_song("42", br#"{"data":[{"attributes":{"name":"Only"}}]}"#).unwrap();
+        let s = parse_song(
+            "42",
+            br#"{"data":[{"attributes":{"name":"Only","playParams":{"id":"42","kind":"song"}}}]}"#,
+        )
+        .unwrap();
         assert_eq!(
             (s.id.as_str(), s.name.as_str(), s.duration_ms),
             ("42", "Only", 0)
         );
         assert!(s.enhanced_hls.is_none() && s.audio_traits.is_empty() && !s.lossless());
-        let empty_url = r#"{"data":[{"attributes":{"extendedAssetUrls":{"enhancedHls":""}}}]}"#;
+        let empty_url = r#"{"data":[{"attributes":{"playParams":{"id":"1","kind":"song"},"extendedAssetUrls":{"enhancedHls":""}}}]}"#;
         assert!(
             parse_song("1", empty_url.as_bytes())
                 .unwrap()
@@ -241,12 +248,20 @@ mod tests {
     #[test]
     fn bad_responses_are_errors() {
         assert!(matches!(
+            status_error(404, "1", "us"),
+            Error::SongUnavailable(_)
+        ));
+        assert!(matches!(
+            parse_song("1", br#"{"data":[{"attributes":{"name":"Removed"}}]}"#),
+            Err(Error::SongUnavailable(_))
+        ));
+        assert!(matches!(
             parse_song("1", br#"{"data":[]}"#),
-            Err(Error::Unavailable(_))
+            Err(Error::SongUnavailable(_))
         ));
         assert!(matches!(
             parse_song("1", br#"{}"#),
-            Err(Error::Unavailable(_))
+            Err(Error::SongUnavailable(_))
         ));
         assert!(matches!(
             parse_song("1", br#"{"data":[{"id":"1"}]}"#),

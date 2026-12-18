@@ -39,6 +39,7 @@
               "id": "697195462",
               "type": "songs",
               "attributes": {
+                "playParams": { "id": "697195462", "kind": "song" },
                 "name": "One More Time",
                 "artistName": "Daft Punk",
                 "albumName": "Discovery",
@@ -61,6 +62,7 @@
               "id": "111",
               "type": "songs",
               "attributes": {
+                "playParams": { "id": "111", "kind": "song" },
                 "name": "Explicit Cut",
                 "artistName": "Daft Punk",
                 "durationInMillis": 1000,
@@ -74,6 +76,7 @@
               "id": "222",
               "type": "music-videos",
               "attributes": {
+                "playParams": { "id": "222", "kind": "musicVideo" },
                 "name": "One More Time (Video)",
                 "artistName": "Daft Punk",
                 "durationInMillis": 4000,

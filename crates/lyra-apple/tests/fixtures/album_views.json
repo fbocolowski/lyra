@@ -19,6 +19,7 @@
               "id": "697195462",
               "type": "songs",
               "attributes": {
+                "playParams": { "id": "697195462", "kind": "song" },
                 "name": "One More Time",
                 "artistName": "Daft Punk",
                 "composerName": "Thomas Bangalter, Guy-Manuel de Homem-Christo"
@@ -38,7 +39,11 @@
             {
               "id": "697195738",
               "type": "songs",
-              "attributes": { "name": "Digital Love", "artistName": "Daft Punk" },
+              "attributes": {
+                "playParams": { "id": "697195738", "kind": "song" },
+                "name": "Digital Love",
+                "artistName": "Daft Punk"
+              },
               "relationships": {
                 "composers": {
                   "data": [

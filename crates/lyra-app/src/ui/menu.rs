@@ -5,6 +5,7 @@
 use lyra_core::Track;
 use rune::{Align, Color, Drag, El, Phase, PopupItem, PopupMenu, Side, Tx, col, el, row, text};
 
+use crate::app::downloads::downloadable_song;
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
 use crate::queue::Start;
@@ -73,22 +74,27 @@ fn item_if(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
 pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
     let mut lines = match target {
         MenuTarget::Track { track, playlist } => {
-            let queueable = s.queue.station().is_none();
-            let mut v = vec![
-                item_if("next", "Play Next", queueable),
-                item_if("last", "Play Last", queueable),
-                Line::Sep,
-                item_if(
-                    "fav",
-                    if s.is_favorite(track) {
-                        "Undo Favourite"
-                    } else {
-                        "Favourite"
-                    },
-                    s.can_favorite(track),
-                ),
-                item("station", "Create Station"),
-            ];
+            let mut v = Vec::new();
+            if track.playable() {
+                let queueable = s.queue.station().is_none();
+                v.extend([
+                    item_if("next", "Play Next", queueable),
+                    item_if("last", "Play Last", queueable),
+                    Line::Sep,
+                ]);
+            }
+            v.push(item_if(
+                "fav",
+                if s.is_favorite(track) {
+                    "Undo Favourite"
+                } else {
+                    "Favourite"
+                },
+                s.can_favorite(track),
+            ));
+            if track.playable() {
+                v.push(item("station", "Create Station"));
+            }
             if track.album_id.is_some() || track.artist_id.is_some() {
                 v.push(Line::Sep);
             }
@@ -220,16 +226,20 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             .as_ref()
             .is_some_and(|active| active.pin == pin);
         let ready = match target {
+            MenuTarget::Track { track, .. } => downloadable_song(track),
             MenuTarget::Album(id) => s
                 .albums
                 .values()
                 .filter_map(Load::ready)
-                .any(|album| &album.id == id && !album.tracks.is_empty()),
-            MenuTarget::Playlist(id) => s
-                .playlists
-                .values()
-                .filter_map(Load::ready)
-                .any(|playlist| &playlist.id == id && !playlist.tracks.is_empty()),
+                .any(|album| &album.id == id && album.tracks.iter().any(downloadable_song)),
+            MenuTarget::Playlist(id) => {
+                s.playlists
+                    .values()
+                    .filter_map(Load::ready)
+                    .any(|playlist| {
+                        &playlist.id == id && playlist.tracks.iter().any(downloadable_song)
+                    })
+            }
             _ => true,
         };
         if downloading || ready || stored.is_some() {
@@ -474,7 +484,15 @@ fn share_url(s: &Lyra, target: &MenuTarget) -> Option<String> {
 }
 
 /// The round "…" button. `key` must be unique in the window: the menu hangs from it.
-pub fn more_button(key: String, label: &str, size: f32, target: MenuTarget, t: Theme) -> El {
+/// `ink` is the icon colour, `t.text2` on a page and white over Now Playing's artwork.
+pub fn more_button(
+    key: String,
+    label: &str,
+    size: f32,
+    target: MenuTarget,
+    ink: Color,
+    t: Theme,
+) -> El {
     let anchor = key.clone();
     el().key(key)
         .size(size, size)
@@ -488,7 +506,7 @@ pub fn more_button(key: String, label: &str, size: f32, target: MenuTarget, t: T
         .on_press(move |s: &mut Lyra, tx: &mut Tx| {
             open(s, tx, target.clone(), anchor.clone());
         })
-        .child(ic(&icons::MORE, size * 0.55, t.text2))
+        .child(ic(&icons::MORE, size * 0.55, ink))
 }
 
 /// The in-app menu, mounted at the window root so no page clips it.
@@ -615,6 +633,41 @@ mod tests {
                 Line::Sep => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn unavailable_song_keeps_info_but_omits_playback_and_download_actions() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.be.mock = false;
+        let target = MenuTarget::Track {
+            track: Box::new(Track {
+                id: "1".into(),
+                availability: lyra_core::Availability::Unavailable,
+                ..Default::default()
+            }),
+            playlist: None,
+        };
+        let actions = ids(&lines(&s, &target));
+        assert!(actions.contains(&"info"));
+        assert!(
+            !actions
+                .iter()
+                .any(|id| matches!(*id, "play" | "next" | "last" | "station" | "download"))
+        );
+        assert!(!actions.contains(&"remove-download"));
+        s.downloads.collections = Load::Ready(vec![lyra_core::downloads::Collection {
+            pin: crate::app::downloads::pin_for(&target).unwrap(),
+            title: "Pinned".into(),
+            artwork: None,
+            tracks: vec![Track {
+                id: "1".into(),
+                ..Default::default()
+            }],
+            expected: 1,
+        }]);
+        let actions = ids(&lines(&s, &target));
+        assert!(actions.contains(&"remove-download"));
+        assert!(!actions.contains(&"download"));
     }
 
     #[test]

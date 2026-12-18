@@ -195,6 +195,35 @@ mod tests {
     }
 
     #[test]
+    fn late_suggestions_replace_a_rejected_seed_unless_stopped() {
+        for stop in [false, true] {
+            let mut app = player();
+            app.play_tracks(vec![seed()], Start::Track(0));
+            app.reset_recommendations();
+            app.recommendations.loading = true;
+            app.finish_play(app.play_seq, 0, Err(lyra_core::Error::SongUnavailable));
+            if stop {
+                app.stop_playback();
+            }
+            let page = StationTracks {
+                tracks: vec![
+                    seed(),
+                    Track {
+                        id: "next".into(),
+                        ..seed()
+                    },
+                ],
+                has_more: false,
+            };
+            app.apply_recommendations(app.recommendations.generation, Ok(("feed".into(), page)));
+            assert_eq!(
+                app.now.as_ref().map(|t| t.id.as_str()),
+                (!stop).then_some("next")
+            );
+        }
+    }
+
+    #[test]
     fn single_song_refills_and_manual_choices_go_first() {
         let mut app = player();
         app.play_tracks(vec![seed()], Start::Track(0));

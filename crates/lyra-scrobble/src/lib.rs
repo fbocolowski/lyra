@@ -75,7 +75,7 @@ struct Inner {
 }
 
 struct Runtime {
-    play: Option<play::PlaySession>,
+    play: lyra_core::play::PlayTracker,
     queue: QueueFile,
     /// Set on error 9. Cleared by [`Scrobbler::finish_auth`]. Not persisted: a new process
     /// (possibly with a new key) may try once.
@@ -88,6 +88,22 @@ pub(crate) struct BuildOptions {
     pub api_base: String,
     pub queue_path: PathBuf,
     pub clock: Arc<dyn Clock>,
+}
+
+/// When the app owns a shared tracker, consume its events instead of calling
+/// `tick` a second time. Standalone users can keep calling `Scrobbler::tick`.
+impl lyra_core::play::PlaySink for Scrobbler {
+    fn on_play_events(
+        &mut self,
+        track: &Track,
+        _: &PlayerStatus,
+        _: u64,
+        events: &[lyra_core::play::PlayEvent],
+    ) {
+        if let Some(item) = play::from_events(track, events) {
+            self.enqueue(&mut lock(&self.inner.runtime), item);
+        }
+    }
 }
 
 impl Scrobbler {
@@ -122,7 +138,7 @@ impl Scrobbler {
                 queue_path: opts.queue_path,
                 clock: opts.clock,
                 runtime: Mutex::new(Runtime {
-                    play: None,
+                    play: Default::default(),
                     queue,
                     session_invalid: false,
                     now_playing_key: None,
@@ -235,13 +251,13 @@ impl Scrobbler {
         let unix = self.inner.clock.unix_secs();
         let mut runtime = lock(&self.inner.runtime);
         let fresh = play::observe(&mut runtime.play, track, status, now, unix);
-        let mut changed = false;
-        for item in fresh {
-            if queue::push(&mut runtime.queue, item) {
-                changed = true;
-            }
+        if let Some(item) = fresh {
+            self.enqueue(&mut runtime, item);
         }
-        if changed {
+    }
+
+    fn enqueue(&self, runtime: &mut Runtime, item: queue::QueuedScrobble) {
+        if queue::push(&mut runtime.queue, item) {
             log::debug!(
                 "queued a scrobble ({} waiting)",
                 runtime.queue.scrobbles.len()

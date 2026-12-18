@@ -76,7 +76,15 @@ impl Queue {
         }
     }
 
-    pub fn set(&mut self, tracks: Vec<Track>, start: Start) {
+    /// Reject a disabled row or an empty selection before disturbing the current session.
+    pub fn set(&mut self, tracks: Vec<Track>, start: Start) -> bool {
+        let playable = match start {
+            Start::Track(i) => tracks.get(i).is_some_and(Track::playable),
+            Start::Play | Start::Shuffle => tracks.iter().any(Track::playable),
+        };
+        if !playable {
+            return false;
+        }
         self.station = None;
         let selected = match start {
             Start::Track(index) => Some(index),
@@ -90,6 +98,7 @@ impl Queue {
             }
         };
         self.replace_tracks(tracks, selected);
+        true
     }
 
     pub fn set_station(&mut self, session: StationSession, tracks: Vec<Track>) {
@@ -103,14 +112,23 @@ impl Queue {
         self.reset_order(selected);
     }
 
+    // Keep original indices for row clicks and station history. Only playable
+    // indices may enter an order, including after shuffle toggles and wraps.
+    fn playable_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.playable().then_some(i))
+    }
+
     fn reset_order(&mut self, start: Option<usize>) {
         self.manual_end = 0;
-        self.order = (0..self.tracks.len()).collect();
-        if self.tracks.is_empty() {
+        self.order = self.playable_indices().collect();
+        if self.order.is_empty() {
             self.pos = None;
             return;
         }
-        let start = start.map(|i| i.min(self.tracks.len() - 1));
+        let start = start.and_then(|i| self.order.iter().position(|&index| index == i));
         if self.shuffle() {
             if let Some(i) = start {
                 self.order.swap(0, i);
@@ -160,14 +178,16 @@ impl Queue {
             .collect();
         let before = self.suggested.len();
         self.suggested.extend(tracks.into_iter().filter(|t| {
-            !t.id.trim().is_empty() && !t.is_music_video && known.insert(t.id.clone())
+            t.playable()
+                && !t.id.trim().is_empty()
+                && !t.is_music_video
+                && known.insert(t.id.clone())
         }));
         self.suggested.len() - before
     }
 
     pub fn can_next(&self) -> bool {
-        let Some(p) = self.pos else { return false };
-        p + 1 < self.order.len()
+        self.pos.map_or(0, |p| p + 1) < self.order.len()
             || !self.suggested.is_empty()
             || (self.repeat() != Repeat::Off && !self.order.is_empty())
     }
@@ -179,10 +199,12 @@ impl Queue {
 
     /// The next track for the Next button: wraps under `Repeat::All` and `Repeat::One`.
     pub fn next(&mut self) -> Option<&Track> {
-        let p = self.pos?;
-        if p + 1 < self.order.len() {
-            self.pos = Some(p + 1);
-        } else if self.repeat() != Repeat::Off {
+        // A rejected first song leaves the cursor before the first playable
+        // entry, which may arrive later from a station or AutoPlay refill.
+        let next = self.pos.map_or(0, |p| p + 1);
+        if next < self.order.len() {
+            self.pos = Some(next);
+        } else if self.repeat() != Repeat::Off && !self.order.is_empty() {
             if self.shuffle() {
                 self.reshuffle_after_current()?;
             } else {
@@ -191,9 +213,32 @@ impl Queue {
         } else {
             let track = self.suggested.pop_front()?;
             self.insert_at(self.order.len(), vec![track]);
-            self.pos = Some(p + 1);
+            self.pos = Some(next);
         }
         self.current()
+    }
+
+    /// Apple rejected the current song after the list was fetched. Remove every
+    /// copy from this session, including the history entry in a shuffled repeat.
+    pub fn skip_unavailable(&mut self) -> Option<&Track> {
+        let p = self.pos?;
+        let id = self.current()?.id.clone();
+        for track in &mut self.tracks {
+            if track.id == id {
+                track.availability = lyra_core::Availability::Unavailable;
+            }
+        }
+        let kept = |end| {
+            self.order[..end]
+                .iter()
+                .filter(|&&i| self.tracks[i].playable())
+                .count()
+        };
+        let next = kept(p);
+        self.manual_end = kept(self.manual_end);
+        self.order.retain(|&i| self.tracks[i].playable());
+        self.pos = next.checked_sub(1);
+        self.next()
     }
 
     /// The Previous button's target (the caller restarts the track instead when it has played
@@ -335,7 +380,8 @@ impl Queue {
 
     /// Puts `tracks` right after the current one, in the order given. The same song may already
     /// be queued: each copy is its own entry.
-    pub fn play_next(&mut self, tracks: Vec<Track>) {
+    pub fn play_next(&mut self, mut tracks: Vec<Track>) {
+        tracks.retain(Track::playable);
         let at = self.pos.map_or(self.order.len(), |p| p + 1);
         if self.shuffle() {
             self.manual_end = self.manual_end.max(at) + tracks.len();
@@ -348,7 +394,8 @@ impl Queue {
     }
 
     /// Append to the manual queue before resuming the shuffled collection.
-    pub fn play_last(&mut self, tracks: Vec<Track>) {
+    pub fn play_last(&mut self, mut tracks: Vec<Track>) {
+        tracks.retain(Track::playable);
         let at = if self.shuffle() {
             let end = self.manual_end.max(self.pos.map_or(0, |p| p + 1));
             self.manual_end = end + tracks.len();
@@ -385,7 +432,7 @@ impl Queue {
             return None;
         }
         let cur = self.order[p];
-        let mut rest: Vec<usize> = (0..self.tracks.len()).filter(|&i| i != cur).collect();
+        let mut rest: Vec<usize> = self.playable_indices().filter(|&i| i != cur).collect();
         let mut seed = self.seed;
         shuffle_indices(&mut rest, &mut seed, self.tracks.len());
         if rest.is_empty() {
@@ -443,6 +490,94 @@ mod tests {
     }
     fn id(q: &Queue) -> &str {
         &q.current().unwrap().id
+    }
+
+    #[test]
+    fn album_play_skips_unavailable_songs() {
+        let mut album = tracks(4);
+        album[2].availability = lyra_core::Availability::Unreleased;
+        let mut q = Queue::default();
+        q.set(album, Start::Play);
+        assert_eq!(id(&q), "t0");
+        assert_eq!(q.next().unwrap().id, "t1");
+        assert_eq!(q.next().unwrap().id, "t3");
+        assert_eq!(q.prev().unwrap().id, "t1");
+        assert_eq!(q.autoplay_seeds(), ["t0", "t1", "t3"]);
+        q.repeat = Repeat::All;
+        assert_eq!(q.on_ended().unwrap().id, "t3");
+        assert_eq!(q.on_ended().unwrap().id, "t0");
+        assert_eq!(q.prev().unwrap().id, "t3");
+    }
+
+    #[test]
+    fn disabled_rows_never_enter_a_shuffle_or_replace_the_current_queue() {
+        let mut album = tracks(4);
+        for i in [0, 2] {
+            album[i].availability = lyra_core::Availability::Unavailable;
+        }
+        let mut q = seeded_queue(2);
+        assert!(q.set(album.clone(), Start::Play));
+        assert_eq!(id(&q), "t1");
+        assert!(q.set(album.clone(), Start::Track(3)));
+        assert_eq!(id(&q), "t3");
+        assert!(!q.set(album.clone(), Start::Track(2)));
+        for start in [Start::Track(0), Start::Play, Start::Shuffle] {
+            assert!(!q.set(vec![album[0].clone()], start));
+            assert_eq!(id(&q), "t3");
+            assert!(!q.shuffle());
+        }
+        assert!(q.set(album.clone(), Start::Shuffle));
+        q.repeat = Repeat::All;
+        for _ in 0..8 {
+            assert!(matches!(id(&q), "t1" | "t3"));
+            assert_eq!(q.upcoming(1)[0], *q.on_ended().unwrap());
+        }
+        q.set(album, Start::Track(3));
+        assert_eq!(id(&q), "t3");
+        q.set_shuffle(false);
+        assert_eq!(id(&q), "t3");
+        assert_eq!(q.prev().unwrap().id, "t1");
+    }
+
+    #[test]
+    fn manual_requests_suggestions_and_station_pages_skip_unavailable_songs() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(1), Start::Shuffle);
+        let mut page = tracks(5);
+        page[1].availability = lyra_core::Availability::Unavailable;
+        q.play_last(vec![page[1].clone(), page[3].clone()]);
+        q.play_next(page[1..3].to_vec());
+        assert_eq!(q.suggest(page.clone()), 1);
+        assert_eq!(q.upcoming(5), page[2..]);
+        q.set_station(
+            StationSession {
+                station: Default::default(),
+                generation: 1,
+                next_offset: 4,
+                has_more: true,
+                loading: false,
+            },
+            page[1..].to_vec(),
+        );
+        assert_eq!(id(&q), "t2");
+        assert_eq!(q.next().unwrap().id, "t3");
+        assert_eq!(q.next().unwrap().id, "t4");
+        assert!(q.next().is_none());
+    }
+
+    #[test]
+    fn failed_songs_cannot_return_on_repeat_or_shuffle() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(2), Start::Track(0));
+        q.play_next(tracks(1));
+        q.repeat = Repeat::One;
+        assert_eq!(q.skip_unavailable().unwrap().id, "t1");
+        q.set_shuffle(true);
+        q.repeat = Repeat::All;
+        assert_eq!(q.on_ended().unwrap().id, "t1");
+        assert!(q.skip_unavailable().is_none());
+        assert!(q.current().is_none());
+        assert!(!q.can_next());
     }
 
     #[test]

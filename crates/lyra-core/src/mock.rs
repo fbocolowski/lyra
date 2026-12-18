@@ -98,6 +98,11 @@ const MOCK_COMPOSERS: [&str; 5] = [
 fn album_track(i: usize, n: usize) -> Track {
     let (title, artist, year) = ALBUMS[i % ALBUMS.len()];
     let genre = MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()];
+    let availability = match (i, n) {
+        (0, 2) => Availability::Unavailable,
+        (0, 3) => Availability::Unreleased,
+        _ => Availability::Available,
+    };
     Track {
         id: format!("{}{:02}", 1_700_000_000 + i * 100, n),
         title: SONG_WORDS[(i + n) % SONG_WORDS.len()].into(),
@@ -120,6 +125,7 @@ fn album_track(i: usize, n: usize) -> Track {
             hi_res_lossless: i.is_multiple_of(2),
             atmos: i.is_multiple_of(3),
         },
+        availability,
         is_music_video: false,
         composer: if i == 0 {
             Some(["Juniper Hale", "Juniper Hale & N. Okonkwo", "Mara Voss"][n % 3].to_string())
@@ -127,8 +133,14 @@ fn album_track(i: usize, n: usize) -> Track {
             Some(MOCK_COMPOSERS[(i + n) % MOCK_COMPOSERS.len()].into())
         },
         genre: Some(genre.into()),
-        release_date: Some(format!("{year}-06-15")),
+        release_date: Some(if availability == Availability::Unreleased {
+            "2027-01-22".into()
+        } else {
+            format!("{year}-06-15")
+        }),
         isrc: Some(format!("USLYR{:02}{:02}{:03}", year % 100, i % 99, n + 1)),
+        cloud_id: None,
+        source: None,
         in_library: false,
     }
 }

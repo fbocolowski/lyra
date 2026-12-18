@@ -23,7 +23,6 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.set_miniplayer(false, tx);
         }
         s.go(Page::Search);
-        s.fullscreen = false;
         tx.focus("search-input", true);
         return true;
     }
@@ -54,7 +53,6 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if t == " " => s.toggle_play(),
         Key::Text(t) if t == "/" && !s.mini.active => {
             s.go(Page::Search);
-            s.fullscreen = false;
             tx.focus("search-input", true);
         }
         Key::Left if ctrl => s.prev(),

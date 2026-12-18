@@ -318,6 +318,7 @@ mod tests {
             .find(|shelf| shelf.title == "Top Playlists")
             .unwrap();
         assert!(matches!(&songs.items[0], Item::Track(track) if track.title == "Blinding Lights"));
+        assert!(matches!(&songs.items[0], Item::Track(track) if track.playable()));
         assert!(matches!(&albums.items[0], Item::Album(album) if album.title == "After Hours"));
         assert!(
             matches!(&playlists.items[0], Item::Playlist(playlist) if playlist.curator == "Apple Music")

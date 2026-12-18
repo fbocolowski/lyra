@@ -258,7 +258,7 @@ fn hit_row(s: &Lyra, item: &Item, index: usize, t: Theme) -> El {
         4.0
     };
     let meta = hit_meta(item);
-    row()
+    let hit = row()
         .key(format!("sug-hit-{index}"))
         .w_full()
         .h(48.0)
@@ -266,10 +266,6 @@ fn hit_row(s: &Lyra, item: &Item, index: usize, t: Theme) -> El {
         .gap(10.0)
         .center_y()
         .hover(t.hover)
-        .role("button")
-        .label(item.title())
-        .focusable(true)
-        .on_press(move |s: &mut Lyra| s.open_suggestion(&saved))
         .child(artwork(s, item.artwork(), side, side, radius, t))
         .child(
             col()
@@ -283,7 +279,8 @@ fn hit_row(s: &Lyra, item: &Item, index: usize, t: Theme) -> El {
                         .truncate(),
                 )
                 .child(text(meta).font(theme::SMALL).color(t.text3).truncate()),
-        )
+        );
+    kit::ItemRef::from(item).action(hit, move |s| s.open_suggestion(&saved))
 }
 
 fn hit_meta(item: &Item) -> String {

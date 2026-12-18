@@ -19,6 +19,14 @@ pub(super) fn page(s: &Lyra, w: f32, t: Theme) -> El {
         .gap(16.0)
         .child(page_header("Settings", None, t))
         .child(rise(account_card(s, w, t), 0))
+        .child(kit::surface_card("listening-history", t).child(toggle_row(
+            "listening-history-switch",
+            "Use listening history",
+            "Update Recently Played and recommendations in Apple Music with what you play in Lyra.",
+            s.listening_history,
+            t,
+            Lyra::toggle_listening_history,
+        )))
         .child(rise(quality_card(s, t), 1))
         .child(rise(super::sound::playback_card(s, t), 2))
         .child(rise(appearance_card(s, t), 3))

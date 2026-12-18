@@ -46,6 +46,9 @@ pub enum Error {
     DownloadKey,
     #[error("catalog: {0}")]
     Catalog(String),
+    /// No playable catalog song in this storefront, regardless of audio format.
+    #[error("song unavailable: {0}")]
+    SongUnavailable(String),
     #[error("not available: {0}")]
     Unavailable(String),
 }

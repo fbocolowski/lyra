@@ -47,6 +47,7 @@ pub struct Saved {
     pub page: Page,
     pub volume: f32,
     pub autoplay: bool,
+    pub listening_history: bool,
     pub quality: QualityPref,
     pub sidebar_open: bool,
     pub media_cache_gib: u32,
@@ -91,6 +92,7 @@ impl Default for Saved {
             page: Page::Home,
             volume: 0.8,
             autoplay: true,
+            listening_history: true,
             quality: QualityPref::HiResLossless,
             sidebar_open: true,
             media_cache_gib: 2,
@@ -133,6 +135,7 @@ impl Lyra {
             },
             volume: self.volume,
             autoplay: self.autoplay,
+            listening_history: self.listening_history,
             quality: self.pref,
             sidebar_open: self.sidebar_open,
             media_cache_gib: self.media_cache_gib,
@@ -184,6 +187,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
     Saved {
         page: json_field(value, "page", fallback.page),
         autoplay: json_field(value, "autoplay", fallback.autoplay),
+        listening_history: json_field(value, "listening_history", fallback.listening_history),
         volume: json_field(value, "volume", fallback.volume).clamp(0.0, 1.0),
         quality: json_field(value, "quality", fallback.quality),
         sidebar_open: json_field(value, "sidebar_open", fallback.sidebar_open),
@@ -221,6 +225,16 @@ fn json_field<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_history_defaults_on_and_preserves_opt_out() {
+        assert!(saved_from_value(&serde_json::json!({})).listening_history);
+        let saved = Saved {
+            listening_history: false,
+            ..Saved::default()
+        };
+        assert!(!saved_from_value(&serde_json::to_value(saved).unwrap()).listening_history);
+    }
 
     #[test]
     fn saved_library_sort_defaults_when_the_field_is_missing() {

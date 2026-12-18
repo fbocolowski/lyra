@@ -470,20 +470,30 @@ impl Lyra {
     // ── Loads ───────────────────────────────────────────────────────────────
 
     pub fn load_home(&mut self) {
-        if !startup::begin(&mut self.home, self.startup.force_refresh) {
+        #[cfg(feature = "real")]
+        let reported = self.history.as_ref().is_some_and(|h| h.take_home_refresh());
+        #[cfg(not(feature = "real"))]
+        let reported = false;
+        self.load_home_if_needed(reported);
+    }
+
+    fn load_home_if_needed(&mut self, reported: bool) {
+        if !startup::begin(&mut self.home, reported || self.startup.force_refresh) {
             return;
         }
+        self.home_request = self.home_request.wrapping_add(1);
+        let request = self.home_request;
         let ticket = self.startup.ticket("home");
         let epoch = self.catalog_gen;
         self.spawn(
             "home",
             move |be| startup::remember(ticket, be.catalog.home()),
-            move |s, r| s.finish_home(epoch, r),
+            move |s, r| s.finish_home(epoch, request, r),
         );
     }
 
-    fn finish_home(&mut self, epoch: u64, r: lyra_core::Result<Vec<Shelf>>) -> bool {
-        if epoch != self.catalog_gen {
+    fn finish_home(&mut self, epoch: u64, request: u64, r: lyra_core::Result<Vec<Shelf>>) -> bool {
+        if epoch != self.catalog_gen || request != self.home_request {
             return false;
         }
         if let Ok(shelves) = &r {
@@ -1316,6 +1326,24 @@ mod tests {
     }
 
     #[test]
+    fn reported_play_refreshes_cached_home_once_and_ignores_an_older_request() {
+        let mut app = player();
+        #[cfg(feature = "real")]
+        assert!(app.history.is_none(), "mock playback must never report");
+        app.home = Load::Ready(Vec::new());
+        app.load_home();
+        let previous = app.home_request;
+        assert!(app.home.ready().unwrap().is_empty());
+        app.load_home_if_needed(true);
+        assert_ne!(app.home_request, previous);
+        assert!(!app.finish_home(app.catalog_gen, previous, Ok(Vec::new())));
+        assert_eq!(app.home.ready().unwrap()[0].title, "Recently played");
+        let refreshed = app.home_request;
+        app.load_home();
+        assert_eq!(app.home_request, refreshed);
+    }
+
+    #[test]
     fn an_account_change_drops_stale_catalog_results() {
         let mut app = player();
         app.favorites.insert("song".into());
@@ -1334,6 +1362,7 @@ mod tests {
         assert_ne!(app.catalog_gen, epoch);
         assert!(!app.finish_home(
             epoch,
+            app.home_request,
             Ok(vec![Shelf {
                 id: "personal".into(),
                 title: "Personal Mix".into(),

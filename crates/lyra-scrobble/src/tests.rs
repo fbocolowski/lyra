@@ -983,3 +983,22 @@ fn finish_auth_skips_queue_write_when_backoff_is_clean() {
         "finish_auth should not write an empty queue file when backoff is already zero"
     );
 }
+
+#[test]
+fn shared_tracker_delivers_only_scrobbles_to_lastfm() {
+    use lyra_core::play::{PlayEvent, PlaySink, PlayTracker};
+    let mut h = Harness::new(None);
+    let mut tracker = PlayTracker::default();
+    let song = track("shared", 180_000);
+    let start = Instant::now();
+    for sec in [0, 30, 90] {
+        let status = at(PlayerState::Playing, sec * 1000, song.duration_ms);
+        let at = (UNIX_BASE + sec) * 1000;
+        let events = tracker.observe(&song, &status, start + Duration::from_secs(sec), at);
+        if sec == 30 {
+            assert_eq!(events, [PlayEvent::HistoryDue]);
+        }
+        h.scrobbler.on_play_events(&song, &status, at, &events);
+        assert_eq!(queue_of(&h.scrobbler).len(), usize::from(sec == 90));
+    }
+}

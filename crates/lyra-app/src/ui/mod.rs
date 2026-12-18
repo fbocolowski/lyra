@@ -122,10 +122,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     if s.mini.active {
         cx.set_titlebar(rune::Titlebar::new(28.0).controls(false));
         root = root.child(mini::view(s, w, h, t));
-        if let Some(m) = &s.menu {
-            root = root.child(menu::popover(s, m, t));
-        }
-        return with_toast(root, s, t);
+        return overlays(root, s, w, t);
     }
     cx.set_titlebar(rune::Titlebar::new(TOP));
     if first_run::shows(s) {
@@ -137,19 +134,16 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         );
     }
     if s.fullscreen {
-        return with_toast(
-            root.child(player::fullscreen(
-                s,
-                w,
-                h,
-                chrome_lead,
-                chrome_trail,
-                cx.is_reduced_motion(),
-                t,
-            )),
+        let root = root.child(player::fullscreen(
             s,
+            w,
+            h,
+            chrome_lead,
+            chrome_trail,
+            cx.is_reduced_motion(),
             t,
-        );
+        ));
+        return overlays(root, s, w, t);
     }
     let sh = shell_layout(w, s.sidebar_open, s.sidebar_overlay);
     let avail_w = w - sh.lead;
@@ -227,8 +221,18 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         let insp_w = inspector_width(w, sh.sidebar_docked);
         root = root.child(player::inspector(s, insp_w, t));
     }
-    // At the root so the sidebar's clip doesn't cut the menu off.
+    overlays(root, s, w, t)
+}
+
+/// Mounts every menu, popover, sheet and the toast over `root`. The mini player, full-screen
+/// Now Playing and the main shell all end here, so an overlay opened from any of them shows
+/// in all of them.
+fn overlays(mut root: El, s: &Lyra, w: f32, t: Theme) -> El {
+    // The playlist menu hangs from a sidebar row, so it shows only where the sidebar is drawn.
+    // At the root so the sidebar's clip doesn't cut it off.
     if s.sidebar_open
+        && !s.fullscreen
+        && !s.mini.active
         && let Some(menu) = &s.playlist_menu
     {
         root = root.child(playlists::menu(s, menu, t));
@@ -251,20 +255,16 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     if let Some(editor) = &s.new_playlist {
         root = root.child(new_playlist::sheet(s, editor, t));
     }
-    with_toast(root, s, t)
-}
-
-fn with_toast(root: El, s: &Lyra, t: Theme) -> El {
-    let Some(toast) = &s.toast else {
-        return root;
-    };
-    root.child(
-        el().key("toast-slot")
-            .pin(Some(0.0), None, Some(0.0), Some(BAR_H + INSET + 8.0))
-            .h(36.0)
-            .center()
-            .child(kit::toast_capsule(&toast.text, t)),
-    )
+    if let Some(toast) = &s.toast {
+        root = root.child(
+            el().key("toast-slot")
+                .pin(Some(0.0), None, Some(0.0), Some(BAR_H + INSET + 8.0))
+                .h(36.0)
+                .center()
+                .child(kit::toast_capsule(&toast.text, t)),
+        );
+    }
+    root
 }
 
 /// Artwork palette for the currently playing track (used ONLY for full-screen Now Playing).

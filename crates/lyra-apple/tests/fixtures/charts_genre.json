@@ -10,6 +10,7 @@
             "id": "1499378615",
             "type": "songs",
             "attributes": {
+              "playParams": { "id": "1499378615", "kind": "song" },
               "name": "Blinding Lights",
               "artistName": "The Weeknd",
               "albumName": "After Hours",

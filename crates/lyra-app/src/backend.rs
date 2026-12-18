@@ -66,6 +66,13 @@ impl Backend {
         Self::mock()
     }
 
+    #[cfg(feature = "real")]
+    pub fn history(&self) -> Option<lyra_apple::activity::History> {
+        self.apple
+            .clone()
+            .and_then(lyra_apple::activity::History::new)
+    }
+
     /// Hands new credentials to both catalog and playback. Blocking: call it on a worker.
     pub fn apply_credentials(&self, creds: &Credentials) -> lyra_core::Result<()> {
         #[cfg(feature = "real")]

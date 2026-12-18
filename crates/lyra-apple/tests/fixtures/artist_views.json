@@ -61,12 +61,22 @@
             {
               "id": "697195462",
               "type": "songs",
-              "attributes": { "name": "One More Time", "artistName": "Daft Punk", "durationInMillis": 320000 }
+              "attributes": {
+                "playParams": { "id": "697195462", "kind": "song" },
+                "name": "One More Time",
+                "artistName": "Daft Punk",
+                "durationInMillis": 320000
+              }
             },
             {
               "id": "697195738",
               "type": "songs",
-              "attributes": { "name": "Digital Love", "artistName": "Daft Punk", "durationInMillis": 301000 }
+              "attributes": {
+                "playParams": { "id": "697195738", "kind": "song" },
+                "name": "Digital Love",
+                "artistName": "Daft Punk",
+                "durationInMillis": 301000
+              }
             }
           ]
         },
@@ -157,6 +167,7 @@
               "id": "697195999",
               "type": "music-videos",
               "attributes": {
+                "playParams": { "id": "697195999", "kind": "musicVideo" },
                 "name": "One More Time",
                 "artistName": "Daft Punk",
                 "durationInMillis": 320000,

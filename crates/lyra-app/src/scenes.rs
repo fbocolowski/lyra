@@ -53,6 +53,10 @@ pub static SCENES: &[Scene] = &[
         playing(s, 72_000.0);
         s.go(Page::Album("album-0".into()));
     }),
+    ("album-unavailable", |s| {
+        s.boot();
+        s.go(Page::Album("album-0".into()));
+    }),
     ("playlist", |s| {
         s.boot();
         s.go(Page::Playlist("pl-1".into()));

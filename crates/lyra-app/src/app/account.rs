@@ -107,6 +107,8 @@ pub struct SettingsState {
     code_submitted: bool,
     /// Bumped when a sign-in action starts or is cancelled, so a late reply is ignored.
     drm_epoch: u64,
+    // Ignore stale restores and links after sign-out or expiry.
+    account_epoch: u64,
     pub runtime_missing: bool,
     pub installing: bool,
     /// Progress of the FairPlay library download while `installing`.
@@ -144,6 +146,7 @@ impl Default for SettingsState {
             code_resend: false,
             code_submitted: false,
             drm_epoch: 0,
+            account_epoch: 0,
             runtime_missing: false,
             installing: false,
             install: None,
@@ -195,7 +198,9 @@ impl Lyra {
             return;
         }
         self.session_expired = true;
+        self.settings.account_epoch = self.settings.account_epoch.wrapping_add(1);
         self.settings.creds = Credentials::default();
+        self.configure_history();
         self.settings.account = AccountUi::SignedOut;
         self.settings.session_notice = Some(SESSION_EXPIRED.into());
         self.settings.auto_link_tried = true;
@@ -336,7 +341,7 @@ impl Lyra {
         }
         log::info!("FairPlay ready; reopening the current track in lossless");
         self.lossless_upgrade_pending = false;
-        self.start_current(pos.max(0.0) as u64);
+        self.open_current_at(pos.max(0.0) as u64);
     }
 
     pub fn install_runtime(&mut self) {
@@ -585,6 +590,7 @@ impl Lyra {
     pub fn link_drm_account(&mut self) {
         self.settings.auto_link_tried = true;
         self.settings.account = AccountUi::Linking;
+        let epoch = self.settings.account_epoch;
         self.spawn(
             "link apple account",
             |be| {
@@ -596,7 +602,10 @@ impl Lyra {
                 }
                 linked
             },
-            |s, r| {
+            move |s, r| {
+                if epoch != s.settings.account_epoch {
+                    return false;
+                }
                 s.on_link_result(r);
                 true
             },
@@ -613,6 +622,7 @@ impl Lyra {
                     storefront: creds.storefront.clone(),
                 };
                 self.settings.creds = creds;
+                self.configure_history();
                 self.reload_for_account();
             }
             Err(LinkError::Rejected) => {
@@ -647,7 +657,9 @@ impl Lyra {
     /// Signs out of the Apple ID: the library session (OS store and fallback file) and the
     /// player's FairPlay session.
     pub fn sign_out(&mut self) {
+        self.settings.account_epoch = self.settings.account_epoch.wrapping_add(1);
         self.settings.creds = Credentials::default();
+        self.configure_history();
         self.settings.account = AccountUi::SignedOut;
         self.settings.restore_since = None;
         self.settings.lossless_seen = false;
@@ -691,6 +703,7 @@ impl Lyra {
     }
 
     pub(super) fn restore_account(&mut self) {
+        let epoch = self.settings.account_epoch;
         self.spawn(
             "restore account",
             |be| {
@@ -709,7 +722,10 @@ impl Lyra {
                 let _ = be.apply_credentials(&creds);
                 creds
             },
-            |s, creds| {
+            move |s, creds| {
+                if epoch != s.settings.account_epoch {
+                    return false;
+                }
                 let signed_in = creds.signed_in();
                 if signed_in {
                     s.settings.account = AccountUi::SignedIn {
@@ -717,6 +733,7 @@ impl Lyra {
                     };
                 }
                 s.settings.creds = creds;
+                s.configure_history();
                 s.settings.restored = true;
                 // Signed out still needs the developer token applied before charts load.
                 if s.be.mock {

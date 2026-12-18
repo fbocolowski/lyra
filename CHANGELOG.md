@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Full-screen Now Playing has a "…" button with the same menu as a song row, and the artist and album names under the title open their pages.
+
 ### Changed
 - Uploaded songs play as they download and count toward the media cache limit. Seeks fetch only the ranges they need when the server supports them. Otherwise Lyra reads ahead and caches the intervening audio. Lyra prebuffers the next song after an upload too.
 
@@ -15,6 +18,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Uploaded songs show their actual codec and ALAC bit depth. Damaged packets preserve playback position, and sustained corruption shows a playback error.
 - Lyra skips catalog lyrics, favourite actions, and lossless upgrades for uploads without a catalog match.
 - Songs uploaded to iCloud Music Library that have no Apple Music version now play, instead of failing with "invalid song id". AAC, ALAC and MP3 files are supported.
+- Lyra now reports plays to Apple Music for Recently Played and recommendations. Turn off Use listening history in Settings to stop reporting and clear pending plays.
+- Unreleased and unavailable songs are dimmed and skipped during playback and downloads. Upcoming songs show their release date when known.
 - Shuffle now picks a random first song and stays on when you select a song. Play on an album or playlist restores the listed order.
 - The GNOME dock can match Lyra to its name and icon even when the desktop session cannot find the launcher on its PATH.
 - The computer no longer suspends on its own while a song is playing. The screen still turns off and locks as usual, and choosing Suspend or closing the lid still works. This covers GNOME, KDE Plasma, Xfce and systemd's idle action.

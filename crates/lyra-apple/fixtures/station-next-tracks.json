@@ -4,6 +4,7 @@
       "id": "697195462",
       "type": "songs",
       "attributes": {
+        "playParams": { "id": "697195462", "kind": "song" },
         "name": "One More Time",
         "artistName": "Daft Punk",
         "albumName": "Discovery",
@@ -23,6 +24,7 @@
       "id": "617154367",
       "type": "songs",
       "attributes": {
+        "playParams": { "id": "617154367", "kind": "song" },
         "name": "Get Lucky",
         "artistName": "Daft Punk",
         "albumName": "Random Access Memories",

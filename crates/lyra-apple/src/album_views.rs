@@ -68,6 +68,7 @@ mod tests {
     #[test]
     fn album_views_map_related_and_other_versions_and_credits() {
         let album = map::map_album_resource(&resource("album_views.json")).unwrap();
+        assert!(album.tracks.iter().all(|track| track.playable()));
         assert_eq!(
             album
                 .related
@@ -94,6 +95,7 @@ mod tests {
     #[test]
     fn missing_album_views_stay_empty() {
         let album = map::map_album_resource(&resource("album.json")).unwrap();
+        assert!(album.tracks.iter().all(|track| track.playable()));
         assert!(album.related.is_empty());
         assert!(album.other_versions.is_empty());
         assert!(album.more_by.is_empty());

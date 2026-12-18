@@ -219,6 +219,9 @@ impl Lyra {
             }
         }
         created.is_library = true;
+        for track in &mut created.tracks {
+            track.source = Some(lyra_core::PlaySource::Playlist(created.id.clone()));
+        }
         self.want_art(created.artwork.as_ref(), crate::art::LARGE);
         for track in created.tracks.iter().take(20) {
             self.want_art(track.artwork.as_ref(), crate::art::SMALL);
@@ -325,7 +328,12 @@ impl Lyra {
             return None;
         };
         let before = playlist.tracks.len();
-        playlist.tracks.extend(tracks.iter().cloned());
+        playlist
+            .tracks
+            .extend(tracks.iter().cloned().map(|mut track| {
+                track.source = Some(lyra_core::PlaySource::Playlist(id.into()));
+                track
+            }));
         if let Some(order) = self.track_order.get_mut(id) {
             order.extend(tracks.iter().map(|track| track.id.clone()));
             self.save_soon();

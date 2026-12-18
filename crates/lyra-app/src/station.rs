@@ -31,7 +31,9 @@ pub fn unseen(seen: &[String], tracks: Vec<Track>) -> Vec<Track> {
     let known: HashSet<&str> = seen.iter().map(String::as_str).collect();
     tracks
         .into_iter()
-        .filter(|track| !track.id.is_empty() && !known.contains(track.id.as_str()))
+        .filter(|track| {
+            track.playable() && !track.id.is_empty() && !known.contains(track.id.as_str())
+        })
         .collect()
 }
 
@@ -133,7 +135,10 @@ mod tests {
                 id: "missing".into(),
                 ..Station::default()
             });
-            assert_eq!(app.station_notice.as_deref(), Some("not found"));
+            assert_eq!(
+                app.station_notice.as_deref(),
+                Some("The requested item could not be found.")
+            );
             assert_eq!(app.queue.station(), Some(&before));
             assert_eq!(app.queue.track_ids(), songs);
             assert_eq!(app.now, now);

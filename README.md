@@ -288,6 +288,11 @@ audio CLI.
 
 </details>
 
+### References
+
+- [Adam](https://github.com/silentone12725/Adam-desktop) (MIT, © 2026 SilentOne): the FairPlay library lock file and fetch
+  script, and the Apple sign-in attempt limiter, are derived from Adam. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ### Contributing, security and license
 
 - To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md).

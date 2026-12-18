@@ -87,6 +87,8 @@ fn main() {
         .color_scheme(saved.appearance.to_color_scheme())
         .on_placement(on_placement)
         .on_focus(on_focus)
+        // Covers handle.quit(), tx.quit() and the last window closing before _exit.
+        .on_quit(|s, _| s.close_history())
         .menu_item(
             rune::MenuItem::new("New Playlist…", new_playlist_action)
                 .menu("File")

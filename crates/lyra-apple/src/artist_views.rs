@@ -217,6 +217,7 @@ mod tests {
         assert_eq!(banner.height, 1080);
         assert!(banner.width > artist.artwork.as_ref().unwrap().width);
         assert_eq!(artist.top_songs.len(), 2);
+        assert!(artist.top_songs.iter().all(|track| track.playable()));
         assert_eq!(artist.top_songs[0].title, "One More Time");
         assert_eq!(
             artist

@@ -2,6 +2,7 @@
   "id": "1",
   "type": "songs",
   "attributes": {
+    "playParams": { "id": "1", "kind": "song" },
     "name": "Atmos",
     "artistName": "Test",
     "audioTraits": ["hi-res-lossless", "spatial", "lossy-stereo"],

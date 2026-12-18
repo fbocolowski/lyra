@@ -1818,6 +1818,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2109,12 +2110,16 @@ name = "lyra-apple"
 version = "0.3.0"
 dependencies = [
  "dirs",
+ "jiff",
  "log",
  "lyra-core",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "ureq",
+ "uuid",
 ]
 
 [[package]]
@@ -4851,6 +4856,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

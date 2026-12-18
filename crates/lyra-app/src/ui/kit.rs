@@ -484,6 +484,19 @@ impl<'a> ItemRef<'a> {
         }
     }
 
+    pub fn disabled(self) -> bool {
+        matches!(self, Self::Track(track) if !track.playable())
+    }
+
+    pub fn action(self, element: El, on_press: impl Fn(&mut Lyra) + 'static) -> El {
+        let element = element.role("button").label(self.title());
+        if self.disabled() {
+            element.disabled(true).opacity(0.5)
+        } else {
+            element.focusable(true).on_press(on_press)
+        }
+    }
+
     pub fn is_album(self) -> bool {
         matches!(self, Self::Album(_))
     }
@@ -590,7 +603,7 @@ pub fn item_card_ref(
         .hover_scale(1.02)
         .motion(theme::SNAP)
         .child(art);
-    if !round {
+    if !round && !item.disabled() {
         art_box = art_box.child(play);
     }
     let action = CardAction::from_ref(item);
@@ -603,10 +616,6 @@ pub fn item_card_ref(
         .w(w)
         .gap(7.0)
         .hover_group()
-        .role("button")
-        .label(item.title())
-        .focusable(true)
-        .on_press(move |s: &mut Lyra| action.run(s, mid_c.clone()))
         .child(art_box)
         .child(
             col()
@@ -631,7 +640,7 @@ pub fn item_card_ref(
     if round {
         c = c.items_center();
     }
-    c
+    item.action(c, move |s| action.run(s, mid_c.clone()))
 }
 
 // ── Layout helpers ───────────────────────────────────────────────────────────

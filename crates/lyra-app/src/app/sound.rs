@@ -35,7 +35,7 @@ impl Lyra {
         // Reopen the session at the same spot in the new quality.
         if self.now.is_some() && self.is_playing() {
             let pos = self.progress.position_ms(self.clock) as u64;
-            self.start_current(pos);
+            self.open_current_at(pos);
         }
     }
 

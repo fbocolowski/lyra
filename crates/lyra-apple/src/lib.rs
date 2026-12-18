@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 mod album_views;
 mod artist_views;
 mod browse;
@@ -134,16 +135,22 @@ struct Timed<K, V> {
 struct CatalogCache {
     genres: Option<Timed<(String, String), Vec<Genre>>>,
     station_genres: Option<Timed<String, Vec<StationGenre>>>,
+    recommendations_epoch: u64,
     recommendations: Option<Timed<(String, String), Vec<serde_json::Value>>>,
     artist_albums: Vec<Timed<(String, String), Vec<Album>>>,
     lyrics: Vec<Timed<(String, String), Lyrics>>,
 }
 
 impl CatalogCache {
+    fn invalidate_recommendations(&mut self) {
+        self.recommendations_epoch = self.recommendations_epoch.wrapping_add(1);
+        self.recommendations = None;
+    }
+
     fn clear(&mut self) {
         self.genres = None;
         self.station_genres = None;
-        self.recommendations = None;
+        self.invalidate_recommendations();
         self.artist_albums.clear();
         self.lyrics.clear();
     }
@@ -521,8 +528,13 @@ impl AppleMusic {
         }
     }
 
-    fn cache_recommendations(&self, sf: &str, tag: &str, recs: &[serde_json::Value]) {
-        lock_cache(&self.inner.cache).recommendations = Some(Timed {
+    fn cache_recommendations(&self, epoch: u64, sf: &str, tag: &str, recs: &[serde_json::Value]) {
+        let mut cache = lock_cache(&self.inner.cache);
+        // A request started before a successful play report may finish after it.
+        if cache.recommendations_epoch != epoch {
+            return;
+        }
+        cache.recommendations = Some(Timed {
             key: (sf.to_string(), tag.to_string()),
             value: recs.to_vec(),
             at: Instant::now(),
@@ -768,6 +780,7 @@ impl AppleMusic {
     /// Loads, deduplicates, and expands `/v1/me/recommendations`, caching the result
     /// briefly so Home → Made for You reuses the exact same recommendation tree.
     fn load_recommendations(&self) -> lyra_core::Result<Vec<serde_json::Value>> {
+        let epoch = lock_cache(&self.inner.cache).recommendations_epoch;
         let sf = self.storefront()?;
         let tag = self.locale_tag()?;
         if let Some(cached) = self.cached_recommendations(&sf, &tag) {
@@ -781,7 +794,7 @@ impl AppleMusic {
         map::dedupe_recommendations(&mut recs);
         self.expand_recommendations_parallel(&mut recs)?;
         if !recs.is_empty() {
-            self.cache_recommendations(&sf, &tag, &recs);
+            self.cache_recommendations(epoch, &sf, &tag, &recs);
         }
         Ok(recs)
     }
@@ -871,8 +884,17 @@ impl AppleMusic {
     }
 
     fn personal_home(&self) -> lyra_core::Result<Vec<Shelf>> {
+        // Apple rebuilds the recommendations feed, its Recently Played shelf
+        // included, on its own schedule (`nextUpdateDate`, minutes apart).
+        // `/v1/me/recent/played` is live, so a play reported a moment ago
+        // shows on the next Home load. Fetch it alongside the feed.
+        let (recs, recent) = std::thread::scope(|scope| {
+            let recent = scope.spawn(|| self.optional_recent_played_shelf());
+            let recs = self.load_recommendations();
+            (recs, recent.join().unwrap_or(Ok(None)))
+        });
         let mut rec_err = None;
-        let mut shelves = match self.load_recommendations() {
+        let mut shelves = match recs {
             Ok(recs) => map::map_recommendation_list(&recs),
             Err(lyra_core::Error::SessionExpired) => return Err(lyra_core::Error::SessionExpired),
             Err(err) => {
@@ -882,11 +904,6 @@ impl AppleMusic {
             }
         };
 
-        let recent = if has_shelf_titled(&shelves, "recently played") {
-            Ok(None)
-        } else {
-            self.optional_recent_played_shelf()
-        };
         merge_home_shelves(&mut shelves, recent?);
 
         if shelves.is_empty() {
@@ -1185,6 +1202,9 @@ impl Catalog for AppleMusic {
             playlist.is_library = true;
         }
         self.extend_tracks(resource, &mut playlist.tracks)?;
+        for track in &mut playlist.tracks {
+            track.source = Some(lyra_core::PlaySource::Playlist(playlist.id.clone()));
+        }
         Ok(playlist)
     }
 
@@ -1339,6 +1359,10 @@ impl Catalog for AppleMusic {
             .albums
             .iter()
             .flat_map(|album| album.tracks.iter().cloned())
+            .map(|mut t| {
+                t.source = Some(lyra_core::PlaySource::Artist);
+                t
+            })
             .collect();
         Ok(artist)
     }
@@ -1788,12 +1812,6 @@ fn get_once(
     Err(lyra_core::Error::Other("too many redirects".into()))
 }
 
-fn has_shelf_titled(shelves: &[Shelf], title: &str) -> bool {
-    shelves
-        .iter()
-        .any(|sh| sh.title.trim().eq_ignore_ascii_case(title))
-}
-
 fn recommendation_needs_expand(rec: &serde_json::Value) -> bool {
     let has_next = |rel: &str| {
         rec.get("relationships")
@@ -1985,11 +2003,18 @@ fn relationship_next(rec: &serde_json::Value, rel: &str) -> Option<String> {
 
 /// Puts Recently Played near the top unless Apple's feed has it, and takes Heavy Rotation
 /// off Home: Lyra shows it with Made for You.
+/// The live Recently Played list replaces the feed's copy in place, which can
+/// lag by minutes. Without the live list, the feed's copy stays.
 fn merge_home_shelves(shelves: &mut Vec<Shelf>, recent: Option<Shelf>) {
     shelves.retain(|sh| !sh.title.trim().eq_ignore_ascii_case("heavy rotation"));
-    if let Some(recent_shelf) = recent
-        && !has_shelf_titled(shelves, "recently played")
-    {
+    if let Some(recent_shelf) = recent {
+        if let Some(existing) = shelves
+            .iter_mut()
+            .find(|sh| sh.title.trim().eq_ignore_ascii_case("recently played"))
+        {
+            existing.items = recent_shelf.items;
+            return;
+        }
         let pos = if shelves.first().is_some_and(|sh| {
             sh.title
                 .trim()
@@ -2651,13 +2676,36 @@ mod tests {
             ["Top Picks for You", "Recently Played", "Made for You"]
         );
 
-        // Already present in recommendations: not duplicated.
-        let mut deduped = vec![make("rec-rp", "Recently Played")];
+        // Already present in recommendations: the live list replaces the
+        // feed's stale items in place, without a duplicate shelf.
+        let item = |id: &str| {
+            Item::Album(Album {
+                id: id.into(),
+                ..Default::default()
+            })
+        };
+        let mut stale = vec![
+            make("mfy", "Made for You"),
+            Shelf {
+                items: vec![item("old")],
+                ..make("rec-rp", "Recently Played")
+            },
+        ];
         merge_home_shelves(
-            &mut deduped,
-            Some(make("recently-played", "Recently Played")),
+            &mut stale,
+            Some(Shelf {
+                items: vec![item("new"), item("old")],
+                ..make("recently-played", "Recently Played")
+            }),
         );
-        assert_eq!(deduped.len(), 1);
+        assert_eq!(stale.len(), 2);
+        assert_eq!(stale[1].title, "Recently Played");
+        let ids: Vec<_> = stale[1].items.iter().map(|i| i.id()).collect();
+        assert_eq!(ids, ["new", "old"]);
+
+        // The live list failed: the feed's copy stays.
+        merge_home_shelves(&mut stale, None);
+        assert_eq!(stale[1].items.len(), 2);
 
         // Without Top Picks, Recently Played leads Home.
         let mut no_top = vec![make("mfy", "Made for You")];
@@ -3066,6 +3114,47 @@ mod network_and_cache_tests {
         );
         assert_eq!(server.count_matching("/charts"), 1);
         assert_eq!(server.total_requests(), 1);
+    }
+
+    #[test]
+    fn catalog_requests_keep_song_play_params() {
+        // The fixture server returns all attributes even for sparse fieldsets.
+        let server = FakeAmp::start(|_, path, _| {
+            let name = match path.split('?').next()? {
+                "/v1/storefronts/us" => "storefront.json",
+                "/v1/catalog/us/artists/5468295" => "artist_views.json",
+                "/v1/catalog/us/albums/697194953" => "album_views.json",
+                "/v1/catalog/us/search" => "search.json",
+                "/v1/catalog/us/charts" => "charts_genre.json",
+                _ => return Some((404, "{}".into())),
+            };
+            Some((200, fixture(name)))
+        });
+        let client = test_client(&server.base, "us");
+        assert!(client.artist("5468295").unwrap().top_songs[0].playable());
+        assert!(client.album("697194953").unwrap().tracks[0].playable());
+        assert!(client.search("Discovery").unwrap().songs[0].playable());
+        client.charts_home().unwrap();
+
+        for (_, path) in server.paths.lock().unwrap().iter() {
+            let Some((_, query)) = path.split_once('?') else {
+                continue;
+            };
+            for field in query.split('&') {
+                if let Some(fields) = field
+                    .strip_prefix("fields[songs]=")
+                    .or_else(|| field.strip_prefix("fields%5Bsongs%5D="))
+                {
+                    assert!(
+                        fields
+                            .replace("%2C", ",")
+                            .split(',')
+                            .any(|f| f == "playParams"),
+                        "{path}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

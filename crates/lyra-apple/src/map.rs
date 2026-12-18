@@ -2,7 +2,9 @@
 //!
 //! Field names follow the Apple Music API (`amp-api.music.apple.com`) resource schemas.
 
-use lyra_core::{Album, Artist, Artwork, AudioTraits, Item, Playlist, SearchResults, Shelf, Track};
+use lyra_core::{
+    Album, Artist, Artwork, AudioTraits, Availability, Item, Playlist, SearchResults, Shelf, Track,
+};
 use serde_json::Value;
 
 use crate::text::{normalize_display, strip_html};
@@ -421,6 +423,9 @@ pub(crate) fn map_artist_resource(value: &Value) -> Option<Artist> {
         ..Artist::default()
     };
     crate::artist_views::apply(&mut artist, value);
+    for track in &mut artist.top_songs {
+        track.source = Some(lyra_core::PlaySource::Artist);
+    }
     Some(artist)
 }
 
@@ -467,7 +472,13 @@ fn map_track_in(value: &Value, inherited: Inherited<'_>) -> Option<Track> {
         .unwrap_or_else(|| inherited.artist.to_string());
     let artist_id =
         relationship_id(value, "artists").or_else(|| inherited_artist_id(&artist, inherited));
+    let release_date = release_date(attrs).or_else(|| inherited.release_date.map(str::to_string));
     Some(Track {
+        cloud_id: json_str(&attrs["playParams"]["id"])
+            .or_else(|| json_str(&value["id"]))
+            .filter(|id| id.starts_with("i.")),
+        source: None,
+        availability: availability(attrs["playParams"].is_object(), release_date.as_deref()),
         id,
         title: display_or_empty(&attrs["name"]),
         artist,
@@ -486,10 +497,39 @@ fn map_track_in(value: &Value, inherited: Inherited<'_>) -> Option<Track> {
         is_music_video,
         composer: track_composer(value),
         genre: first_genre(attrs).or_else(|| inherited.genre.map(str::to_string)),
-        release_date: release_date(attrs).or_else(|| inherited.release_date.map(str::to_string)),
+        release_date,
         isrc: json_str(&attrs["isrc"]),
         in_library: library_membership(value),
     })
+}
+
+/// MusicKit's MediaItem.isPlayable checks playParams for songs. A catalog id
+/// survives removal, and singles can already play on a forthcoming album.
+/// <https://developer.apple.com/documentation/applemusicapi/songs/attributes-data.dictionary>
+fn availability(playable: bool, release: Option<&str>) -> Availability {
+    if playable {
+        return Availability::Available;
+    }
+    if release
+        .and_then(release_day)
+        .is_some_and(|day| day > (crate::unix_secs() / 86_400) as i64)
+    {
+        Availability::Unreleased
+    } else {
+        Availability::Unavailable
+    }
+}
+
+// Apple also sends year-only dates. Only label them upcoming before that year begins.
+fn release_day(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next().unwrap_or("1").parse().ok()?;
+    let day = parts.next().unwrap_or("1").parse().ok()?;
+    if month == 0 || parts.next().is_some() {
+        return None;
+    }
+    crate::days_from_civil(year, month, day)
 }
 
 /// `composerName` wins over the composers relationship. The relationship is only
@@ -535,7 +575,7 @@ fn track_id(value: &Value) -> Option<String> {
         if let Some(id) = json_str(&params["catalogId"]) {
             return Some(id);
         }
-        // Before `playParams.id`: every library song has one (`i.…`), so a song that only
+        // Before `playParams.id`: a playable library song has one (`i.…`), so a song that only
         // has its catalog match in the relationship would otherwise never reach it.
         if let Some(id) = value
             .pointer("/relationships/catalog/data/0/id")
@@ -959,6 +999,7 @@ pub(crate) fn inherit_album(
         }
         if track.release_date.is_none() {
             track.release_date = release_date.map(str::to_string);
+            track.availability = availability(track.playable(), release_date);
         }
     }
 }
@@ -986,6 +1027,42 @@ fn title_from_key(key: &str) -> String {
 mod tests {
     use super::*;
     use lyra_core::Item;
+
+    #[test]
+    fn storefront_availability_is_independent_of_track_identity() {
+        let album = map_album_resource(&serde_json::json!({
+            "id":"a", "attributes":{"releaseDate":"2999-02-03"},
+            "relationships":{"tracks":{"data":[
+                {"id":"1","type":"songs","attributes":{"playParams":{"id":"1","kind":"song"},"contentRating":"explicit"}},
+                {"id":"2","type":"songs","attributes":{"releaseDate":"2998-03-01","isAppleDigitalMaster":true}},
+                {"id":"3","type":"songs","attributes":{"releaseDate":"2000","previews":[{"url":"preview"}]}},
+                {"id":"4","type":"songs","attributes":{}}
+            ]}}
+        })).unwrap();
+        let songs = album.tracks;
+        assert!(songs[0].playable());
+        assert_eq!(songs[1].availability, Availability::Unreleased);
+        assert_eq!(songs[1].release_date.as_deref(), Some("2998-03-01"));
+        assert_eq!(songs[2].availability, Availability::Unavailable);
+        assert_eq!(songs[3].availability, Availability::Unreleased);
+        assert_eq!(songs[3].release_date.as_deref(), Some("2999-02-03"));
+
+        let mut library = serde_json::json!({
+            "id":"i.test","type":"library-songs","attributes":{},
+            "relationships":{"catalog":{"data":[{"id":"5"}]}}
+        });
+        let song = map_track(&library).unwrap();
+        assert_eq!(song.id, "5");
+        assert_eq!(song.availability, Availability::Unavailable);
+        library["attributes"]["playParams"] = serde_json::json!({"id":"i.test","reportingId":"6"});
+        let song = map_track(&library).unwrap();
+        assert_eq!(song.id, "6");
+        assert!(song.playable());
+
+        let mut old = serde_json::to_value(song).unwrap();
+        old.as_object_mut().unwrap().remove("availability");
+        assert!(serde_json::from_value::<Track>(old).unwrap().playable());
+    }
 
     fn load(name: &str) -> Value {
         serde_json::from_str(&crate::fixture(name)).unwrap_or_else(|err| panic!("{name}: {err}"))
@@ -1017,6 +1094,7 @@ mod tests {
         assert!(album.traits.hi_res_lossless);
         assert!(!album.traits.atmos);
         assert_eq!(album.tracks.len(), 3);
+        assert!(album.tracks.iter().all(|track| track.playable()));
         assert_eq!(album.tracks[0].title, "One More Time");
         assert_eq!(album.tracks[0].duration_ms, 320_357);
         assert_eq!(album.tracks[0].track_number, Some(1));
@@ -1177,10 +1255,12 @@ mod tests {
             Item::Track(track) => {
                 assert_eq!(track.title, "One More Time");
                 assert_eq!(track.id, "697195462");
+                assert!(track.playable());
             }
             other => panic!("expected track, got {other:?}"),
         }
         assert_eq!(results.songs[0].artist, "Daft Punk");
+        assert!(results.songs[0].playable());
         assert_eq!(results.albums[0].title, "Discovery");
         assert_eq!(results.artists[0].genre.as_deref(), Some("Dance"));
         assert_eq!(results.playlists[0].curator, "Apple Music");
@@ -1190,6 +1270,7 @@ mod tests {
     #[test]
     fn artwork_traits() {
         let track = map_track(&load("artwork_traits.json")).expect("track");
+        assert!(track.playable());
         assert!(!track.traits.lossless);
         assert!(track.traits.hi_res_lossless);
         assert!(track.traits.atmos, "spatial maps to atmos");

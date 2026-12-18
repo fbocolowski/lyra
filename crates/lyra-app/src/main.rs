@@ -15,6 +15,7 @@ mod notify;
 mod progress;
 mod queue;
 mod scenes;
+mod scrobble_store;
 mod setup;
 mod share;
 mod sort;

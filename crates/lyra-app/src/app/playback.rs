@@ -30,7 +30,9 @@ impl Lyra {
     pub(super) fn configure_history(&mut self) {
         #[cfg(feature = "real")]
         if let Some(history) = &mut self.history {
-            self.play_tracker = Default::default();
+            if !self.lastfm.is_active() {
+                self.play_tracker = Default::default();
+            }
             history.configure(self.listening_history, &self.settings.creds);
         }
     }
@@ -45,12 +47,88 @@ impl Lyra {
     }
 
     pub(super) fn finish_history(&mut self, reason: EndReason) {
+        let event = self.play_tracker.finish(reason);
         #[cfg(feature = "real")]
         if let Some(history) = &mut self.history {
-            history.finish(self.play_tracker.finish(reason));
+            history.finish(event);
         }
         #[cfg(not(feature = "real"))]
-        let _ = reason;
+        let _ = event;
+    }
+
+    pub(super) fn wants_history_sink(&self) -> bool {
+        self.listening_history && self.settings.creds.signed_in()
+    }
+
+    pub(super) fn tick_play_sinks(&mut self, st: &PlayerStatus) -> bool {
+        self.tick_play_sinks_inner(st, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn tick_play_sinks_at(
+        &mut self,
+        st: &PlayerStatus,
+        now: std::time::Instant,
+        at_ms: u64,
+    ) -> bool {
+        self.tick_play_sinks_inner(st, Some((now, at_ms)))
+    }
+
+    fn tick_play_sinks_inner(
+        &mut self,
+        st: &PlayerStatus,
+        timing: Option<(std::time::Instant, u64)>,
+    ) -> bool {
+        let Some(track) = self.now.as_ref() else {
+            return false;
+        };
+        let want_history = self.wants_history_sink();
+        let want_scrobble = self.lastfm.is_active();
+        if !want_history && !want_scrobble {
+            return false;
+        }
+        let queued_before = self
+            .lastfm
+            .scrobbler
+            .as_ref()
+            .map_or(0, lyra_scrobble::Scrobbler::queued_count);
+        #[cfg(feature = "real")]
+        let history_sink: Option<&mut dyn lyra_core::play::PlaySink> = if want_history {
+            self.history
+                .as_mut()
+                .map(|h| h as &mut dyn lyra_core::play::PlaySink)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "real"))]
+        let history_sink: Option<&mut dyn lyra_core::play::PlaySink> = None;
+        let scrobbler_sink = if want_scrobble {
+            self.lastfm.scrobbler.as_mut()
+        } else {
+            None
+        };
+        dispatch_play_sinks(
+            &mut self.play_tracker,
+            track,
+            st,
+            timing,
+            history_sink,
+            scrobbler_sink,
+        );
+        if want_scrobble {
+            let queued_after = self
+                .lastfm
+                .scrobbler
+                .as_ref()
+                .map_or(0, lyra_scrobble::Scrobbler::queued_count);
+            let changed = queued_after != self.lastfm.queued_count;
+            self.lastfm.queued_count = queued_after;
+            if queued_after > queued_before {
+                self.lastfm_flush(false);
+            }
+            return changed;
+        }
+        false
     }
 
     // ── Playback ────────────────────────────────────────────────────────────
@@ -278,6 +356,7 @@ impl Lyra {
                     self.load_lyrics(&track.id);
                     if !paused {
                         self.maybe_notify_track(&track);
+                        self.lastfm_now_playing(&track);
                     }
                 }
                 self.refill_recommendations();
@@ -353,6 +432,9 @@ impl Lyra {
                 self.last_status = self.clock;
                 self.set_transport_running(true);
                 self.spawn("resume", |be| be.playback.resume(), |_, _| false);
+                if let Some(track) = self.now.clone() {
+                    self.lastfm_now_playing(&track);
+                }
             }
             PlayerState::Ended => {
                 let pos = self.progress.position_ms(self.clock);
@@ -847,13 +929,7 @@ impl Lyra {
         }
         // Only accepted polls describe what actually played. Prefetch, stale
         // responses and the optimistic transport state must never count.
-        #[cfg(feature = "real")]
-        if self.listening_history
-            && self.settings.creds.signed_in()
-            && let (Some(history), Some(track)) = (&mut self.history, &self.now)
-        {
-            self.play_tracker.tick(track, &st, &mut [history]);
-        }
+        changed |= self.tick_play_sinks(&st);
         let ended = st.state == PlayerState::Ended;
         if st.state == PlayerState::Error
             && self.status.state != PlayerState::Error
@@ -879,6 +955,39 @@ impl Lyra {
             return true;
         }
         changed
+    }
+}
+
+/// Dispatches accepted playback polls to whichever sinks are currently active
+/// (Apple listening history, Last.fm scrobbler, or both) from a single shared timeline.
+pub(super) fn dispatch_play_sinks(
+    tracker: &mut lyra_core::play::PlayTracker,
+    track: &Track,
+    st: &PlayerStatus,
+    timing: Option<(std::time::Instant, u64)>,
+    history_sink: Option<&mut dyn lyra_core::play::PlaySink>,
+    scrobbler: Option<&mut lyra_scrobble::Scrobbler>,
+) {
+    let mut sinks: Vec<&mut dyn lyra_core::play::PlaySink> = Vec::with_capacity(2);
+    if let Some(sink) = history_sink {
+        sinks.push(sink);
+    }
+    if let Some(sink) = scrobbler {
+        sinks.push(sink);
+    }
+    if sinks.is_empty() {
+        return;
+    }
+    match timing {
+        None => tracker.tick(track, st, &mut sinks),
+        Some((now, at_ms)) => {
+            let events = tracker.observe(track, st, now, at_ms);
+            if !events.is_empty() {
+                for sink in sinks {
+                    sink.on_play_events(track, st, at_ms, &events);
+                }
+            }
+        }
     }
 }
 

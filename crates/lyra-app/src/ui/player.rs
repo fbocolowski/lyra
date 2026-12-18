@@ -1452,7 +1452,7 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
         chrome_lead.to_bits(),
         chrome_trail.to_bits(),
         s.fs_panel as u8,
-        s.accent as u8,
+        s.accent,
         t.hair.to_bits(),
         t.glass.solid,
         s.now.as_ref().map(|tr| {

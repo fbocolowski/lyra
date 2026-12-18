@@ -97,6 +97,9 @@ pub struct Saved {
     /// Opaque chrome instead of Liquid Glass (also follows the system setting).
     pub reduce_transparency: bool,
     pub appearance: Appearance,
+    /// Active custom theme ID (`None` = standard System / Light / Dark appearance).
+    #[serde(default)]
+    pub custom_theme: Option<String>,
     pub accent: crate::theme::Accent,
     pub sidebar_logo: SidebarLogo,
     /// Window frame: position (x, y) and content size (w, h) in physical pixels, maximized.
@@ -149,6 +152,7 @@ impl Default for Saved {
             reduce_motion: false,
             reduce_transparency: false,
             appearance: Appearance::Dark,
+            custom_theme: None,
             accent: Default::default(),
             sidebar_logo: SidebarLogo::default(),
             window: None,
@@ -195,6 +199,7 @@ impl Lyra {
             reduce_motion: self.reduce_motion,
             reduce_transparency: self.reduce_transparency,
             appearance: self.appearance,
+            custom_theme: self.custom_theme.clone(),
             accent: self.accent,
             sidebar_logo: self.sidebar_logo,
             window: self.window,
@@ -303,6 +308,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         reduce_motion: field!(reduce_motion),
         reduce_transparency: field!(reduce_transparency),
         appearance: field!(appearance),
+        custom_theme: field!(custom_theme).filter(|id| !id.trim().is_empty()),
         accent: field!(accent),
         sidebar_logo: json_field(value, "sidebar_logo", default_logo),
         window: field!(window),
@@ -417,6 +423,37 @@ mod tests {
         ] {
             assert_eq!(saved_from_value(&raw).accent, Accent::Red);
         }
+    }
+
+    #[test]
+    fn custom_theme_and_custom_accent_round_trip() {
+        use crate::theme::Accent;
+        assert_eq!(saved_from_value(&serde_json::json!({})).custom_theme, None);
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"custom_theme": ""})).custom_theme,
+            None
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"custom_theme": 42})).custom_theme,
+            None
+        );
+
+        let saved = Saved {
+            custom_theme: Some("catppuccin-mocha".into()),
+            accent: Accent::Custom(0x3B82F6),
+            ..Saved::default()
+        };
+        let val = serde_json::to_value(&saved).unwrap();
+        assert_eq!(val["accent"], serde_json::json!("#3B82F6"));
+        assert_eq!(val["custom_theme"], serde_json::json!("catppuccin-mocha"));
+
+        let back = saved_from_value(&val);
+        assert_eq!(back.custom_theme.as_deref(), Some("catppuccin-mocha"));
+        assert_eq!(back.accent, Accent::Custom(0x3B82F6));
+
+        let bare: Saved = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.custom_theme, None);
+        assert_eq!(bare.accent, Accent::Red);
     }
 
     #[test]

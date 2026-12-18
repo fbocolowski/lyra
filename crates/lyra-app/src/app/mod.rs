@@ -355,7 +355,11 @@ pub struct Lyra {
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
     pub appearance: Appearance,
+    pub custom_theme: Option<String>,
+    pub available_themes: Vec<crate::custom_theme::CustomTheme>,
     pub accent: crate::theme::Accent,
+    pub accent_hex_input: TextEdit,
+    pub accent_hex_error: Option<String>,
     pub sidebar_logo: SidebarLogo,
     pub saved: Saved,
     /// Earliest `clock` time to flush coalesced prefs changes (`None` when clean).
@@ -396,6 +400,11 @@ impl Lyra {
                 preserve_albums,
             } => (secs, preserve_albums),
             _ => (DEFAULT_CROSSFADE_SECS, true),
+        };
+        let available_themes = crate::custom_theme::load_all_themes();
+        let accent_hex_initial = match saved.accent {
+            crate::theme::Accent::Custom(rgb) => crate::theme::format_accent_hex(rgb),
+            _ => String::new(),
         };
         Lyra {
             home: loaded.home,
@@ -527,7 +536,11 @@ impl Lyra {
             reduce_motion: saved.reduce_motion,
             reduce_transparency: saved.reduce_transparency,
             appearance: saved.appearance,
+            custom_theme: saved.custom_theme.clone(),
+            available_themes,
             accent: saved.accent,
+            accent_hex_input: TextEdit::new(&accent_hex_initial),
+            accent_hex_error: None,
             sidebar_logo: saved.sidebar_logo,
             window: saved.window,
             mini: MiniState {
@@ -556,6 +569,122 @@ impl Lyra {
     /// Current streaming preference combining stereo quality, Dolby Atmos, and Spatial Audio.
     pub fn playback_pref(&self) -> PlaybackPref {
         PlaybackPref::with_spatial(self.pref, self.dolby_atmos, self.spatial_audio)
+    }
+
+    // ── Appearance & custom themes ───────────────────────────────────────────
+
+    /// Active custom theme palette if one is selected and still present in [`Self::available_themes`].
+    pub fn active_custom_theme(&self) -> Option<&crate::custom_theme::CustomTheme> {
+        let id = self.custom_theme.as_deref()?;
+        self.available_themes.iter().find(|t| t.id == id)
+    }
+
+    /// Resolves the active [`crate::theme::Theme`] for the window, honoring any selected custom
+    /// palette and falling back cleanly to [`crate::theme::Theme::resolve`] if removed from disk.
+    pub fn active_theme(&self, dark: bool, scale: f32) -> crate::theme::Theme {
+        if let Some(palette) = self.active_custom_theme() {
+            crate::theme::Theme::resolve_custom(palette, scale, self.accent)
+        } else {
+            crate::theme::Theme::resolve(dark, scale, self.accent)
+        }
+    }
+
+    /// Switches to standard System / Light / Dark appearance and clears any active custom theme.
+    pub fn select_appearance(&mut self, appearance: Appearance, tx: &mut rune::Tx) {
+        self.appearance = appearance;
+        self.custom_theme = None;
+        tx.set_color_scheme(appearance.to_color_scheme());
+        tx.color_motion(crate::theme::SNAP);
+        self.save_soon();
+    }
+
+    /// Selects a built-in or user custom theme (`None` returns to standard appearance).
+    pub fn select_custom_theme(&mut self, id: Option<String>, tx: &mut rune::Tx) {
+        let chosen = id.filter(|target| self.available_themes.iter().any(|t| t.id == *target));
+        let scheme = match chosen
+            .as_deref()
+            .and_then(|target| self.available_themes.iter().find(|t| t.id == target))
+        {
+            Some(palette) if palette.dark => rune::ColorScheme::Dark,
+            Some(_) => rune::ColorScheme::Light,
+            None => self.appearance.to_color_scheme(),
+        };
+        self.custom_theme = chosen;
+        tx.set_color_scheme(scheme);
+        tx.color_motion(crate::theme::SNAP);
+        self.save_soon();
+    }
+
+    /// Selects one of the preset accent dots.
+    pub fn select_preset_accent(&mut self, color: crate::theme::Accent, tx: &mut rune::Tx) {
+        self.accent = color;
+        self.accent_hex_error = None;
+        tx.color_motion(crate::theme::SNAP);
+        self.save_soon();
+    }
+
+    /// Parses [`Self::accent_hex_input`] and applies it as `Accent::Custom(rgb)`.
+    pub fn apply_custom_accent_hex(&mut self, tx: &mut rune::Tx) {
+        match crate::theme::parse_accent_hex(&self.accent_hex_input.text) {
+            Some(rgb) => {
+                self.accent = crate::theme::Accent::custom(rgb);
+                self.accent_hex_input = TextEdit::new(crate::theme::format_accent_hex(rgb));
+                self.accent_hex_error = None;
+                tx.color_motion(crate::theme::SNAP);
+                self.save_soon();
+            }
+            None => {
+                self.accent_hex_error =
+                    Some("Enter a valid hex color like #3B82F6 or #F0A.".into());
+            }
+        }
+    }
+
+    /// Reloads built-in palettes and user JSON themes from `~/.config/lyra/themes/`.
+    pub fn reload_custom_themes(&mut self) {
+        let dir = crate::custom_theme::themes_dir();
+        let user_count = self.reload_custom_themes_from(dir.as_deref());
+        let msg = match user_count {
+            0 => "Themes reloaded (no user JSON files found).".into(),
+            1 => "Reloaded 1 user theme.".into(),
+            n => format!("Reloaded {n} user themes."),
+        };
+        self.show_toast(msg);
+    }
+
+    /// Reloads built-in palettes and user JSON themes from `dir`, returning the user theme count.
+    pub fn reload_custom_themes_from(&mut self, dir: Option<&std::path::Path>) -> usize {
+        self.available_themes = crate::custom_theme::load_all_themes_in(dir);
+        if let Some(id) = self.custom_theme.as_deref()
+            && !self.available_themes.iter().any(|t| t.id == id)
+        {
+            self.custom_theme = None;
+            self.save_soon();
+        }
+        self.available_themes.iter().filter(|t| !t.builtin).count()
+    }
+
+    /// Creates a starter JSON theme in `~/.config/lyra/themes/`, reloads themes, and shows a toast.
+    pub fn create_sample_theme(&mut self) {
+        let Some(dir) = crate::custom_theme::themes_dir() else {
+            self.show_toast("Could not locate config directory.");
+            return;
+        };
+        self.create_sample_theme_in(&dir);
+    }
+
+    /// Creates a starter JSON theme inside `dir` and reloads [`Self::available_themes`].
+    pub fn create_sample_theme_in(&mut self, dir: &std::path::Path) {
+        match crate::custom_theme::write_sample_theme(dir) {
+            Ok(path) => {
+                self.reload_custom_themes_from(Some(dir));
+                self.show_toast(format!("Created theme template: {}", path.display()));
+            }
+            Err(e) => {
+                log::warn!("themes: failed to write sample theme: {e}");
+                self.show_toast(format!("Could not create theme template: {e}"));
+            }
+        }
     }
 
     // ── Background work ─────────────────────────────────────────────────────

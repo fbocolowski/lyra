@@ -89,7 +89,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         cx.reduced_motion(true);
     }
     let dark = s.appearance.is_dark(cx.system_dark());
-    let mut t = Theme::resolve(dark, cx.env().scale, s.accent);
+    let mut t = s.active_theme(dark, cx.env().scale);
     if s.reduce_transparency || cx.system_reduced_transparency() {
         t = t.solid_chrome();
     }
@@ -235,8 +235,18 @@ fn sidebar_version(
         t.dark,
         t.hair.to_bits(),
         t.glass.solid,
-        s.accent as u8,
+        s.accent,
+        s.custom_theme.as_deref(),
         s.sidebar_logo as u8,
+    )
+        .hash(&mut h);
+    (
+        kit::color_bits(t.bg),
+        kit::color_bits(t.text),
+        kit::color_bits(t.accent),
+        kit::color_bits(t.accent_text),
+        kit::color_bits(t.glass.panel),
+        kit::color_bits(t.glass.opaque),
     )
         .hash(&mut h);
     (

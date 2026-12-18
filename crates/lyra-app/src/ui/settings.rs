@@ -225,6 +225,45 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         )
         .child(segs);
 
+    let mut colors = row().gap(5.0).center_y();
+    for (color, name) in theme::Accent::OPTIONS {
+        let selected = s.accent == color;
+        let mut dot = el()
+            .size(22.0, 22.0)
+            .radius(11.0)
+            .center()
+            .fill(color.colors(t.dark).0);
+        if selected {
+            dot = dot.child(kit::ic(&icons::CHECK, 13.0, Color::WHITE));
+        }
+        colors = colors.child(
+            el().key(format!("accent-{name}"))
+                .size(30.0, 30.0)
+                .center()
+                .radius(15.0)
+                .role("radio")
+                .label(format!("{name} accent"))
+                .checked(selected)
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .hover(t.hover)
+                .border(
+                    1.5,
+                    if selected {
+                        t.accent_text
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .child(dot)
+                .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                    s.accent = color;
+                    tx.color_motion(theme::SNAP);
+                    s.save_soon();
+                }),
+        );
+    }
+
     kit::surface_card("appearance", t)
         .child(card_head(
             "Appearance",
@@ -240,6 +279,22 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
                 .center_y()
                 .child(text("Theme").font(theme::BODY).color(t.text).grow(1.0))
                 .child(segmented),
+        )
+        .child(el().w_full().h(t.hair).fill(t.sep_subtle))
+        .child(
+            row()
+                .w_full()
+                .min_h(36.0)
+                .flex_wrap()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text("Accent color")
+                        .font(theme::BODY)
+                        .color(t.text)
+                        .grow(1.0),
+                )
+                .child(colors),
         )
         .child(el().w_full().h(t.hair).fill(t.sep_subtle))
         .child(toggle_row(

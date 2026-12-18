@@ -55,6 +55,7 @@ pub struct Saved {
     /// Opaque chrome instead of Liquid Glass (also follows the system setting).
     pub reduce_transparency: bool,
     pub appearance: Appearance,
+    pub accent: crate::theme::Accent,
     /// Window frame: position (x, y) and content size (w, h) in physical pixels, maximized.
     pub window: Option<(i32, i32, u32, u32, bool)>,
     /// Pinned playlist ids, in pin-section order. Missing ids are ignored until they load.
@@ -99,6 +100,7 @@ impl Default for Saved {
             reduce_motion: false,
             reduce_transparency: false,
             appearance: Appearance::Dark,
+            accent: Default::default(),
             window: None,
             pinned_playlists: Vec::new(),
             playlist_order: Vec::new(),
@@ -142,6 +144,7 @@ impl Lyra {
             reduce_motion: self.reduce_motion,
             reduce_transparency: self.reduce_transparency,
             appearance: self.appearance,
+            accent: self.accent,
             window: self.window,
             pinned_playlists: self.pinned_playlists.clone(),
             playlist_order: self.playlist_order.clone(),
@@ -195,6 +198,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         reduce_motion: json_field(value, "reduce_motion", fallback.reduce_motion),
         reduce_transparency: json_field(value, "reduce_transparency", fallback.reduce_transparency),
         appearance: json_field(value, "appearance", fallback.appearance),
+        accent: json_field(value, "accent", fallback.accent),
         window: json_field(value, "window", fallback.window),
         pinned_playlists: json_field(value, "pinned_playlists", fallback.pinned_playlists),
         playlist_order: json_field(value, "playlist_order", fallback.playlist_order),
@@ -234,6 +238,25 @@ mod tests {
             ..Saved::default()
         };
         assert!(!saved_from_value(&serde_json::to_value(saved).unwrap()).listening_history);
+    }
+
+    #[test]
+    fn accent_round_trips_and_unknown_colors_fall_back_to_red() {
+        use crate::theme::Accent;
+        let saved = Saved {
+            accent: Accent::Blue,
+            ..Saved::default()
+        };
+        assert_eq!(
+            saved_from_value(&serde_json::to_value(saved).unwrap()).accent,
+            Accent::Blue
+        );
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({"accent":"unknown"}),
+        ] {
+            assert_eq!(saved_from_value(&raw).accent, Accent::Red);
+        }
     }
 
     #[test]

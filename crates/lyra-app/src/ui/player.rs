@@ -763,20 +763,26 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         .grow(1.0),
     );
     if s.queue.station().is_none() {
-        let ink = if on_dark {
-            Color::WHITE.alpha(0.85)
+        let (ink, fill, label) = if s.autoplay {
+            (Color::WHITE, t.accent, "Turn off Autoplay")
+        } else if on_dark {
+            (
+                Color::WHITE.alpha(0.8),
+                Color::WHITE.alpha(0.12),
+                "Turn on Autoplay",
+            )
         } else {
-            t.text2
+            (t.text2, t.control, "Turn on Autoplay")
         };
-        header = header
-            .pr(8.0)
-            .gap(6.0)
-            .child(ic(&icons::INFINITY, 16.0, ink))
-            .child(text("Autoplay").font(theme::SMALL).color(ink))
-            .child(
-                super::settings::switch("autoplay", "Autoplay", s.autoplay, t)
-                    .on_press(|s: &mut Lyra| s.toggle_autoplay()),
-            );
+        header = header.pr(4.0).child(
+            icon_btn("autoplay", &icons::INFINITY, 18.0, ink, label, t)
+                .size(40.0, 26.0)
+                .radius(13.0)
+                .fill(fill)
+                .cursor(Cursor::Pointer)
+                .checked(s.autoplay)
+                .on_press(|s: &mut Lyra| s.toggle_autoplay()),
+        );
     }
     c = c.child(header);
     if let Some(tr) = &s.now {
@@ -1465,7 +1471,7 @@ fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, reduced: bool, t: Theme) 
 
 fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
     // Glass over the artwork blur is always the dark variant: the backdrop is always dark.
-    let mut g = Theme::resolve(true, 1.0);
+    let mut g = Theme::resolve(true, 1.0, s.accent);
     g.hair = t.hair;
     g.glass.solid = t.glass.solid;
     row()

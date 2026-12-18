@@ -324,6 +324,7 @@ pub struct Lyra {
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
     pub appearance: Appearance,
+    pub accent: crate::theme::Accent,
     pub saved: Saved,
     /// The window moved or resized since prefs were last written.
     pub placement_dirty: bool,
@@ -482,6 +483,7 @@ impl Lyra {
             reduce_motion: saved.reduce_motion,
             reduce_transparency: saved.reduce_transparency,
             appearance: saved.appearance,
+            accent: saved.accent,
             window: saved.window,
             mini: MiniState {
                 active: saved.miniplayer,

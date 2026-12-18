@@ -1,9 +1,47 @@
-//! Lyra's visual system: neutral macOS-style dark & light themes, one crimson-red accent,
+//! Lyra's visual system: neutral macOS-style dark & light themes, selectable accents,
 //! restrained typography, and artwork palettes used only for full-screen Now Playing.
 
 use lyra_core::Artwork;
 use rune::tok::TextStyle;
 use rune::{Color, Spring, oklch};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Accent {
+    #[default]
+    Red,
+    Orange,
+    Green,
+    Blue,
+    Purple,
+    Pink,
+}
+
+impl Accent {
+    pub const OPTIONS: [(Self, &'static str); 6] = [
+        (Self::Red, "Red"),
+        (Self::Orange, "Orange"),
+        (Self::Green, "Green"),
+        (Self::Blue, "Blue"),
+        (Self::Purple, "Purple"),
+        (Self::Pink, "Pink"),
+    ];
+
+    // Solid controls use white glyphs. Text needs a lighter shade on dark surfaces.
+    pub fn colors(self, dark: bool) -> (Color, Color) {
+        let (fill, light_text, dark_text) = match self {
+            Self::Red => (if dark { 0xFA2D48 } else { 0xE8243E }, 0xC91430, 0xFF7183),
+            Self::Orange => (0xC55305, 0xA34200, 0xFFA456),
+            Self::Green => (0x148354, 0x096943, 0x53D99A),
+            Self::Blue => (0x1470DB, 0x075BBF, 0x69AEFF),
+            Self::Purple => (0x8451D4, 0x6C35B9, 0xBE98FF),
+            Self::Pink => (0xCE317F, 0xAC1F68, 0xFF83BC),
+        };
+        (
+            Color::srgb(fill),
+            Color::srgb(if dark { dark_text } else { light_text }),
+        )
+    }
+}
 
 /// All surface, border, text and accent tokens for the current appearance (dark or light).
 #[derive(Clone, Copy, Debug)]
@@ -86,7 +124,8 @@ impl Theme {
         self
     }
 
-    pub fn resolve(dark: bool, scale: f32) -> Self {
+    pub fn resolve(dark: bool, scale: f32, color: Accent) -> Self {
+        let (accent, accent_text) = color.colors(dark);
         let hair = (1.0 / scale.max(1.0)).min(1.0);
         if dark {
             Self {
@@ -110,8 +149,8 @@ impl Theme {
                 text3: Color::WHITE.alpha(0.52),
                 control: Color::WHITE.alpha(0.11),
                 track: Color::WHITE.alpha(0.16),
-                accent: Color::srgb(0xFA2D48),
-                accent_text: Color::srgb(0xFA2D48),
+                accent,
+                accent_text,
                 shadow: Color::BLACK.alpha(0.42),
                 shadow_soft: Color::BLACK.alpha(0.22),
                 green: Color::srgb(0x30D158),
@@ -154,8 +193,8 @@ impl Theme {
                 text3: Color::BLACK.alpha(0.55),
                 control: Color::BLACK.alpha(0.075),
                 track: Color::BLACK.alpha(0.12),
-                accent: Color::srgb(0xE8243E),
-                accent_text: Color::srgb(0xD61934),
+                accent,
+                accent_text,
                 shadow: Color::BLACK.alpha(0.16),
                 shadow_soft: Color::BLACK.alpha(0.08),
                 green: Color::srgb(0x248A3D),
@@ -319,9 +358,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accent_text_is_readable_in_both_appearances() {
+        for (color, name) in Accent::OPTIONS {
+            for dark in [true, false] {
+                let t = Theme::resolve(dark, 1.0, color);
+                assert!(
+                    contrast(t.accent_text, t.surface) >= 4.5,
+                    "{name} dark={dark}"
+                );
+                assert!(contrast(Color::WHITE, t.accent) >= 3.0, "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn dark_and_light_themes_are_neutral_and_high_contrast() {
-        let dark = Theme::resolve(true, 1.0);
-        let light = Theme::resolve(false, 2.0);
+        let dark = Theme::resolve(true, 1.0, Accent::Red);
+        let light = Theme::resolve(false, 2.0, Accent::Red);
         assert!(dark.bg.luminance() < 0.05);
         assert!(dark.text.luminance() > 0.8);
         assert!(light.bg.luminance() > 0.95);

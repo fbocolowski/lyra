@@ -98,7 +98,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         cx.reduced_motion(true);
     }
     let dark = s.appearance.is_dark(cx.system_dark());
-    let mut t = Theme::resolve(dark, cx.env().scale);
+    let mut t = Theme::resolve(dark, cx.env().scale, s.accent);
     if s.reduce_transparency || cx.system_reduced_transparency() {
         t = t.solid_chrome();
     }

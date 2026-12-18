@@ -101,8 +101,7 @@ The AppImage needs no terminal.
 - You can download songs, albums and playlists. Playing a download still needs a network
   connection, because Apple Music authorizes each play.
 - Media keys and lock-screen controls work through MPRIS2. Lyra also has tray controls,
-  track notifications, a 10-band equalizer with presets, and optional Last.fm
-  scrobbling.
+  track notifications and a 10-band equalizer with presets.
 
 ## Screenshots
 
@@ -149,7 +148,7 @@ change. To suggest a feature, or to ask for one of these sooner, open a
 - [ ] Better recommendations for autoplay and suggestions.
 - [ ] A sing-along mode that lowers the vocals so you can sing to the synced lyrics.
 - [ ] Discord Rich Presence, which shows the song you're playing on your Discord profile.
-- [ ] Scrobbling to more services. Last.fm scrobbling already works.
+- [ ] Last.fm scrobbling. The code for it is in `lyra-scrobble`, but the app doesn't use it yet.
 
 ### Library and playlists
 
@@ -274,7 +273,7 @@ crates/
   lyra-fairplay   In-process FairPlay driver over libhybris
   lyra-audio      Symphonia ALAC/AAC decoder, PipeWire output, standalone CLI
   lyra-mpris      MPRIS2 D-Bus media controls
-  lyra-scrobble   Optional Last.fm scrobbling with offline queue
+  lyra-scrobble   Last.fm scrobbling with offline queue, not yet used by the app
   lyra-app        The `lyra` binary and GPU-accelerated Rune UI
 android/          libhybris runtime, linker shim, Android stubs, pinned FairPlay lockfile
 packaging/        Linux desktop entry and scalable SVG app icon

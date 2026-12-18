@@ -24,7 +24,7 @@ mod sound;
 
 use rune::{Color, Cx, El, ScrollSpec, Transition, col, el, row, text, text_input};
 
-use crate::app::{LibTab, Lyra, Page, Panel};
+use crate::app::{LibTab, Lyra, Page, Panel, SidebarLogo};
 use crate::icons;
 use crate::theme::{self, Palette, Theme};
 use kit::{Tint, glass, glass_btn, ic, icon_btn};
@@ -204,7 +204,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     root = root
         .child(sidebar(
             s,
-            chrome_lead,
+            insets.leading,
             sh.sidebar_w,
             sh.sidebar_visible,
             sh.overlay_mode,
@@ -500,17 +500,22 @@ pub(super) fn section_header(key: &str, label: &str, top_pad: f32, t: Theme) -> 
         .child(text(label).font(theme::SIDEBAR_SECTION).color(t.text3))
 }
 
+const SEARCH_INSET: f32 = 10.0;
+const SEARCH_HEIGHT: f32 = 30.0;
+// Match the sidebar's upper-left corner when Search occupies the top row.
+const SEARCH_RADIUS: f32 = PANEL_R - SEARCH_INSET;
+
 fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
     let has_query = !s.query.text.trim().is_empty();
     let on_page = s.page == Page::Search;
     let mut box_ = row()
         .key("sidebar-search-box")
         .w_full()
-        .h(30.0)
+        .h(SEARCH_HEIGHT)
         .px(9.0)
         .gap(6.0)
         .center_y()
-        .radius(9.0)
+        .radius(SEARCH_RADIUS)
         .continuous_corners()
         .fill(if on_page {
             t.glass.sel
@@ -580,11 +585,7 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
                 ),
         );
     }
-    el().key("sidebar-search-wrap")
-        .w_full()
-        .px(10.0)
-        .pb(10.0)
-        .child(box_)
+    box_
 }
 
 fn sidebar(
@@ -596,36 +597,82 @@ fn sidebar(
     above_bar: bool,
     t: Theme,
 ) -> El {
-    let header = row()
-        .key("sidebar-head")
-        .h(TOP - INSET)
-        .w_full()
-        .pl(leading.max(14.0))
-        .pr(6.0)
-        .center_y()
-        .window_drag()
-        .child(el().grow(1.0))
-        .child(
-            icon_btn(
-                "toggle-sidebar",
-                &icons::SIDEBAR,
-                16.0,
-                t.text2,
-                "Hide sidebar",
-                t,
-            )
-            .on_press(move |s: &mut Lyra| {
-                if overlay_mode {
-                    s.sidebar_overlay = false;
+    let toggle = icon_btn(
+        "toggle-sidebar",
+        &icons::SIDEBAR,
+        16.0,
+        t.text2,
+        "Hide sidebar",
+        t,
+    )
+    .on_press(move |s: &mut Lyra| {
+        if overlay_mode {
+            s.sidebar_overlay = false;
+        } else {
+            s.sidebar_open = false;
+            s.save_soon();
+        }
+    });
+    let search = sidebar_search(s, open && !overlay_mode, t);
+    let header = if s.sidebar_logo == SidebarLogo::None {
+        row()
+            .key("sidebar-head")
+            .w_full()
+            .h(SEARCH_HEIGHT + 2.0 * SEARCH_INSET)
+            .pl(leading.max(SEARCH_INSET))
+            .pr(8.0)
+            .center_y()
+            .gap(6.0)
+            .child(el().grow(1.0).shrink().min_w(0.0).child(search))
+            .child(toggle)
+    } else {
+        // Leave four SVG units around the Apple artwork for antialiasing at fractional scales.
+        let (mark, label, padding, max_scale) = if s.sidebar_logo == SidebarLogo::Lyra {
+            (&icons::LYRA_WORDMARK, "Lyra", 0.0, 0.68)
+        } else {
+            (&icons::APPLE_MUSIC_WORDMARK, "Apple Music", 4.0, 0.66)
+        };
+        let inset = leading.max(14.0);
+        let available = (width - inset - 42.0).max(0.0);
+        let scale = (available / (mark.view - 2.0 * padding)).min(max_scale);
+        let left = inset - padding * scale;
+        let size = mark.view * scale;
+        // Rune icons are square. Only expose the wordmark's painted band to layout.
+        let wordmark = el()
+            .key("sidebar-wordmark")
+            .label(label)
+            .size(size, 35.0 * scale)
+            .clip_rounded(0.0)
+            .offset(
+                0.0,
+                if s.sidebar_logo == SidebarLogo::Lyra {
+                    1.0
                 } else {
-                    s.sidebar_open = false;
-                    s.save_soon();
-                }
-            }),
-        );
+                    0.0
+                },
+            )
+            .child(ic(mark, size, t.text).absolute(0.0, 0.0).a11y_hidden());
+        let header = row()
+            .key("sidebar-head")
+            .h(48.0)
+            .w_full()
+            .pl(left)
+            .pr(8.0)
+            .center_y()
+            .window_drag()
+            .child(wordmark)
+            .child(el().grow(1.0))
+            .child(toggle);
+        col().w_full().child(header).child(
+            el().key("sidebar-search-wrap")
+                .w_full()
+                .px(SEARCH_INSET)
+                .pb(SEARCH_INSET)
+                .child(search),
+        )
+    };
 
     let mut list = col().key("nav").w_full().gap(1.0).px(10.0);
-    list = list.child(section_header("sec-apple", "Apple Music", 6.0, t));
     for n in browse_nav() {
         list = list.child(nav_row(s, n.key, n.label, n.icon, n.page, t));
     }
@@ -661,7 +708,6 @@ fn sidebar(
         .w(width)
         .h_full()
         .child(header)
-        .child(sidebar_search(s, open && !overlay_mode, t))
         .child(
             col()
                 .key("sidebar-scroll")

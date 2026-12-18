@@ -7,6 +7,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-18
+
+### Added
+- Turn on Discord Rich Presence in Settings → Desktop & MiniPlayer to share the current song, artist, artwork, progress and an Apple Music link. Sharing is off by default and clears when you pause or stop. Uploads without a catalog match stay private.
+- Choose Apple Music, Lyra or None under Settings → Appearance → Sidebar logo. None puts Search and the sidebar button on the same row.
+
+### Changed
+- The sidebar gives Search more room below the logo and aligns its rounded corners with the panel.
+
 ## [0.4.3] - 2026-12-18
 
 ### Added

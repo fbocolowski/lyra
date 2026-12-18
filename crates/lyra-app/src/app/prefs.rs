@@ -13,6 +13,14 @@ use super::{Lyra, Page};
 
 const PREFS_ID: &str = "lyra";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SidebarLogo {
+    #[default]
+    AppleMusic,
+    Lyra,
+    None,
+}
+
 /// Theme preference (`System` follows the OS appearance; default is `Dark`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Appearance {
@@ -56,6 +64,7 @@ pub struct Saved {
     pub reduce_transparency: bool,
     pub appearance: Appearance,
     pub accent: crate::theme::Accent,
+    pub sidebar_logo: SidebarLogo,
     /// Window frame: position (x, y) and content size (w, h) in physical pixels, maximized.
     pub window: Option<(i32, i32, u32, u32, bool)>,
     /// Pinned playlist ids, in pin-section order. Missing ids are ignored until they load.
@@ -83,6 +92,7 @@ pub struct Saved {
     pub miniplayer_on_top: bool,
     /// Show desktop notifications on track change while Lyra is unfocused.
     pub notifications: bool,
+    pub discord_presence: bool,
     /// Check GitHub for a newer Lyra automatically.
     pub check_updates: bool,
 }
@@ -101,6 +111,7 @@ impl Default for Saved {
             reduce_transparency: false,
             appearance: Appearance::Dark,
             accent: Default::default(),
+            sidebar_logo: SidebarLogo::default(),
             window: None,
             pinned_playlists: Vec::new(),
             playlist_order: Vec::new(),
@@ -113,6 +124,7 @@ impl Default for Saved {
             miniplayer_style: MiniStyle::Square,
             miniplayer_on_top: false,
             notifications: false,
+            discord_presence: false,
             check_updates: true,
         }
     }
@@ -145,6 +157,7 @@ impl Lyra {
             reduce_transparency: self.reduce_transparency,
             appearance: self.appearance,
             accent: self.accent,
+            sidebar_logo: self.sidebar_logo,
             window: self.window,
             pinned_playlists: self.pinned_playlists.clone(),
             playlist_order: self.playlist_order.clone(),
@@ -157,6 +170,7 @@ impl Lyra {
             miniplayer_style: self.mini.style,
             miniplayer_on_top: self.mini.on_top,
             notifications: self.notifications,
+            discord_presence: self.discord_presence,
             check_updates: self.auto_update_check,
         };
         if saved == self.saved {
@@ -199,6 +213,15 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         reduce_transparency: json_field(value, "reduce_transparency", fallback.reduce_transparency),
         appearance: json_field(value, "appearance", fallback.appearance),
         accent: json_field(value, "accent", fallback.accent),
+        sidebar_logo: json_field(
+            value,
+            "sidebar_logo",
+            if json_field(value, "lyra_wordmark", false) {
+                SidebarLogo::Lyra
+            } else {
+                fallback.sidebar_logo
+            },
+        ),
         window: json_field(value, "window", fallback.window),
         pinned_playlists: json_field(value, "pinned_playlists", fallback.pinned_playlists),
         playlist_order: json_field(value, "playlist_order", fallback.playlist_order),
@@ -211,6 +234,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         miniplayer_style: json_field(value, "miniplayer_style", fallback.miniplayer_style),
         miniplayer_on_top: json_field(value, "miniplayer_on_top", fallback.miniplayer_on_top),
         notifications: json_field(value, "notifications", fallback.notifications),
+        discord_presence: json_field(value, "discord_presence", false),
         check_updates: json_field(value, "check_updates", fallback.check_updates),
     }
 }
@@ -231,6 +255,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discord_is_opt_in_and_remembers_the_choice() {
+        assert!(!saved_from_value(&serde_json::json!({})).discord_presence);
+        assert!(
+            !saved_from_value(&serde_json::json!({"discord_presence": "true"})).discord_presence
+        );
+        let saved = Saved {
+            discord_presence: true,
+            ..Saved::default()
+        };
+        assert!(saved_from_value(&serde_json::to_value(saved).unwrap()).discord_presence);
+    }
+
+    #[test]
     fn listening_history_defaults_on_and_preserves_opt_out() {
         assert!(saved_from_value(&serde_json::json!({})).listening_history);
         let saved = Saved {
@@ -238,6 +275,32 @@ mod tests {
             ..Saved::default()
         };
         assert!(!saved_from_value(&serde_json::to_value(saved).unwrap()).listening_history);
+    }
+
+    #[test]
+    fn sidebar_logo_defaults_and_round_trips() {
+        assert_eq!(
+            saved_from_value(&serde_json::json!({})).sidebar_logo,
+            SidebarLogo::AppleMusic
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"lyra_wordmark": true})).sidebar_logo,
+            SidebarLogo::Lyra
+        );
+        for sidebar_logo in [
+            SidebarLogo::AppleMusic,
+            SidebarLogo::Lyra,
+            SidebarLogo::None,
+        ] {
+            let saved = Saved {
+                sidebar_logo,
+                ..Saved::default()
+            };
+            assert_eq!(
+                saved_from_value(&serde_json::to_value(saved).unwrap()).sidebar_logo,
+                sidebar_logo
+            );
+        }
     }
 
     #[test]

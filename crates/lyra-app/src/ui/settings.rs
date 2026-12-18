@@ -4,7 +4,7 @@ use lyra_core::QualityPref;
 use rune::{Color, El, col, el, row, secret_input, text, text_input};
 
 use super::pages::page_header;
-use crate::app::{AccountUi, Appearance, DrmUi, Load, Lyra, UpdateUi};
+use crate::app::{AccountUi, Appearance, DrmUi, Load, Lyra, SidebarLogo, UpdateUi};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, accent_btn, rise, secondary_btn};
@@ -158,23 +158,22 @@ pub(super) fn card_head(title: &str, body: &str, t: Theme) -> El {
         .child(text(body).font(theme::SMALL).color(t.text2).w_full().wrap())
 }
 
-fn appearance_card(s: &Lyra, t: Theme) -> El {
-    let options = [
-        (Appearance::System, "System"),
-        (Appearance::Light, "Light"),
-        (Appearance::Dark, "Dark"),
-    ];
-    let (seg_w, seg_h, pad) = (210.0, 28.0, 2.0);
+fn segmented_choice<T: Copy + Eq + Send + Sync + 'static>(
+    key: &str,
+    value: T,
+    options: [(T, &'static str); 3],
+    width: f32,
+    t: Theme,
+    select: fn(&mut Lyra, T, &mut rune::Tx),
+) -> El {
+    let (seg_w, seg_h, pad) = (width, 28.0, 2.0);
     let each = (seg_w - pad * 2.0) / 3.0;
-    let idx = options
-        .iter()
-        .position(|(a, _)| *a == s.appearance)
-        .unwrap_or(2);
-    let mut segs = row().key("appearance-segs");
+    let idx = options.iter().position(|(a, _)| *a == value).unwrap_or(2);
+    let mut segs = row().key(format!("{key}-segs"));
     for (i, (a, label)) in options.into_iter().enumerate() {
         let on = i == idx;
         segs = segs.child(
-            el().key(format!("theme-{label}"))
+            el().key(format!("{key}-{label}"))
                 .size(each, seg_h - pad * 2.0)
                 .center()
                 .radius(5.0)
@@ -184,9 +183,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
                 .checked(on)
                 .focusable(true)
                 .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
-                    s.appearance = a;
-                    tx.set_color_scheme(a.to_color_scheme());
-                    tx.color_motion(theme::SNAP);
+                    select(s, a, tx);
                     s.save_soon();
                 })
                 .child(
@@ -200,8 +197,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
                 ),
         );
     }
-    let segmented = el()
-        .key("appearance-segmented")
+    el().key(format!("{key}-segmented"))
         .role("segmented")
         .size(seg_w, seg_h)
         .padding(pad)
@@ -210,7 +206,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         .border(t.hair, t.sep)
         .motion(theme::SNAP)
         .child(
-            el().key("seg-indicator")
+            el().key(format!("{key}-indicator"))
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
                 .radius(5.0)
@@ -223,8 +219,32 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
                 .motion(theme::SNAP)
                 .a11y_hidden(),
         )
-        .child(segs);
+        .child(segs)
+}
 
+fn appearance_card(s: &Lyra, t: Theme) -> El {
+    let options = [
+        (Appearance::System, "System"),
+        (Appearance::Light, "Light"),
+        (Appearance::Dark, "Dark"),
+    ];
+    let segmented = segmented_choice("theme", s.appearance, options, 210.0, t, |s, a, tx| {
+        s.appearance = a;
+        tx.set_color_scheme(a.to_color_scheme());
+        tx.color_motion(theme::SNAP);
+    });
+    let logos = segmented_choice(
+        "sidebar-logo",
+        s.sidebar_logo,
+        [
+            (SidebarLogo::AppleMusic, "Apple Music"),
+            (SidebarLogo::Lyra, "Lyra"),
+            (SidebarLogo::None, "None"),
+        ],
+        264.0,
+        t,
+        |s, logo, _| s.sidebar_logo = logo,
+    );
     let mut colors = row().gap(5.0).center_y();
     for (color, name) in theme::Accent::OPTIONS {
         let selected = s.accent == color;
@@ -297,6 +317,22 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
                 .child(colors),
         )
         .child(el().w_full().h(t.hair).fill(t.sep_subtle))
+        .child(
+            row()
+                .w_full()
+                .min_h(36.0)
+                .flex_wrap()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text("Sidebar logo")
+                        .font(theme::BODY)
+                        .color(t.text)
+                        .grow(1.0),
+                )
+                .child(logos),
+        )
+        .child(el().w_full().h(t.hair).fill(t.sep_subtle))
         .child(toggle_row(
             "rm-switch",
             "Reduce motion",
@@ -339,6 +375,15 @@ fn desktop_card(s: &Lyra, t: Theme) -> El {
                 s.notifications = !s.notifications;
                 s.save_soon();
             },
+        ))
+        .child(el().w_full().h(t.hair).fill(t.sep_subtle))
+        .child(toggle_row(
+            "discord-presence",
+            "Discord Rich Presence",
+            "Show the song, artist, artwork and progress on your Discord profile while playing. Requires the Discord desktop app.",
+            s.discord_presence,
+            t,
+            Lyra::toggle_discord,
         ))
         .child(el().w_full().h(t.hair).fill(t.sep_subtle))
         .child(toggle_row(
@@ -827,4 +872,62 @@ pub fn switch(key: &str, label: &str, on: bool, t: Theme) -> El {
                 .shadow(1.0, 3.0, Color::BLACK.alpha(0.28))
                 .motion(theme::SNAP),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Page, Saved};
+    use crate::backend::Backend;
+    use rune::{Env, Runtime, TextEdit};
+
+    #[test]
+    fn discord_sharing_needs_only_one_switch() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2200.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert!(!rt.state.discord_presence);
+        rt.click("discord-presence");
+        rt.frame(0.3);
+        assert!(rt.state.discord_presence);
+        rt.click("discord-presence");
+        assert!(!rt.state.discord_presence);
+    }
+
+    #[test]
+    fn compact_sidebar_keeps_search_and_toggle_on_the_top_row() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 1800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+        let (_, before) = rt.find("sidebar-search-box").unwrap();
+        for logo in ["Lyra", "Apple Music"] {
+            rt.click(&format!("sidebar-logo-{logo}"));
+            rt.frame(0.3);
+            assert!(rt.find("sidebar-wordmark").is_some());
+            assert_eq!(rt.find("sidebar-search-box").unwrap().1, before);
+        }
+        rt.click("sidebar-logo-None");
+        rt.frame(0.3);
+        assert!(rt.find("sidebar-wordmark").is_none());
+        let (x, y) = rt.find("sidebar-search-box").unwrap();
+        let (button_x, button_y) = rt.find("toggle-sidebar").unwrap();
+        assert!(y < before && x < button_x && (y - button_y).abs() < 1.0);
+        rt.click("search-input");
+        rt.frame(0.3);
+        assert_eq!(rt.state.page, Page::Search);
+        rt.state.query = TextEdit::new("song");
+        rt.frame(0.3);
+        rt.click("sidebar-search-clear");
+        assert!(rt.state.query.text.is_empty());
+        rt.click("toggle-sidebar");
+        assert!(!rt.state.sidebar_open);
+    }
 }

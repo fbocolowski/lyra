@@ -195,6 +195,30 @@ impl Lyra {
         }
         self.sync_tray();
         self.sync_keep_awake();
+        self.sync_discord();
+    }
+
+    pub fn toggle_discord(&mut self) {
+        self.discord_presence = !self.discord_presence;
+        self.sync_discord();
+        self.save_soon();
+    }
+
+    fn sync_discord(&mut self) {
+        if !self.discord_presence || self.sync || self.be.mock {
+            self.discord = Default::default();
+            return;
+        }
+        let song = self.now.as_ref().filter(|_| {
+            self.status.state == lyra_core::PlayerState::Playing && self.settings.creds.signed_in()
+        });
+        self.discord.sync(
+            song,
+            self.play_seq,
+            (self.progress.position_ms(self.clock) / 1000.0) as u64,
+            (self.progress.duration_ms() / 1000.0) as u64,
+            &self.settings.creds.storefront,
+        );
     }
 
     /// Holds automatic suspend off while a song plays. Runs once per frame from `poll`, after every

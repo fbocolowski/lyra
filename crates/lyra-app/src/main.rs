@@ -7,6 +7,7 @@ mod account;
 mod app;
 mod art;
 mod backend;
+mod discord;
 mod icons;
 mod keep_awake;
 mod keys;

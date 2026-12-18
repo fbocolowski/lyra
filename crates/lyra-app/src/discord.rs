@@ -1,0 +1,414 @@
+//! Local Discord desktop IPC. Only the public application ID and public song metadata
+//! cross the socket. Playback never waits for Discord to start or acknowledge a frame.
+use lyra_core::Track;
+use serde_json::{Value, json};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const APPLICATION_ID: &str = "1583437952560926782";
+const RETRY: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub struct Presence {
+    sender: Option<Sender<Option<Value>>>,
+    last: Option<(u64, u64, u64)>,
+}
+
+impl Presence {
+    pub fn sync(
+        &mut self,
+        song: Option<&Track>,
+        play: u64,
+        position: u64,
+        duration: u64,
+        storefront: &str,
+    ) {
+        let Some(song) = song.filter(|song| public_song(song)) else {
+            if self.last.take().is_some()
+                && let Some(tx) = &self.sender
+            {
+                let _ = tx.send(None);
+            }
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let start = now.saturating_sub(position);
+        // The wall clock and the engine cross second boundaries on different frames.
+        if self
+            .last
+            .is_some_and(|(seq, at, len)| seq == play && len == duration && at.abs_diff(start) <= 1)
+        {
+            return;
+        }
+        if self.sender.is_none() {
+            let (tx, rx) = mpsc::channel();
+            if std::thread::Builder::new()
+                .name("discord-ipc".into())
+                .spawn(move || run(rx, connect, RETRY))
+                .is_err()
+            {
+                return;
+            }
+            self.sender = Some(tx);
+        }
+        if let Some(tx) = &self.sender {
+            if tx
+                .send(Some(activity(song, storefront, start, duration)))
+                .is_err()
+            {
+                self.sender = None;
+                self.last = None;
+            } else {
+                self.last = Some((play, start, duration));
+            }
+        }
+    }
+}
+
+fn public_song(song: &Track) -> bool {
+    !song.id.is_empty()
+        && song.id.bytes().all(|b| b.is_ascii_digit())
+        && !song.title.trim().is_empty()
+}
+
+fn label(s: &str) -> String {
+    s.trim().chars().take(128).collect()
+}
+
+fn activity(song: &Track, storefront: &str, start: u64, duration: u64) -> Value {
+    // Discord desktop RPC accepts Unix seconds, as opposed to gateway events.
+    let mut a = json!({
+        "type": 2,
+        "details": label(&song.title),
+        "timestamps": {"start": start},
+    });
+    if duration > 0 {
+        a["timestamps"]["end"] = json!(start.saturating_add(duration));
+    }
+    if !song.artist.trim().is_empty() {
+        a["state"] = json!(label(&song.artist));
+    }
+    if let Some(art) = &song.artwork {
+        let url = art.url(512);
+        if let Ok(uri) = url.parse::<ureq::http::Uri>()
+            && uri.scheme_str() == Some("https")
+            && uri.host().is_some_and(|h| h.ends_with(".mzstatic.com"))
+            && !url.contains(['@', '?', '#'])
+            && url.len() <= 256
+        {
+            a["assets"] = json!({"large_image":url});
+            if !song.album.trim().is_empty() {
+                a["assets"]["large_text"] = json!(label(&song.album));
+            }
+        }
+    }
+    let url = format!(
+        "https://music.apple.com/{}/song/{}",
+        crate::share::storefront(storefront),
+        song.id
+    );
+    a["buttons"] = json!([{"label":"Open in Apple Music","url":url}]);
+    a
+}
+
+fn socket_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        if let Some(dir) = std::env::var_os(key).map(PathBuf::from)
+            && dir.is_absolute()
+            && !dirs.contains(&dir)
+        {
+            if key == "XDG_RUNTIME_DIR" {
+                dirs.push(dir.clone());
+                for sub in [
+                    "app/com.discordapp.Discord",
+                    "app/dev.vencord.Vesktop",
+                    "snap.discord",
+                ] {
+                    dirs.push(dir.join(sub));
+                }
+            } else {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs.push(PathBuf::from("/tmp"));
+    dirs
+}
+
+fn connect() -> io::Result<UnixStream> {
+    for dir in socket_dirs() {
+        for n in 0..10 {
+            if let Ok(socket) = UnixStream::connect(dir.join(format!("discord-ipc-{n}"))) {
+                return handshake(socket, APPLICATION_ID);
+            }
+        }
+    }
+    Err(io::ErrorKind::NotConnected.into())
+}
+
+fn send(stream: &mut UnixStream, op: u32, data: &[u8]) -> io::Result<()> {
+    stream.write_all(&op.to_le_bytes())?;
+    stream.write_all(&(data.len() as u32).to_le_bytes())?;
+    stream.write_all(data)
+}
+
+fn receive(stream: &mut UnixStream) -> io::Result<(u32, Vec<u8>)> {
+    let mut header = [0; 8];
+    stream.read_exact(&mut header)?;
+    let op = u32::from_le_bytes(header[..4].try_into().unwrap());
+    let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+    if len > 65536 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut data = vec![0; len];
+    stream.read_exact(&mut data)?;
+    Ok((op, data))
+}
+
+fn reply(stream: &mut UnixStream, expected: &str) -> io::Result<()> {
+    for _ in 0..8 {
+        let (op, data) = receive(stream)?;
+        match op {
+            3 => send(stream, 4, &data)?,
+            4 if expected == "PONG" => return Ok(()),
+            1 => {
+                let v: Value = serde_json::from_slice(&data)?;
+                if v["evt"] == "ERROR" {
+                    break;
+                }
+                if v["evt"] == expected || v["nonce"] == expected {
+                    return Ok(());
+                }
+            }
+            _ => break,
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn handshake(mut stream: UnixStream, id: &str) -> io::Result<UnixStream> {
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    send(
+        &mut stream,
+        0,
+        &serde_json::to_vec(&json!({"v":1, "client_id":id}))?,
+    )?;
+    reply(&mut stream, "READY")?;
+    Ok(stream)
+}
+
+fn publish(stream: &mut UnixStream, activity: Option<&Value>, nonce: u64) -> io::Result<()> {
+    let nonce = nonce.to_string();
+    let payload = json!({
+        "cmd": "SET_ACTIVITY",
+        "args": {"pid": std::process::id(), "activity": activity},
+        "nonce": nonce,
+    });
+    send(stream, 1, &serde_json::to_vec(&payload)?)?;
+    reply(stream, &nonce)
+}
+
+fn run(
+    rx: mpsc::Receiver<Option<Value>>,
+    connect: impl Fn() -> io::Result<UnixStream>,
+    retry: Duration,
+) {
+    let mut socket = None;
+    let mut current = None;
+    let mut nonce = 0;
+    loop {
+        let event = if current.is_some() {
+            rx.recv_timeout(retry)
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match event {
+            Ok(next) => current = next,
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(mut stream) = socket {
+                    let _ = publish(&mut stream, None, nonce + 1);
+                }
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(stream) = &mut socket {
+                    if send(stream, 3, b"{}")
+                        .and_then(|_| reply(stream, "PONG"))
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    socket = None;
+                }
+            }
+        }
+        if socket.is_none() && current.is_some() {
+            socket = connect().ok();
+        }
+        // A pause, skip or opt-out may have arrived during the handshake.
+        loop {
+            match rx.try_recv() {
+                Ok(next) => current = next,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        if let Some(stream) = &mut socket {
+            nonce += 1;
+            if publish(stream, current.as_ref(), nonce).is_err() || current.is_none() {
+                socket = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lyra_core::Artwork;
+
+    fn song() -> Track {
+        Track {
+            id: "697195462".into(),
+            title: "One More Time".into(),
+            artist: "Daft Punk".into(),
+            album: "Discovery".into(),
+            artwork: Some(Artwork {
+                url_template: "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/fd/4a/77/fd4a77db-0ebc-d043-41a2-f32fa1bb0fb4/dj.qrikkdwj.jpg/{w}x{h}bb.jpg".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn catalog_only_and_no_private_urls() {
+        let mut track = song();
+        track.cloud_id = Some("i.private".into());
+        let a = activity(&track, "IN", 100, 320);
+        assert_eq!(a["type"], 2);
+        assert_eq!(a["timestamps"], json!({"start":100,"end":420}));
+        assert_eq!(a["assets"]["large_text"], "Discovery");
+        assert!(
+            a["assets"]["large_image"]
+                .as_str()
+                .unwrap()
+                .ends_with("/512x512bb.jpg")
+        );
+        assert_eq!(
+            a["buttons"][0]["url"],
+            "https://music.apple.com/in/song/697195462"
+        );
+        assert!(!a.to_string().contains("private"));
+        for url in [
+            "file:///private",
+            "https://example.org/private",
+            "https://a.mzstatic.com/art?token=private",
+        ] {
+            track.artwork.as_mut().unwrap().url_template = url.into();
+            assert!(activity(&track, "us", 0, 0).get("assets").is_none());
+        }
+        track.id = "i.private".into();
+        assert!(!public_song(&track));
+    }
+
+    #[test]
+    fn playback_updates_only_on_change_and_clears_when_paused() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = Presence {
+            sender: Some(tx),
+            ..Default::default()
+        };
+        let track = song();
+        p.sync(Some(&track), 1, 10, 320, "us");
+        let first = rx.try_recv().unwrap().unwrap();
+        p.sync(Some(&track), 1, 10, 320, "us");
+        assert!(rx.try_recv().is_err());
+        p.sync(Some(&track), 1, 80, 320, "us");
+        let seek = rx.try_recv().unwrap().unwrap();
+        assert!(seek["timestamps"]["start"].as_u64() < first["timestamps"]["start"].as_u64());
+        p.sync(None, 1, 80, 320, "us");
+        assert_eq!(rx.try_recv().unwrap(), None);
+        p.sync(Some(&track), 2, 0, 320, "us");
+        assert!(rx.try_recv().unwrap().is_some());
+        p.sync(Some(&Track::default()), 3, 0, 0, "us");
+        assert_eq!(rx.try_recv().unwrap(), None);
+    }
+
+    #[test]
+    fn ipc_recovers_after_discord_restart_and_clears_on_shutdown() {
+        let (tx, rx) = mpsc::channel();
+        let (peers, server) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run(
+                rx,
+                || {
+                    let (client, other) = UnixStream::pair()?;
+                    peers.send(other).unwrap();
+                    handshake(client, APPLICATION_ID)
+                },
+                Duration::from_millis(40),
+            )
+        });
+        tx.send(Some(json!({"details":"Test"}))).unwrap();
+        for attempt in 0..2 {
+            let mut s = server.recv_timeout(Duration::from_secs(3)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (op, hello) = receive(&mut s).unwrap();
+            assert_eq!(op, 0);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&hello).unwrap()["client_id"],
+                APPLICATION_ID
+            );
+            send(&mut s, 3, b"{}").unwrap();
+            assert_eq!(receive(&mut s).unwrap().0, 4);
+            send(&mut s, 1, br#"{"evt":"READY"}"#).unwrap();
+            let read_activity = |s: &mut UnixStream| loop {
+                let (op, data) = receive(s).unwrap();
+                if op == 3 {
+                    send(s, 4, &data).unwrap();
+                    continue;
+                }
+                let v: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(v["cmd"], "SET_ACTIVITY");
+                send(s, 1, &data).unwrap();
+                break v["args"]["activity"].clone();
+            };
+            assert_eq!(read_activity(&mut s)["details"], "Test");
+            if attempt == 1 {
+                drop(tx);
+                assert!(read_activity(&mut s).is_null());
+                break;
+            }
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "LYRA_DISCORD_LIVE=1 publishes a song on the local Discord profile for five seconds"]
+    fn live_discord() {
+        if std::env::var("LYRA_DISCORD_LIVE").as_deref() != Ok("1") {
+            return;
+        }
+        let mut socket = connect().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let result = publish(&mut socket, Some(&activity(&song(), "us", now, 320)), 1);
+        if result.is_ok() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        publish(&mut socket, None, 2).expect("Discord failed to acknowledge clear");
+        result.expect("Discord failed to acknowledge song");
+    }
+}

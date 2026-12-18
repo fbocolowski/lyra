@@ -103,6 +103,11 @@ The AppImage needs no terminal.
   connection, because Apple Music authorizes each play.
 - Media keys and lock-screen controls work through MPRIS2. Lyra also has tray controls,
   track notifications and a 10-band equalizer with presets.
+- Turn on **Settings → Desktop & MiniPlayer → Discord Rich Presence** to show the
+  current song, artist, cover art and progress on your Discord profile. Open the
+  Discord desktop app and allow activity sharing in Discord. Lyra reconnects
+  automatically. Sharing is off by default and stops when you pause. Personal
+  uploads without a catalog match stay private.
 
 ## Screenshots
 
@@ -148,7 +153,6 @@ change. To suggest a feature, or to ask for one of these sooner, open a
 
 - [ ] Better recommendations for autoplay and suggestions.
 - [ ] A sing-along mode that lowers the vocals so you can sing to the synced lyrics.
-- [ ] Discord Rich Presence, which shows the song you're playing on your Discord profile.
 - [ ] Last.fm scrobbling. The code for it is in `lyra-scrobble`, but the app doesn't use it yet.
 
 ### Library and playlists

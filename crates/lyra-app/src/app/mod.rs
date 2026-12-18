@@ -42,7 +42,7 @@ mod updates;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
 pub use playlists::{PlaylistDrag, PlaylistMenu, apply_track_order, is_favorite_songs};
-pub use prefs::{Appearance, Saved, load_saved};
+pub use prefs::{Appearance, Saved, SidebarLogo, load_saved};
 pub use sound::TrackInfoSheet;
 pub use updates::UpdateUi;
 
@@ -325,6 +325,7 @@ pub struct Lyra {
     pub reduce_transparency: bool,
     pub appearance: Appearance,
     pub accent: crate::theme::Accent,
+    pub sidebar_logo: SidebarLogo,
     pub saved: Saved,
     /// The window moved or resized since prefs were last written.
     pub placement_dirty: bool,
@@ -338,6 +339,8 @@ pub struct Lyra {
     pub mini: MiniState,
     /// Desktop track-change notifications toggle (off by default).
     pub notifications: bool,
+    pub discord_presence: bool,
+    discord: crate::discord::Presence,
     notifier: Notifier,
     last_notified_track: Option<String>,
     last_window_title: String,
@@ -484,6 +487,7 @@ impl Lyra {
             reduce_transparency: saved.reduce_transparency,
             appearance: saved.appearance,
             accent: saved.accent,
+            sidebar_logo: saved.sidebar_logo,
             window: saved.window,
             mini: MiniState {
                 active: saved.miniplayer,
@@ -493,6 +497,8 @@ impl Lyra {
                 controls_pinned: false,
             },
             notifications: saved.notifications,
+            discord_presence: saved.discord_presence,
+            discord: Default::default(),
             auto_update_check: saved.check_updates,
             saved,
             placement_dirty: false,

@@ -734,6 +734,10 @@ pub fn inspector(s: &Lyra, w: f32, t: Theme) -> El {
     )
 }
 
+const QUEUE_ROW_HEIGHT: f32 = 50.0;
+const QUEUE_GAP: f32 = 2.0;
+const QUEUE_LIMIT: usize = 30;
+
 pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El {
     let hdr_color = if on_dark {
         Color::WHITE.alpha(0.55)
@@ -746,7 +750,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         .px(12.0)
         .pt(12.0)
         .pb(20.0)
-        .gap(2.0);
+        .gap(QUEUE_GAP);
     let mut header = row().w_full().center_y().pl(8.0).pb(6.0).child(
         text(if s.now.is_some() {
             "Now playing"
@@ -796,7 +800,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     if let Some(tr) = &s.now {
         c = c.child(queue_row(s, tr, None, w, true, t, on_dark));
     }
-    let up = s.queue.upcoming(30);
+    let up = s.queue.upcoming(QUEUE_LIMIT);
     let explicit = s.queue.remaining();
     if up.is_empty() {
         if s.now.is_some() && s.queue.station().is_none() {
@@ -885,6 +889,46 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     c
 }
 
+fn queue_grip(k: usize, id: String, start: usize, end: usize, ink: Color) -> El {
+    el().key(format!("queue-grip-{k}"))
+        .size(22.0, 32.0)
+        .center()
+        .role("button")
+        .label("Drag to reorder")
+        .child(ic(&icons::GRIP, 14.0, ink))
+        .on_drag(
+            move |s: &mut Lyra, d: &mut rune::Drag, _: &mut rune::Tx| match d.phase {
+                Phase::Down => {
+                    s.queue_drag = Some(menu::QueueDrag {
+                        from: k,
+                        to: k,
+                        id: id.clone(),
+                    })
+                }
+                Phase::Move => {
+                    if let Some(drag) = &mut s.queue_drag {
+                        drag.to = (drag.from as f32 + d.dy / (QUEUE_ROW_HEIGHT + QUEUE_GAP))
+                            .round()
+                            .clamp(start as f32, (end - 1) as f32)
+                            as usize;
+                    }
+                }
+                Phase::Up => {
+                    if let Some(drag) = s.queue_drag.take()
+                        && !d.cancelled()
+                        && drag.from != drag.to
+                    {
+                        s.edit_queue(
+                            drag.from,
+                            &drag.id,
+                            crate::queue::QueueEdit::MoveTo(drag.to),
+                        );
+                    }
+                }
+            },
+        )
+}
+
 fn queue_row(
     s: &Lyra,
     tr: &Track,
@@ -926,7 +970,7 @@ fn queue_row(
     let mut r = row()
         .key(format!("q-{}-{}", tr.id, k.map(|k| k as i64).unwrap_or(-1)))
         .w(w)
-        .h(50.0)
+        .h(QUEUE_ROW_HEIGHT)
         .px(8.0)
         .gap(10.0)
         .center_y()
@@ -992,6 +1036,35 @@ fn queue_row(
             });
     } else if let Some(k) = k.filter(|_| s.queue.station().is_none()) {
         if k < s.queue.remaining() || s.repeat() == Repeat::Off {
+            let remaining = s.queue.remaining();
+            let (start, end) = if k < remaining {
+                (0, remaining)
+            } else {
+                (remaining, remaining + s.queue.suggestion_count())
+            };
+            let end = end.min(QUEUE_LIMIT);
+            if end > start + 1 {
+                if let Some(drag) = &s.queue_drag {
+                    if k == drag.from {
+                        r = r.fill(eq_c.alpha(0.16));
+                    } else if k == drag.to {
+                        let above = drag.to < drag.from;
+                        r = r.child(
+                            el().pin(
+                                Some(8.0),
+                                above.then_some(0.0),
+                                Some(8.0),
+                                (!above).then_some(0.0),
+                            )
+                            .h(2.0)
+                            .radius(1.0)
+                            .fill(eq_c)
+                            .a11y_hidden(),
+                        );
+                    }
+                }
+                r = r.child(queue_grip(k, tr.id.clone(), start, end, sub_c));
+            }
             r = r.child(menu::more_button(
                 format!("queue-more-{k}"),
                 "Queue options",

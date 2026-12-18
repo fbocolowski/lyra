@@ -176,6 +176,43 @@ mod tests {
     }
 
     #[test]
+    fn queue_drag_moves_a_song_without_starting_it() {
+        use crate::app::Panel;
+        use rune::{Env, Runtime};
+        let mut app = player();
+        app.boot();
+        app.panel = Panel::Queue;
+        app.autoplay = false;
+        let songs: Vec<_> = (0..5)
+            .map(|i| Track {
+                id: i.to_string(),
+                ..seed()
+            })
+            .collect();
+        app.play_tracks(songs.clone(), Start::Play);
+        let seq = app.play_seq;
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        for (from, to) in [(0, 3), (3, 0)] {
+            let (x, y) = rt.find(&format!("queue-grip-{from}")).unwrap();
+            let (_, dest) = rt.find(&format!("queue-grip-{to}")).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.frame(0.1);
+            rt.pointer_move(x, dest);
+            rt.frame(0.1);
+            assert_eq!(rt.state.queue_drag.as_ref().unwrap().to, to);
+            rt.pointer_up(x, dest);
+            rt.frame(0.1);
+            assert!(rt.state.queue_drag.is_none());
+            assert_eq!(rt.state.play_seq, seq);
+            assert_eq!(rt.state.queue.upcoming(4)[to], songs[1]);
+        }
+        assert_eq!(rt.state.queue.upcoming(4), songs[1..]);
+    }
+
+    #[test]
     fn queue_controls_edit_suggestions_without_skipping_playback() {
         use crate::app::Panel;
         use rune::{Env, Runtime};

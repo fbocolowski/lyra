@@ -40,6 +40,12 @@ pub struct OpenMenu {
     pub anchor: String,
 }
 
+pub struct QueueDrag {
+    pub from: usize,
+    pub to: usize,
+    pub id: String,
+}
+
 /// A playlist row being dragged by its grip, from row `from` towards row `to`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowDrag {

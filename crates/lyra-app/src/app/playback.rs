@@ -151,6 +151,7 @@ impl Lyra {
     /// A new queue item can replace a playing song before its final poll,
     /// even when both items have the same ID.
     pub(super) fn start_current(&mut self, reason: EndReason) {
+        self.queue_drag = None;
         self.finish_history(reason);
         self.open_current_at(0);
     }
@@ -374,6 +375,7 @@ impl Lyra {
         if self.queue.station().is_some() {
             return;
         }
+        self.queue_drag = None;
         self.queue.clear_upcoming();
         self.reset_recommendations();
         self.recommendations.cleared = true;

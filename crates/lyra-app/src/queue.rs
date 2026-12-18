@@ -57,6 +57,7 @@ pub struct Queue {
 
 #[derive(Clone, Copy)]
 pub enum QueueEdit {
+    MoveTo(usize),
     Up,
     Down,
     Next,
@@ -98,8 +99,9 @@ impl Queue {
         }
         let first = p + 1;
         let remaining = self.remaining();
-        // Adjacent moves stay within the manual or AutoPlay section.
-        let adjacent = match edit {
+        // Reorders stay within the manual or AutoPlay section.
+        let destination = match edit {
+            QueueEdit::MoveTo(to) => Some(to),
             QueueEdit::Up if k == 0 => return false,
             QueueEdit::Up => Some(k - 1),
             QueueEdit::Down => Some(k.saturating_add(1)),
@@ -110,11 +112,12 @@ impl Queue {
             if self.tracks[self.order[at]].id != id {
                 return false;
             }
-            if let Some(to) = adjacent {
+            if let Some(to) = destination {
                 if to >= remaining {
                     return false;
                 }
-                self.order.swap(at, first + to);
+                let entry = self.order.remove(at);
+                self.order.insert(first + to, entry);
                 return true;
             }
             if at < self.manual_end {
@@ -126,11 +129,12 @@ impl Queue {
             if self.repeat != Repeat::Off || self.suggested.get(at).is_none_or(|t| t.id != id) {
                 return false;
             }
-            if let Some(to) = adjacent {
+            if let Some(to) = destination {
                 if to < remaining || to - remaining >= self.suggested.len() {
                     return false;
                 }
-                self.suggested.swap(at, to - remaining);
+                let entry = self.suggested.remove(at).unwrap();
+                self.suggested.insert(to - remaining, entry);
                 return true;
             }
             let song = self.suggested.remove(at).unwrap();
@@ -141,7 +145,7 @@ impl Queue {
             self.tracks.len() - 1
         };
         match edit {
-            QueueEdit::Up | QueueEdit::Down => unreachable!(),
+            QueueEdit::Up | QueueEdit::Down | QueueEdit::MoveTo(_) => unreachable!(),
             QueueEdit::Remove => self.compact(),
             QueueEdit::Next => {
                 self.order.insert(first, index);

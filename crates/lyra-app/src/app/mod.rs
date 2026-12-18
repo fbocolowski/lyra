@@ -185,6 +185,7 @@ pub struct Lyra {
     pub menu: Option<OpenMenu>,
     /// Active playlist track row drag state, when reordering a user playlist.
     pub row_drag: Option<RowDrag>,
+    pub queue_drag: Option<crate::ui::menu::QueueDrag>,
     pub track_order: BTreeMap<String, Vec<String>>,
 
     pub home: Load<Vec<Shelf>>,
@@ -390,6 +391,7 @@ impl Lyra {
             hero_match: None,
             menu: None,
             row_drag: None,
+            queue_drag: None,
             track_order: saved.track_order.clone(),
             browse: Load::Idle,
             genres: Load::Idle,

@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-18
+
+### Changed
+- Autoplay has a labeled switch. Clear Queue sits beside the songs it clears.
+- Drag anywhere on an upcoming song to reorder it, just like a playlist in the sidebar. Other songs move aside as you drag. Click to play or use the “…” menu as before.
+
 ## [0.4.1] - 2026-12-18
 
 ### Added

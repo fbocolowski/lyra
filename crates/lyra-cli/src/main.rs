@@ -1,0 +1,224 @@
+//! `lyra-cli` — Command-line controller, headless player, and terminal UI for Lyra.
+
+mod cli;
+mod creds;
+mod format;
+mod remote;
+mod standalone;
+mod term;
+mod tui;
+
+use std::io::{self, IsTerminal};
+
+use cli::{CliAction, Command, GlobalOptions, ModeOverride};
+use standalone::Standalone;
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    let action = match cli::parse_args(std::env::args().skip(1)) {
+        Ok(action) => action,
+        Err(err) => {
+            eprintln!("lyra-cli: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let (code, native_playback_started) = match action {
+        CliAction::Help => {
+            println!("{}", cli::help_text());
+            (0, false)
+        }
+        CliAction::Version => {
+            println!("{}", cli::version_string());
+            (0, false)
+        }
+        CliAction::Run { opts, command } => dispatch(opts, command),
+    };
+
+    term::restore_terminal();
+
+    // Once FairPlay has initialized inside NativePlayback, its Android libraries cannot run
+    // standard exit handlers cleanly. Exit via `lyra_player::exit` to avoid hangs.
+    #[cfg(feature = "real")]
+    if native_playback_started {
+        lyra_player::exit(code);
+    }
+    #[cfg(not(feature = "real"))]
+    let _ = native_playback_started;
+
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn dispatch(opts: GlobalOptions, command: Command) -> (i32, bool) {
+    let command = match command {
+        Command::Default => {
+            if io::stdout().is_terminal() {
+                Command::Tui
+            } else {
+                println!("{}", cli::help_text());
+                return (0, false);
+            }
+        }
+        other => other,
+    };
+
+    match command {
+        Command::Tui => run_tui_command(opts),
+        Command::Search { .. }
+        | Command::Library { .. }
+        | Command::Album { .. }
+        | Command::Playlist { .. }
+        | Command::Artist { .. }
+        | Command::Lyrics { .. } => {
+            if opts.mode == ModeOverride::Remote {
+                eprintln!(
+                    "lyra-cli: catalog commands cannot be forced with `--remote`; omit `--remote` to query Apple Music directly"
+                );
+                return (1, false);
+            }
+            let runner = Standalone::new(opts.mock);
+            match runner.run_catalog_command(&command, opts.json) {
+                Ok(out) => {
+                    print!("{out}");
+                    (0, runner.native_playback_started())
+                }
+                Err(err) => {
+                    eprintln!("lyra-cli: {err}");
+                    (1, runner.native_playback_started())
+                }
+            }
+        }
+        Command::Play { ref target } => run_play_command(opts, target.as_deref()),
+        Command::Pause
+        | Command::Toggle
+        | Command::Next
+        | Command::Prev
+        | Command::Stop
+        | Command::Seek(_)
+        | Command::Vol(_)
+        | Command::Status
+        | Command::Queue => run_transport_command(opts, &command),
+        Command::Default => unreachable!(),
+    }
+}
+
+fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
+    let use_remote = match opts.mode {
+        ModeOverride::Remote => true,
+        ModeOverride::Standalone => false,
+        ModeOverride::Auto => !opts.mock && remote::is_gui_running(),
+    };
+
+    if use_remote {
+        let cmd = Command::Play {
+            target: target.map(str::to_string),
+        };
+        return match remote::RemoteClient::connect()
+            .and_then(|client| remote::run_remote_command(&client, &cmd, opts.json))
+        {
+            Ok(out) => {
+                print!("{out}");
+                (0, false)
+            }
+            Err(err) => {
+                eprintln!("lyra-cli: {err}");
+                (1, false)
+            }
+        };
+    }
+
+    let Some(id) = target else {
+        eprintln!(
+            "lyra-cli: `play` requires a track, album, or playlist ID in standalone mode \
+             (or start the Lyra GUI to resume over D-Bus)"
+        );
+        return (1, false);
+    };
+
+    let mut runner = Standalone::new(opts.mock);
+    match runner.play_target(id, opts.json) {
+        Ok(out) => {
+            print!("{out}");
+            (0, runner.native_playback_started())
+        }
+        Err(err) => {
+            eprintln!("lyra-cli: {err}");
+            (1, runner.native_playback_started())
+        }
+    }
+}
+
+fn run_transport_command(opts: GlobalOptions, command: &Command) -> (i32, bool) {
+    if opts.mode == ModeOverride::Standalone || opts.mock {
+        eprintln!(
+            "lyra-cli: transport commands (`status`, `queue`, `pause`, `seek`, `vol`, …) control a running Lyra GUI over D-Bus. \
+             Start Lyra, or use `lyra-cli play <id>` / `lyra-cli tui` for standalone playback."
+        );
+        return (1, false);
+    }
+
+    match remote::RemoteClient::connect()
+        .and_then(|client| remote::run_remote_command(&client, command, opts.json))
+    {
+        Ok(out) => {
+            print!("{out}");
+            (0, false)
+        }
+        Err(err) => {
+            eprintln!("lyra-cli: {err}");
+            (1, false)
+        }
+    }
+}
+
+fn run_tui_command(opts: GlobalOptions) -> (i32, bool) {
+    let use_remote = match opts.mode {
+        ModeOverride::Remote => true,
+        ModeOverride::Standalone => false,
+        ModeOverride::Auto => !opts.mock && remote::is_gui_running(),
+    };
+
+    if use_remote {
+        let client = match remote::RemoteClient::connect() {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("lyra-cli: {err}");
+                return (1, false);
+            }
+        };
+        let runner = Standalone::new(false);
+        let mut backend = tui::RemoteTuiBackend::new(client, runner.catalog());
+        return match tui::run_tui(&mut backend) {
+            Ok(()) => (0, false),
+            Err(err) => {
+                eprintln!("lyra-cli: {err}");
+                (1, false)
+            }
+        };
+    }
+
+    let mut runner = Standalone::new(opts.mock);
+    let playback = match runner.ensure_playback() {
+        Ok(pb) => pb,
+        Err(err) => {
+            eprintln!("lyra-cli: {err}");
+            return (1, runner.native_playback_started());
+        }
+    };
+    let mut backend = tui::StandaloneTuiBackend::new(
+        runner.catalog(),
+        playback,
+        runner.audio_defaults(),
+        runner.is_mock(),
+    );
+    match tui::run_tui(&mut backend) {
+        Ok(()) => (0, runner.native_playback_started()),
+        Err(err) => {
+            eprintln!("lyra-cli: {err}");
+            (1, runner.native_playback_started())
+        }
+    }
+}

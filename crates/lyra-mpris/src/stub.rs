@@ -2,7 +2,7 @@
 
 use lyra_core::{PlayerStatus, Track};
 
-use crate::{Command, MprisError};
+use crate::{Command, MprisError, RepeatMode};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PlatformMpris;
@@ -21,6 +21,15 @@ impl PlatformMpris {
         _volume: f64,
         _can_next: bool,
         _can_prev: bool,
+    ) {
+    }
+
+    pub(crate) fn update_control(
+        &self,
+        _shuffle: bool,
+        _repeat: RepeatMode,
+        _current: Option<&Track>,
+        _upcoming: &[&Track],
     ) {
     }
 }

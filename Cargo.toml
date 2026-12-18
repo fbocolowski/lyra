@@ -10,6 +10,7 @@ members = [
     "crates/lyra-mpris",
     "crates/lyra-scrobble",
     "crates/lyra-app",
+    "crates/lyra-cli",
 ]
 
 [workspace.package]

@@ -12,7 +12,9 @@ use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
 use lyra_core::{Artwork, AudioTraits, PlayerState, PlayerStatus, StreamQuality, Track};
-use lyra_mpris::{BUS_NAME, Command, Mpris, OBJECT_PATH};
+use lyra_mpris::{
+    BUS_NAME, CONTROL_INTERFACE, Command, ControlStatus, Mpris, OBJECT_PATH, QueueEntry, RepeatMode,
+};
 use zbus::blocking::{Connection, Proxy};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
@@ -405,6 +407,119 @@ fn stale_status_does_not_rewind_volume_or_seek() {
         (79_000_000..85_000_000).contains(&live),
         "Position rewound to {live}"
     );
+}
+
+#[test]
+#[ignore = "requires a D-Bus session bus; run with `dbus-run-session -- cargo test -p lyra-mpris -- --include-ignored`"]
+fn dbus_lyra_control_interface_roundtrip() {
+    let _bus = bus_lock();
+    let (tx, rx) = mpsc::channel();
+    let mpris = Mpris::start(move |cmd| {
+        let _ = tx.send(cmd);
+    })
+    .expect("failed to register MPRIS service on session bus");
+
+    let track = sample_track();
+    let mut next_track = sample_track();
+    next_track.id = "987654321".to_string();
+    next_track.title = "Solo".to_string();
+    next_track.duration_ms = 257_000;
+
+    let status = PlayerStatus {
+        state: PlayerState::Playing,
+        position: Duration::from_secs(45),
+        duration: Duration::from_millis(track.duration_ms),
+        disconnected_output: None,
+        quality: Some(StreamQuality {
+            codec: "alac".to_string(),
+            sample_rate: Some(192_000),
+            bit_depth: Some(24),
+            bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
+        }),
+    };
+
+    mpris.update(Some(&track), &status, 0.80, true, false);
+
+    let client = Connection::session().expect("failed to connect client to session bus");
+    let control_proxy = zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&client)
+        .destination(BUS_NAME)
+        .unwrap()
+        .path(OBJECT_PATH)
+        .unwrap()
+        .interface(CONTROL_INTERFACE)
+        .unwrap()
+        .cache_properties(CacheProperties::No)
+        .build()
+        .expect("failed to construct control proxy");
+
+    // Backwards-compatible fallback before update_control() is ever called.
+    let initial_queue_json: String = control_proxy.call("QueueJson", &()).unwrap();
+    let initial_queue: Vec<QueueEntry> = serde_json::from_str(&initial_queue_json).unwrap();
+    assert_eq!(initial_queue.len(), 1);
+    assert_eq!(initial_queue[0].id, "1440935467");
+    assert!(initial_queue[0].current);
+
+    // Populate shuffle/repeat + full queue snapshot via update_control().
+    mpris.update_control(true, RepeatMode::All, Some(&track), &[&next_track]);
+
+    let status_json: String = control_proxy.call("StatusJson", &()).unwrap();
+    let parsed: ControlStatus = serde_json::from_str(&status_json).unwrap();
+    assert_eq!(parsed.state, "Playing");
+    assert_eq!(parsed.track_id.as_deref(), Some("1440935467"));
+    assert_eq!(parsed.title.as_deref(), Some("Nights"));
+    assert_eq!(parsed.artist.as_deref(), Some("Frank Ocean"));
+    assert_eq!(parsed.album.as_deref(), Some("Blonde"));
+    assert!(
+        (45_000..50_000).contains(&parsed.position_ms),
+        "unexpected live position_ms: {}",
+        parsed.position_ms
+    );
+    assert_eq!(parsed.duration_ms, 215_000);
+    assert!((parsed.volume - 0.80).abs() < 1e-6);
+    assert!(parsed.shuffle);
+    assert_eq!(parsed.repeat, RepeatMode::All);
+    assert!(parsed.can_next);
+    assert!(!parsed.can_prev);
+    let q = parsed.quality.expect("expected quality snapshot");
+    assert_eq!(q.label, "24-bit/192 kHz ALAC");
+    assert_eq!(q.codec, "alac");
+    assert_eq!(q.sample_rate, Some(192_000));
+    assert_eq!(q.bit_depth, Some(24));
+    assert_eq!(q.channels, Some(2));
+    assert!(!q.spatial);
+
+    let queue_json: String = control_proxy.call("QueueJson", &()).unwrap();
+    let queue: Vec<QueueEntry> = serde_json::from_str(&queue_json).unwrap();
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].id, "1440935467");
+    assert_eq!(queue[0].title, "Nights");
+    assert!(queue[0].current);
+    assert_eq!(queue[1].id, "987654321");
+    assert_eq!(queue[1].title, "Solo");
+    assert_eq!(queue[1].duration_ms, 257_000);
+    assert!(!queue[1].current);
+
+    // PlayTrack delivers Command::PlayTrack and rejects empty track ids.
+    control_proxy
+        .call::<_, _, ()>("PlayTrack", &("987654321",))
+        .unwrap();
+    assert_eq!(recv_cmd(&rx), Command::PlayTrack("987654321".to_string()));
+    assert!(
+        control_proxy
+            .call::<_, _, ()>("PlayTrack", &("   ",))
+            .is_err()
+    );
+
+    // SetVolume delivers Command::SetVolume and clamps to [0.0, 1.0].
+    control_proxy
+        .call::<_, _, ()>("SetVolume", &(0.35f64,))
+        .unwrap();
+    assert_eq!(recv_cmd(&rx), Command::SetVolume(0.35));
+    let updated_json: String = control_proxy.call("StatusJson", &()).unwrap();
+    let updated: ControlStatus = serde_json::from_str(&updated_json).unwrap();
+    assert!((updated.volume - 0.35).abs() < 1e-6);
 }
 
 #[test]

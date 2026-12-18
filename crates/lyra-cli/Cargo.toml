@@ -1,0 +1,38 @@
+[package]
+name = "lyra-cli"
+description = "Command-line controller, headless player, and terminal UI for Lyra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "lyra-cli"
+path = "src/main.rs"
+
+[features]
+default = ["real"]
+# Real backends (Apple Music catalog + native Rust playback). Disable with
+# `--no-default-features` to build a mock-only binary; at runtime `lyra-cli --mock`
+# also uses `lyra_core::mock`.
+real = ["dep:lyra-apple", "dep:lyra-player"]
+
+[dependencies]
+dirs = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }
+lyra-apple = { workspace = true, optional = true }
+lyra-core = { workspace = true }
+lyra-mpris = { workspace = true }
+lyra-player = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { workspace = true }

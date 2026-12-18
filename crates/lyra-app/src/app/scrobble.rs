@@ -190,13 +190,13 @@ impl Lyra {
         self.lastfm.busy = false;
         match res {
             Ok((url, token)) => {
-                if !url.starts_with("https://") {
+                if crate::share::validate_external_url(&url).is_err() {
                     self.lastfm.error =
                         Some("Last.fm returned an unexpected authorization URL.".into());
                     return true;
                 }
                 if let Some(tx) = tx {
-                    let _ = tx.open_url(&url);
+                    let _ = crate::share::safe_open_url(tx, &url);
                 }
                 self.lastfm.status = LastFmStatus::AwaitingAuth { token, url };
                 self.lastfm.error = None;
@@ -210,10 +210,8 @@ impl Lyra {
 
     /// Re-opens the pending Last.fm browser authorization URL if it is HTTPS.
     pub fn lastfm_open_auth_url(&self, tx: &mut Tx) {
-        if let LastFmStatus::AwaitingAuth { url, .. } = &self.lastfm.status
-            && url.starts_with("https://")
-        {
-            let _ = tx.open_url(url);
+        if let LastFmStatus::AwaitingAuth { url, .. } = &self.lastfm.status {
+            let _ = crate::share::safe_open_url(tx, url);
         }
     }
 

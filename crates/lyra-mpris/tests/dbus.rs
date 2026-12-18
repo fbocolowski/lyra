@@ -441,6 +441,7 @@ fn dbus_lyra_control_interface_roundtrip() {
             channels: Some(2),
             spatial: false,
         }),
+        track_id: Some(track.id.clone()),
     };
 
     mpris.update(Some(&track), &status, 0.80, true, false);

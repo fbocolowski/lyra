@@ -311,6 +311,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: Some(aac_quality()),
+            track_id: Some(track.id.clone()),
         };
 
         // Without calling apply_control(), StatusJson and QueueJson still produce

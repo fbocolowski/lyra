@@ -53,7 +53,7 @@ fn disconnected_body(s: &Lyra, w: f32, t: Theme) -> El {
         .child(
             secondary_btn("lastfm-create-key", None, "Get API key", t).on_press(
                 |_: &mut Lyra, tx: &mut rune::Tx| {
-                    let _ = tx.open_url(LASTFM_API_ACCOUNT_URL);
+                    let _ = crate::share::safe_open_url(tx, LASTFM_API_ACCOUNT_URL);
                 },
             ),
         );

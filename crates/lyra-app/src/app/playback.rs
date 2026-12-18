@@ -937,6 +937,7 @@ impl Lyra {
         self.load_lyrics(&track.id);
         if st.state == PlayerState::Playing {
             self.maybe_notify_track(&track);
+            self.lastfm_now_playing(&track);
         }
         self.maybe_refill_station();
         self.refill_recommendations();

@@ -54,15 +54,25 @@ impl Client {
             .ok_or_else(|| ScrobbleError::Other("auth token missing".into()))
     }
 
-    pub(crate) fn get_session(&self, token: &str) -> Result<String, ScrobbleError> {
+    pub(crate) fn get_session_with_user(
+        &self,
+        token: &str,
+    ) -> Result<(String, Option<String>), ScrobbleError> {
         let params = vec![(Cow::Borrowed("token"), Cow::Borrowed(token))];
         let value = self.post("auth.getSession", params)?;
-        value
+        let key = value
             .pointer("/session/key")
             .and_then(Value::as_str)
             .filter(|key| !key.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| ScrobbleError::Other("session key missing".into()))
+            .ok_or_else(|| ScrobbleError::Other("session key missing".into()))?;
+        let username = value
+            .pointer("/session/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        Ok((key, username))
     }
 
     pub(crate) fn update_now_playing(

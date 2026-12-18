@@ -25,6 +25,7 @@ lyra-core = { workspace = true }
 lyra-apple = { workspace = true, optional = true }
 lyra-player = { workspace = true, optional = true }
 lyra-mpris = { workspace = true }
+lyra-scrobble = { workspace = true }
 rune = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

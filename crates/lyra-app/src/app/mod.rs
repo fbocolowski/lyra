@@ -34,6 +34,7 @@ mod playback;
 mod playlist_edit;
 mod playlists;
 mod prefs;
+mod scrobble;
 mod search;
 mod sound;
 mod startup;
@@ -43,6 +44,7 @@ mod updates;
 pub use account::{AccountUi, DrmUi, SettingsState};
 pub use playlists::{PlaylistDrag, PlaylistMenu, apply_track_order, is_favorite_songs};
 pub use prefs::{Appearance, Saved, SidebarLogo, load_saved};
+pub use scrobble::{LastFmState, LastFmStatus};
 pub use sound::TrackInfoSheet;
 pub use updates::UpdateUi;
 
@@ -254,7 +256,7 @@ pub struct Lyra {
     /// Identifies requests even when the same station is opened twice.
     station_seq: u64,
     pub listening_history: bool,
-    #[cfg(feature = "real")]
+    pub lastfm: LastFmState,
     play_tracker: lyra_core::play::PlayTracker,
     #[cfg(feature = "real")]
     history: Option<lyra_apple::activity::History>,
@@ -406,7 +408,7 @@ impl Lyra {
             recent: loaded.recent,
             startup,
             listening_history: saved.listening_history,
-            #[cfg(feature = "real")]
+            lastfm: LastFmState::new(saved.scrobble_enabled),
             play_tracker: Default::default(),
             #[cfg(feature = "real")]
             history: be.history(),
@@ -615,6 +617,8 @@ impl Lyra {
         fail_slot(&mut self.results, msg);
         fail_slot(&mut self.settings.lossless, msg);
         self.settings.lossless_request = None;
+        self.lastfm.busy = false;
+        self.lastfm.flushing = false;
         fail_map(&mut self.albums, msg);
         fail_map(&mut self.playlists, msg);
         fail_map(&mut self.artists, msg);
@@ -654,6 +658,7 @@ impl Lyra {
         self.prefetch_startup_art();
         self.boot_downloads();
         self.restore_account();
+        self.boot_scrobble();
         self.boot_updates();
     }
 

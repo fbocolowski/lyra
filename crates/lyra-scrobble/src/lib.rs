@@ -54,6 +54,24 @@ impl std::fmt::Debug for ScrobbleConfig {
     }
 }
 
+/// Session details returned by [`Scrobbler::finish_auth_with_user`].
+///
+/// `Debug` redacts the session key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthSession {
+    pub key: String,
+    pub username: Option<String>,
+}
+
+impl std::fmt::Debug for AuthSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthSession")
+            .field("key", &redact(&self.key))
+            .field("username", &self.username)
+            .finish()
+    }
+}
+
 /// Last.fm scrobbler. Clone is cheap (`Arc` inside); share one handle across the UI and workers.
 ///
 /// `Debug` reports whether a session is stored and how many scrobbles are queued. It does not
@@ -111,12 +129,22 @@ impl Scrobbler {
     /// already authorised. An empty string is treated as signed out. Scrobbles are still queued
     /// while signed out and submitted on the next successful [`Self::flush`].
     pub fn new(cfg: ScrobbleConfig, session_key: Option<String>) -> Self {
+        Self::with_queue_path(cfg, session_key, default_queue_path())
+    }
+
+    /// Like [`Self::new`], storing the offline queue at `queue_path` instead of the default
+    /// state file. Useful for isolated tests.
+    pub fn with_queue_path(
+        cfg: ScrobbleConfig,
+        session_key: Option<String>,
+        queue_path: PathBuf,
+    ) -> Self {
         Self::with_options(
             cfg,
             session_key,
             BuildOptions {
                 api_base: client::DEFAULT_API_BASE.to_string(),
-                queue_path: default_queue_path(),
+                queue_path,
                 clock: Arc::new(SystemClock),
             },
         )
@@ -165,10 +193,18 @@ impl Scrobbler {
     ///
     /// The key is never logged.
     pub fn finish_auth(&self, token: &str) -> Result<String, ScrobbleError> {
+        self.finish_auth_with_user(token).map(|session| session.key)
+    }
+
+    /// Like [`Self::finish_auth`], also returning the Last.fm username reported in the
+    /// `auth.getSession` response when present.
+    ///
+    /// The session key is never logged.
+    pub fn finish_auth_with_user(&self, token: &str) -> Result<AuthSession, ScrobbleError> {
         if token.is_empty() {
             return Err(ScrobbleError::Other("missing auth token".into()));
         }
-        let key = self.inner.client.get_session(token)?;
+        let (key, username) = self.inner.client.get_session_with_user(token)?;
         *lock(&self.inner.session) = Some(key.clone());
         {
             let mut runtime = lock(&self.inner.runtime);
@@ -180,7 +216,37 @@ impl Scrobbler {
                 self.save_queue(&runtime.queue);
             }
         }
-        Ok(key)
+        Ok(AuthSession { key, username })
+    }
+
+    /// Whether a non-empty Last.fm session key is currently held by this scrobbler.
+    pub fn is_signed_in(&self) -> bool {
+        self.active_session().is_some()
+    }
+
+    /// Whether Last.fm rejected the stored session key (error 9) and re-authorisation is needed.
+    pub fn session_invalid(&self) -> bool {
+        lock(&self.inner.runtime).session_invalid
+    }
+
+    /// Number of plays currently waiting in the offline scrobble queue.
+    pub fn queued_count(&self) -> usize {
+        lock(&self.inner.runtime).queue.scrobbles.len()
+    }
+
+    /// Clears the in-memory session key and invalid-session hold. Any queued scrobbles stay on
+    /// disk so they can be submitted after signing in again.
+    pub fn sign_out(&self) {
+        *lock(&self.inner.session) = None;
+        let mut runtime = lock(&self.inner.runtime);
+        runtime.session_invalid = false;
+        runtime.now_playing_key = None;
+        runtime.now_playing_unix = 0;
+    }
+
+    /// Returns the configured Last.fm API credentials (`Debug` redacts both fields).
+    pub fn config(&self) -> &ScrobbleConfig {
+        &self.inner.config
     }
 
     /// Tell Last.fm what is playing. Fire-and-forget: the HTTP call runs on its own thread.
@@ -289,6 +355,19 @@ impl Scrobbler {
     /// Scrobbles older than 14 days are dropped; Last.fm would ignore them.
     pub fn flush(&self) {
         let _guard = lock(&self.inner.flush_lock);
+        while self.flush_batch() {}
+    }
+
+    /// Like [`Self::flush`], bypassing any pending retry backoff window (for an explicit user
+    /// "Sync now" action). Still a no-op when signed out or while [`Self::session_invalid`] is set.
+    pub fn flush_now(&self) {
+        let _guard = lock(&self.inner.flush_lock);
+        {
+            let mut runtime = lock(&self.inner.runtime);
+            if !runtime.session_invalid && runtime.queue.next_attempt_unix != 0 {
+                runtime.queue.next_attempt_unix = 0;
+            }
+        }
         while self.flush_batch() {}
     }
 

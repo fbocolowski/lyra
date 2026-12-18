@@ -17,6 +17,7 @@ mod pages;
 mod player;
 mod playlists;
 mod radio;
+mod scrobble;
 mod settings;
 mod sound;
 

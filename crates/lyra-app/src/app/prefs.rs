@@ -79,6 +79,8 @@ pub struct Saved {
     pub volume: f32,
     pub autoplay: bool,
     pub listening_history: bool,
+    /// Enable Last.fm scrobbling when a Last.fm account is connected.
+    pub scrobble_enabled: bool,
     pub quality: QualityPref,
     /// Prefer Dolby Atmos (`ec-3`) when a track offers it, falling back to [`Self::quality`].
     pub dolby_atmos: bool,
@@ -133,6 +135,7 @@ impl Default for Saved {
             volume: 0.8,
             autoplay: true,
             listening_history: true,
+            scrobble_enabled: true,
             quality: QualityPref::HiResLossless,
             dolby_atmos: false,
             spatial_audio: SpatialMode::Auto,
@@ -178,6 +181,7 @@ impl Lyra {
             volume: self.volume,
             autoplay: self.autoplay,
             listening_history: self.listening_history,
+            scrobble_enabled: self.lastfm.enabled,
             quality: self.pref,
             dolby_atmos: self.dolby_atmos,
             spatial_audio: self.spatial_audio,
@@ -284,6 +288,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         page: field!(page),
         autoplay: field!(autoplay),
         listening_history: field!(listening_history),
+        scrobble_enabled: field!(scrobble_enabled),
         volume: field!(volume).clamp(0.0, 1.0),
         quality: field!(quality),
         dolby_atmos: field!(dolby_atmos),
@@ -349,6 +354,19 @@ mod tests {
             ..Saved::default()
         };
         assert!(!saved_from_value(&serde_json::to_value(saved).unwrap()).listening_history);
+    }
+
+    #[test]
+    fn scrobble_enabled_defaults_on_and_round_trips() {
+        assert!(saved_from_value(&serde_json::json!({})).scrobble_enabled);
+        assert!(saved_from_value(&serde_json::json!({"scrobble_enabled": "yes"})).scrobble_enabled);
+        let bare: Saved = serde_json::from_str("{}").unwrap();
+        assert!(bare.scrobble_enabled);
+        let saved = Saved {
+            scrobble_enabled: false,
+            ..Saved::default()
+        };
+        assert!(!saved_from_value(&serde_json::to_value(saved).unwrap()).scrobble_enabled);
     }
 
     #[test]

@@ -29,7 +29,8 @@ pub(super) fn page(s: &Lyra, w: f32, t: Theme) -> El {
         .child(rise(super::sound::playback_card(s, t), 2))
         .child(rise(appearance_card(s, t), 3))
         .child(rise(desktop_card(s, t), 4))
-        .child(rise(update_card(s, t), 5))
+        .child(rise(super::scrobble::card(s, w, t), 5))
+        .child(rise(update_card(s, t), 6))
 }
 
 fn card_sections(
@@ -60,7 +61,7 @@ fn setting_row(lbl: &str, control: El, t: Theme) -> El {
         .child(control)
 }
 
-fn status_line(dot: Color, msg: impl Into<String>, t: Theme) -> El {
+pub(super) fn status_line(dot: Color, msg: impl Into<String>, t: Theme) -> El {
     row()
         .gap(12.0)
         .center_y()
@@ -76,7 +77,7 @@ fn status_line(dot: Color, msg: impl Into<String>, t: Theme) -> El {
         )
 }
 
-fn status_row(dot: Color, msg: impl Into<String>, action: Option<El>, t: Theme) -> El {
+pub(super) fn status_row(dot: Color, msg: impl Into<String>, action: Option<El>, t: Theme) -> El {
     row()
         .w_full()
         .flex_wrap()
@@ -408,7 +409,7 @@ fn desktop_card(s: &Lyra, t: Theme) -> El {
     )
 }
 
-fn toggle_row(
+pub(super) fn toggle_row(
     key: &str,
     title: &str,
     subtitle: &str,
@@ -687,7 +688,7 @@ fn setup_block(s: &Lyra, t: Theme) -> El {
         .child(row().w_full().child(el().grow(1.0)).child(action))
 }
 
-fn maybe_press(btn: El, busy: bool, on_press: fn(&mut Lyra)) -> El {
+pub(super) fn maybe_press(btn: El, busy: bool, on_press: fn(&mut Lyra)) -> El {
     if busy {
         btn.opacity(0.6)
     } else {
@@ -814,7 +815,7 @@ fn sign_in_form(s: &Lyra, cta: &str, w: f32, t: Theme) -> El {
         .child(foot)
 }
 
-fn field(key: &str, lbl: &str, input: El, t: Theme) -> El {
+pub(super) fn field(key: &str, lbl: &str, input: El, t: Theme) -> El {
     flex_col()
         .key(key)
         .gap(5.0)

@@ -2111,6 +2111,7 @@ dependencies = [
  "lyra-core",
  "lyra-mpris",
  "lyra-player",
+ "lyra-scrobble",
  "rune",
  "serde",
  "serde_json",

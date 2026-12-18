@@ -1002,3 +1002,98 @@ fn shared_tracker_delivers_only_scrobbles_to_lastfm() {
         assert_eq!(queue_of(&h.scrobbler).len(), usize::from(sec == 90));
     }
 }
+
+#[test]
+fn accessors_sign_out_and_finish_auth_with_user() {
+    let server = ok_server();
+    let path = temp_queue("accessors");
+    let clock = ManualClock::new(UNIX_BASE);
+    let scrobbler = scrobbler(None, &server.base, &path, clock);
+
+    assert!(!scrobbler.is_signed_in());
+    assert!(!scrobbler.session_invalid());
+    assert_eq!(scrobbler.queued_count(), 0);
+    assert_eq!(scrobbler.config().api_key, "testkey");
+
+    let session = scrobbler.finish_auth_with_user("tok123").unwrap();
+    assert_eq!(session.key, "SESSIONKEY");
+    assert_eq!(session.username.as_deref(), Some("rj"));
+    let shown = format!("{session:?}");
+    assert!(!shown.contains("SESSIONKEY"));
+    assert!(shown.contains("rj"));
+    assert!(scrobbler.is_signed_in());
+    assert!(!scrobbler.session_invalid());
+
+    seed(&scrobbler, 2);
+    assert_eq!(scrobbler.queued_count(), 2);
+
+    {
+        let mut runtime = lock(&scrobbler.inner.runtime);
+        runtime.session_invalid = true;
+    }
+    assert!(scrobbler.session_invalid());
+
+    scrobbler.sign_out();
+    assert!(!scrobbler.is_signed_in());
+    assert!(!scrobbler.session_invalid());
+    assert_eq!(
+        scrobbler.queued_count(),
+        2,
+        "sign_out keeps offline queued scrobbles on disk"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn flush_now_bypasses_backoff_but_respects_invalid_session() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let fail_bg = Arc::clone(&fail);
+    let server = FakeLastFm::start(move |_| {
+        if fail_bg.load(Ordering::SeqCst) {
+            (403, error_body(16))
+        } else {
+            (
+                200,
+                r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.into(),
+            )
+        }
+    });
+    let path = temp_queue("flush_now");
+    let clock = ManualClock::new(UNIX_BASE);
+    let scrobbler = scrobbler(Some(SESSION), &server.base, &path, Arc::clone(&clock));
+    seed(&scrobbler, 1);
+
+    // First flush fails with retryable code 16 and installs backoff.
+    scrobbler.flush();
+    assert_eq!(scrobbler.queued_count(), 1);
+    assert_eq!(server.requests().len(), 1);
+
+    // Regular flush during backoff does not retry.
+    fail.store(false, Ordering::SeqCst);
+    scrobbler.flush();
+    assert_eq!(scrobbler.queued_count(), 1);
+    assert_eq!(server.requests().len(), 1);
+
+    // Explicit flush_now bypasses backoff and drains the queue immediately.
+    scrobbler.flush_now();
+    assert_eq!(scrobbler.queued_count(), 0);
+    assert_eq!(server.requests().len(), 2);
+
+    // Invalid session still blocks flush_now until re-auth.
+    seed(&scrobbler, 1);
+    lock(&scrobbler.inner.runtime).session_invalid = true;
+    scrobbler.flush_now();
+    assert_eq!(scrobbler.queued_count(), 1);
+    assert_eq!(server.requests().len(), 2);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn with_queue_path_uses_custom_queue_file() {
+    let path = temp_queue("custom_path");
+    let scrobbler = Scrobbler::with_queue_path(config(), Some(SESSION.into()), path.clone());
+    assert!(scrobbler.is_signed_in());
+    assert_eq!(scrobbler.queued_count(), 0);
+    let _ = std::fs::remove_file(&path);
+}

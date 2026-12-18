@@ -12,7 +12,7 @@ mod prebuffer;
 mod recent;
 
 use adapt::{Live, Renditions, Supervisor};
-pub use downloads::{download_store, media_cache};
+pub use downloads::{OFFLINE_LEASE_TTL_SECS, OfflineStatus, download_store, media_cache};
 use lyra_audio::{
     ChannelLayout, Decoder, Equalizer, Handoff, Output, Player, PlayerState as AudioState,
     QueueHandle,
@@ -569,15 +569,15 @@ impl Drop for Retiree {
 }
 
 /// A track ready to play, before its player starts.
-struct Opened {
-    decoder: Decoder,
-    quality: StreamQuality,
-    want: Want,
-    downloaded: bool,
-    renditions: Renditions,
-    cancels: Arc<Cancels>,
+pub(crate) struct Opened {
+    pub(crate) decoder: Decoder,
+    pub(crate) quality: StreamQuality,
+    pub(crate) want: Want,
+    pub(crate) downloaded: bool,
+    pub(crate) renditions: Renditions,
+    pub(crate) cancels: Arc<Cancels>,
     /// What a [`Supervisor`] needs. None when the track has one rendition.
-    supervised: Option<(Arc<FairPlay>, Canceller, ChannelLayout)>,
+    pub(crate) supervised: Option<(Arc<FairPlay>, Canceller, ChannelLayout)>,
 }
 
 /// Transport commands never wait on the work they replace. Each bumps `track_gen` and/or
@@ -589,6 +589,8 @@ pub struct NativePlayback {
     account: Arc<Mutex<Option<Arc<Account>>>>,
     agent: lyra_stream::Agent,
     creds: Mutex<Credentials>,
+    store: Option<lyra_stream::downloads::Store>,
+    offline_mode: Arc<AtomicBool>,
     state: Mutex<PlaybackState>,
     retiring: Arc<Retiring>,
     /// Incremented on `play`, `stop`, and `drm_sign_out` to cancel older track opens.
@@ -612,9 +614,9 @@ impl Default for NativePlayback {
 }
 
 #[derive(Clone, Copy)]
-struct OpenStamp {
-    track: u64,
-    seek: u64,
+pub(crate) struct OpenStamp {
+    pub(crate) track: u64,
+    pub(crate) seek: u64,
 }
 
 impl NativePlayback {
@@ -646,18 +648,43 @@ impl NativePlayback {
     /// Finds the installed FairPlay files and starts restoring a saved session in the
     /// background. Cheap; never blocks on the network.
     pub fn new() -> Self {
-        let account = Paths::discover().map(Account::new);
+        Self::new_with_offline(false)
+    }
+
+    /// Like [`Self::new`], initializing Offline Mode and preserving `mpl_db/kvs.sqlitedb`
+    /// when Offline Mode is enabled or fresh cached FairPlay leases exist on disk.
+    pub fn new_with_offline(offline_mode: bool) -> Self {
+        let store = downloads::system_store();
+        let preserve = downloads::startup_preserve_key_store(store.as_ref(), offline_mode);
+        let account =
+            Paths::discover().map(|p| Account::new_with_options(p, offline_mode, preserve));
         if let Some(account) = &account {
             account.restore();
         }
-        Self::with_account(account)
+        Self::with_parts(account, store, offline_mode)
     }
 
+    #[cfg(test)]
     fn with_account(account: Option<Arc<Account>>) -> Self {
+        Self::with_parts(account, None, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store(store: lyra_stream::downloads::Store) -> Self {
+        Self::with_parts(None, Some(store), false)
+    }
+
+    fn with_parts(
+        account: Option<Arc<Account>>,
+        store: Option<lyra_stream::downloads::Store>,
+        offline_mode: bool,
+    ) -> Self {
         Self {
             account: Arc::new(Mutex::new(account)),
             agent: lyra_stream::agent(),
             creds: Mutex::default(),
+            store,
+            offline_mode: Arc::new(AtomicBool::new(offline_mode)),
             state: Mutex::new(PlaybackState::Idle),
             retiring: Arc::default(),
             track_gen: AtomicU64::new(0),
@@ -671,7 +698,7 @@ impl NativePlayback {
     }
 
     fn account_opt(&self) -> Option<Arc<Account>> {
-        discover_account(&self.account)
+        discover_account(&self.account, self.offline_mode())
     }
 
     fn account(&self) -> Result<Arc<Account>> {
@@ -683,7 +710,7 @@ impl NativePlayback {
     }
 
     /// A catalog lookup that can run off the caller's thread.
-    fn resolver(&self) -> Resolver {
+    pub(crate) fn resolver(&self) -> Resolver {
         Resolver {
             agent: self.agent.clone(),
             creds: lock(&self.creds).clone(),
@@ -691,6 +718,8 @@ impl NativePlayback {
             recent: self.recent.clone(),
             account: self.account.clone(),
             resolved: self.resolved.clone(),
+            store: self.store.clone(),
+            offline_mode: self.offline_mode.clone(),
         }
     }
 
@@ -1032,6 +1061,13 @@ impl NativePlayback {
         if let Some(warmup) = warmup_cancel {
             cancels.add(warmup);
         }
+        if downloaded && !self.offline_mode() {
+            downloads::refresh_download_lease_async(
+                self.store.clone(),
+                fairplay.clone(),
+                track.clone(),
+            );
+        }
         Some(Ok(Opened {
             decoder,
             quality,
@@ -1044,8 +1080,9 @@ impl NativePlayback {
     }
 
     /// Opens a library song Apple serves as a plain file: no FairPlay, one rendition, and
-    /// nothing for a [`Supervisor`] to switch. None once superseded.
-    fn open_library_file(
+    /// nothing for a [`Supervisor`] to switch. Pinned uploads open directly from disk with
+    /// zero network calls or credentials. None once superseded.
+    pub(crate) fn open_library_file(
         &self,
         id: &str,
         renditions: Renditions,
@@ -1054,33 +1091,65 @@ impl NativePlayback {
         replay: Option<Resolver>,
     ) -> Option<Result<Opened>> {
         let superseded = || self.is_superseded(stamp);
-        // The reader handles rejected URLs during both probing and playback.
-        // Retrying the entire open here would refresh a rejected URL twice.
-        let resolver = replay.unwrap_or_else(|| self.resolver());
+        let downloaded = renditions.track.is_downloaded();
         let cancels = Cancels::with_wake(self.monitor_wake.clone());
-        let reader_cancels = cancels.clone();
-        let (decoder, renditions) = match off_thread(
-            "lyra-library-open",
-            Some(&self.signal),
-            superseded,
-            move |abandoned| {
-                let abandoned = abandoned.clone();
-                let reader =
-                    resolver.library_reader(&renditions.track, renditions.desired, move || {
-                        abandoned.load(Ordering::Acquire) || reader_cancels.is_stopped()
-                    })?;
-                let decoder = Decoder::library(reader, start).map_err(library_open_error)?;
-                Ok((decoder, renditions))
-            },
-        )?
-        .map_err(Error::Engine)
-        .and_then(|r| r.map_err(stream_err))
-        {
-            Ok(opened) => opened,
-            Err(e) => return Some(Err(e)),
+        let (decoder, renditions) = if downloaded {
+            match off_thread(
+                "lyra-library-open",
+                Some(&self.signal),
+                superseded,
+                move |_| {
+                    let decoder = downloads::open_pinned_library_decoder(&renditions.track, start)
+                        .unwrap_or_else(|| {
+                            Err(Error::Engine("invalid pinned library file path".into()))
+                        })?;
+                    Ok::<_, Error>((decoder, renditions))
+                },
+            )?
+            .map_err(Error::Engine)
+            .and_then(|r| r)
+            {
+                Ok(opened) => opened,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            // The reader handles rejected URLs during both probing and playback.
+            // Retrying the entire open here would refresh a rejected URL twice.
+            let resolver = replay.unwrap_or_else(|| self.resolver());
+            let reader_cancels = cancels.clone();
+            match off_thread(
+                "lyra-library-open",
+                Some(&self.signal),
+                superseded,
+                move |abandoned| {
+                    let abandoned = abandoned.clone();
+                    let reader = resolver.library_reader(
+                        &renditions.track,
+                        renditions.desired,
+                        move || abandoned.load(Ordering::Acquire) || reader_cancels.is_stopped(),
+                    )?;
+                    let decoder = Decoder::library(reader, start).map_err(library_open_error)?;
+                    Ok((decoder, renditions))
+                },
+            )?
+            .map_err(Error::Engine)
+            .and_then(|r| r.map_err(stream_err))
+            {
+                Ok(opened) => opened,
+                Err(e) => return Some(Err(e)),
+            }
         };
         let format = decoder.format();
-        log::info!("library file {id}: {} at {} Hz", format.codec, format.rate);
+        log::info!(
+            "library file {id}: {} at {} Hz{}",
+            format.codec,
+            format.rate,
+            if downloaded {
+                " (offline download)"
+            } else {
+                ""
+            }
+        );
         Some(Ok(Opened {
             quality: StreamQuality {
                 codec: format.codec.into(),
@@ -1092,7 +1161,7 @@ impl NativePlayback {
             },
             decoder,
             want: renditions.want,
-            downloaded: false,
+            downloaded,
             renditions,
             cancels,
             supervised: None,
@@ -1136,17 +1205,19 @@ impl NativePlayback {
 
 /// Everything a catalog lookup needs, owned so it can run on its own thread.
 #[derive(Clone)]
-struct Resolver {
-    agent: lyra_stream::Agent,
+pub(crate) struct Resolver {
+    pub(crate) agent: lyra_stream::Agent,
     creds: Credentials,
-    account: Arc<Mutex<Option<Arc<Account>>>>,
-    resolved: Arc<Mutex<Prefetched>>,
+    pub(crate) account: Arc<Mutex<Option<Arc<Account>>>>,
+    pub(crate) resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
+    store: Option<lyra_stream::downloads::Store>,
+    offline_mode: Arc<AtomicBool>,
     generation: u64,
 }
 
 impl Resolver {
-    fn recent(&self) -> Result<MutexGuard<'_, Recent>> {
+    pub(crate) fn recent(&self) -> Result<MutexGuard<'_, Recent>> {
         let cache = lock(&self.recent);
         if cache.generation != self.generation {
             return Err(Error::Unauthorized);
@@ -1156,9 +1227,16 @@ impl Resolver {
 
     /// Fast-path lookup checking pinned downloads, prefetched tracks, and recent cache
     /// without hitting the network or spawning a thread.
-    fn resolve_cached(&self, id: &str, pref: PlaybackPref) -> Result<Option<(StreamTrack, bool)>> {
-        if let Some(track) = downloads::pinned_track(id)? {
+    pub(crate) fn resolve_cached(
+        &self,
+        id: &str,
+        pref: PlaybackPref,
+    ) -> Result<Option<(StreamTrack, bool)>> {
+        if let Some(track) = downloads::pinned_track_in(self.store.as_ref(), id)? {
             return Ok(Some((track, false)));
+        }
+        if self.offline_mode.load(Ordering::Acquire) {
+            return Err(Error::Engine(downloads::OFFLINE_UNPINNED_MESSAGE.into()));
         }
         let key = (id.to_owned(), pref);
         let mut recent = self.recent()?;
@@ -1227,7 +1305,7 @@ impl Resolver {
             id,
             &wants,
             |song_id| {
-                discover_account(&self.account)?
+                discover_account(&self.account, self.offline_mode.load(Ordering::Acquire))?
                     .wait_fairplay(RESTORE_WAIT, || abandoned.load(Ordering::Acquire))
                     .ok()??
                     .hls_url(song_id)
@@ -1329,12 +1407,17 @@ fn open_with_refresh<T>(
     Some(result)
 }
 
-fn discover_account(slot: &Mutex<Option<Arc<Account>>>) -> Option<Arc<Account>> {
+fn discover_account(
+    slot: &Mutex<Option<Arc<Account>>>,
+    offline_mode: bool,
+) -> Option<Arc<Account>> {
     let mut slot = lock(slot);
     if slot.is_none()
         && let Some(paths) = Paths::discover()
     {
-        let account = Account::new(paths);
+        let store = downloads::system_store();
+        let preserve = downloads::startup_preserve_key_store(store.as_ref(), offline_mode);
+        let account = Account::new_with_options(paths, offline_mode, preserve);
         account.restore();
         *slot = Some(account);
     }
@@ -1354,7 +1437,7 @@ fn tokens(
 ) -> Result<(String, String, String)> {
     let mut media_user_token = creds.media_user_token;
     if media_user_token.is_empty() {
-        media_user_token = installed(discover_account(account))?
+        media_user_token = installed(discover_account(account, false))?
             .account()
             .map(|a| a.media_user_token)
             .map_err(|_| Error::Unauthorized)?;
@@ -1756,7 +1839,7 @@ impl NativePlayback {
             }
         };
         let mut resolved = resolved;
-        if resolved.is_library_file() {
+        if resolved.is_library_file() && track.duration_ms > 0 {
             // Only the library says how long its files are.
             resolved.song.duration_ms = track.duration_ms;
         }
@@ -1977,17 +2060,26 @@ impl Playback for NativePlayback {
     fn prefetch(&self, upcoming: &[Track], pref: PlaybackPref) -> Result<()> {
         // Claim before reading the tokens, so changing them later supersedes this prefetch.
         let claim = self.claim_prefetch();
-        let Ok((dev, mut_, storefront)) = self.tokens() else {
+        let offline = self.offline_mode();
+        let creds = (!offline).then(|| self.tokens().ok()).flatten();
+        let store = self.store.clone();
+        if creds.is_none() && store.is_none() {
             return Ok(());
-        };
+        }
         let agent = self.agent.clone();
         let account = self.account_opt();
         let wants = wants_for(pref);
         self.spawn_prefetch(claim, upcoming, pref, move |id, _| {
-            if let Some(track) = downloads::pinned_track(id)? {
+            if let Some(track) = downloads::pinned_track_in(store.as_ref(), id)? {
                 return Ok(track);
             }
-            resolve_track_fallbacks(&agent, &dev, &mut_, &storefront, id, &wants, |song_id| {
+            if offline {
+                return Err(Error::Engine(downloads::OFFLINE_UNPINNED_MESSAGE.into()));
+            }
+            let Some((dev, mut_, storefront)) = &creds else {
+                return Err(Error::Unauthorized);
+            };
+            resolve_track_fallbacks(&agent, dev, mut_, storefront, id, &wants, |song_id| {
                 account.as_ref()?.fairplay()?.hls_url(song_id)
             })
         })

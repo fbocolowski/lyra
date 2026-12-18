@@ -330,6 +330,10 @@ impl KeyCache {
         self.entries
             .retain(|(_, _, ctx, _)| ctx.epoch > stale_epoch);
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 pub(crate) fn spawn_ffi(
@@ -479,6 +483,16 @@ impl WarmWorker {
     }
 }
 
+/// Options controlling startup key-store preservation and offline behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StartOptions {
+    /// Start in Offline Mode: avoid network lease/token calls and fail fast on missing keys.
+    pub(crate) offline_mode: bool,
+    /// Preserve `mpl_db/kvs.sqlitedb` across startup so cached FairPlay leases can decrypt
+    /// pinned downloads offline until they expire.
+    pub(crate) preserve_key_store: bool,
+}
+
 /// The process-wide FairPlay session. Dropping the last handle does not stop it: it lives,
 /// with the session lock, until the process exits.
 pub struct FairPlay {
@@ -490,6 +504,8 @@ pub struct FairPlay {
     keys: Mutex<KeyCache>,
     ffi_worker: FfiWorker,
     warm_worker: WarmWorker,
+    offline_mode: AtomicBool,
+    preserved_key_store: AtomicBool,
     base_dir: PathBuf,
     _lock: File,
 }
@@ -522,12 +538,72 @@ impl FairPlay {
     /// can be retried. Apple asking for a sign-in fails the start (no one can answer here);
     /// the app signs in through [`Account`].
     pub fn start(paths: &Paths) -> Result<Arc<FairPlay>, Error> {
-        start_session(paths, None, true).map_err(|e| match e {
+        start_session(paths, None, true, StartOptions::default()).map_err(|e| match e {
             Error::Native(why) if why == SIGN_IN_CANCELLED => Error::NotSignedIn(
                 "Apple asked to sign in again; sign in to Apple Music in Lyra's Settings".into(),
             ),
             e => e,
         })
+    }
+
+    /// Starts FairPlay in offline-preserving mode: keeps `mpl_db/kvs.sqlitedb` intact and
+    /// skips network lease/token calls at startup so cached key leases can decrypt offline.
+    pub fn start_offline(paths: &Paths) -> Result<Arc<FairPlay>, Error> {
+        start_session(
+            paths,
+            None,
+            true,
+            StartOptions {
+                offline_mode: true,
+                preserve_key_store: true,
+            },
+        )
+        .map_err(|e| match e {
+            Error::Native(why) if why == SIGN_IN_CANCELLED => Error::NotSignedIn(
+                "Apple asked to sign in again; sign in to Apple Music in Lyra's Settings".into(),
+            ),
+            e => e,
+        })
+    }
+
+    /// Updates Offline Mode on the running session (lock-free).
+    pub fn set_offline_mode(&self, offline: bool) {
+        self.offline_mode.store(offline, Ordering::Release);
+        android::set_offline_mode(offline);
+    }
+
+    pub fn offline_mode(&self) -> bool {
+        self.offline_mode.load(Ordering::Acquire)
+    }
+
+    /// Synchronously opens `(adam_id, key_uri)` on an [`FFI_STACK_SIZE`] thread so Apple's
+    /// `SVFootHillSessionCtrl::getPersistentKey` caches the lease in `mpl_db/kvs.sqlitedb`.
+    /// Returns true if a valid key context was obtained.
+    pub fn warm_key_sync(&self, adam_id: &str, key_uri: &str) -> bool {
+        if adam_id.as_bytes().contains(&0) || key_uri.as_bytes().contains(&0) {
+            return false;
+        }
+        if self.has_cached_key(adam_id, key_uri) {
+            return true;
+        }
+        let cancel = Canceller::default();
+        run_ffi(true, "lyra-fairplay-warm-sync", || {
+            Ok(self.open_key_str(adam_id, key_uri, &cancel).is_ok())
+        })
+        .unwrap_or(false)
+    }
+
+    /// Clears stale cached keys from `mpl_db/kvs.sqlitedb`, evicts the in-memory key cache,
+    /// and resets Apple's FootHill contexts so the next online key request re-authorizes cleanly.
+    pub fn clear_stale_key_store(&self) -> Result<(), Error> {
+        lock(&self.keys).clear();
+        session::clear_key_store(&self.base_dir)?;
+        if let Some(_in) = self.ffi.enter() {
+            let _ = self.ffi_worker.run("lyra-fairplay-reset", || {
+                android::reset_key_contexts();
+            });
+        }
+        Ok(())
     }
 
     /// A decryptor with no key selected.
@@ -554,13 +630,26 @@ impl FairPlay {
             .filter(|id| !id.is_empty())
     }
 
+    #[cfg(test)]
     pub(crate) fn new_session(api: &'static ffi::Api, base_dir: PathBuf, lock: File) -> Arc<Self> {
+        Self::new_session_with_options(api, base_dir, lock, false, false)
+    }
+
+    pub(crate) fn new_session_with_options(
+        api: &'static ffi::Api,
+        base_dir: PathBuf,
+        lock: File,
+        offline_mode: bool,
+        preserved_key_store: bool,
+    ) -> Arc<Self> {
         Arc::new(FairPlay {
             api,
             ffi: FfiLock::default(),
             keys: Mutex::default(),
             ffi_worker: FfiWorker::default(),
             warm_worker: WarmWorker::default(),
+            offline_mode: AtomicBool::new(offline_mode),
+            preserved_key_store: AtomicBool::new(preserved_key_store),
             base_dir,
             _lock: lock,
         })
@@ -618,8 +707,23 @@ impl FairPlay {
             return Err(KeyFailure::Failed);
         };
         let begun = Instant::now();
-        for attempt in 0..=OPEN_KEY_RETRY_DELAYS.len() {
+        let offline = self.offline_mode.load(Ordering::Acquire);
+        let max_attempts = if offline {
+            0
+        } else {
+            OPEN_KEY_RETRY_DELAYS.len()
+        };
+        for attempt in 0..=max_attempts {
             if let Some(delay) = attempt.checked_sub(1).map(|i| OPEN_KEY_RETRY_DELAYS[i]) {
+                // If we preserved a previous kvs.sqlitedb and the first online key request failed,
+                // evict the stale key store once before retrying so Apple issues a fresh lease.
+                if attempt == 1
+                    && !offline
+                    && self.preserved_key_store.swap(false, Ordering::AcqRel)
+                {
+                    log::info!("evicting preserved FairPlay key store before online retry");
+                    let _ = self.clear_stale_key_store();
+                }
                 if begun.elapsed() + delay >= OPEN_KEY_BUDGET {
                     break;
                 }
@@ -725,10 +829,12 @@ pub(crate) fn start_session(
     paths: &Paths,
     login: Option<(&signin::Login, Ask)>,
     spawn_ffi: bool,
+    opts: StartOptions,
 ) -> Result<Arc<FairPlay>, Error> {
     let mut started = lock(&STARTED);
     if let Some(fairplay) = started.fairplay.clone() {
         let Some((login, ask)) = login else {
+            fairplay.set_offline_mode(opts.offline_mode);
             return Ok(fairplay);
         };
         // A sign-out removed mpl_db/; storeservicescore needs it to save the account.
@@ -769,7 +875,8 @@ pub(crate) fn start_session(
             paths.lib64_dir.display()
         )));
     }
-    session::clear_key_store(&paths.base_dir)?;
+    let preserve = login.is_none() && (opts.preserve_key_store || opts.offline_mode);
+    session::prepare_key_store(&paths.base_dir, preserve)?;
 
     let api = *started
         .api
@@ -780,8 +887,9 @@ pub(crate) fn start_session(
         .as_ref()
         .map(|(_, ask)| AskGuard::install(ask.clone()));
     let login = login.map(|(login, _)| login);
+    let offline_only = login.is_none() && opts.offline_mode;
     run_ffi(spawn_ffi, "lyra-fairplay-init", || {
-        init(api, paths, &device_info, login)
+        init(api, paths, &device_info, login, offline_only)
     })?;
     log::info!(
         "FairPlay ready via Android libraries ({}) in {:?}",
@@ -789,10 +897,18 @@ pub(crate) fn start_session(
         begun.elapsed()
     );
 
-    let fairplay = FairPlay::new_session(api, paths.base_dir.clone(), session_lock);
+    let fairplay = FairPlay::new_session_with_options(
+        api,
+        paths.base_dir.clone(),
+        session_lock,
+        offline_only,
+        preserve,
+    );
     started.fairplay = Some(fairplay.clone());
     drop(started);
-    fairplay.warm_prefetch_key();
+    if !offline_only {
+        fairplay.warm_prefetch_key();
+    }
     Ok(fairplay)
 }
 
@@ -891,6 +1007,7 @@ fn init(
     paths: &Paths,
     device_info: &str,
     login: Option<&signin::Login>,
+    offline_only: bool,
 ) -> Result<(), Error> {
     let base = path_cstring(&paths.base_dir, "session directory")?;
     let lib64 = path_cstring(&paths.lib64_dir, "lib64 directory")?;
@@ -902,7 +1019,7 @@ fn init(
         username: ptr::null(),
         password: ptr::null(),
         device_info: device.as_ptr(),
-        offline_only: 0,
+        offline_only: c_int::from(offline_only),
         auth_callback: Some(auth_callback),
         auth_user_data: ptr::null_mut(),
         state_callback: Some(state_callback),
@@ -1079,9 +1196,26 @@ impl lyra_stream::SampleDecryptor for Decryptor {
                 self.key = None;
                 Err(lyra_stream::Error::StaleKey)
             }
-            ret => Err(lyra_stream::Error::Decrypt(format!(
-                "FairPlay decrypt failed (code {ret}, {len} bytes)"
-            ))),
+            ret => {
+                // If we started with a preserved key store and hit a decrypt error while online,
+                // evict stale keys once and let AudioStream reopen and re-authorize seamlessly.
+                if !self.fairplay.offline_mode()
+                    && self
+                        .fairplay
+                        .preserved_key_store
+                        .swap(false, Ordering::AcqRel)
+                {
+                    log::warn!(
+                        "FairPlay decrypt failed with preserved key store (code {ret}); evicting stale keys to re-authorize"
+                    );
+                    let _ = self.fairplay.clear_stale_key_store();
+                    self.key = None;
+                    return Err(lyra_stream::Error::StaleKey);
+                }
+                Err(lyra_stream::Error::Decrypt(format!(
+                    "FairPlay decrypt failed (code {ret}, {len} bytes)"
+                )))
+            }
         }
     }
 }

@@ -44,9 +44,9 @@ impl Backend {
     /// Apple Music + native playback. Cheap: a saved FairPlay session restores on a
     /// background thread, so the window never waits for it.
     #[cfg(feature = "real")]
-    pub fn real(creds: Credentials) -> Self {
+    pub fn real(creds: Credentials, offline_mode: bool) -> Self {
         let apple = lyra_apple::AppleMusic::new(creds);
-        let native = Arc::new(lyra_player::NativePlayback::new());
+        let native = Arc::new(lyra_player::NativePlayback::new_with_offline(offline_mode));
         Self {
             catalog: Arc::new(apple.clone()),
             playback: native.clone(),
@@ -57,12 +57,12 @@ impl Backend {
     }
 
     /// Picks the backend for this launch: mock with `--mock` or without the `real` feature.
-    pub fn for_launch(mock_flag: bool) -> Self {
+    pub fn for_launch(mock_flag: bool, offline_mode: bool) -> Self {
         #[cfg(feature = "real")]
         if !mock_flag {
-            return Self::real(Credentials::default());
+            return Self::real(Credentials::default(), offline_mode);
         }
-        let _ = mock_flag;
+        let _ = (mock_flag, offline_mode);
         Self::mock()
     }
 

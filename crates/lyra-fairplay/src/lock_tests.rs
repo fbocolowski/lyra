@@ -454,3 +454,46 @@ fn canceller_sleep_wakes_immediately_on_cancel() {
     assert!(!worker.join().unwrap());
     assert!(t0.elapsed() < Duration::from_millis(100));
 }
+
+#[test]
+fn offline_mode_fails_fast_on_missing_key_and_warm_key_sync_caches_keys() {
+    with_deadline(|| {
+        reset();
+        let t = TempDir::new("offline-fast-fail");
+        let fp = mock_fairplay(&t);
+        fp.set_offline_mode(true);
+        assert!(fp.offline_mode());
+
+        FAIL_KEYS.store(true, SeqCst);
+        let begun = Instant::now();
+        let err = fp
+            .decryptor()
+            .open_key("42", "skd://itunes.apple.com/42")
+            .unwrap_err();
+        assert!(err.to_string().contains("FairPlay"));
+        // Single attempt only: no retry sleeps while offline.
+        assert_eq!(CALLS.load(SeqCst), 1);
+        assert!(begun.elapsed() < Duration::from_millis(250));
+
+        FAIL_KEYS.store(false, SeqCst);
+        fp.set_offline_mode(false);
+        assert!(fp.warm_key_sync("42", "skd://itunes.apple.com/42"));
+        let calls_after_warm = CALLS.load(SeqCst);
+        // Subsequent open hits the in-memory cache with zero FFI calls.
+        fp.decryptor()
+            .open_key("42", "skd://itunes.apple.com/42")
+            .unwrap();
+        assert_eq!(CALLS.load(SeqCst), calls_after_warm);
+
+        // Clearing stale key store removes kvs.sqlitedb and evicts cached keys.
+        let db = t.0.join("mpl_db");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(db.join("kvs.sqlitedb"), b"stale").unwrap();
+        fp.clear_stale_key_store().unwrap();
+        assert!(!db.join("kvs.sqlitedb").exists());
+        fp.decryptor()
+            .open_key("42", "skd://itunes.apple.com/42")
+            .unwrap();
+        assert_eq!(CALLS.load(SeqCst), calls_after_warm + 1);
+    });
+}

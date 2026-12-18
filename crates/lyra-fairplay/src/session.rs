@@ -177,6 +177,27 @@ pub(crate) fn clear_key_store(base_dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Preserves `mpl_db/kvs.sqlitedb` across startup so cached FairPlay content key leases
+/// remain available for offline playback until they expire or are evicted on stale-key errors.
+pub(crate) fn preserve_key_store(base_dir: &Path) -> Result<(), Error> {
+    let db = base_dir.join("mpl_db");
+    mkdir_private(&db)?;
+    if db.join("kvs.sqlitedb").is_file() {
+        log::info!("preserving FairPlay key store (mpl_db/kvs.sqlitedb) for offline playback");
+    }
+    Ok(())
+}
+
+/// Prepares `mpl_db` before `drm_init`: preserves `kvs.sqlitedb` when `preserve` is true,
+/// or clears stale cached keys otherwise.
+pub(crate) fn prepare_key_store(base_dir: &Path, preserve: bool) -> Result<(), Error> {
+    if preserve {
+        preserve_key_store(base_dir)
+    } else {
+        clear_key_store(base_dir)
+    }
+}
+
 /// A small session file without surrounding whitespace; None when missing, empty or larger
 /// than 64 KiB.
 pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
@@ -299,6 +320,55 @@ mod tests {
         clear_key_store(&t.0).unwrap();
         assert!(!db.join("kvs.sqlitedb").exists());
         assert!(!db.join("httpcache.sqlitedb-wal").exists());
+        assert!(db.join("accounts.sqlitedb").exists());
+    }
+
+    #[test]
+    fn preserve_key_store_keeps_cached_keys_intact_until_explicitly_cleared() {
+        let t = TempDir::new("kvs-preserve");
+        let db = t.0.join("mpl_db");
+        fs::create_dir_all(&db).unwrap();
+        fs::set_permissions(&db, Permissions::from_mode(0o755)).unwrap();
+        for name in [
+            "kvs.sqlitedb",
+            "kvs.sqlitedb-wal",
+            "kvs.sqlitedb-shm",
+            "kvs.db",
+            "accounts.sqlitedb",
+        ] {
+            fs::write(db.join(name), b"cached-key-material").unwrap();
+        }
+
+        // Offline / preserving startup leaves kvs.sqlitedb intact and tightens mpl_db to 0700.
+        prepare_key_store(&t.0, true).unwrap();
+        assert_eq!(
+            fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for name in [
+            "kvs.sqlitedb",
+            "kvs.sqlitedb-wal",
+            "kvs.sqlitedb-shm",
+            "kvs.db",
+            "accounts.sqlitedb",
+        ] {
+            assert_eq!(
+                fs::read(db.join(name)).unwrap(),
+                b"cached-key-material",
+                "{name} must be preserved"
+            );
+        }
+
+        // Explicit clear removes stale key store files while keeping accounts.sqlitedb.
+        prepare_key_store(&t.0, false).unwrap();
+        for gone in [
+            "kvs.sqlitedb",
+            "kvs.sqlitedb-wal",
+            "kvs.sqlitedb-shm",
+            "kvs.db",
+        ] {
+            assert!(!db.join(gone).exists(), "{gone} should be removed");
+        }
         assert!(db.join("accounts.sqlitedb").exists());
     }
 

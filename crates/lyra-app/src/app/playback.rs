@@ -333,6 +333,7 @@ impl Lyra {
                 }
                 if let Some(track) = self.now.clone() {
                     if !self.sync
+                        && !self.offline_mode
                         && (track.artist_id.is_none() || track.album_id.is_none())
                         && super::is_catalog_song_id(&track.id)
                     {
@@ -354,13 +355,19 @@ impl Lyra {
                         );
                     }
                     self.want_art(track.artwork.as_ref(), crate::art::LARGE);
-                    self.load_lyrics(&track.id);
+                    if !self.offline_mode {
+                        self.load_lyrics(&track.id);
+                    }
                     if !paused {
                         self.maybe_notify_track(&track);
-                        self.lastfm_now_playing(&track);
+                        if !self.offline_mode {
+                            self.lastfm_now_playing(&track);
+                        }
                     }
                 }
-                self.refill_recommendations();
+                if !self.offline_mode {
+                    self.refill_recommendations();
+                }
                 if moved {
                     self.progress.pin_seek(at);
                     let ms = at.max(0.0) as u64;
@@ -368,7 +375,7 @@ impl Lyra {
                 }
                 if paused {
                     self.spawn("pause", |be| be.playback.pause(), |_, _| false);
-                } else if !moved {
+                } else if !moved && !self.offline_mode {
                     // FairPlay became ready while this AAC session was opening.
                     self.maybe_upgrade_to_lossless();
                 }
@@ -402,6 +409,18 @@ impl Lyra {
                         self.wait_for_recommendations();
                     }
                 }
+            }
+            Err(e @ lyra_core::Error::DownloadKey) => {
+                log::warn!("play failed: {e}");
+                let message = if self.offline_mode {
+                    "This song's FairPlay key expired. Turn off Offline Mode briefly while online to refresh it."
+                        .to_owned()
+                } else {
+                    e.to_string()
+                };
+                self.show_toast(message);
+                self.finish_history(EndReason::Other);
+                self.status.state = PlayerState::Error;
             }
             Err(e) => {
                 self.note_session_error(&e);
@@ -913,6 +932,7 @@ impl Lyra {
             self.quality = st.quality.clone();
         }
         if !self.sync
+            && !self.offline_mode
             && (track.artist_id.is_none() || track.album_id.is_none())
             && super::is_catalog_song_id(&track.id)
         {
@@ -934,13 +954,19 @@ impl Lyra {
             );
         }
         self.want_art(track.artwork.as_ref(), crate::art::LARGE);
-        self.load_lyrics(&track.id);
+        if !self.offline_mode {
+            self.load_lyrics(&track.id);
+        }
         if st.state == PlayerState::Playing {
             self.maybe_notify_track(&track);
-            self.lastfm_now_playing(&track);
+            if !self.offline_mode {
+                self.lastfm_now_playing(&track);
+            }
         }
-        self.maybe_refill_station();
-        self.refill_recommendations();
+        if !self.offline_mode {
+            self.maybe_refill_station();
+            self.refill_recommendations();
+        }
         self.prefetch();
         true
     }
@@ -959,7 +985,13 @@ impl Lyra {
                 st
             }
             Err(err @ lyra_core::Error::DownloadKey) => {
-                return self.fail_playback(Some(err.to_string()));
+                let message = if self.offline_mode {
+                    "This song's FairPlay key expired. Turn off Offline Mode briefly while online to refresh it."
+                        .to_owned()
+                } else {
+                    err.to_string()
+                };
+                return self.fail_playback(Some(message));
             }
             Err(err) => {
                 self.note_session_error(&err);

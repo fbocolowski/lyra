@@ -158,6 +158,20 @@ impl ArtCache {
             .map(|a| a.palette)
             .unwrap_or_else(|| Palette::from_artwork(art))
     }
+
+    /// Clears cached `Missing` slots so artwork skipped while in Offline Mode can load online.
+    pub fn clear_missing(&mut self) {
+        self.map.retain(|_, entry| {
+            if matches!(entry.small, Slot::Missing) {
+                entry.small = Slot::Empty;
+            }
+            if matches!(entry.large, Slot::Missing) {
+                entry.large = Slot::Empty;
+            }
+            !matches!((&entry.small, &entry.large), (Slot::Empty, Slot::Empty))
+        });
+        self.order.retain(|key| self.map.contains_key(key));
+    }
 }
 
 fn touch_order(order: &mut VecDeque<String>, key: &str) {
@@ -186,26 +200,51 @@ fn remember(
     }
 }
 
-/// Worker side: bytes → square RGBA → palette.
+/// Worker side: local download store first, then remote HTTP unless `offline_mode` is on.
 pub fn fetch(
     be: &Backend,
     template: &str,
     url: &str,
     side: u32,
     check_downloads: bool,
+    offline_mode: bool,
 ) -> Option<Decoded> {
-    #[cfg(feature = "real")]
-    if check_downloads
-        && !be.mock
-        && let Some(bytes) = lyra_player::download_store()
-            .ok()
-            .and_then(|store| store.artwork(template))
+    fetch_with(
+        |tpl| {
+            #[cfg(feature = "real")]
+            if check_downloads && !be.mock {
+                return lyra_player::download_store()
+                    .ok()
+                    .and_then(|store| store.artwork(tpl));
+            }
+            let _ = (tpl, check_downloads);
+            None
+        },
+        |remote| be.catalog.image(remote).ok(),
+        template,
+        url,
+        side,
+        offline_mode,
+    )
+}
+
+pub(crate) fn fetch_with(
+    local_bytes: impl FnOnce(&str) -> Option<Vec<u8>>,
+    remote_bytes: impl FnOnce(&str) -> Option<Vec<u8>>,
+    template: &str,
+    url: &str,
+    side: u32,
+    offline_only: bool,
+) -> Option<Decoded> {
+    if let Some(bytes) = local_bytes(template)
         && let Some(decoded) = decode(&bytes, side)
     {
         return Some(decoded);
     }
-    let _ = (template, check_downloads);
-    let bytes = be.catalog.image(url).ok()?;
+    if offline_only {
+        return None;
+    }
+    let bytes = remote_bytes(url)?;
     decode(&bytes, side)
 }
 
@@ -404,5 +443,94 @@ mod tests {
             !cache.claim(tpl, SMALL),
             "ready large image satisfies subsequent small claims"
         );
+    }
+
+    fn test_png_1x1(rgb: [u8; 3]) -> Vec<u8> {
+        use flate2::{Compression, Crc, write::ZlibEncoder};
+        use std::io::Write;
+
+        fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(b"IHDR", &ihdr, &mut png);
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[0, rgb[0], rgb[1], rgb[2]]).unwrap();
+        let idat = enc.finish().unwrap();
+        chunk(b"IDAT", &idat, &mut png);
+        chunk(b"IEND", &[], &mut png);
+        png
+    }
+
+    #[test]
+    fn local_download_artwork_takes_precedence_and_offline_mode_skips_http() {
+        let local_png = test_png_1x1([220, 40, 60]);
+        let remote_png = test_png_1x1([40, 120, 220]);
+        let tpl = "https://example.test/cover/{w}x{h}.jpg";
+        let url = "https://example.test/cover/360x360.jpg";
+
+        // 1. Local download store artwork hits with zero remote HTTP call (even offline).
+        let decoded = super::fetch_with(
+            |t| {
+                assert_eq!(t, tpl);
+                Some(local_png.clone())
+            },
+            |_| panic!("must not fetch remotely when local download artwork exists"),
+            tpl,
+            url,
+            16,
+            true,
+        )
+        .expect("local PNG decodes");
+        assert_eq!(decoded.side, 16);
+
+        // 2. Missing local artwork in Offline Mode skips HTTP cleanly.
+        let offline_miss = super::fetch_with(
+            |_| None,
+            |_| panic!("must not hit HTTP in offline mode"),
+            tpl,
+            url,
+            16,
+            true,
+        );
+        assert!(offline_miss.is_none());
+
+        // 3. Missing local artwork while online falls back to remote HTTP.
+        let remote_hit = super::fetch_with(
+            |_| None,
+            |u| {
+                assert_eq!(u, url);
+                Some(remote_png.clone())
+            },
+            tpl,
+            url,
+            16,
+            false,
+        )
+        .expect("remote fallback decodes");
+        assert_eq!(remote_hit.side, 16);
+
+        // 4. Clearing missing slots lets offline misses retry once back online.
+        let mut cache = ArtCache::default();
+        assert!(cache.claim("miss", SMALL));
+        cache.finish("miss".into(), SMALL, None);
+        assert!(cache.claim("hit", SMALL));
+        cache.finish("hit".into(), SMALL, dummy(4));
+        assert!(!cache.claim("miss", SMALL));
+        cache.clear_missing();
+        assert!(cache.claim("miss", SMALL));
+        assert!(!cache.claim("hit", SMALL));
     }
 }

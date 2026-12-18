@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -13,9 +14,68 @@ use super::{Load, Lyra, Page};
 use crate::queue::Start;
 use crate::ui::menu::MenuTarget;
 
+/// Offline playback readiness of a single pinned track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackOfflineStatus {
+    /// Unencrypted uploaded/library file on disk (always plays with zero network and no DRM).
+    Ready,
+    /// FairPlay catalog track with a recently cached key lease in `mpl_db/kvs.sqlitedb`.
+    #[cfg_attr(not(feature = "real"), allow(dead_code))]
+    LeaseCached { expires_in_secs: u64 },
+    /// FairPlay catalog track whose key lease is missing or expired.
+    NeedsOnlineKey,
+}
+
+impl TrackOfflineStatus {
+    pub fn available_offline(self) -> bool {
+        matches!(self, Self::Ready | Self::LeaseCached { .. })
+    }
+
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Ready | Self::LeaseCached { .. } => "Available offline",
+            Self::NeedsOnlineKey => "Needs network to refresh key",
+        }
+    }
+
+    pub fn detail_label(self) -> String {
+        match self {
+            Self::Ready => "Available offline".into(),
+            Self::LeaseCached { expires_in_secs } => {
+                let hours = expires_in_secs / 3600;
+                if hours >= 1 {
+                    format!("Available offline · Key ~{hours}h")
+                } else {
+                    "Available offline · Key <1h".into()
+                }
+            }
+            Self::NeedsOnlineKey => "Needs network to refresh key".into(),
+        }
+    }
+}
+
+/// Aggregated offline readiness across all tracks in a pinned collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionOfflineStatus {
+    AllReady,
+    Partial { ready: usize, total: usize },
+    NeedsKey,
+}
+
+impl CollectionOfflineStatus {
+    pub fn badge_label(self) -> String {
+        match self {
+            Self::AllReady => "Available offline".into(),
+            Self::Partial { ready, total } => format!("{ready}/{total} available offline"),
+            Self::NeedsKey => "Needs network to refresh key".into(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub collections: Load<Vec<Collection>>,
+    pub statuses: HashMap<String, TrackOfflineStatus>,
     pub active: Option<Job>,
     pub selected: Option<Pin>,
     pub problem: Option<String>,
@@ -46,6 +106,11 @@ enum CacheAction {
     Clear,
 }
 
+type DownloadSnapshot = (
+    lyra_core::Result<Vec<Collection>>,
+    HashMap<String, TrackOfflineStatus>,
+);
+
 impl Lyra {
     pub(super) fn boot_downloads(&mut self) {
         if self.be.mock {
@@ -55,6 +120,25 @@ impl Lyra {
         self.update_cache(CacheAction::Limit(self.media_cache_gib));
     }
 
+    pub fn toggle_offline_mode(&mut self) {
+        self.offline_mode = !self.offline_mode;
+        let offline = self.offline_mode;
+        #[cfg(feature = "real")]
+        if let Some(native) = &self.be.native {
+            native.set_offline_mode(offline);
+        }
+        if !offline {
+            self.art.clear_missing();
+            self.show_toast("Offline Mode off — network access resumed");
+        } else {
+            self.show_toast("Offline Mode on — playing from downloads only");
+        }
+        self.save_soon();
+        if !self.be.mock {
+            self.refresh_downloads();
+        }
+    }
+
     pub fn load_downloads(&mut self) {
         if self.be.mock
             || self.downloads.busy()
@@ -62,32 +146,112 @@ impl Lyra {
         {
             return;
         }
-        self.downloads.collections = Load::Loading;
+        self.fetch_downloads(true);
+    }
+
+    pub fn refresh_downloads(&mut self) {
+        if self.be.mock || self.downloads.busy() {
+            return;
+        }
+        self.fetch_downloads(matches!(self.downloads.collections, Load::Idle));
+    }
+
+    fn fetch_downloads(&mut self, mark_loading: bool) {
+        if mark_loading {
+            self.downloads.collections = Load::Loading;
+        }
         let revision = self.downloads.revision;
         self.spawn(
             "load downloads",
-            |_| list(),
-            move |s, result| {
+            |_| list_with_statuses(),
+            move |s, (result, statuses)| {
                 if revision != s.downloads.revision {
                     return false;
                 }
-                s.receive_downloads(result);
+                s.receive_downloads(result, statuses);
                 true
             },
         );
     }
 
-    fn receive_downloads(&mut self, result: lyra_core::Result<Vec<Collection>>) {
-        if let Ok(items) = &result
+    fn receive_downloads(
+        &mut self,
+        result: lyra_core::Result<Vec<Collection>>,
+        statuses: HashMap<String, TrackOfflineStatus>,
+    ) {
+        self.downloads.statuses = statuses;
+        let collections = result.as_ref().ok().cloned();
+        self.downloads.collections = Load::from(result);
+        if let Some(items) = collections
             && (self.sync || self.page == Page::Library(super::LibTab::Downloaded))
         {
             self.want_arts(
                 items.iter().map(|entry| entry.artwork.as_ref()),
                 crate::art::SMALL,
-                16,
+                32,
             );
+            if let Some(selected) = self.downloads.selected.clone() {
+                self.want_download_collection_art(&selected);
+            }
         }
-        self.downloads.collections = Load::from(result);
+    }
+
+    pub fn select_download_collection(&mut self, pin: Pin) {
+        if self.downloads.selected.as_ref() == Some(&pin) {
+            self.downloads.selected = None;
+        } else {
+            self.want_download_collection_art(&pin);
+            self.downloads.selected = Some(pin);
+        }
+    }
+
+    fn want_download_collection_art(&mut self, pin: &Pin) {
+        let arts: Vec<_> = self
+            .downloads
+            .collections
+            .ready()
+            .and_then(|items| items.iter().find(|c| &c.pin == pin))
+            .into_iter()
+            .flat_map(|collection| {
+                collection
+                    .artwork
+                    .clone()
+                    .into_iter()
+                    .chain(collection.tracks.iter().filter_map(|t| t.artwork.clone()))
+            })
+            .take(32)
+            .collect();
+        self.want_arts(arts.iter().map(Some), crate::art::SMALL, 32);
+    }
+
+    pub fn track_offline_status(&self, track: &Track) -> TrackOfflineStatus {
+        if let Some(&status) = self.downloads.statuses.get(&track.id) {
+            return status;
+        }
+        if lyra_core::is_library_song_id(&track.id) {
+            TrackOfflineStatus::Ready
+        } else {
+            TrackOfflineStatus::NeedsOnlineKey
+        }
+    }
+
+    pub fn collection_offline_status(&self, collection: &Collection) -> CollectionOfflineStatus {
+        let total = collection.tracks.len();
+        if total == 0 {
+            return CollectionOfflineStatus::NeedsKey;
+        }
+        let ready = collection
+            .tracks
+            .iter()
+            .filter(|track| self.track_offline_status(track).available_offline())
+            .count();
+        if ready == total {
+            CollectionOfflineStatus::AllReady
+        } else if ready > 0 {
+            CollectionOfflineStatus::Partial { ready, total }
+        } else {
+            CollectionOfflineStatus::NeedsKey
+        }
     }
 
     pub fn pin_target(&mut self, target: &MenuTarget) {
@@ -95,6 +259,10 @@ impl Lyra {
             return;
         };
         if self.be.mock || self.downloads.busy() {
+            return;
+        }
+        if self.offline_mode {
+            self.show_toast("Turn off Offline Mode to download new music.");
             return;
         }
         let (title, artwork, mut tracks) = match target {
@@ -171,11 +339,11 @@ impl Lyra {
                     let _ = (be, collection, quality, pending);
                     Ok(())
                 };
-                (result, list())
+                (result, list_with_statuses())
             },
-            |s, (result, list)| {
+            |s, (result, (list, statuses))| {
                 s.downloads.active = None;
-                s.receive_downloads(list);
+                s.receive_downloads(list, statuses);
                 match result {
                     Ok(()) => s.show_toast("Download complete"),
                     Err(e) => {
@@ -197,8 +365,8 @@ impl Lyra {
         self.downloads.removing = true;
         self.spawn(
             "remove download",
-            move |_| remove(&pin),
-            |s, result| {
+            move |_| remove_with_statuses(&pin),
+            |s, (result, statuses)| {
                 s.downloads.removing = false;
                 match result {
                     Ok(collections) => {
@@ -210,7 +378,7 @@ impl Lyra {
                             s.downloads.selected = None;
                         }
                         s.downloads.problem = None;
-                        s.receive_downloads(Ok(collections));
+                        s.receive_downloads(Ok(collections), statuses);
                         s.show_toast("Download removed");
                     }
                     Err(e) => s.show_toast(e.to_string()),
@@ -310,28 +478,53 @@ pub(crate) fn downloadable_song(track: &Track) -> bool {
     track.playable()
         && !track.is_music_video
         && !track.id.is_empty()
-        && track.id.bytes().all(|b| b.is_ascii_digit())
+        && (track.id.bytes().all(|b| b.is_ascii_digit())
+            || lyra_core::is_library_song_id(&track.id))
 }
 
-fn list() -> lyra_core::Result<Vec<Collection>> {
+fn list_with_statuses() -> DownloadSnapshot {
     #[cfg(feature = "real")]
     {
-        lyra_player::download_store()?
-            .list()
-            .map_err(download_error)
+        match lyra_player::download_store() {
+            Ok(store) => {
+                let list = store.list().map_err(download_error);
+                let statuses = store
+                    .offline_statuses()
+                    .into_iter()
+                    .map(|(id, status)| {
+                        let mapped = match status {
+                            lyra_player::OfflineStatus::Ready => TrackOfflineStatus::Ready,
+                            lyra_player::OfflineStatus::LeaseCached {
+                                expires_in_secs, ..
+                            } => TrackOfflineStatus::LeaseCached { expires_in_secs },
+                            lyra_player::OfflineStatus::NeedsOnlineKey => {
+                                TrackOfflineStatus::NeedsOnlineKey
+                            }
+                        };
+                        (id, mapped)
+                    })
+                    .collect();
+                (list, statuses)
+            }
+            Err(e) => (Err(e), HashMap::new()),
+        }
     }
     #[cfg(not(feature = "real"))]
-    Ok(Vec::new())
+    (Ok(Vec::new()), HashMap::new())
 }
 
-fn remove(pin: &Pin) -> lyra_core::Result<Vec<Collection>> {
+fn remove_with_statuses(pin: &Pin) -> DownloadSnapshot {
     #[cfg(feature = "real")]
-    lyra_player::download_store()?
-        .remove(pin)
-        .map_err(download_error)?;
+    {
+        if let Err(e) = lyra_player::download_store()
+            .and_then(|store| store.remove(pin).map_err(download_error))
+        {
+            return (Err(e), HashMap::new());
+        }
+    }
     #[cfg(not(feature = "real"))]
     let _ = pin;
-    list()
+    list_with_statuses()
 }
 
 #[cfg(feature = "real")]
@@ -356,5 +549,116 @@ fn cache(action: CacheAction) -> lyra_core::Result<u64> {
             let _ = gib;
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Saved;
+    use crate::backend::Backend;
+
+    #[test]
+    fn downloadable_song_accepts_catalog_and_uploaded_library_songs() {
+        let catalog = Track {
+            id: "1450030121".into(),
+            ..Default::default()
+        };
+        let upload = Track {
+            id: "i.AbCd1234".into(),
+            ..Default::default()
+        };
+        let video = Track {
+            id: "1450030121".into(),
+            is_music_video: true,
+            ..Default::default()
+        };
+        let unplayable = Track {
+            id: "i.AbCd1234".into(),
+            availability: lyra_core::Availability::Unavailable,
+            ..Default::default()
+        };
+        assert!(downloadable_song(&catalog));
+        assert!(downloadable_song(&upload));
+        assert!(!downloadable_song(&video));
+        assert!(!downloadable_song(&unplayable));
+        assert!(!downloadable_song(&Track::default()));
+    }
+
+    #[test]
+    fn toggle_offline_mode_flips_state_and_schedules_save() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        assert!(!app.offline_mode);
+        app.toggle_offline_mode();
+        assert!(app.offline_mode);
+        assert!(app.prefs_save_at.is_some());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Offline Mode on"))
+        );
+
+        app.toggle_offline_mode();
+        assert!(!app.offline_mode);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Offline Mode off"))
+        );
+    }
+
+    #[test]
+    fn collection_offline_status_summarizes_ready_partial_and_needs_key() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        let upload = Track {
+            id: "i.Local1".into(),
+            title: "Upload".into(),
+            ..Default::default()
+        };
+        let drm_cached = Track {
+            id: "1001".into(),
+            title: "Cached DRM".into(),
+            ..Default::default()
+        };
+        let drm_expired = Track {
+            id: "1002".into(),
+            title: "Expired DRM".into(),
+            ..Default::default()
+        };
+        app.downloads
+            .statuses
+            .insert("i.Local1".into(), TrackOfflineStatus::Ready);
+        app.downloads.statuses.insert(
+            "1001".into(),
+            TrackOfflineStatus::LeaseCached {
+                expires_in_secs: 7200,
+            },
+        );
+        app.downloads
+            .statuses
+            .insert("1002".into(), TrackOfflineStatus::NeedsOnlineKey);
+
+        let col = |tracks: Vec<Track>| Collection {
+            pin: Pin {
+                kind: Kind::Playlist,
+                id: "p.1".into(),
+            },
+            title: "Mix".into(),
+            artwork: None,
+            expected: tracks.len(),
+            tracks,
+        };
+        assert_eq!(
+            app.collection_offline_status(&col(vec![upload.clone(), drm_cached.clone()])),
+            CollectionOfflineStatus::AllReady
+        );
+        assert_eq!(
+            app.collection_offline_status(&col(vec![upload, drm_expired.clone()])),
+            CollectionOfflineStatus::Partial { ready: 1, total: 2 }
+        );
+        assert_eq!(
+            app.collection_offline_status(&col(vec![drm_expired])),
+            CollectionOfflineStatus::NeedsKey
+        );
     }
 }

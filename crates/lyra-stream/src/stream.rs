@@ -467,11 +467,26 @@ impl Track {
         matches!(self.variant, Selected::File { .. })
     }
 
-    /// Whether this track plays from a pinned download on disk.
+    /// Whether this track plays from a pinned download on disk (either an encrypted
+    /// catalog stream or an unencrypted uploaded/library file).
     pub fn is_downloaded(&self) -> bool {
-        self.media
-            .as_ref()
-            .is_some_and(|media| media.file_url.starts_with("file:"))
+        match (&self.variant, &self.media) {
+            (Selected::File { url }, _) => url.starts_with("file:"),
+            (_, Some(media)) => media.file_url.starts_with("file:"),
+            _ => false,
+        }
+    }
+
+    /// Local filesystem path for a pinned unencrypted library file (`Selected::File` with a
+    /// `file:` URL). Returns `None` for remote files and encrypted streams.
+    pub fn local_file_path(&self) -> Option<std::path::PathBuf> {
+        let Selected::File { url } = &self.variant else {
+            return None;
+        };
+        if !url.starts_with("file:") {
+            return None;
+        }
+        url::Url::parse(url).ok()?.to_file_path().ok()
     }
 
     /// Whether the opening of the file (from byte 0) plays without the network: a pinned

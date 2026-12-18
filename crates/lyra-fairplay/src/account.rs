@@ -9,11 +9,12 @@
 
 use crate::signin::{self, Failure, FailureKind, Login, Secret};
 use crate::{
-    Ask, Error, FairPlay, Paths, SIGN_IN_CANCELLED, lock, session, signout, wait_timeout,
-    wait_timeout_while,
+    Ask, Error, FairPlay, Paths, SIGN_IN_CANCELLED, StartOptions, lock, session, signout,
+    wait_timeout, wait_timeout_while,
 };
 use lyra_core::{DrmAccount, DrmAuthStep, LosslessStatus};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ pub(crate) type Started = Result<Option<Arc<FairPlay>>, Error>;
 pub(crate) trait Native: Send + Sync {
     /// Session reuse without `login`, a sign-in with it ([`crate::start_session`]). Blocks;
     /// `Ask` is called on the native thread when Apple wants a verification code.
-    fn start(&self, paths: &Paths, login: Option<(&Login, Ask)>) -> Started;
+    fn start(&self, paths: &Paths, login: Option<(&Login, Ask)>, opts: StartOptions) -> Started;
 
     /// Whether threads running [`Self::start`] need [`crate::FFI_STACK_SIZE`].
     fn needs_ffi_stack(&self) -> bool {
@@ -36,8 +37,8 @@ pub(crate) trait Native: Send + Sync {
 struct Library;
 
 impl Native for Library {
-    fn start(&self, paths: &Paths, login: Option<(&Login, Ask)>) -> Started {
-        crate::start_session(paths, login, false).map(Some)
+    fn start(&self, paths: &Paths, login: Option<(&Login, Ask)>, opts: StartOptions) -> Started {
+        crate::start_session(paths, login, false, opts).map(Some)
     }
 
     fn needs_ffi_stack(&self) -> bool {
@@ -248,6 +249,8 @@ struct Inner {
     paths: Paths,
     native: Box<dyn Native>,
     timing: Timing,
+    offline_mode: AtomicBool,
+    preserve_key_store: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
     /// One sign-out at a time.
@@ -287,10 +290,38 @@ impl Account {
     /// The account for one process (create one: FairPlay and its session lock are per
     /// process). Cheap: reads only whether a session is saved.
     pub fn new(paths: Paths) -> Arc<Account> {
-        Account::with(paths, Box::new(Library), Timing::default())
+        Self::new_with_options(paths, false, false)
     }
 
+    /// Like [`Account::new`], configuring offline mode and whether startup preserves
+    /// `mpl_db/kvs.sqlitedb` so cached FairPlay leases can decrypt downloaded tracks offline.
+    pub fn new_with_options(
+        paths: Paths,
+        offline_mode: bool,
+        preserve_key_store: bool,
+    ) -> Arc<Account> {
+        Account::with_options(
+            paths,
+            Box::new(Library),
+            Timing::default(),
+            StartOptions {
+                offline_mode,
+                preserve_key_store,
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn with(paths: Paths, native: Box<dyn Native>, timing: Timing) -> Arc<Account> {
+        Self::with_options(paths, native, timing, StartOptions::default())
+    }
+
+    pub(crate) fn with_options(
+        paths: Paths,
+        native: Box<dyn Native>,
+        timing: Timing,
+        opts: StartOptions,
+    ) -> Arc<Account> {
         let mut snap = Snapshot::default();
         if has_session(&paths.base_dir) {
             // A saved session reads as signed in before it starts.
@@ -301,6 +332,8 @@ impl Account {
                 paths,
                 native,
                 timing,
+                offline_mode: AtomicBool::new(opts.offline_mode),
+                preserve_key_store: AtomicBool::new(opts.preserve_key_store),
                 state: Mutex::new(State {
                     snap,
                     ..State::default()
@@ -309,6 +342,24 @@ impl Account {
                 sign_out: Mutex::new(()),
             }),
         })
+    }
+
+    /// Enables or disables Offline Mode, forwarding immediately to any running FairPlay session.
+    pub fn set_offline_mode(&self, offline: bool) {
+        self.inner.offline_mode.store(offline, Ordering::Release);
+        if offline {
+            self.inner.preserve_key_store.store(true, Ordering::Release);
+        }
+        let fp = lock(&self.inner.state).fairplay.clone();
+        if let Some(fp) = fp {
+            fp.set_offline_mode(offline);
+        } else {
+            crate::android::set_offline_mode(offline);
+        }
+    }
+
+    pub fn offline_mode(&self) -> bool {
+        self.inner.offline_mode.load(Ordering::Acquire)
     }
 
     /// Completes a sign-out left on disk, then, if a saved session exists, starts FairPlay
@@ -487,7 +538,13 @@ impl Inner {
 
         let inner = self.clone();
         let run = move || {
-            let result = inner.native.start(&inner.paths, None);
+            let offline_mode = inner.offline_mode.load(Ordering::Acquire);
+            let opts = StartOptions {
+                offline_mode,
+                preserve_key_store: inner.preserve_key_store.load(Ordering::Acquire)
+                    || offline_mode,
+            };
+            let result = inner.native.start(&inner.paths, None, opts);
             inner.finish_restore(result);
         };
         if let Err(e) = Inner::spawn("lyra-fairplay-restore", self.native.needs_ffi_stack(), run) {
@@ -582,7 +639,10 @@ impl Inner {
                     .map(|inner| inner.answer(kind, attempt))
                     .unwrap_or_default()
             });
-            let result = inner.native.start(&inner.paths, Some((&login, ask)));
+            let result =
+                inner
+                    .native
+                    .start(&inner.paths, Some((&login, ask)), StartOptions::default());
             drop(login);
             inner.finish_sign_in(attempt, result);
         };
@@ -922,7 +982,12 @@ mod tests {
     }
 
     impl Native for Mock {
-        fn start(&self, paths: &Paths, login: Option<(&Login, Ask)>) -> Started {
+        fn start(
+            &self,
+            paths: &Paths,
+            login: Option<(&Login, Ask)>,
+            _opts: StartOptions,
+        ) -> Started {
             self.calls.fetch_add(1, Ordering::SeqCst);
             (self.script)(login, &paths.base_dir)
         }
@@ -1460,5 +1525,45 @@ mod tests {
             Err(lyra_core::Error::Unauthorized)
         ));
         assert!(t_fail.elapsed() < Duration::from_millis(150));
+    }
+
+    #[test]
+    fn offline_restore_preserves_key_store_flag_for_native_start() {
+        struct CaptureOpts(Arc<Mutex<Option<StartOptions>>>);
+        impl Native for CaptureOpts {
+            fn start(
+                &self,
+                _: &Paths,
+                login: Option<(&Login, Ask)>,
+                opts: StartOptions,
+            ) -> Started {
+                assert!(login.is_none());
+                *self.0.lock().unwrap() = Some(opts);
+                Ok(None)
+            }
+        }
+        let (t, _) = saved_dir("acct-offline-opts");
+        let seen = Arc::new(Mutex::new(None));
+        let a = Account::with_options(
+            paths(&t.0),
+            Box::new(CaptureOpts(seen.clone())),
+            fast(),
+            StartOptions {
+                offline_mode: true,
+                preserve_key_store: true,
+            },
+        );
+        assert!(a.offline_mode());
+        a.restore();
+        until("offline restore", || a.status().active);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(StartOptions {
+                offline_mode: true,
+                preserve_key_store: true,
+            })
+        );
+        a.set_offline_mode(false);
+        assert!(!a.offline_mode());
     }
 }

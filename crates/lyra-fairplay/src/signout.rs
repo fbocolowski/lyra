@@ -97,7 +97,7 @@ pub(crate) fn has_pending(dir: &Path) -> bool {
 /// Durably records a sign-out request before anything is deleted, merged with a marker
 /// that is already there (device wins). An error means nothing was recorded.
 pub(crate) fn mark_pending(dir: &Path, scope: Scope) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
+    crate::session::mkdir_private(dir)?;
     let path = dir.join(MARKER);
     let scope = match fs::read(&path) {
         Ok(text) => scope.max(Scope::parse(&text)),

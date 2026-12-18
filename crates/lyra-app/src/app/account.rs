@@ -443,7 +443,9 @@ impl Lyra {
         }
         self.spawn_drm_action("apple id sign-in", false, false, false, move |be| {
             let step = be.playback.drm_sign_in(&id, &pw);
-            drop(pw);
+            let mut pw_bytes = pw.into_bytes();
+            pw_bytes.fill(0);
+            std::hint::black_box(&pw_bytes);
             step
         });
     }

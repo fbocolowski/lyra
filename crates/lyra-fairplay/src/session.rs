@@ -2,10 +2,11 @@
 //! session-ready marker, the key store and the account's tokens.
 
 use crate::Error;
-use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Nine-field Android device string prefix without its last field, the Android ID.
 const DEVICE_INFO_PREFIX: &str = "Music/4.9/Android/10/Samsung S9/7663313/en-US/en-US/";
@@ -14,9 +15,15 @@ const LEGACY_ANDROID_ID: &str = "dc28071e981c439e";
 /// Saved sessions are reused only when this marker exists.
 pub(crate) const SESSION_READY: &str = "session-ready";
 
-/// Creates `dir` (and parents) with private 0700 permissions.
+/// Creates `dir` (and parents) with private 0700 permissions, tightening an existing directory
+/// if its permissions were looser.
 pub(crate) fn mkdir_private(dir: &Path) -> std::io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let meta = fs::metadata(dir)?;
+    if (meta.permissions().mode() & 0o777) != 0o700 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Takes the exclusive session lock: a non-blocking flock on
@@ -31,6 +38,9 @@ pub(crate) fn lock(dir: &Path) -> Result<File, Error> {
         .truncate(false)
         .mode(0o600)
         .open(&path)?;
+    if (file.metadata()?.permissions().mode() & 0o777) != 0o600 {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+    }
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -85,20 +95,47 @@ pub(crate) fn ensure_device_info(base_dir: &Path) -> Result<String, Error> {
     Ok(format!("{DEVICE_INFO_PREFIX}{id}"))
 }
 
-/// Writes a private (0600) file atomically: a temp file renamed over `path`.
+/// Writes a private (0600) file atomically: a unique `O_EXCL` temp file renamed over `path`.
 pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    let written = (|| {
-        let mut f = OpenOptions::new()
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session");
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, File)> = None;
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{base}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(&tmp)?;
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file",
+        )
+    })?;
+    let written = (|| {
+        f.set_permissions(Permissions::from_mode(0o600))?;
         f.write_all(data)?;
         f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, path)
     })();
     if written.is_err() {
@@ -279,5 +316,34 @@ mod tests {
         assert_eq!(normalize_storefront("143467-2,31"), "143467");
         assert_eq!(normalize_storefront("143441"), "143441");
         assert_eq!(normalize_storefront("us"), "us");
+    }
+
+    #[test]
+    fn session_dir_and_files_enforce_0700_and_0600_modes() {
+        let t = TempDir::new("perms");
+        let dir = t.0.join("files");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        let lock_path = dir.join("session.lock");
+        fs::write(&lock_path, "").unwrap();
+        fs::set_permissions(&lock_path, Permissions::from_mode(0o644)).unwrap();
+
+        let held = lock(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(held);
+
+        let token = dir.join("MUSIC_TOKEN");
+        write_private(&token, b"secret-token").unwrap();
+        assert_eq!(
+            fs::metadata(&token).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -4,9 +4,10 @@
 //! The file never contains the session key, API secret, or request signature.
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -114,7 +115,67 @@ pub(crate) fn drop_expired(queue: &mut QueueFile, now: u64) -> bool {
     queue.scrobbles.len() != before
 }
 
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let meta = std::fs::metadata(dir)?;
+        if (meta.permissions().mode() & 0o777) != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+#[cfg(unix)]
+fn tighten_private_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.is_file()
+        && (meta.permissions().mode() & 0o777) != 0o600
+    {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_private_file(_path: &Path) {}
+
+fn create_private_temp(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".scrobble-queue.{pid}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file",
+    ))
+}
+
 pub(crate) fn load(path: &Path) -> QueueFile {
+    tighten_private_file(path);
     let data = match std::fs::read(path) {
         Ok(data) => data,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return QueueFile::default(),
@@ -172,32 +233,35 @@ pub(crate) fn save(path: &Path, queue: &QueueFile) -> Result<(), ScrobbleError> 
     }
     let json = serde_json::to_vec(queue)
         .map_err(|err| ScrobbleError::Other(format!("queue encode: {err}")))?;
-    let tmp = path.with_extension("json.tmp");
-    let mut file = match File::create(&tmp) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(dir) = path.parent()
-                && !dir.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(dir)
-                    .map_err(|mk_err| ScrobbleError::Io(mk_err.to_string()))?;
-            }
-            File::create(&tmp).map_err(|create_err| ScrobbleError::Io(create_err.to_string()))?
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(dir).map_err(|err| ScrobbleError::Io(err.to_string()))?;
+    let (tmp, mut file) =
+        create_private_temp(dir).map_err(|err| ScrobbleError::Io(err.to_string()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        Err(err) => return Err(ScrobbleError::Io(err.to_string())),
-    };
-    file.write_all(&json)
-        .map_err(|err| ScrobbleError::Io(err.to_string()))?;
-    file.sync_data()
-        .map_err(|err| ScrobbleError::Io(err.to_string()))?;
-    drop(file);
-    std::fs::rename(&tmp, path).map_err(|err| ScrobbleError::Io(err.to_string()))?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ScrobbleError::Io(err.to_string()));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{QueueFile, QueuedScrobble, push};
+    use super::{QueueFile, QueuedScrobble, load, push, save};
 
     fn item(timestamp: u64) -> QueuedScrobble {
         QueuedScrobble::new(
@@ -217,5 +281,58 @@ mod tests {
         assert!(!push(&mut queue, item(1_700_000_000)));
         assert!(push(&mut queue, item(1_700_000_100)));
         assert_eq!(queue.scrobbles.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_and_load_enforce_0700_dir_and_0600_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("lyra-scrobble-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("state");
+        let path = dir.join("scrobble-queue.json");
+
+        let mut queue = QueueFile::default();
+        assert!(push(&mut queue, item(1_700_000_000)));
+        save(&path, &queue).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Ensure no lingering temp files remain after atomic rename.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // Simulate looser existing permissions and verify load + save tighten them.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let reloaded = load(&path);
+        assert_eq!(reloaded.scrobbles.len(), 1);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        save(&path, &reloaded).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

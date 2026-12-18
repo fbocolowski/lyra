@@ -35,8 +35,43 @@ struct Queue {
     isolate: bool,
 }
 
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let meta = fs::metadata(dir)?;
+        if (meta.permissions().mode() & 0o777) != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+#[cfg(unix)]
+fn tighten_private_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_file()
+        && (meta.permissions().mode() & 0o777) != 0o600
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_private_file(_path: &Path) {}
+
 impl Queue {
     fn load(path: &Path) -> Self {
+        tighten_private_file(path);
         fs::File::open(path)
             .ok()
             .and_then(|f| serde_json::from_reader(io::BufReader::new(f)).ok())
@@ -50,12 +85,21 @@ impl Queue {
                 result => result,
             };
         }
-        let dir = path.parent().unwrap();
-        fs::create_dir_all(dir)?;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_private_dir(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         serde_json::to_writer(&mut tmp, self)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
+        tmp.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -607,5 +651,45 @@ mod tests {
         let (_new, body) = request(&listener, "another-listener");
         assert_eq!(body["data"].as_array().unwrap().len(), 1);
         assert!(!history.take_home_refresh());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spool_dir_and_file_enforce_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let spool_dir = root.path().join("lyra-state");
+        let path = spool_dir.join("apple-activity.json");
+
+        queue().save(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&spool_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Loosen permissions and verify load tightens the file and save tightens both.
+        fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let loaded = Queue::load(&path);
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        loaded.save(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&spool_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

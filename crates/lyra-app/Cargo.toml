@@ -35,6 +35,10 @@ sha2 = "0.11"
 ureq = { workspace = true }
 tempfile = "3"
 unicode-segmentation = "1"
+flate2 = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true }

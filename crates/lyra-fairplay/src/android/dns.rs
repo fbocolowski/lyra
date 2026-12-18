@@ -221,10 +221,10 @@ unsafe fn resolve(
 /// # Safety
 /// `sa` points at `len` bytes of a sockaddr.
 unsafe fn socket_addr(sa: *const libc::sockaddr, len: libc::socklen_t) -> Option<SocketAddr> {
-    if sa.is_null() {
+    if sa.is_null() || (len as usize) < size_of::<libc::sa_family_t>() {
         return None;
     }
-    // SAFETY: the family field starts every sockaddr.
+    // SAFETY: `len` covers at least `sa_family_t`, which starts every sockaddr.
     match c_int::from(unsafe { (*sa).sa_family }) {
         libc::AF_INET if len as usize >= size_of::<libc::sockaddr_in>() => {
             // SAFETY: an AF_INET sockaddr of the right size.
@@ -393,7 +393,13 @@ fn probe(
         let wait = left.as_millis().min(c_int::MAX as u128) as c_int;
         // SAFETY: `fds` is a valid contiguous array of `fds.len()` pollfds for the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
-        if n <= 0 {
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
             break;
         }
         let mut keep = 0;
@@ -407,8 +413,8 @@ fn probe(
             let mut err: c_int = 0;
             let mut len = size_of::<c_int>() as libc::socklen_t;
             // SAFETY: a socket of ours and an int-sized out buffer.
-            unsafe {
-                libc::getsockopt(
+            let rc = unsafe {
+                let rc = libc::getsockopt(
                     fd,
                     libc::SOL_SOCKET,
                     libc::SO_ERROR,
@@ -416,8 +422,9 @@ fn probe(
                     &mut len,
                 );
                 libc::close(fd);
-            }
-            if err == 0 {
+                rc
+            };
+            if rc == 0 && err == 0 {
                 if good.is_empty() {
                     deadline = deadline.min(Instant::now() + grace);
                 }
@@ -497,6 +504,13 @@ fn start_connect(addr: SocketAddr) -> Option<c_int> {
     }
 }
 
+fn is_public_resolver(addr: SocketAddr) -> bool {
+    addr.port() == 53
+        && PUBLIC_RESOLVERS
+            .iter()
+            .any(|&server| addr.ip() == IpAddr::V4(server))
+}
+
 /// IPv4 addresses for `host` from public resolvers in parallel, over plain DNS.
 fn public_lookup(host: &str) -> Vec<Ipv4Addr> {
     let Some(query) = dns_query(host) else {
@@ -517,14 +531,21 @@ fn public_lookup(host: &str) -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     let mut buf = [0u8; 1500];
     let mut deadline = Instant::now() + PUBLIC_WAIT;
-    for _ in 0..sent {
+    let mut valid_replies = 0usize;
+    let mut ignored = 0usize;
+    while valid_replies < sent && ignored < 16 {
         let Some(left) = remaining(deadline) else {
             break;
         };
         let _ = socket.set_read_timeout(Some(left));
-        let Ok((n, _)) = socket.recv_from(&mut buf) else {
+        let Ok((n, from)) = socket.recv_from(&mut buf) else {
             break;
         };
+        if !is_public_resolver(from) {
+            ignored += 1;
+            continue;
+        }
+        valid_replies += 1;
         for ip in dns_answers(&buf[..n], &query[..2]) {
             if !out.contains(&ip) {
                 out.push(ip);
@@ -537,17 +558,38 @@ fn public_lookup(host: &str) -> Vec<Ipv4Addr> {
     out
 }
 
-/// A recursive A query for `host`.
-fn dns_query(host: &str) -> Option<Vec<u8>> {
+fn random_txid() -> [u8; 2] {
+    use std::io::Read;
+    let mut id = [0u8; 2];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut id))
+        .is_ok()
+    {
+        return id;
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let id = (nanos as u16) ^ (std::process::id() as u16);
-    let mut q = Vec::with_capacity(32 + host.len());
-    q.extend_from_slice(&id.to_be_bytes());
+    ((nanos as u16) ^ (std::process::id() as u16)).to_be_bytes()
+}
+
+/// A recursive A query for `host`.
+fn dns_query(host: &str) -> Option<Vec<u8>> {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let id = random_txid();
+    let mut q = Vec::with_capacity(32 + trimmed.len());
+    q.extend_from_slice(&id);
     q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-    for label in host.trim_end_matches('.').split('.') {
-        if label.is_empty() || label.len() > 63 {
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
             return None;
         }
         q.push(label.len() as u8);
@@ -558,50 +600,82 @@ fn dns_query(host: &str) -> Option<Vec<u8>> {
     Some(q)
 }
 
-/// The A records in a DNS response whose id is `id`.
+/// The IN A records in a valid DNS response whose transaction id matches `id`.
 fn dns_answers(msg: &[u8], id: &[u8]) -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
-    if msg.len() < 12 || &msg[..2] != id {
+    if msg.len() < 12 || id.len() != 2 || &msg[..2] != id {
+        return out;
+    }
+    // Require QR=1 (response) and RCODE=0 (NOERROR).
+    if msg[2] & 0x80 == 0 || msg[3] & 0x0f != 0 {
         return out;
     }
     let questions = u16::from_be_bytes([msg[4], msg[5]]) as usize;
     let answers = u16::from_be_bytes([msg[6], msg[7]]) as usize;
-    let mut at = 12;
+    let mut at = 12usize;
     let skip_name = |mut at: usize| -> Option<usize> {
+        let mut steps = 0usize;
         loop {
+            steps += 1;
+            if steps > 128 {
+                return None;
+            }
             let len = *msg.get(at)? as usize;
             if len == 0 {
-                return Some(at + 1);
+                return at.checked_add(1);
             }
-            if len & 0xC0 == 0xC0 {
-                return Some(at + 2);
+            match len & 0xC0 {
+                0xC0 => {
+                    let end = at.checked_add(2)?;
+                    return (end <= msg.len()).then_some(end);
+                }
+                0x00 => {
+                    at = at.checked_add(1)?.checked_add(len)?;
+                    if at > msg.len() {
+                        return None;
+                    }
+                }
+                // Reserved label tag bits (0x40 / 0x80).
+                _ => return None,
             }
-            at += 1 + len;
         }
     };
     for _ in 0..questions {
-        match skip_name(at) {
-            Some(next) => at = next + 4,
-            None => return out,
+        let Some(next) = skip_name(at).and_then(|n| n.checked_add(4)) else {
+            return out;
+        };
+        if next > msg.len() {
+            return out;
         }
+        at = next;
     }
     for _ in 0..answers {
         let Some(next) = skip_name(at) else {
             return out;
         };
-        let Some(fixed) = msg.get(next..next + 10) else {
+        let Some(data) = next.checked_add(10) else {
+            return out;
+        };
+        let Some(fixed) = msg.get(next..data) else {
             return out;
         };
         let kind = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let class = u16::from_be_bytes([fixed[2], fixed[3]]);
         let len = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
-        let data = next + 10;
+        let Some(end) = data.checked_add(len) else {
+            return out;
+        };
+        if end > msg.len() {
+            return out;
+        }
         if kind == 1
+            && class == 1
             && len == 4
-            && let Some(ip) = msg.get(data..data + 4)
+            && let Some(ip) = msg.get(data..end)
         {
             out.push(Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]));
         }
-        at = data + len;
+        at = end;
     }
     out
 }
@@ -625,8 +699,16 @@ unsafe fn build(entries: &[Entry], canon: Option<*const c_char>, res: *mut *mut 
             size_of::<libc::sockaddr_in6>()
         };
         let node_len = size_of::<AddrInfo>();
+        let Some(total_len) = node_len
+            .checked_add(addr_len)
+            .and_then(|n| n.checked_add(name.len()))
+        else {
+            // SAFETY: the nodes built so far.
+            unsafe { freeaddrinfo(head) };
+            return BIONIC_EAI_MEMORY;
+        };
         // SAFETY: one zeroed block for the node, its sockaddr and its name.
-        let block = unsafe { libc::calloc(1, node_len + addr_len + name.len()) }.cast::<u8>();
+        let block = unsafe { libc::calloc(1, total_len) }.cast::<u8>();
         if block.is_null() {
             // SAFETY: the nodes built so far.
             unsafe { freeaddrinfo(head) };
@@ -769,5 +851,45 @@ mod tests {
         assert_eq!(addr, "127.0.0.1:443".parse().unwrap());
         // SAFETY: freed once.
         unsafe { freeaddrinfo(list) };
+    }
+
+    #[test]
+    fn rejects_spoofed_or_malformed_dns_packets_and_short_sockaddrs() {
+        assert!(is_public_resolver("1.1.1.1:53".parse().unwrap()));
+        assert!(is_public_resolver("8.8.8.8:53".parse().unwrap()));
+        assert!(!is_public_resolver("1.1.1.1:5353".parse().unwrap()));
+        assert!(!is_public_resolver("192.0.2.1:53".parse().unwrap()));
+
+        let query = dns_query("play.example.com").unwrap();
+        let mut resp = query.clone();
+        // QR=0 (still a query) must be rejected.
+        resp[7] = 1;
+        resp.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        assert!(dns_answers(&resp, &query[..2]).is_empty());
+
+        // Non-zero RCODE (NXDOMAIN=3) must be rejected.
+        resp[2] = 0x81;
+        resp[3] = 0x83;
+        assert!(dns_answers(&resp, &query[..2]).is_empty());
+
+        // Wrong class (CH=3 instead of IN=1) must be ignored.
+        resp[3] = 0x80;
+        let class_idx = query.len() + 5;
+        resp[class_idx] = 3;
+        assert!(dns_answers(&resp, &query[..2]).is_empty());
+
+        // Reserved label bits (0x40) must be rejected cleanly.
+        let mut bad_label = query.clone();
+        bad_label[2] = 0x81;
+        bad_label[3] = 0x80;
+        bad_label[7] = 1;
+        bad_label.extend_from_slice(&[0x40, 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        assert!(dns_answers(&bad_label, &query[..2]).is_empty());
+
+        // Truncated sockaddr smaller than sa_family_t returns None.
+        // SAFETY: zeroed libc::sockaddr is valid POD storage.
+        let sa: libc::sockaddr = unsafe { zeroed() };
+        // SAFETY: intentionally testing zero-length sockaddr bound check.
+        assert!(unsafe { socket_addr(&sa, 0) }.is_none());
     }
 }

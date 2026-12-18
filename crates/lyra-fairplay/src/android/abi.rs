@@ -48,11 +48,12 @@ impl StdVector {
     /// The vector came from Apple's code and holds elements of `size` bytes.
     pub unsafe fn items<T>(&self) -> &[T] {
         let (begin, end) = (self.begin as usize, self.end as usize);
-        if begin == 0 || end <= begin {
+        let elem = size_of::<T>();
+        if elem == 0 || begin == 0 || end <= begin || !begin.is_multiple_of(align_of::<T>()) {
             return &[];
         }
-        let n = (end - begin) / size_of::<T>();
-        // SAFETY: per the caller, [begin, end) holds `n` initialized elements of T.
+        let n = (end - begin) / elem;
+        // SAFETY: per the caller, [begin, end) holds `n` aligned, initialized elements of T.
         unsafe { std::slice::from_raw_parts(self.begin.cast::<T>(), n) }
     }
 }
@@ -107,9 +108,10 @@ impl<'a> StdString<'a> {
         if bytes.len() <= SHORT_MAX {
             return StdString::short(bytes);
         }
+        let alloc = bytes.len().checked_add(1).expect("string too large");
         // SAFETY: a fresh allocation of len + 1 bytes, filled before use; ownership passes to
         // the callee.
-        let buf = unsafe { libc::malloc(bytes.len() + 1) }.cast::<u8>();
+        let buf = unsafe { libc::malloc(alloc) }.cast::<u8>();
         assert!(!buf.is_null(), "out of memory");
         // SAFETY: `buf` holds len + 1 bytes.
         unsafe {
@@ -279,6 +281,11 @@ impl CallableVTable {
 /// `vtable` points at the vtable symbol of `__shared_ptr_emplace<T>` and `offset` is where
 /// libc++ places T in it.
 pub unsafe fn emplace(vtable: *const c_void, size: usize, offset: usize) -> SharedPtr {
+    assert!(!vtable.is_null(), "null emplace vtable");
+    assert!(
+        size >= size_of::<*const c_void>() && offset < size,
+        "invalid emplace layout"
+    );
     // SAFETY: a zeroed allocation of `size` bytes.
     let block = unsafe { libc::calloc(1, size) }.cast::<u8>();
     assert!(!block.is_null(), "out of memory");

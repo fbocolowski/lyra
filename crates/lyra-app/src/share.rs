@@ -4,6 +4,57 @@
 //! Album tracks use `album/{slug?}/{albumId}?i={songId}`. The slug is optional;
 //! Apple resolves the id either way.
 
+/// Validates an external URL before handing it to the OS URL opener (`xdg-open` / portal).
+///
+/// Only lowercase `https://` URLs with a valid non-empty host, no userinfo (`@`), no
+/// backslashes, and no control characters or whitespace are accepted.
+pub fn validate_external_url(url: &str) -> Result<&str, &'static str> {
+    const MAX_URL_LEN: usize = 2048;
+    if url.is_empty() || url.len() > MAX_URL_LEN {
+        return Err("URL is empty or too long");
+    }
+    if url.starts_with('-') {
+        return Err("URL must not start with '-'");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains control characters or whitespace");
+    }
+    if url.contains('\\') {
+        return Err("URL contains a backslash");
+    }
+    if !url.starts_with("https://") {
+        return Err("only https:// URLs are allowed");
+    }
+    let uri = url
+        .parse::<ureq::http::Uri>()
+        .map_err(|_| "URL is malformed")?;
+    if uri.scheme_str() != Some("https") {
+        return Err("only https:// URLs are allowed");
+    }
+    let authority = uri.authority().ok_or("URL is missing a host")?;
+    if authority.as_str().contains('@') {
+        return Err("URL must not contain userinfo");
+    }
+    let host = authority.host();
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.starts_with('-') {
+        return Err("URL has an invalid host");
+    }
+    Ok(url)
+}
+
+/// Opens `url` in the system browser only after validating it against [`validate_external_url`].
+pub fn safe_open_url(tx: &mut rune::Tx, url: &str) -> Result<(), &'static str> {
+    let valid = match validate_external_url(url) {
+        Ok(valid) => valid,
+        Err(reason) => {
+            log::warn!("refused to open external URL: {reason}");
+            return Err(reason);
+        }
+    };
+    let _ = tx.open_url(valid);
+    Ok(())
+}
+
 /// Two-letter storefront, or `us` when the account has not reported one.
 pub fn storefront(raw: &str) -> String {
     let code = raw.trim().to_ascii_lowercase();
@@ -173,5 +224,46 @@ mod tests {
             song_link("us", "1&x", "A", Some("9/2"), "B", false).as_deref(),
             Some("https://music.apple.com/us/album/b/9%2F2?i=1%26x")
         );
+    }
+
+    #[test]
+    fn external_url_validator_allows_only_clean_https_urls() {
+        for ok in [
+            "https://github.com/vekhyat/lyra/releases/tag/v0.5.0",
+            "https://music.apple.com/us/album/1989/1440935467?i=1440935470",
+            "https://example.com:443/path",
+        ] {
+            assert_eq!(validate_external_url(ok), Ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "http://github.com/vekhyat/lyra",
+            "HTTPS://github.com/vekhyat/lyra",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/file",
+            "-flag",
+            "--option=value",
+            " https://github.com/vekhyat/lyra",
+            "https://github.com/vekhyat/lyra ",
+            "https://github.com/vekhyat/lyra\nfoo",
+            "https://github.com/vekhyat/lyra\r\n",
+            "https://github.com/vekhyat/lyra\x00",
+            "https://github.com/vekhyat/lyra\x1b[31m",
+            "https://github.com/vekhyat/lyra with spaces",
+            "https://user:pass@github.com/vekhyat/lyra",
+            "https://github.com@evil.example/path",
+            "https://github.com\\@evil.example/path",
+            "https:///no-host",
+            "https://",
+            "https://.leadingdot.example/",
+            "https://-leadingdash.example/",
+        ] {
+            assert!(
+                validate_external_url(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

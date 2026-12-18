@@ -95,8 +95,6 @@ apple! {
     dialog_response_new = "_ZN17storeservicescore22ProtocolDialogResponseC1Ev": fn(P);
     dialog_response_select = "_ZN17storeservicescore22ProtocolDialogResponse17setSelectedButtonERKNSt6__ndk110shared_ptrINS_14ProtocolButtonEEE": fn(P, Sp);
     presentation_dialog_response = "_ZN20androidstoreservices28AndroidPresentationInterface28handleProtocolDialogResponseERKlRKNSt6__ndk110shared_ptrIN17storeservicescore22ProtocolDialogResponseEEE": fn(P, *const i64, Sp);
-    credentials_title = "_ZNK17storeservicescore18CredentialsRequest5titleEv": fn(P) -> Str;
-    credentials_message = "_ZNK17storeservicescore18CredentialsRequest7messageEv": fn(P) -> Str;
     credentials_need_code = "_ZNK17storeservicescore18CredentialsRequest28requiresHSA2VerificationCodeEv": fn(P) -> u8;
     credentials_response_new = "_ZN17storeservicescore19CredentialsResponseC1Ev": fn(P);
     credentials_response_user = "_ZN17storeservicescore19CredentialsResponse11setUserNameERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE": fn(P, Str);

@@ -180,6 +180,9 @@ fn run_parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
 
 /// Downloads every library not already in place and verified, then installs the stubs.
 pub fn install(progress: &Progress) -> Result<(), String> {
+    if let Some(cfg) = dirs::config_dir() {
+        let _ = crate::account::ensure_private_dir(&cfg.join("lyra"));
+    }
     let dest = lib_dir().ok_or("Cannot find your config folder.")?;
     fs::create_dir_all(&dest).map_err(|_| "Cannot create the library folder.".to_string())?;
     let todo: Vec<(&str, &str)> = entries()
@@ -243,25 +246,39 @@ fn fetch_one(
     progress: &Progress,
 ) -> bool {
     let target = dest.join(name);
-    let part = dest.join(format!(".{name}.part"));
     let mut counted_total = false;
     for source in sources() {
         let mut kept = 0u64;
+        let Ok(mut part) = tempfile::Builder::new()
+            .prefix(".fairplay-")
+            .suffix(".part")
+            .tempfile_in(dest)
+        else {
+            return false;
+        };
         let ok = download(
             agent,
             &format!("{source}/{name}"),
-            &part,
+            part.as_file_mut(),
             hash,
             progress,
             &mut kept,
             &mut counted_total,
         );
-        if ok && fs::rename(&part, &target).is_ok() {
-            return true;
+        if ok {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = part
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o644));
+            }
+            if part.persist(&target).is_ok() {
+                return true;
+            }
         }
         // This copy does not count: take its bytes back off the bar.
         progress.done.fetch_sub(kept, Ordering::AcqRel);
-        let _ = fs::remove_file(&part);
         log::warn!("{name} from {source} failed or did not match its checksum");
         if progress.cancelled.load(Ordering::Acquire) {
             break;
@@ -273,7 +290,7 @@ fn fetch_one(
 fn download(
     agent: &ureq::Agent,
     url: &str,
-    part: &Path,
+    file: &mut File,
     hash: &str,
     progress: &Progress,
     kept: &mut u64,
@@ -292,11 +309,8 @@ fn download(
         progress.total.fetch_add(len, Ordering::AcqRel);
         *counted_total = true;
     }
-    let Ok(mut file) = File::create(part) else {
-        return false;
-    };
     let mut body = response.body_mut().as_reader();
-    stream_verified(&mut body, &mut file, hash, MAX_BYTES, progress, true, kept).is_ok()
+    stream_verified(&mut body, file, hash, MAX_BYTES, progress, true, kept).is_ok()
 }
 
 /// The libandroid/libOpenSLES/libdl stubs ship beside the helper script, which copies

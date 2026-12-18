@@ -47,11 +47,13 @@ while [ $# -gt 0 ]; do
             ;;
         --version)
             [ $# -ge 2 ] || die "--version requires a tag argument (e.g. v0.1.0)"
+            [ -n "$2" ] || die "--version cannot be empty"
             VERSION="$2"
             shift 2
             ;;
         --version=*)
             VERSION="${1#--version=}"
+            [ -n "$VERSION" ] || die "--version cannot be empty"
             shift
             ;;
         --uninstall)
@@ -81,14 +83,14 @@ fi
 
 if [ "$UNINSTALL" -eq 1 ]; then
     echo "Uninstalling Lyra from $PREFIX ..."
-    rm -rf "$PREFIX/lib/lyra"
-    rm -f "$PREFIX/bin/lyra"
+    rm -rf -- "$PREFIX/lib/lyra"
+    rm -f -- "$PREFIX/bin/lyra"
     # Older installs used <prefix>/share even when XDG_DATA_HOME was set.
     for data in "$DATA_DIR" "$PREFIX/share"; do
-        rm -f "$data/applications/lyra.desktop"
-        rm -f "$data/icons/hicolor/scalable/apps/lyra.svg"
+        rm -f -- "$data/applications/lyra.desktop"
+        rm -f -- "$data/icons/hicolor/scalable/apps/lyra.svg"
         for sz in 64 128 256 512; do
-            rm -f "$data/icons/hicolor/${sz}x${sz}/apps/lyra.png"
+            rm -f -- "$data/icons/hicolor/${sz}x${sz}/apps/lyra.png"
         done
         if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$data/applications" ]; then
             update-desktop-database "$data/applications" 2>/dev/null || true
@@ -108,7 +110,7 @@ ARCH="$(uname -m)"
 [ "$OS" = "Linux" ] || die "Lyra only supports Linux (detected: $OS)."
 [ "$ARCH" = "x86_64" ] || die "Lyra prebuilt packages currently support x86_64 (detected: $ARCH)."
 
-for cmd in curl tar sha256sum; do
+for cmd in curl tar sha256sum awk mktemp; do
     command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' is required to install Lyra. Please install it and try again."
 done
 
@@ -118,11 +120,16 @@ if [ -z "$VERSION" ]; then
     VERSION="$(
         curl --proto '=https' --tlsv1.2 -fsSL \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/releases/latest" \
+            -- "https://api.github.com/repos/${REPO}/releases/latest" \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         | head -n 1
     )"
     [ -n "$VERSION" ] || die "could not find a published release on https://github.com/${REPO}/releases"
+fi
+
+# Strictly validate VERSION to prevent URL, path, or grep/shell injection.
+if [[ ! "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]] || [[ "$VERSION" == *..* ]]; then
+    die "invalid release version: ${VERSION}"
 fi
 
 case "$VERSION" in
@@ -134,24 +141,47 @@ TARBALL="Lyra-${VER_NUM}-x86_64.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+chmod 700 "$WORK"
+trap 'rm -rf -- "${WORK:-}"' EXIT INT TERM
 
 echo "Downloading Lyra ${VERSION}..."
 curl --proto '=https' --tlsv1.2 -fSL --progress-bar \
-    -o "$WORK/$TARBALL" "${BASE_URL}/${TARBALL}"
+    -o "$WORK/$TARBALL" -- "${BASE_URL}/${TARBALL}"
 curl --proto '=https' --tlsv1.2 -fsSL \
-    -o "$WORK/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
+    -o "$WORK/SHA256SUMS" -- "${BASE_URL}/SHA256SUMS"
 
 echo "Verifying download integrity (SHA-256)..."
-EXPECTED_LINE="$(grep -F "  ${TARBALL}" "$WORK/SHA256SUMS" | head -n 1 || true)"
-[ -n "$EXPECTED_LINE" ] || die "SHA256SUMS does not list ${TARBALL}"
-(cd "$WORK" && printf '%s\n' "$EXPECTED_LINE" | sha256sum -c - >/dev/null) \
+EXPECTED_HASH="$(
+    awk -v target="$TARBALL" '
+        NF == 2 && $1 ~ /^[0-9a-fA-F]{64}$/ {
+            name = $2
+            sub(/^\*/, "", name)
+            if (name == target) {
+                print tolower($1)
+                exit
+            }
+        }
+    ' "$WORK/SHA256SUMS"
+)"
+[ -n "$EXPECTED_HASH" ] || die "SHA256SUMS does not list a valid SHA-256 for ${TARBALL}"
+(cd "$WORK" && printf '%s  %s\n' "$EXPECTED_HASH" "$TARBALL" | sha256sum -c --strict - >/dev/null) \
     || die "checksum verification failed for ${TARBALL}"
 
+echo "Verifying archive entries..."
+if tar -tzf "$WORK/$TARBALL" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    die "archive contains unsafe paths"
+fi
+if tar -tvzf "$WORK/$TARBALL" | grep -Eq '^[^-d]'; then
+    die "archive contains unsupported entry types (links or device nodes)"
+fi
+
 echo "Extracting and installing..."
-tar -xzf "$WORK/$TARBALL" -C "$WORK"
-[ -x "$WORK/lyra/install.sh" ] || die "unexpected archive layout (missing lyra/install.sh)"
-bash "$WORK/lyra/install.sh" --prefix "$PREFIX"
+UNPACK="$WORK/unpack"
+mkdir -p "$UNPACK"
+tar -xzf "$WORK/$TARBALL" -C "$UNPACK" --no-same-owner
+[ -f "$UNPACK/lyra/install.sh" ] && [ ! -L "$UNPACK/lyra/install.sh" ] && [ -x "$UNPACK/lyra/install.sh" ] \
+    || die "unexpected archive layout (missing executable lyra/install.sh)"
+bash -- "$UNPACK/lyra/install.sh" --prefix "$PREFIX"
 
 echo ""
 echo "Done! Open Lyra from your application menu (or run 'lyra' in a terminal)."

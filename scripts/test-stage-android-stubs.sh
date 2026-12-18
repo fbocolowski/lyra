@@ -74,7 +74,7 @@ assert_no_proprietary() {
 
 SAFE="$WORK/path"
 mkdir -p "$SAFE"
-for cmd in dirname sha256sum cut grep sed mkdir chmod cp rm mv awk; do
+for cmd in dirname sha256sum cut grep sed mkdir chmod cp rm mv awk mktemp; do
     ln -sfn "$(command -v "$cmd")" "$SAFE/$cmd"
 done
 cat > "$SAFE/curl" << 'EOF'

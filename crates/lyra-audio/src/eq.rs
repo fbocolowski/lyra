@@ -8,8 +8,6 @@ pub const EQ_BANDS_HZ: [f64; 10] = [
 const Q: f64 = std::f64::consts::SQRT_2;
 /// Gains are clamped to ±24 dB; non-finite values count as 0 dB.
 const MAX_DB: f32 = 24.0;
-/// Full scale of the signed 32-bit samples. A power of two, so scaling is exact.
-const SCALE: f64 = 2_147_483_648.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Equalizer {
@@ -38,9 +36,9 @@ struct Biquad {
     b0: f64,
     b1: f64,
     b2: f64,
-    a1: f64,
-    a2: f64,
-    /// Transposed direct form II state, per channel.
+    neg_a1: f64,
+    neg_a2: f64,
+    /// Transposed direct form II state stored as `[z0_lr, z1_lr]` for L/R pairing.
     state: [[f64; 2]; 2],
 }
 
@@ -57,20 +55,35 @@ impl Biquad {
             b0: (1.0 + alpha * a) / a0,
             b1: -2.0 * cos / a0,
             b2: (1.0 - alpha * a) / a0,
-            a1: -2.0 * cos / a0,
-            a2: (1.0 - alpha / a) / a0,
+            neg_a1: 2.0 * cos / a0,
+            neg_a2: -(1.0 - alpha / a) / a0,
             state: [[0.0; 2]; 2],
         }
     }
 
-    #[inline]
-    fn run(&mut self, channel: usize, x: f64) -> f64 {
-        let s = &mut self.state[channel];
-        let y = self.b0 * x + s[0];
-        s[0] = self.b1 * x - self.a1 * y + s[1];
-        s[1] = self.b2 * x - self.a2 * y;
-        y
+    #[inline(always)]
+    fn step_stereo(&mut self, [x0, x1]: [f64; 2]) -> [f64; 2] {
+        let [[z00, z01], [z10, z11]] = self.state;
+        let (y0, y1) = (self.b0 * x0 + z00, self.b0 * x1 + z01);
+        self.state = [
+            [
+                self.b1 * x0 + self.neg_a1 * y0 + z10,
+                self.b1 * x1 + self.neg_a1 * y1 + z11,
+            ],
+            [
+                self.b2 * x0 + self.neg_a2 * y0,
+                self.b2 * x1 + self.neg_a2 * y1,
+            ],
+        ];
+        [y0, y1]
     }
+}
+
+#[inline(always)]
+fn round_i32(x: f64) -> i32 {
+    // Inline branchless round-half-away-from-zero with Rust's saturating float-to-int cast
+    // avoids libm `round@PLT` calls on baseline x86_64 while clamping to [i32::MIN, i32::MAX].
+    (x + 0.5_f64.copysign(x)) as i32
 }
 
 /// Filter state for one interleaved stereo stream at a fixed rate.
@@ -80,8 +93,9 @@ impl Biquad {
 pub struct EqFilter {
     rate: u32,
     preamp: f64,
-    bands: [Biquad; 10],
-    active: [bool; 10],
+    active_bands: [Biquad; 10],
+    band_index: [u8; 10],
+    active_len: usize,
     enabled: bool,
 }
 
@@ -91,8 +105,9 @@ impl EqFilter {
         Self {
             rate,
             preamp: 1.0,
-            bands: [Biquad::default(); 10],
-            active: [false; 10],
+            active_bands: [Biquad::default(); 10],
+            band_index: [0; 10],
+            active_len: 0,
             enabled: false,
         }
     }
@@ -101,32 +116,47 @@ impl EqFilter {
     pub fn set(&mut self, eq: Option<&Equalizer>) {
         let Some(eq) = eq.filter(|eq| !eq.is_flat()) else {
             self.enabled = false;
+            self.active_len = 0;
             return;
         };
-        let was_enabled = self.enabled;
-        self.enabled = true;
-        self.preamp = 10f64.powf(db(eq.preamp_db) / 20.0);
+        let mut prev_state = [[[0.0; 2]; 2]; 10];
+        if self.enabled {
+            for slot in 0..self.active_len {
+                prev_state[usize::from(self.band_index[slot])] = self.active_bands[slot].state;
+            }
+        }
+        let preamp = 10f64.powf(db(eq.preamp_db) / 20.0);
+        let mut count = 0usize;
         for (i, (&freq, &gain)) in EQ_BANDS_HZ.iter().zip(&eq.bands_db).enumerate() {
             let gain = db(gain);
-            // Skip 0 dB bands and bands at or above Nyquist (low sample rates).
-            let active = gain != 0.0 && freq * 2.0 < f64::from(self.rate);
-            let state = if was_enabled && self.active[i] {
-                self.bands[i].state
-            } else {
-                [[0.0; 2]; 2]
-            };
-            if active {
-                self.bands[i] = Biquad {
-                    state,
+            if gain != 0.0 && freq * 2.0 < f64::from(self.rate) {
+                self.active_bands[count] = Biquad {
+                    state: prev_state[i],
                     ..Biquad::peaking(self.rate, freq, gain)
                 };
+                self.band_index[count] = i as u8;
+                count += 1;
             }
-            self.active[i] = active;
         }
+        self.preamp = preamp;
+        self.active_len = count;
+        self.enabled = preamp != 1.0 || count > 0;
     }
 
     pub fn is_bypassed(&self) -> bool {
         !self.enabled
+    }
+
+    #[inline(always)]
+    fn filter_frame(&mut self, frame: [i32; 2]) -> [i32; 2] {
+        let mut x = [
+            f64::from(frame[0]) * self.preamp,
+            f64::from(frame[1]) * self.preamp,
+        ];
+        for band in &mut self.active_bands[..self.active_len] {
+            x = band.step_stereo(x);
+        }
+        [round_i32(x[0]), round_i32(x[1])]
     }
 
     /// Filters interleaved stereo full-scale i32 samples in place, clipping
@@ -136,16 +166,16 @@ impl EqFilter {
             return;
         }
         for frame in samples.as_chunks_mut::<2>().0 {
-            for (channel, sample) in frame.iter_mut().enumerate() {
-                let mut x = f64::from(*sample) / SCALE * self.preamp;
-                for (band, _) in self.bands.iter_mut().zip(self.active).filter(|(_, a)| *a) {
-                    x = band.run(channel, x);
-                }
-                *sample = (x * SCALE)
-                    .round()
-                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
-                    as i32;
-            }
+            *frame = self.filter_frame(*frame);
+        }
+    }
+
+    /// Filters stereo frames directly into packed S32LE output slots on the RT path.
+    pub(crate) fn process_to_le_bytes(&mut self, frames: &[[i32; 2]], out: &mut [[u8; 8]]) {
+        debug_assert_eq!(frames.len(), out.len());
+        for (&frame, slot) in frames.iter().zip(out) {
+            let [l, r] = self.filter_frame(frame);
+            *slot = (u64::from(l as u32) | (u64::from(r as u32) << 32)).to_le_bytes();
         }
     }
 }

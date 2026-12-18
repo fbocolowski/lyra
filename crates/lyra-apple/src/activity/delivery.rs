@@ -59,16 +59,24 @@ impl Queue {
         Ok(())
     }
 
-    fn configure(&mut self, owner: Option<[u8; 32]>) {
+    fn configure(&mut self, owner: Option<[u8; 32]>) -> bool {
         if owner.is_none() || self.owner != owner {
+            let changed = self.owner != owner
+                || !self.items.is_empty()
+                || self.delay_ms != 0
+                || self.retry_at != 0;
             *self = Self {
                 owner,
                 ..Self::default()
             };
+            changed
+        } else {
+            false
         }
     }
 
-    fn prune(&mut self, now: u64) {
+    fn prune(&mut self, now: u64) -> bool {
+        let before = self.items.len();
         self.items.retain(|r| now.saturating_sub(r.at) <= MAX_AGE);
         self.items.drain(..self.items.len().saturating_sub(LIMIT));
         if self.items.is_empty() {
@@ -76,6 +84,7 @@ impl Queue {
             self.delay_ms = 0;
             self.retry_at = 0;
         }
+        self.items.len() != before
     }
 
     fn complete(&mut self, sent: &[String], status: Option<u16>, now: u64) -> bool {
@@ -84,8 +93,15 @@ impl Queue {
             // Retry a rejected batch individually so one bad event cannot discard
             // its neighbours. An append can evict old records during a request.
             if success || sent.len() == 1 {
-                self.items
-                    .retain(|item| !sent.contains(&item.persistent_id));
+                if sent.len() > 4 {
+                    let drop_ids: std::collections::HashSet<&str> =
+                        sent.iter().map(String::as_str).collect();
+                    self.items
+                        .retain(|item| !drop_ids.contains(item.persistent_id.as_str()));
+                } else {
+                    self.items
+                        .retain(|item| !sent.contains(&item.persistent_id));
+                }
             }
             self.isolate = !success;
             self.delay_ms = 0;
@@ -119,7 +135,11 @@ fn post(
         return None;
     }
     let now = now_ms();
-    let data: Vec<_> = batch.iter().map(|r| r.payload(&creds, now)).collect();
+    let utc_offset = jiff::ZonedDateTime::now().offset().seconds();
+    let data: Vec<_> = batch
+        .iter()
+        .map(|r| r.payload_with_offset(&creds, now, utc_offset))
+        .collect();
     let body = json!({"client_id":"JSCLIENT","event_type":"JSPLAY","data":data});
     // The production agent is HTTPS-only, disables redirects and returns HTTP statuses.
     // Do not log the request, response body or ureq error.
@@ -235,14 +255,16 @@ fn run(
         } else {
             Duration::from_millis(queue.retry_at.saturating_sub(now_ms()).min(3_600_000))
         };
+        let mut dirty = false;
         match rx.recv_timeout(wait) {
             Ok(Command::Configure(current, owner)) => {
                 generation = current;
-                queue.configure(owner);
+                dirty = queue.configure(owner);
             }
             Ok(Command::Append(events)) => {
-                if queue.owner.is_some() {
+                if queue.owner.is_some() && !events.is_empty() {
                     queue.items.extend(events);
+                    dirty = true;
                 }
             }
             Ok(Command::Sent(current, ids, status)) => {
@@ -251,18 +273,19 @@ fn run(
                     continue;
                 }
                 if queue.complete(&ids, status, now_ms()) {
-                    crate::lock_cache(&apple.inner.cache).invalidate_recommendations();
+                    crate::lock(&apple.inner.cache).invalidate_recommendations();
                     state.refresh.store(true, Ordering::Release);
                 } else {
                     log::warn!("Apple Music play activity submission failed (HTTP {status:?})");
                 }
+                dirty = true;
             }
             Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !active || sending || queue.items.is_empty() {
                     continue;
                 }
-                queue.prune(now_ms());
+                dirty = queue.prune(now_ms());
                 if let Some(owner) = queue.owner
                     && !queue.items.is_empty()
                     && now_ms() >= queue.retry_at
@@ -281,14 +304,18 @@ fn run(
                         })
                         .is_ok();
                     if sending {
+                        if dirty && queue.save(&path).is_err() {
+                            log::warn!("Could not save Apple Music play activity queue");
+                        }
                         continue;
                     }
                     queue.complete(&[], None, now_ms());
+                    dirty = true;
                 }
             }
         }
-        queue.prune(now_ms());
-        if queue.save(&path).is_err() {
+        dirty |= queue.prune(now_ms());
+        if dirty && queue.save(&path).is_err() {
             log::warn!("Could not save Apple Music play activity queue");
         }
     }
@@ -465,7 +492,7 @@ mod tests {
         saved.save(&path).unwrap();
 
         let (mut history, listener, client) = fixture(path.clone());
-        client.cache_recommendations(0, "us", "en", &[json!({})]);
+        client.cache_recommendations(0, "us", "en", vec![json!({})]);
         history.configure(true, &apple.credentials());
         let (mut stream, retry) = request(&listener, "fake-listener");
         assert_eq!(
@@ -477,7 +504,7 @@ mod tests {
             .unwrap();
         wait_for(|| history.take_home_refresh());
         assert!(client.cached_recommendations("us", "en").is_none());
-        client.cache_recommendations(0, "us", "en", &[json!({})]);
+        client.cache_recommendations(0, "us", "en", vec![json!({})]);
         assert!(client.cached_recommendations("us", "en").is_none());
         assert!(!history.take_home_refresh());
         drop(history);

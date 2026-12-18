@@ -1,11 +1,13 @@
 //! The player chrome: a Liquid Glass capsule floating along the bottom of the content, a glass
 //! inspector for lyrics and the queue, and full-screen Now Playing with an artwork-driven blur.
 
+use std::borrow::Cow;
 use std::f32::consts::PI;
 
 use lyra_core::Track;
 use rune::{
-    Beat, Color, Cursor, El, LoopSpec, Phase, Sequence, SurfaceFit, Transition, col, el, row, text,
+    Beat, Color, Cursor, El, LoopSpec, Phase, Sequence, SurfaceFit, Transition, col, el, memo, row,
+    text,
 };
 
 use crate::app::{LibTab, Lyra, Page, Panel};
@@ -13,11 +15,170 @@ use crate::icons;
 use crate::progress::Bar;
 use crate::queue::Repeat;
 use crate::theme::{self, Theme};
-use crate::ui::kit::{self, Tint, artwork, glass, ic, icon_btn, toggle_btn};
+use crate::ui::kit::{
+    self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill, toggle_btn,
+};
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::{BAR_H, INSET, PANEL_R, TOP, now_palette};
 
 const NP_ART: &str = "np-art";
+
+// ── Shared playback building blocks (used by bar, fullscreen, and miniplayer) ─
+
+/// Morphing play/pause glyph without any glowing orb.
+pub(super) fn play_glyph(playing: bool, size: f32, color: Color) -> El {
+    let glyph = if playing { &icons::PAUSE } else { &icons::PLAY };
+    el().key(if playing { "g-pause" } else { "g-play" })
+        .center()
+        .transition(Transition::scale(0.55).combined(Transition::opacity()))
+        .transition_motion(theme::SNAP, rune::Spring::new(0.14, 0.0))
+        .offset(if playing { 0.0 } else { size * 0.04 }, 0.0)
+        .child(ic(glyph, size, color))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn play_pause_btn(
+    key: &str,
+    playing: bool,
+    w: f32,
+    h: f32,
+    radius: f32,
+    glyph_size: f32,
+    ink: Color,
+    hover: Color,
+    press: Color,
+) -> El {
+    button_box(key, w, h, radius, if playing { "Pause" } else { "Play" })
+        .hover(hover)
+        .press(press)
+        .press_scale(0.9)
+        .motion(theme::SNAP)
+        .on_press(|s: &mut Lyra| s.toggle_play())
+        .child(play_glyph(playing, glyph_size, ink))
+}
+
+pub(super) fn live_progress_fill(s: &Lyra, fill: El) -> El {
+    match s.progress.bar() {
+        Bar::Still(l) => fill.live_w_frac(l),
+        Bar::Running(tw) => fill.live_w_frac(tw),
+    }
+}
+
+pub(super) fn scrub_drag(s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx, dur: f64) {
+    let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+    match d.phase {
+        Phase::Down => s.progress.preview(f),
+        Phase::Move => {
+            s.progress.preview(f);
+            tx.live_only();
+        }
+        Phase::Up => {
+            s.progress.scrub = None;
+            s.seek_ms(f as f64 * dur);
+        }
+    }
+}
+
+/// Interactive scrubber rail shared by the main player bar, full-screen Now Playing and MiniPlayer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scrubber_track(
+    s: &Lyra,
+    slider_key: &str,
+    track_key: &str,
+    fill_key: &str,
+    hit_h: f32,
+    rail_h: f32,
+    rail_fill: Color,
+    rail_hover: Color,
+    active_fill: Color,
+) -> El {
+    let r = rail_h / 2.0;
+    let fill = live_progress_fill(
+        s,
+        el().key(fill_key)
+            .w_full()
+            .h_full()
+            .radius(r)
+            .origin(0.0, 0.5)
+            .fill(active_fill),
+    );
+    let dur = s.progress.duration_ms();
+    let frac = s.progress.fraction(s.clock);
+    el().key(slider_key)
+        .h(hit_h)
+        .center_y()
+        .hover_group()
+        .role("slider")
+        .label("Song position")
+        .range_value((frac * 100.0) as f64, 0.0, 100.0)
+        .focusable(true)
+        .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
+            scrub_drag(s, d, tx, dur);
+        })
+        .child(
+            el().key(track_key)
+                .w_full()
+                .h(rail_h)
+                .radius(r)
+                .fill(rail_fill)
+                .group_fill(rail_hover)
+                .motion(theme::SNAP)
+                .child(fill),
+        )
+}
+
+/// Widest label the clock can show for this track. Live text does not relayout, so the
+/// box has to fit `h:mm:ss` up front. Tabular figures keep the width steady as digits change.
+fn clock_sample<'a>(current: &'a str, duration_ms: f64, remaining: bool) -> Cow<'a, str> {
+    let cap: Cow<'static, str> = if duration_ms <= 0.0 {
+        Cow::Borrowed(if remaining { "-:--" } else { "00:00:00" })
+    } else if remaining {
+        Cow::Owned(format!("-{}", theme::fmt_time(duration_ms as u64)))
+    } else {
+        Cow::Owned(theme::fmt_time(duration_ms as u64))
+    };
+    if current.len() >= cap.len() {
+        Cow::Borrowed(current)
+    } else {
+        cap
+    }
+}
+
+fn clock_label(key: &str, sample: &str, live: &rune::LiveText, color: Color) -> El {
+    text(sample)
+        .key(key)
+        .font(theme::NUM_TINY)
+        .color(color)
+        .live_text(live)
+}
+
+/// Scrollable drawer content for Lyrics or Playing Next (shared with MiniPlayer).
+pub(super) fn drawer_body(
+    s: &Lyra,
+    panel: Panel,
+    w: f32,
+    fade: f32,
+    t: Theme,
+) -> (&'static str, El) {
+    let (title, body) = match panel {
+        Panel::Lyrics => (
+            "Lyrics",
+            super::lyrics::drawer(s, (w - 2.0 * super::lyrics::DRAWER_PAD_X).max(120.0), t),
+        ),
+        _ => (
+            "Playing next",
+            playing_next_list(s, (w - 24.0).max(160.0), t, false),
+        ),
+    };
+    let mut scroll = kit::scroll_col("drawer-scroll", fade);
+    if panel == Panel::Lyrics {
+        let hand = s.lyric_hand.clone();
+        scroll = scroll.on_scroll_offset(move |pos| {
+            crate::ui::lyrics::note_scroll(&hand, pos);
+        });
+    }
+    (title, scroll.child(body))
+}
 
 // ── Player capsule ───────────────────────────────────────────────────────────
 
@@ -42,17 +203,13 @@ fn busy_page(s: &Lyra) -> bool {
 }
 
 /// The floating player: artwork, title and artist on the left; transport over a thin scrubber
-/// in the middle; the honest stream format, volume, lyrics and queue on the right. Clicking
-/// the artwork or title opens full-screen Now Playing.
+/// in the middle; the honest stream format, volume, lyrics and queue on the right.
 pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
     let compact = width < 1050.0;
     let show_quality = width >= 720.0;
     let show_volume = width >= 610.0;
     let show_secondary = width >= 545.0;
     let show_panels = width >= 430.0;
-    // The playbar "…" (MiniPlayer and the current song) needs 32pt. Below this
-    // width the transport is already at its minimum, so the button would push
-    // the song title into the shuffle control. Ctrl+Alt+M still toggles MiniPlayer.
     let show_more = width >= 744.0;
     let more_w = if show_more { 32.0 } else { 0.0 };
     let transport_w = if !show_secondary {
@@ -62,35 +219,33 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
     } else {
         (width - 515.0 - more_w).clamp(196.0, 350.0)
     };
-    let left = bar_now(s, t);
+    let live_stream = s
+        .queue
+        .station()
+        .is_some_and(|session| session.station.is_stream());
+
     let centre = col()
         .key("bar-centre")
         .w(transport_w)
         .shrink()
         .gap(1.0)
         .items_center()
-        .opacity(
-            if s.now.is_some()
-                || s.queue
-                    .station()
-                    .is_some_and(|session| session.station.is_stream())
-            {
-                1.0
-            } else {
-                0.4
-            },
-        )
+        .opacity(if s.now.is_some() || live_stream {
+            1.0
+        } else {
+            0.4
+        })
         .child(bar_transport(s, show_secondary, t))
-        .child(
-            if s.queue
-                .station()
-                .is_some_and(|session| session.station.is_stream())
-            {
-                bar_live_note(t)
-            } else {
-                bar_scrubber(s, transport_w < 175.0, t)
-            },
-        );
+        .child(if live_stream {
+            el().key("bar-live")
+                .w_full()
+                .h(14.0)
+                .center()
+                .child(kit::label("Live", theme::NUM_TINY, t.text3))
+        } else {
+            bar_scrubber(s, transport_w < 175.0, t)
+        });
+
     let mut right = row().key("bar-right").gap(2.0).center_y().justify_end();
     if show_volume {
         right = right.w(0.0).grow(1.0).min_w(0.0);
@@ -102,72 +257,61 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
             t.text2,
             t.dark,
         );
-        let mut audio = if compact { col() } else { row() };
-        audio = audio
+        let audio = if compact { col() } else { row() }
             .center_y()
             .items_center()
-            .gap(if compact { 0.0 } else { 12.0 });
-        if let Some(q) = &s.quality
-            && show_quality
-        {
-            audio = audio.child(kit::stream_readout("bar-quality", q, t.text2));
-        }
+            .gap(if compact { 0.0 } else { 12.0 })
+            .child_opt(
+                show_quality
+                    .then_some(s.quality.as_ref())
+                    .flatten()
+                    .map(|q| kit::stream_readout("bar-quality", q, t.text2)),
+            )
+            .child(volume);
         right = right
-            .child(audio.child(volume))
+            .child(audio)
             .child(el().w(4.0))
             .child(super::sound::output_button(s, t));
     }
     if show_panels {
-        right = right
-            .child(
-                toggle_btn(
-                    "lyrics-toggle",
-                    &icons::LYRICS,
-                    15.5,
-                    s.panel == Panel::Lyrics,
-                    "Lyrics",
-                    t,
-                )
-                .on_press(|s: &mut Lyra| {
+        let panel_btn = |key: &str, icon_: &'static rune::Icon, target: Panel, label: &str| {
+            toggle_btn(key, icon_, 15.5, s.panel == target, label, t).on_press(
+                move |s: &mut Lyra| {
                     s.sidebar_overlay = false;
-                    s.panel = if s.panel == Panel::Lyrics {
+                    s.panel = if s.panel == target {
                         Panel::None
                     } else {
-                        Panel::Lyrics
+                        target
                     };
-                }),
+                },
             )
-            .child(
-                toggle_btn(
-                    "queue-toggle",
-                    &icons::QUEUE,
-                    15.5,
-                    s.panel == Panel::Queue,
-                    "Playing next",
+        };
+        right = right
+            .child(panel_btn(
+                "lyrics-toggle",
+                &icons::LYRICS,
+                Panel::Lyrics,
+                "Lyrics",
+            ))
+            .child(panel_btn(
+                "queue-toggle",
+                &icons::QUEUE,
+                Panel::Queue,
+                "Playing next",
+            ))
+            .child_opt(show_more.then(|| {
+                menu::more_button(
+                    "bar-more".into(),
+                    "Player options",
+                    28.0,
+                    MenuTarget::Player,
+                    t.text2,
                     t,
                 )
-                .on_press(|s: &mut Lyra| {
-                    s.sidebar_overlay = false;
-                    s.panel = if s.panel == Panel::Queue {
-                        Panel::None
-                    } else {
-                        Panel::Queue
-                    };
-                }),
-            );
-        if show_more {
-            right = right.child(menu::more_button(
-                "bar-more".into(),
-                "Player options",
-                28.0,
-                MenuTarget::Player,
-                t.text2,
-                t,
-            ));
-        }
+            }));
     }
 
-    let mut bar_row = row()
+    let bar_row = row()
         .key("player")
         .pin(Some(lead + INSET), None, Some(INSET), Some(INSET))
         .h(BAR_H)
@@ -177,14 +321,10 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
         .center_y()
         .clip_rounded(BAR_H / 2.0)
         .motion(theme::GLIDE)
-        .child(left)
-        .child(centre);
-    if show_volume || show_panels {
-        bar_row = bar_row.child(right);
-    }
+        .child(bar_now(s, t))
+        .child(centre)
+        .child_opt((show_volume || show_panels).then_some(right));
     let capsule = glass(bar_row, BAR_H / 2.0, Tint::Bar, t);
-    // Better than a fixed tint: over artwork grids the glass frosts further so the title,
-    // times and controls keep their contrast whatever scrolls beneath.
     if busy_page(s) && !t.glass.solid {
         capsule.fill(t.glass.bar.alpha((t.glass.bar.a + 0.08).min(0.94)))
     } else {
@@ -218,7 +358,7 @@ fn bar_now(s: &Lyra, t: Theme) -> El {
                     .fill(t.control)
                     .child(ic(&icons::NOTE, 16.0, t.text3)),
             )
-            .child(text("Not playing").font(theme::SMALL).color(t.text3));
+            .child(kit::label("Not playing", theme::SMALL, t.text3));
     };
     let art = el()
         .key("np-art-btn")
@@ -234,42 +374,35 @@ fn bar_now(s: &Lyra, t: Theme) -> El {
                 .matched_motion(theme::FLIGHT),
         )
         .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            pin_fill(el())
                 .radius(8.0)
                 .center()
                 .fill(Color::BLACK.alpha(0.45))
                 .group_opacity(0.0, 1.0)
                 .child(ic(&icons::EXPAND, 13.0, Color::WHITE)),
         );
-    let mut title = row().w_full().min_w(0.0).gap(6.0).center_y().child(
-        text(tr.title.as_str())
-            .font(theme::SMALL_STRONG)
-            .color(t.text)
-            .shrink()
-            .truncate(),
-    );
-    if tr.explicit {
-        title = title.child(kit::explicit_mark(t));
-    }
     left.child(art).child(
-        col()
+        flex_col()
             .key("bar-meta")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
             .gap(1.0)
             .role("button")
             .label("Open Now Playing")
             .focusable(true)
             .on_press(|s: &mut Lyra| s.open_fullscreen())
-            .child(title)
-            .child(
-                text(now_subtitle(s, tr))
-                    .font(theme::CARD_SUB)
-                    .color(t.text2)
-                    .w_full()
-                    .truncate(),
-            ),
+            .child(kit::title_with_explicit(
+                &tr.title,
+                theme::SMALL_STRONG,
+                t.text,
+                6.0,
+                tr.explicit,
+                false,
+                t,
+            ))
+            .child(kit::label_trunc(
+                now_subtitle(s, tr),
+                theme::CARD_SUB,
+                t.text2,
+            )),
     )
 }
 
@@ -281,25 +414,17 @@ fn now_subtitle(s: &Lyra, tr: &Track) -> String {
     }
 }
 
-/// The Now Playing subtitle: the artist and album names as links to their pages. Tapping
-/// either opens the page, which leaves full screen. A name without a catalog id stays plain
-/// text, and a station keeps its "Station · name" line.
+/// The Now Playing subtitle: artist and album names as links to their pages.
 fn fs_subtitle(s: &Lyra, tr: &Track, font: rune::tok::TextStyle, width: f32) -> El {
-    let plain = |label: &str| {
-        row().key("fs-subtitle").w(width).min_w(0.0).child(
-            text(label)
+    if s.queue.station().is_some() {
+        return row().key("fs-subtitle").w(width).min_w(0.0).child(
+            text(now_subtitle(s, tr))
                 .font(font)
                 .color(Color::WHITE.alpha(0.68))
                 .min_w(0.0)
                 .truncate(),
-        )
-    };
-    if s.queue.station().is_some() {
-        return plain(&now_subtitle(s, tr));
+        );
     }
-    // A link rests at the subtitle's colour and turns full white while hovered or focused,
-    // as menu rows do. `hover_brightness` can't do this: it scales RGB, and white is already
-    // at the top.
     let link = |key: &str, label: &str, page: Option<Page>| {
         let t = text(label)
             .font(font)
@@ -354,231 +479,103 @@ fn station_hold(s: &Lyra, station: &lyra_core::Station, side: f32, t: Theme) -> 
         .center_y()
         .child(artwork(s, station.artwork.as_ref(), side, side, 8.0, t).key("station-art"))
         .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
+            flex_col()
                 .gap(1.0)
+                .child(kit::label_trunc(
+                    station.name.as_str(),
+                    theme::SMALL_STRONG,
+                    t.text,
+                ))
                 .child(
-                    text(station.name.as_str())
-                        .font(theme::SMALL_STRONG)
-                        .color(t.text)
-                        .w_full()
-                        .truncate(),
-                )
-                .child(
-                    text("Station · Not yet playable")
-                        .key("station-unplayable")
-                        .font(theme::CARD_SUB)
-                        .color(t.text2)
-                        .w_full()
-                        .truncate(),
+                    kit::label_trunc("Station · Not yet playable", theme::CARD_SUB, t.text2)
+                        .key("station-unplayable"),
                 ),
         )
 }
 
-fn bar_live_note(t: Theme) -> El {
-    row()
-        .key("bar-live")
-        .w_full()
-        .h(14.0)
-        .center()
-        .child(text("Live").font(theme::NUM_TINY).color(t.text3))
-}
-
-/// Morphing play/pause glyph without any glowing orb.
-pub(super) fn play_glyph(playing: bool, size: f32, color: Color) -> El {
-    let glyph = if playing { &icons::PAUSE } else { &icons::PLAY };
-    el().key(if playing { "g-pause" } else { "g-play" })
-        .center()
-        .transition(Transition::scale(0.55).combined(Transition::opacity()))
-        .transition_motion(theme::SNAP, rune::Spring::new(0.14, 0.0))
-        .offset(if playing { 0.0 } else { size * 0.04 }, 0.0)
-        .child(ic(glyph, size, color))
+fn repeat_meta(repeat: Repeat) -> (&'static rune::Icon, &'static str) {
+    match repeat {
+        Repeat::Off => (&icons::REPEAT, "Repeat"),
+        Repeat::All => (&icons::REPEAT, "Repeat all"),
+        Repeat::One => (&icons::REPEAT_ONE, "Repeat one"),
+    }
 }
 
 fn bar_transport(s: &Lyra, show_secondary: bool, t: Theme) -> El {
     let playing = s.is_playing();
-    let has = s.now.is_some();
-    let shuffle = s.queue.shuffle();
+    let ink = if s.now.is_some() { t.text } else { t.text3 };
     let repeat = s.repeat();
-    let rep_icon = if repeat == Repeat::One {
-        &icons::REPEAT_ONE
-    } else {
-        &icons::REPEAT
-    };
-    let ink = if has { t.text } else { t.text3 };
-
-    let play_btn = el()
-        .key("play-pause")
-        .size(34.0, 30.0)
-        .radius(8.0)
-        .center()
-        .hover(t.glass.hover)
-        .press(t.press)
-        .press_scale(0.9)
-        .motion(theme::SNAP)
-        .role("button")
-        .label(if playing { "Pause" } else { "Play" })
-        .focusable(true)
-        .on_press(|s: &mut Lyra| s.toggle_play())
-        .child(play_glyph(playing, 21.0, ink));
-
-    let mut r = row().key("transport").gap(8.0).h(30.0).center_y();
-    if show_secondary {
-        r = r.child(
-            toggle_btn("shuffle", &icons::SHUFFLE, 13.5, shuffle, "Shuffle", t)
-                .size(28.0, 28.0)
-                .on_press(|s: &mut Lyra| s.toggle_shuffle()),
-        );
-    }
-    r = r
+    let (rep_icon, rep_label) = repeat_meta(repeat);
+    row()
+        .key("transport")
+        .gap(8.0)
+        .h(30.0)
+        .center_y()
+        .child_opt(show_secondary.then(|| {
+            toggle_btn(
+                "shuffle",
+                &icons::SHUFFLE,
+                13.5,
+                s.queue.shuffle(),
+                "Shuffle",
+                t,
+            )
+            .size(28.0, 28.0)
+            .on_press(|s: &mut Lyra| s.toggle_shuffle())
+        }))
         .child(
             icon_btn("prev", &icons::PREV, 17.0, ink, "Previous", t)
                 .size(32.0, 28.0)
                 .on_press(|s: &mut Lyra| s.prev()),
         )
-        .child(play_btn)
+        .child(play_pause_btn(
+            "play-pause",
+            playing,
+            34.0,
+            30.0,
+            8.0,
+            21.0,
+            ink,
+            t.glass.hover,
+            t.press,
+        ))
         .child(
             icon_btn("next", &icons::NEXT, 17.0, ink, "Next", t)
                 .size(32.0, 28.0)
                 .on_press(|s: &mut Lyra| s.next()),
-        );
-    if show_secondary {
-        r = r.child(
+        )
+        .child_opt(show_secondary.then(|| {
             toggle_btn(
                 "repeat",
                 rep_icon,
                 13.5,
                 repeat != Repeat::Off,
-                match repeat {
-                    Repeat::Off => "Repeat",
-                    Repeat::All => "Repeat all",
-                    Repeat::One => "Repeat one",
-                },
+                rep_label,
                 t,
             )
             .size(28.0, 28.0)
-            .on_press(|s: &mut Lyra| s.cycle_repeat()),
-        );
-    }
-    r
+            .on_press(|s: &mut Lyra| s.cycle_repeat())
+        }))
 }
 
-/// Widest label the clock can show for this track. Live text does not relayout, so the
-/// box has to fit `h:mm:ss` up front. Tabular figures keep the width steady as digits change.
-fn clock_sample(current: &str, duration_ms: f64, remaining: bool) -> String {
-    let cap = if duration_ms <= 0.0 {
-        if remaining {
-            "-:--".to_string()
-        } else {
-            "00:00:00".to_string()
-        }
-    } else if remaining {
-        format!("-{}", theme::fmt_time(duration_ms as u64))
-    } else {
-        theme::fmt_time(duration_ms as u64)
-    };
-    if current.chars().count() >= cap.chars().count() {
-        current.to_string()
-    } else {
-        cap
-    }
-}
-
-fn clock_label(key: &str, sample: &str, live: &rune::LiveText, color: Color) -> El {
-    text(sample.to_string())
-        .key(key)
-        .font(theme::NUM_TINY)
-        .color(color)
-        .live_text(live)
-}
-
-fn fs_times(s: &Lyra, w: f32) -> El {
-    let dur = s.progress.duration_ms();
-    let ink = Color::WHITE.alpha(0.78);
-    let elapsed = clock_sample(&s.progress.elapsed.get(), dur, false);
-    let remaining = clock_sample(&s.progress.remaining.get(), dur, true);
-    row()
-        .key("fs-times")
-        .w(w)
-        .center_y()
-        .child(clock_label(
-            "fs-elapsed",
-            &elapsed,
-            &s.progress.elapsed,
-            ink,
-        ))
-        .child(el().grow(1.0))
-        .child(clock_label(
-            "fs-remaining",
-            &remaining,
-            &s.progress.remaining,
-            ink,
-        ))
-}
-
-pub(super) fn live_progress_fill(s: &Lyra, fill: El) -> El {
-    match s.progress.bar() {
-        Bar::Still(l) => fill.live_w_frac(l),
-        Bar::Running(tw) => fill.live_w_frac(tw),
-    }
-}
-
-pub(super) fn scrub_drag(s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx, dur: f64) {
-    let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-    match d.phase {
-        Phase::Down => s.progress.preview(f),
-        Phase::Move => {
-            s.progress.preview(f);
-            tx.live_only();
-        }
-        Phase::Up => {
-            s.progress.scrub = None;
-            s.seek_ms(f as f64 * dur);
-        }
-    }
-}
-
-/// Elapsed time, a thin accent scrubber whose track brightens on hover, and remaining time.
-/// Hover only tints the track, so its size, alignment and fill fraction never shift.
 fn bar_scrubber(s: &Lyra, narrow: bool, t: Theme) -> El {
-    let fill = live_progress_fill(
-        s,
-        el().key("bar-fill")
-            .w_full()
-            .h_full()
-            .radius(1.5)
-            .origin(0.0, 0.5)
-            .fill(t.accent),
-    );
     let dur = s.progress.duration_ms();
-    let frac = s.progress.fraction(s.clock);
-    let elapsed = clock_sample(&s.progress.elapsed.get(), dur, false);
-    let remaining = clock_sample(&s.progress.remaining.get(), dur, true);
-    let track = el()
-        .key("np-progress")
-        .grow(1.0)
-        .h(12.0)
-        .center_y()
-        .hover_group()
-        .role("slider")
-        .label("Song position")
-        .range_value((frac * 100.0) as f64, 0.0, 100.0)
-        .focusable(true)
-        .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
-            scrub_drag(s, d, tx, dur);
-        })
-        .child(
-            el().key("bar-track")
-                .w_full()
-                .h(3.0)
-                .radius(1.5)
-                .fill(t.track)
-                .group_fill(t.badge_border)
-                .motion(theme::SNAP)
-                .child(fill),
-        );
+    let el_live = s.progress.elapsed.get();
+    let rem_live = s.progress.remaining.get();
+    let elapsed = clock_sample(&el_live, dur, false);
+    let remaining = clock_sample(&rem_live, dur, true);
+    let track = scrubber_track(
+        s,
+        "np-progress",
+        "bar-track",
+        "bar-fill",
+        12.0,
+        3.0,
+        t.track,
+        t.badge_border,
+        t.accent,
+    )
+    .grow(1.0);
     row()
         .key("bar-scrub")
         .w_full()
@@ -677,13 +674,7 @@ pub(super) fn volume_slider(
 
 /// A floating glass inspector on the right, above the player capsule.
 pub fn inspector(s: &Lyra, w: f32, t: Theme) -> El {
-    let (title, body) = match s.panel {
-        Panel::Lyrics => (
-            "Lyrics",
-            super::lyrics::drawer(s, w - 2.0 * super::lyrics::DRAWER_PAD_X, t),
-        ),
-        _ => ("Playing next", playing_next_list(s, w - 24.0, t, false)),
-    };
+    let (title, body) = drawer_body(s, s.panel, w, 18.0, t);
     glass(
         el().key(format!("inspector-{title}"))
             .pin(None, Some(INSET), Some(INSET), Some(BAR_H + INSET * 2.0))
@@ -709,24 +700,7 @@ pub fn inspector(s: &Lyra, w: f32, t: Theme) -> El {
                                     .on_press(|s: &mut Lyra| s.panel = Panel::None),
                             ),
                     )
-                    .child({
-                        let mut scroll = col()
-                            .key("drawer-scroll")
-                            .w_full()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .scroll(rune::ScrollSpec {
-                                stick_bottom: false,
-                            })
-                            .scroll_edge_fade(18.0);
-                        if s.panel == Panel::Lyrics {
-                            let hand = s.lyric_hand.clone();
-                            scroll = scroll.on_scroll_offset(move |pos| {
-                                crate::ui::lyrics::note_scroll(&hand, pos);
-                            });
-                        }
-                        scroll.child(body)
-                    }),
+                    .child(body),
             ),
         PANEL_R,
         Tint::Panel,
@@ -784,29 +758,26 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                 .on_press(|s: &mut Lyra| s.toggle_autoplay()),
         );
     }
-    c = c.child(header);
-    if let Some(tr) = &s.now {
-        c = c.child(queue_row(s, tr, None, w, true, t, on_dark));
-    }
-    let up = s.queue.upcoming(QUEUE_LIMIT);
+    c = c.child(header).child_opt(
+        s.now
+            .as_ref()
+            .map(|tr| queue_row(s, tr, None, w, true, t, on_dark)),
+    );
+
+    let up = s.queue.upcoming_refs(QUEUE_LIMIT);
     let explicit = s.queue.remaining();
-    let suggestions =
-        s.queue.station().is_none() && s.repeat() == Repeat::Off && up.len() > explicit;
-    if s.queue.station().is_none() && (!up.is_empty() || s.recommendations.loading) {
+    let is_station = s.queue.station().is_some();
+    let suggestions = !is_station && s.repeat() == Repeat::Off && up.len() > explicit;
+    if !is_station && (!up.is_empty() || s.recommendations.loading) {
         let title = if suggestions && explicit == 0 {
             "Similar songs"
         } else {
             "Playing next"
         };
-        let ink = if on_dark {
-            Color::WHITE.alpha(0.9)
+        let (ink, fill) = if on_dark {
+            (Color::WHITE.alpha(0.9), Color::WHITE.alpha(0.12))
         } else {
-            t.text2
-        };
-        let fill = if on_dark {
-            Color::WHITE.alpha(0.12)
-        } else {
-            t.control
+            (t.text2, t.control)
         };
         c = c.child(
             row()
@@ -843,7 +814,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         );
     }
     if up.is_empty() {
-        if s.now.is_some() && s.queue.station().is_none() {
+        if s.now.is_some() && !is_station {
             let message = if s.recommendations.cleared && s.autoplay {
                 "Queue cleared. Autoplay resumes when you add music."
             } else if !s.autoplay {
@@ -861,32 +832,23 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                     .wrap(),
             );
         }
-        if on_dark {
-            return c.child(
-                col()
-                    .w_full()
-                    .py(48.0)
-                    .gap(8.0)
-                    .items_center()
-                    .child(
-                        text("Nothing playing next")
-                            .font(theme::H3)
-                            .color(Color::WHITE.alpha(0.85)),
-                    )
-                    .child(
-                        text("Play an album or playlist to build a queue.")
-                            .font(theme::BODY)
-                            .color(Color::WHITE.alpha(0.55)),
-                    ),
-            );
-        }
-        return c.child(kit::empty_state(
-            "queue-empty",
-            &icons::QUEUE,
-            "Nothing playing next",
-            "Play an album or playlist to build a queue.",
-            t,
-        ));
+        return c.child(if on_dark {
+            kit::dark_empty_state(
+                None,
+                "Nothing playing next",
+                "Play an album or playlist to build a queue.",
+            )
+            .w_full()
+            .py(48.0)
+        } else {
+            kit::empty_state(
+                "queue-empty",
+                &icons::QUEUE,
+                "Nothing playing next",
+                "Play an album or playlist to build a queue.",
+                t,
+            )
+        });
     }
     let section = |title: &'static str| {
         text(title)
@@ -894,24 +856,14 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
             .color(hdr_color)
             .px(8.0)
             .pt(14.0)
-            .pb(if s.queue.station().is_some() {
-                0.0
-            } else {
-                6.0
-            })
+            .pb(if is_station { 0.0 } else { 6.0 })
     };
-    if s.queue.station().is_some() {
-        c = c.child(section("Playing next"));
-        let note = if on_dark {
-            Color::WHITE.alpha(0.55)
-        } else {
-            t.text3
-        };
-        c = c.child(
+    if is_station {
+        c = c.child(section("Playing next")).child(
             text("This station plays in order.")
                 .key("station-queue-note")
                 .font(theme::SMALL)
-                .color(note)
+                .color(hdr_color)
                 .px(8.0)
                 .pb(6.0),
         );
@@ -925,8 +877,6 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     c
 }
 
-// Preview the new order with offsets. Commit once on release so a cancelled
-// drag never changes playback or starts a prefetch.
 fn draggable_song(mut row: El, s: &Lyra, k: usize, id: String, start: usize, end: usize) -> El {
     use super::playlists::REORDER_SLOP;
     row = row.cursor(Cursor::Grab).click_slop(REORDER_SLOP);
@@ -985,37 +935,34 @@ fn queue_row(
     t: Theme,
     on_dark: bool,
 ) -> El {
-    let title_c = if current {
-        if on_dark { Color::WHITE } else { t.accent_text }
-    } else if on_dark {
-        Color::WHITE.alpha(0.92)
+    let (title_c, sub_c, time_c, hover_c, press_c, sep_c, eq_c) = if on_dark {
+        (
+            if current {
+                Color::WHITE
+            } else {
+                Color::WHITE.alpha(0.92)
+            },
+            Color::WHITE.alpha(0.60),
+            Color::WHITE.alpha(0.45),
+            Color::WHITE.alpha(0.08),
+            Color::WHITE.alpha(0.16),
+            Color::WHITE.alpha(0.08),
+            Color::WHITE,
+        )
     } else {
-        t.text
+        (
+            if current { t.accent_text } else { t.text },
+            t.text2,
+            t.text3,
+            t.hover,
+            t.press,
+            t.sep_subtle,
+            t.accent,
+        )
     };
-    let sub_c = if on_dark {
-        Color::WHITE.alpha(0.60)
-    } else {
-        t.text2
-    };
-    let time_c = if on_dark {
-        Color::WHITE.alpha(0.45)
-    } else {
-        t.text3
-    };
-    let hover_c = if on_dark {
-        Color::WHITE.alpha(0.08)
-    } else {
-        t.hover
-    };
-    let sep_c = if on_dark {
-        Color::WHITE.alpha(0.08)
-    } else {
-        t.sep_subtle
-    };
-    let eq_c = if on_dark { Color::WHITE } else { t.accent };
 
     let mut r = row()
-        .key(format!("q-{}-{}", tr.id, k.map(|k| k as i64).unwrap_or(-1)))
+        .key(format!("q-{}-{}", tr.id, k.map_or(-1, |k| k as i64)))
         .w(w)
         .h(QUEUE_ROW_HEIGHT)
         .px(8.0)
@@ -1023,11 +970,7 @@ fn queue_row(
         .center_y()
         .radius(6.0)
         .hover(hover_c)
-        .press(if on_dark {
-            Color::WHITE.alpha(0.16)
-        } else {
-            t.press
-        })
+        .press(press_c)
         .child(
             el().pin(Some(8.0), None, Some(8.0), Some(0.0))
                 .h(t.hair)
@@ -1036,44 +979,23 @@ fn queue_row(
         )
         .child(kit::thumb(s, tr, 36.0, t))
         .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
+            flex_col()
                 .gap(1.0)
-                .child(
-                    text(tr.title.as_str())
-                        .font(theme::CARD_TITLE)
-                        .color(title_c)
-                        .w_full()
-                        .truncate(),
-                )
-                .child(
-                    text(tr.artist.as_str())
-                        .font(theme::SMALL)
-                        .color(sub_c)
-                        .w_full()
-                        .truncate(),
-                ),
+                .child(kit::label_trunc(
+                    tr.title.as_str(),
+                    theme::CARD_TITLE,
+                    title_c,
+                ))
+                .child(kit::label_trunc(tr.artist.as_str(), theme::SMALL, sub_c)),
         );
     if current {
-        r = r
+        return r
             .fill(if on_dark {
                 Color::WHITE.alpha(0.10)
             } else {
                 t.sidebar_sel
             })
-            .child(kit::equalizer("q-eq", s.is_playing(), eq_c));
-    } else {
-        r = r.child(
-            text(theme::fmt_time(tr.duration_ms))
-                .font(theme::NUM)
-                .color(time_c),
-        );
-    }
-    if current {
-        // The playing row is already in view here; activate it to reveal that song in its list.
-        r = r
+            .child(kit::equalizer("q-eq", s.is_playing(), eq_c))
             .role("button")
             .label(tr.title.as_str())
             .focusable(true)
@@ -1081,9 +1003,15 @@ fn queue_row(
                 s.panel = Panel::None;
                 s.go_to_current(tx);
             });
-    } else if let Some(k) = k.filter(|_| s.queue.station().is_none()) {
-        if k < s.queue.remaining() || s.repeat() == Repeat::Off {
-            let remaining = s.queue.remaining();
+    }
+    r = r.child(
+        text(theme::fmt_time(tr.duration_ms))
+            .font(theme::NUM)
+            .color(time_c),
+    );
+    if let Some(k) = k.filter(|_| s.queue.station().is_none()) {
+        let remaining = s.queue.remaining();
+        if k < remaining || s.repeat() == Repeat::Off {
             let (start, end) = if k < remaining {
                 (0, remaining)
             } else {
@@ -1126,89 +1054,194 @@ fn queue_row(
 
 // ── Full-screen Now Playing + Lyrics ─────────────────────────────────────────
 
-/// Slow Ken Burns on the blurred artwork. One cycle is long enough to read as atmosphere.
+/// Slow Ken Burns on the blurred artwork. Holds still when paused or under Reduce Motion.
 static FS_ART_DRIFT: [Beat; 3] = [
     Beat::new(0.0),
     Beat::new(22.0).translate(-36.0, 22.0).scale(1.06),
     Beat::new(44.0),
 ];
 
-/// Blurred artwork backdrop for full-screen Now Playing. The colour comes from the cover;
-/// it drifts slowly, and holds still under Reduce Motion.
 fn fullscreen_backdrop(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
-    let pal = now_palette(s);
-    let base = pal.fs_base();
+    let base = now_palette(s).fs_base();
     let key = s
         .now
         .as_ref()
-        .and_then(|t| t.album_id.clone())
-        .unwrap_or_else(|| "idle".into());
-
-    let mut wash = el()
-        .key(format!("fs-wash-{key}"))
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(base)
-        .transition(Transition::opacity())
-        .transition_motion(theme::WASH, theme::WASH);
-
-    if let Some(a) = s.now.as_ref().and_then(|tr| s.art.get(tr.artwork.as_ref())) {
-        let mut art_bg = el()
-            .key("fs-art-blur")
-            .absolute(-w * 0.18, -h * 0.18)
-            .size(w * 1.36, h * 1.36)
-            .pixels_fit(&a.px, SurfaceFit::Fill)
-            .blur(72.0)
-            .opacity(0.72);
-        if !reduced {
-            art_bg = art_bg.looping(LoopSpec::sequence(Sequence::new(&FS_ART_DRIFT).repeating()));
+        .and_then(|t| t.album_id.as_deref())
+        .unwrap_or("idle");
+    let art_url = s
+        .now
+        .as_ref()
+        .and_then(|tr| tr.artwork.as_ref())
+        .map(|a| a.url_template.as_str());
+    let art = s.now.as_ref().and_then(|tr| s.art.get(tr.artwork.as_ref()));
+    let playing = s.is_playing();
+    let ver = (
+        key,
+        art_url,
+        art.map(|a| a.px.size()),
+        w.to_bits(),
+        h.to_bits(),
+        reduced,
+        playing,
+        kit::color_bits(base),
+    );
+    memo("fs-backdrop", ver, || {
+        let mut wash = pin_fill(el().key(format!("fs-wash-{key}")))
+            .fill(base)
+            .transition(Transition::opacity())
+            .transition_motion(theme::WASH, theme::WASH);
+        if let Some(a) = art {
+            let mut art_bg = el()
+                .key("fs-art-blur")
+                .absolute(-w * 0.18, -h * 0.18)
+                .size(w * 1.36, h * 1.36)
+                .pixels_fit(&a.px, SurfaceFit::Fill)
+                .blur(72.0)
+                .opacity(0.72);
+            if !reduced && playing {
+                art_bg =
+                    art_bg.looping(LoopSpec::sequence(Sequence::new(&FS_ART_DRIFT).repeating()));
+            }
+            wash = wash.child(art_bg);
         }
-        wash = wash.child(art_bg);
-    }
-
-    el().key("fs-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .clip_rounded(0.0)
-        .a11y_hidden()
-        .child(wash)
-        .child(
-            el().key("fs-scrim")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .linear_gradient(
-                    PI,
-                    [
-                        (0.0, Color::BLACK.alpha(0.46)),
-                        (0.5, Color::BLACK.alpha(0.55)),
-                        (1.0, Color::BLACK.alpha(0.68)),
-                    ],
-                ),
-        )
+        pin_fill(el())
+            .clip_rounded(0.0)
+            .a11y_hidden()
+            .child(wash)
+            .child(pin_fill(el().key("fs-scrim")).linear_gradient(
+                PI,
+                [
+                    (0.0, Color::BLACK.alpha(0.46)),
+                    (0.5, Color::BLACK.alpha(0.55)),
+                    (1.0, Color::BLACK.alpha(0.68)),
+                ],
+            ))
+    })
 }
 
 fn fs_live(s: &Lyra, station: &lyra_core::Station, w: f32, h: f32, t: Theme) -> El {
     let side = (w.min(h) * 0.42).clamp(160.0, 320.0);
-    col()
-        .key("fs-live")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    pin_fill(col().key("fs-live"))
         .center()
         .gap(16.0)
         .child(artwork(s, station.artwork.as_ref(), side, side, 12.0, t).key("fs-live-art"))
         .child(
-            text(station.name.as_str())
-                .font(theme::PAGE_TITLE)
-                .color(Color::WHITE)
+            kit::label(station.name.as_str(), theme::PAGE_TITLE, Color::WHITE)
                 .w((w - 48.0).max(200.0))
                 .truncate(),
         )
-        .child(
-            text("Station")
-                .font(theme::BODY)
-                .color(Color::WHITE.alpha(0.72)),
-        )
-        .child(
-            text("Not yet playable")
-                .font(theme::SMALL)
-                .color(Color::WHITE.alpha(0.55)),
-        )
+        .child(kit::label("Station", theme::BODY, Color::WHITE.alpha(0.72)))
+        .child(kit::label(
+            "Not yet playable",
+            theme::SMALL,
+            Color::WHITE.alpha(0.55),
+        ))
+}
+
+fn fs_art(s: &Lyra, tr: &Track, side: f32, compact: bool, reduced: bool, t: Theme) -> El {
+    let (radius, sy, sb, sa) = if compact {
+        (10.0, 10.0, 28.0, 0.45)
+    } else {
+        (12.0, 22.0, 60.0, 0.48)
+    };
+    artwork(s, tr.artwork.as_ref(), side, side, radius, t)
+        .key("fs-art")
+        .matched(NP_ART)
+        .matched_motion(if reduced {
+            rune::Spring::new(0.18, 0.0)
+        } else {
+            theme::FLIGHT
+        })
+        .shadow(sy, sb, Color::BLACK.alpha(sa))
+        .border(1.0, Color::WHITE.alpha(0.12))
+        .scale(if s.is_playing() { 1.0 } else { 0.94 })
+        .motion(theme::GLIDE)
+}
+
+fn fs_meta(s: &Lyra, tr: &Track, width: f32, compact: bool, t: Theme) -> El {
+    let (sub_font, gap, qual_pt) = if compact {
+        (theme::BODY, 3.0, 2.0)
+    } else {
+        (theme::H3, 4.0, 4.0)
+    };
+    col()
+        .key("fs-meta")
+        .min_w(0.0)
+        .gap(gap)
+        .child(kit::title_with_explicit(
+            &tr.title,
+            theme::SECTION,
+            Color::WHITE,
+            7.0,
+            tr.explicit,
+            true,
+            t,
+        ))
+        .child(fs_subtitle(s, tr, sub_font, width))
+        .child_opt(s.quality.as_ref().map(|q| {
+            el().pt(qual_pt).child(kit::stream_readout(
+                "fs-quality",
+                q,
+                Color::WHITE.alpha(0.54),
+            ))
+        }))
+}
+
+fn fs_times(s: &Lyra, w: f32) -> El {
+    let dur = s.progress.duration_ms();
+    let ink = Color::WHITE.alpha(0.78);
+    let el_live = s.progress.elapsed.get();
+    let rem_live = s.progress.remaining.get();
+    let elapsed = clock_sample(&el_live, dur, false);
+    let remaining = clock_sample(&rem_live, dur, true);
+    row()
+        .key("fs-times")
+        .w(w)
+        .center_y()
+        .child(clock_label(
+            "fs-elapsed",
+            &elapsed,
+            &s.progress.elapsed,
+            ink,
+        ))
+        .child(el().grow(1.0))
+        .child(clock_label(
+            "fs-remaining",
+            &remaining,
+            &s.progress.remaining,
+            ink,
+        ))
+}
+
+fn fs_volume(s: &Lyra, vol_w: f32) -> El {
+    row()
+        .gap(8.0)
+        .center_y()
+        .child(volume_slider(
+            s,
+            vol_w,
+            Color::WHITE.alpha(0.55),
+            Color::WHITE.alpha(0.22),
+            Color::WHITE.alpha(0.88),
+            true,
+        ))
+        .child(ic(&icons::VOLUME, 14.0, Color::WHITE.alpha(0.65)))
+}
+
+fn fs_progress_block(s: &Lyra, w: f32, gap: f32) -> El {
+    let track = scrubber_track(
+        s,
+        "fs-progress",
+        "fs-track",
+        "fs-fill",
+        18.0,
+        4.5,
+        Color::WHITE.alpha(0.22),
+        Color::WHITE.alpha(0.32),
+        Color::WHITE.alpha(0.90),
+    )
+    .w(w);
+    col().w(w).gap(gap).child(track).child(fs_times(s, w))
 }
 
 pub fn fullscreen(
@@ -1220,23 +1253,19 @@ pub fn fullscreen(
     reduced: bool,
     t: Theme,
 ) -> El {
-    let mut root = el()
-        .key("fullscreen")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    let root = pin_fill(el().key("fullscreen"))
         .transition(Transition::opacity())
         .transition_motion(theme::GLIDE, rune::Spring::new(0.24, 0.0))
         .child(fullscreen_backdrop(s, w, h, reduced));
 
+    let top = fs_top_bar(s, chrome_lead, chrome_trail, t);
     let Some(tr) = s.now.as_ref() else {
-        let mut held = root.child(fs_top_bar(s, chrome_lead, chrome_trail, t));
-        if let Some(session) = s
+        let station = s
             .queue
             .station()
             .filter(|session| session.station.is_stream())
-        {
-            held = held.child(fs_live(s, &session.station, w, h, t));
-        }
-        return held;
+            .map(|session| fs_live(s, &session.station, w, h, t));
+        return root.child(top).child_opt(station);
     };
 
     if w < 780.0 {
@@ -1245,105 +1274,40 @@ pub fn fullscreen(
         let compact_h = h < 700.0;
         let art_side = if compact_h { 68.0 } else { 88.0 };
         let gap = if compact_h { 10.0 } else { 14.0 };
-        let art = artwork(s, tr.artwork.as_ref(), art_side, art_side, 10.0, t)
-            .key("fs-art")
-            .matched(NP_ART)
-            .matched_motion(if reduced {
-                rune::Spring::new(0.18, 0.0)
-            } else {
-                theme::FLIGHT
-            })
-            .shadow(10.0, 28.0, Color::BLACK.alpha(0.45))
-            .border(1.0, Color::WHITE.alpha(0.12))
-            .scale(if s.is_playing() { 1.0 } else { 0.94 })
-            .motion(theme::GLIDE);
-        let mut meta = col()
-            .key("fs-meta")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .gap(3.0)
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(7.0)
-                    .center_y()
-                    .child(
-                        text(tr.title.as_str())
-                            .font(theme::SECTION)
-                            .color(Color::WHITE)
-                            .shrink()
-                            .truncate(),
-                    )
-                    .child_opt(tr.explicit.then(kit::explicit_mark_light)),
-            )
-            .child(fs_subtitle(s, tr, theme::BODY, content_w));
-        if let Some(q) = &s.quality {
-            meta = meta.child(el().pt(2.0).child(kit::stream_readout(
-                "fs-quality",
-                q,
-                Color::WHITE.alpha(0.54),
-            )));
-        }
         let header = row()
             .key("fs-left")
             .w(content_w)
             .gap(14.0)
             .center_y()
-            .child(art)
-            .child(meta);
+            .child(fs_art(s, tr, art_side, true, reduced, t))
+            .child(fs_meta(s, tr, content_w, true, t).grow(1.0).shrink());
 
         let controls_h = if compact_h { 126.0 } else { 134.0 };
         let panel_h = (h - (TOP + 6.0) - art_side - controls_h - gap * 2.0 - 20.0).max(160.0);
-        let panel_wrap =
-            (s.fs_panel != Panel::None).then(|| fs_panel_view(s, content_w, panel_h, reduced, t));
-
-        let vol_w = (content_w - 80.0).clamp(120.0, 220.0);
+        let middle = if s.fs_panel != Panel::None {
+            fs_panel_view(s, content_w, panel_h, reduced, t)
+        } else {
+            el().grow(1.0).min_h(0.0)
+        };
         let controls = col()
             .key("fs-controls")
             .w(content_w)
             .gap(if compact_h { 8.0 } else { 12.0 })
             .items_center()
-            .child(
-                col()
-                    .w(content_w)
-                    .gap(4.0)
-                    .child(fs_progress(s, content_w))
-                    .child(fs_times(s, content_w)),
-            )
+            .child(fs_progress_block(s, content_w, 4.0))
             .child(fs_transport(s))
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(volume_slider(
-                        s,
-                        vol_w,
-                        Color::WHITE.alpha(0.55),
-                        Color::WHITE.alpha(0.22),
-                        Color::WHITE.alpha(0.88),
-                        true,
-                    ))
-                    .child(ic(&icons::VOLUME, 14.0, Color::WHITE.alpha(0.65))),
-            );
+            .child(fs_volume(s, (content_w - 80.0).clamp(120.0, 220.0)));
 
-        let mut stack = col()
+        let stack = col()
             .pin(Some(0.0), Some(TOP + 6.0), Some(0.0), Some(0.0))
             .px(pad)
             .pb(16.0)
             .gap(gap)
             .items_center()
-            .child(header);
-        if let Some(panel) = panel_wrap {
-            stack = stack.child(panel);
-        } else {
-            stack = stack.child(el().grow(1.0).min_h(0.0));
-        }
-        root = root
-            .child(stack.child(controls))
-            .child(fs_top_bar(s, chrome_lead, chrome_trail, t));
-        return root;
+            .child(header)
+            .child(middle)
+            .child(controls);
+        return root.child(stack).child(top);
     }
 
     let pad = ((w - 640.0) * 0.12).clamp(18.0, 72.0);
@@ -1352,75 +1316,16 @@ pub fn fullscreen(
     let left_w = (columns * 0.44).clamp(260.0, 440.0);
     let art_side = (h - 365.0).clamp(140.0, left_w);
 
-    let art = artwork(s, tr.artwork.as_ref(), art_side, art_side, 12.0, t)
-        .key("fs-art")
-        .matched(NP_ART)
-        .matched_motion(if reduced {
-            rune::Spring::new(0.18, 0.0)
-        } else {
-            theme::FLIGHT
-        })
-        .shadow(22.0, 60.0, Color::BLACK.alpha(0.48))
-        .border(1.0, Color::WHITE.alpha(0.12))
-        .scale(if s.is_playing() { 1.0 } else { 0.94 })
-        .motion(theme::GLIDE);
-
-    let mut meta = col()
-        .key("fs-meta")
-        .w(left_w)
-        .gap(4.0)
-        .child(
-            row()
-                .w(left_w)
-                .gap(7.0)
-                .center_y()
-                .child(
-                    text(tr.title.as_str())
-                        .font(theme::SECTION)
-                        .color(Color::WHITE)
-                        .shrink()
-                        .truncate(),
-                )
-                .child_opt(tr.explicit.then(kit::explicit_mark_light)),
-        )
-        .child(fs_subtitle(s, tr, theme::H3, left_w));
-    if let Some(q) = &s.quality {
-        meta = meta.child(el().pt(4.0).child(kit::stream_readout(
-            "fs-quality",
-            q,
-            Color::WHITE.alpha(0.54),
-        )));
-    }
-
     let left = col()
         .key("fs-left")
         .w(left_w)
         .gap(18.0)
         .items_center()
-        .child(art)
-        .child(meta)
-        .child(
-            col()
-                .w(left_w)
-                .gap(5.0)
-                .child(fs_progress(s, left_w))
-                .child(fs_times(s, left_w)),
-        )
+        .child(fs_art(s, tr, art_side, false, reduced, t))
+        .child(fs_meta(s, tr, left_w, false, t).w(left_w))
+        .child(fs_progress_block(s, left_w, 5.0))
         .child(fs_transport(s))
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(volume_slider(
-                    s,
-                    180.0,
-                    Color::WHITE.alpha(0.55),
-                    Color::WHITE.alpha(0.22),
-                    Color::WHITE.alpha(0.88),
-                    true,
-                ))
-                .child(ic(&icons::VOLUME, 14.0, Color::WHITE.alpha(0.65))),
-        );
+        .child(fs_volume(s, 180.0));
 
     let right = (s.fs_panel != Panel::None).then(|| {
         let right_w = (columns - left_w).min(620.0);
@@ -1428,19 +1333,14 @@ pub fn fullscreen(
         fs_panel_view(s, right_w, panel_h, reduced, t)
     });
 
-    let mut stage = row()
+    let stage = row()
         .pin(Some(0.0), Some(TOP), Some(0.0), Some(0.0))
         .px(pad)
         .gap(gap)
         .center()
-        .child(left);
-    if let Some(right) = right {
-        stage = stage.child(right);
-    }
-    root = root
-        .child(stage)
-        .child(fs_top_bar(s, chrome_lead, chrome_trail, t));
-    root
+        .child(left)
+        .child_opt(right);
+    root.child(stage).child(top)
 }
 
 fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, reduced: bool, t: Theme) -> El {
@@ -1450,14 +1350,8 @@ fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, reduced: bool, t: Theme) 
             .h(panel_h)
             .clip_rounded(12.0)
             .child(
-                col()
-                    .w_full()
+                kit::scroll_col("fs-queue-scroll", 32.0)
                     .h_full()
-                    .min_h(0.0)
-                    .scroll(rune::ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .scroll_edge_fade(32.0)
                     .child(playing_next_list(s, panel_w - 24.0, t, true)),
             )
     } else {
@@ -1470,42 +1364,60 @@ fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, reduced: bool, t: Theme) 
 }
 
 fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
-    // Glass over the artwork blur is always the dark variant: the backdrop is always dark.
-    let mut g = Theme::resolve(true, 1.0, s.accent);
-    g.hair = t.hair;
-    g.glass.solid = t.glass.solid;
-    row()
-        .key("fs-top")
-        .pin(Some(0.0), Some(0.0), Some(0.0), None)
-        .h(TOP + 6.0)
-        .pl((chrome_lead + 12.0).max(22.0))
-        .pr((chrome_trail + 12.0).max(22.0))
-        .center_y()
-        .window_drag()
-        .child(glass(
-            el().key("fs-close")
-                .size(34.0, 34.0)
-                .center()
-                .hover_brightness(1.25)
-                .press_scale(0.94)
-                .motion(theme::SNAP)
-                .role("button")
-                .label("Close Now Playing")
-                .focusable(true)
-                .on_press(|s: &mut Lyra| s.fullscreen = false)
-                .child(ic(&icons::CHEVRON_DOWN, 18.0, Color::WHITE)),
-            17.0,
-            Tint::Button,
-            g,
-        ))
-        .child(el().grow(1.0))
-        .child(glass(fs_tabs(s, &g), 17.0, Tint::Button, g))
+    let ver = (
+        chrome_lead.to_bits(),
+        chrome_trail.to_bits(),
+        s.fs_panel as u8,
+        s.accent as u8,
+        t.hair.to_bits(),
+        t.glass.solid,
+        s.now.as_ref().map(|tr| {
+            (
+                tr.id.as_str(),
+                tr.title.as_str(),
+                tr.artist.as_str(),
+                tr.album.as_str(),
+                tr.album_id.as_deref(),
+                tr.artist_id.as_deref(),
+                tr.in_library,
+            )
+        }),
+    );
+    memo("fs-top", ver, || {
+        let mut g = Theme::resolve(true, 1.0, s.accent);
+        g.hair = t.hair;
+        g.glass.solid = t.glass.solid;
+        row()
+            .pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .h(TOP + 6.0)
+            .pl((chrome_lead + 12.0).max(22.0))
+            .pr((chrome_trail + 12.0).max(22.0))
+            .center_y()
+            .window_drag()
+            .child(glass(
+                el().key("fs-close")
+                    .size(34.0, 34.0)
+                    .center()
+                    .hover_brightness(1.25)
+                    .press_scale(0.94)
+                    .motion(theme::SNAP)
+                    .role("button")
+                    .label("Close Now Playing")
+                    .focusable(true)
+                    .on_press(|s: &mut Lyra| s.fullscreen = false)
+                    .child(ic(&icons::CHEVRON_DOWN, 18.0, Color::WHITE)),
+                17.0,
+                Tint::Button,
+                g,
+            ))
+            .child(el().grow(1.0))
+            .child(glass(fs_tabs(s, &g), 17.0, Tint::Button, g))
+    })
 }
 
-/// The top-right capsule: the Lyrics and Playing next tabs, and the track "…" menu while a
-/// song is playing. The menu is the same one a song row opens, so it offers the same actions.
 fn fs_tabs(s: &Lyra, g: &Theme) -> El {
-    let tab = |key: &str, label: &str, active: bool, target: Panel| {
+    let tab = |key: &str, label: &str, target: Panel| {
+        let active = s.fs_panel == target;
         el().key(key)
             .h(28.0)
             .px(12.0)
@@ -1534,30 +1446,15 @@ fn fs_tabs(s: &Lyra, g: &Theme) -> El {
         .gap(2.0)
         .padding(3.0)
         .center_y()
-        .child(tab(
-            "fs-tab-lyrics",
-            "Lyrics",
-            s.fs_panel == Panel::Lyrics,
-            Panel::Lyrics,
-        ))
-        .child(tab(
-            "fs-tab-queue",
-            "Playing next",
-            s.fs_panel == Panel::Queue,
-            Panel::Queue,
-        ));
+        .child(tab("fs-tab-lyrics", "Lyrics", Panel::Lyrics))
+        .child(tab("fs-tab-queue", "Playing next", Panel::Queue));
     if let Some(tr) = s.now.as_ref() {
         let target = MenuTarget::Track {
             track: Box::new(tr.clone()),
             playlist: None,
         };
         tabs = tabs
-            .child(
-                el().w(g.hair)
-                    .h(16.0)
-                    .fill(Color::WHITE.alpha(0.18))
-                    .a11y_hidden(),
-            )
+            .child(kit::v_sep(16.0, Color::WHITE.alpha(0.18), *g))
             .child(
                 menu::more_button(
                     "fs-more".into(),
@@ -1567,7 +1464,6 @@ fn fs_tabs(s: &Lyra, g: &Theme) -> El {
                     Color::WHITE.alpha(0.82),
                     *g,
                 )
-                // The same highlight as the tabs beside it.
                 .hover(Color::WHITE.alpha(0.10))
                 .press(Color::WHITE.alpha(0.18)),
             );
@@ -1575,161 +1471,70 @@ fn fs_tabs(s: &Lyra, g: &Theme) -> El {
     tabs
 }
 
-fn fs_progress(s: &Lyra, w: f32) -> El {
-    let fill = live_progress_fill(
-        s,
-        el().key("fs-fill")
-            .w_full()
-            .h_full()
-            .radius(2.5)
-            .origin(0.0, 0.5)
-            .fill(Color::WHITE.alpha(0.90)),
-    );
-    let dur = s.progress.duration_ms();
-    let frac = s.progress.fraction(s.clock);
-    el().key("fs-progress")
-        .w(w)
-        .h(18.0)
-        .center_y()
-        .hover_group()
-        .role("slider")
-        .label("Song position")
-        .range_value((frac * 100.0) as f64, 0.0, 100.0)
-        .focusable(true)
-        .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
-            scrub_drag(s, d, tx, dur);
-        })
-        .child(
-            el().key("fs-track")
-                .w_full()
-                .h(4.5)
-                .radius(2.25)
-                .fill(Color::WHITE.alpha(0.22))
-                .group_fill(Color::WHITE.alpha(0.32))
-                .motion(theme::SNAP)
-                .child(fill),
-        )
-}
-
 fn fs_transport(s: &Lyra) -> El {
     let playing = s.is_playing();
-    let shuffle = s.queue.shuffle();
     let repeat = s.repeat();
-    let rep_icon = if repeat == Repeat::One {
-        &icons::REPEAT_ONE
-    } else {
-        &icons::REPEAT
-    };
-
-    let btn = |key: &str, icon_: &'static rune::Icon, sz: f32, active: bool, label: &str| {
-        let mut e = el()
-            .key(key)
-            .size(sz + 18.0, sz + 18.0)
-            .radius(8.0)
-            .center()
-            .hover(Color::WHITE.alpha(0.12))
-            .press(Color::WHITE.alpha(0.20))
-            .press_scale(0.92)
-            .motion(theme::SNAP)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .child(ic(
-                icon_,
-                sz,
-                if active {
-                    Color::WHITE
-                } else {
-                    Color::WHITE.alpha(0.60)
-                },
-            ));
-        if active {
-            e = e.fill(Color::WHITE.alpha(0.14));
-        }
-        e
-    };
-
-    let play_btn = el()
-        .key("play-pause")
-        .size(48.0, 48.0)
-        .radius(24.0)
-        .center()
-        .hover(Color::WHITE.alpha(0.14))
-        .press(Color::WHITE.alpha(0.22))
-        .press_scale(0.92)
-        .motion(theme::SNAP)
-        .role("button")
-        .label(if playing { "Pause" } else { "Play" })
-        .focusable(true)
-        .on_press(|s: &mut Lyra| s.toggle_play())
-        .child(play_glyph(playing, 30.0, Color::WHITE));
-
+    let (rep_icon, rep_label) = repeat_meta(repeat);
+    let btn =
+        |key: &str, icon_: &'static rune::Icon, sz: f32, active: Option<bool>, label: &str| {
+            let on = active.unwrap_or(true);
+            let e = button_box(key, sz + 18.0, sz + 18.0, 8.0, label)
+                .hover(Color::WHITE.alpha(0.12))
+                .press(Color::WHITE.alpha(0.20))
+                .press_scale(0.92)
+                .motion(theme::SNAP)
+                .child(ic(
+                    icon_,
+                    sz,
+                    if on {
+                        Color::WHITE
+                    } else {
+                        Color::WHITE.alpha(0.60)
+                    },
+                ));
+            if active == Some(true) {
+                e.fill(Color::WHITE.alpha(0.14))
+            } else {
+                e
+            }
+        };
     row()
         .key("transport")
         .gap(16.0)
         .center_y()
         .child(
-            btn("shuffle", &icons::SHUFFLE, 16.0, shuffle, "Shuffle")
-                .on_press(|s: &mut Lyra| s.toggle_shuffle()),
+            btn(
+                "shuffle",
+                &icons::SHUFFLE,
+                16.0,
+                Some(s.queue.shuffle()),
+                "Shuffle",
+            )
+            .on_press(|s: &mut Lyra| s.toggle_shuffle()),
         )
-        .child(
-            el().key("prev")
-                .size(40.0, 40.0)
-                .radius(8.0)
-                .center()
-                .hover(Color::WHITE.alpha(0.12))
-                .press(Color::WHITE.alpha(0.20))
-                .press_scale(0.92)
-                .motion(theme::SNAP)
-                .role("button")
-                .label("Previous")
-                .focusable(true)
-                .on_press(|s: &mut Lyra| s.prev())
-                .child(ic(&icons::PREV, 22.0, Color::WHITE)),
-        )
-        .child(play_btn)
-        .child(
-            el().key("next")
-                .size(40.0, 40.0)
-                .radius(8.0)
-                .center()
-                .hover(Color::WHITE.alpha(0.12))
-                .press(Color::WHITE.alpha(0.20))
-                .press_scale(0.92)
-                .motion(theme::SNAP)
-                .role("button")
-                .label("Next")
-                .focusable(true)
-                .on_press(|s: &mut Lyra| s.next())
-                .child(ic(&icons::NEXT, 22.0, Color::WHITE)),
-        )
+        .child(btn("prev", &icons::PREV, 22.0, None, "Previous").on_press(|s: &mut Lyra| s.prev()))
+        .child(play_pause_btn(
+            "play-pause",
+            playing,
+            48.0,
+            48.0,
+            24.0,
+            30.0,
+            Color::WHITE,
+            Color::WHITE.alpha(0.14),
+            Color::WHITE.alpha(0.22),
+        ))
+        .child(btn("next", &icons::NEXT, 22.0, None, "Next").on_press(|s: &mut Lyra| s.next()))
         .child(
             btn(
                 "repeat",
                 rep_icon,
                 16.0,
-                repeat != Repeat::Off,
-                match repeat {
-                    Repeat::Off => "Repeat",
-                    Repeat::All => "Repeat all",
-                    Repeat::One => "Repeat one",
-                },
+                Some(repeat != Repeat::Off),
+                rep_label,
             )
             .on_press(|s: &mut Lyra| s.cycle_repeat()),
         )
-}
-
-trait ChildOpt {
-    fn child_opt(self, c: Option<El>) -> El;
-}
-
-impl ChildOpt for El {
-    fn child_opt(self, c: Option<El>) -> El {
-        match c {
-            Some(c) => self.child(c),
-            None => self,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1975,7 +1780,6 @@ mod tests {
         rt.frame(0.2);
         assert!(rt.state.menu.is_none());
         assert!(rt.find("menu-items").is_none());
-        // Escape stops at the menu: the lyrics panel and Now Playing stay open.
         assert!(rt.state.fullscreen);
         assert_eq!(rt.state.fs_panel, Panel::Lyrics);
     }
@@ -1990,7 +1794,6 @@ mod tests {
             rt.find("output-popover").is_some(),
             "Audio Output shows in full screen"
         );
-
         assert!(rt.state.fullscreen);
 
         let mut s = fullscreen_player();
@@ -2002,5 +1805,27 @@ mod tests {
             "Equalizer shows in full screen"
         );
         assert!(rt.state.fullscreen);
+    }
+
+    #[test]
+    fn fullscreen_queue_renders_upcoming_refs_and_memoized_chrome() {
+        let mut s = fullscreen_player();
+        s.fs_panel = Panel::Queue;
+        let tracks: Vec<Track> = (0..5)
+            .map(|i| Track {
+                id: format!("t{i}"),
+                title: format!("Song {i}"),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                ..Default::default()
+            })
+            .collect();
+        s.play_tracks(tracks, crate::queue::Start::Track(0));
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("fs-backdrop").is_some());
+        assert!(rt.find("fs-top").is_some());
+        assert!(rt.find("q-t1-0").is_some());
+        assert!(rt.find("q-t4-3").is_some());
     }
 }

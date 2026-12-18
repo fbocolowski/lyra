@@ -116,6 +116,8 @@ pub fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(Duration::from_secs(12)))
+        .max_idle_connections_per_host(6)
+        .max_idle_age(Duration::from_secs(90))
         .https_only(true)
         .http_status_as_error(false)
         .build()

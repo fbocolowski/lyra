@@ -1,20 +1,4 @@
 //! Library artists and the Made for You shelf.
-//!
-//! Artists: `GET /v1/me/library/artists` (paginated via `next`), with `include=catalog`
-//! so a library artist that has no artwork still gets the catalog artist's image.
-//! <https://developer.apple.com/documentation/applemusicapi/get-all-library-artists>
-//!
-//! An artist's albums: `GET /v1/me/library/artists/{id}/albums`.
-//! <https://developer.apple.com/documentation/applemusicapi/get-a-library-artist-s-relationship-directly-by-name>
-//! Album `tracks` is a documented library-album relationship
-//! (<https://developer.apple.com/documentation/applemusicapi/get-a-library-album>).
-//!
-//! Made for You is the personal-recommendation group whose title is "Made for You"
-//! (`attributes.title.stringForDisplay`), plus the personal mixes and Replay playlists.
-//! Replay is a library playlist (name `Replay` / `Replay 2025`); Apple documents no
-//! separate Replay endpoint.
-//! <https://developer.apple.com/documentation/applemusicapi/get-a-recommendation>
-//! <https://developer.apple.com/documentation/applemusicapi/get-all-library-playlists>
 
 use std::collections::HashSet;
 
@@ -22,27 +6,24 @@ use lyra_core::{Artist, Playlist};
 use serde_json::Value;
 
 use crate::map;
-
-pub(crate) fn map_artists(items: &[Value]) -> Vec<Artist> {
-    items.iter().filter_map(map_artist).collect()
-}
+use crate::text::starts_with_ignore_ascii_case;
+use crate::wire::RawResource;
 
 /// Library id stays the library id (so `/v1/me/library/artists/{id}/albums` still works).
 /// Artwork falls back to the `catalog` relationship when the library artist has none.
-pub(crate) fn map_artist(value: &Value) -> Option<Artist> {
-    let mut artist = map::map_artist_resource(value)?;
-    if artist.artwork.is_none()
-        && let Some(catalog) = value.pointer("/relationships/catalog/data/0")
-        && let Some(artwork) = catalog
-            .pointer("/attributes/artwork")
-            .and_then(map::map_artwork)
-    {
-        artist.artwork = Some(artwork);
+pub(crate) fn into_artist(mut res: RawResource) -> Option<Artist> {
+    let fallback_art = res
+        .relationships
+        .as_mut()
+        .and_then(|r| r.catalog.data.first_mut())
+        .and_then(|c| c.attributes.as_mut())
+        .and_then(|a| a.artwork.take())
+        .and_then(map::into_artwork);
+    let mut artist = map::into_artist(res)?;
+    if artist.artwork.is_none() {
+        artist.artwork = fallback_art;
     }
-    if artist.name.is_empty() {
-        return None;
-    }
-    Some(artist)
+    (!artist.name.is_empty()).then_some(artist)
 }
 
 pub(crate) fn made_for_you_playlists(
@@ -121,14 +102,14 @@ fn push(
     if playlist.id.is_empty() || seen_ids.contains(&playlist.id) {
         return;
     }
-    let title_key = playlist.title.to_lowercase();
-    if is_personal_playlist(&playlist.title) && seen_titles.contains(&title_key) {
-        return;
+    let personal = is_personal_playlist(&playlist.title);
+    if personal {
+        let title_key = playlist.title.to_lowercase();
+        if !seen_titles.insert(title_key) {
+            return;
+        }
     }
     seen_ids.insert(playlist.id.clone());
-    if is_personal_playlist(&playlist.title) {
-        seen_titles.insert(title_key);
-    }
     out.push(playlist);
 }
 
@@ -160,31 +141,27 @@ fn is_personal_playlist(name: &str) -> bool {
 }
 
 fn is_replay(name: &str) -> bool {
-    let name = name.trim().to_lowercase();
-    name == "replay" || name.starts_with("replay ") || name.starts_with("replay'")
+    starts_with_ignore_ascii_case(name, "replay")
+        && matches!(name.as_bytes().get(6), None | Some(b' ' | b'\''))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lyra_core::{Catalog, Credentials};
+    use serde::Deserialize;
     use serde_json::json;
 
     #[test]
     fn library_artists_parse_catalog_art_and_follow_next() {
-        let page1: Value =
-            serde_json::from_str(&crate::fixture("library_artists.json")).expect("fixture");
+        let page1: Value = serde_json::from_str(&crate::fixture("library_artists.json")).unwrap();
         let page2 = json!({
             "data": [{
                 "id": "r.bjork",
                 "type": "library-artists",
                 "attributes": {
                     "name": "Björk",
-                    "artwork": {
-                        "url": "https://example.test/bjork/{w}x{h}bb.jpg",
-                        "width": 600,
-                        "height": 600
-                    }
+                    "artwork": { "url": "https://example.test/bjork/{w}x{h}bb.jpg", "width": 600, "height": 600 }
                 },
                 "relationships": {
                     "catalog": {
@@ -193,11 +170,7 @@ mod tests {
                             "type": "artists",
                             "attributes": {
                                 "name": "Björk",
-                                "artwork": {
-                                    "url": "https://example.test/catalog-should-not-win/{w}x{h}bb.jpg",
-                                    "width": 100,
-                                    "height": 100
-                                }
+                                "artwork": { "url": "https://example.test/catalog-should-not-win/{w}x{h}bb.jpg", "width": 100, "height": 100 }
                             }
                         }]
                     }
@@ -205,19 +178,28 @@ mod tests {
             }]
         });
         let pages = crate::paginate("/v1/me/library/artists?limit=100", |url| {
-            if url.contains("offset=100") {
-                Ok(page2.clone())
+            Ok(if url.contains("offset=100") {
+                page2.clone()
             } else {
-                Ok(page1.clone())
-            }
+                page1.clone()
+            })
         })
         .unwrap();
-        let artists = map_artists(&pages);
+        let artists: Vec<Artist> = pages
+            .iter()
+            .filter_map(|v| RawResource::deserialize(v).ok().and_then(into_artist))
+            .collect();
         assert_eq!(artists.len(), 2);
         assert_eq!(artists[0].id, "r.noart");
         assert_eq!(artists[0].name, "The Beatles");
-        let art = artists[0].artwork.as_ref().expect("catalog artwork");
-        assert!(art.url_template.contains("beatles"));
+        assert!(
+            artists[0]
+                .artwork
+                .as_ref()
+                .unwrap()
+                .url_template
+                .contains("beatles")
+        );
         assert_ne!(artists[0].id, "136975");
         assert_eq!(artists[1].id, "r.bjork");
         let own = artists[1].artwork.as_ref().expect("library artwork");
@@ -230,37 +212,10 @@ mod tests {
         let album = map::map_album_resource(&json!({
             "id": "l.1",
             "type": "library-albums",
-            "attributes": {
-                "name": "Library Name",
-                "artistName": "Daft Punk",
-                "dateAdded": "2024-01-02T00:00:00Z"
-            },
+            "attributes": { "name": "Library Name", "artistName": "Daft Punk", "dateAdded": "2024-01-02T00:00:00Z" },
             "relationships": {
-                "catalog": {
-                    "data": [{
-                        "id": "99",
-                        "type": "albums",
-                        "attributes": {
-                            "name": "Homework",
-                            "artistName": "Daft Punk",
-                            "releaseDate": "1997-01-20"
-                        }
-                    }]
-                },
-                "tracks": {
-                    "data": [{
-                        "id": "i.t",
-                        "type": "library-songs",
-                        "attributes": {
-                            "name": "Da Funk",
-                            "artistName": "Daft Punk",
-                            "albumName": "Homework",
-                            "durationInMillis": 329000,
-                            "dateAdded": "2024-01-02T00:00:00Z",
-                            "playParams": { "catalogId": "55" }
-                        }
-                    }]
-                }
+                "catalog": { "data": [{ "id": "99", "type": "albums", "attributes": { "name": "Homework", "artistName": "Daft Punk", "releaseDate": "1997-01-20" } }] },
+                "tracks": { "data": [{ "id": "i.t", "type": "library-songs", "attributes": { "name": "Da Funk", "artistName": "Daft Punk", "albumName": "Homework", "durationInMillis": 329000, "dateAdded": "2024-01-02T00:00:00Z", "playParams": { "catalogId": "55" } } }] }
             }
         }))
         .unwrap();
@@ -280,8 +235,7 @@ mod tests {
     #[test]
     fn made_for_you_keeps_the_group_personal_mixes_and_replay() {
         let value: Value =
-            serde_json::from_str(&crate::fixture("recommendations_made_for_you.json"))
-                .expect("fixture");
+            serde_json::from_str(&crate::fixture("recommendations_made_for_you.json")).unwrap();
         let recs = value["data"].as_array().unwrap();
         let library = vec![
             Playlist {
@@ -312,11 +266,14 @@ mod tests {
                 "My Mix",
                 "Get Up! Mix",
                 "Chill Mix",
-                "Replay 2025",
+                "Replay 2025"
             ]
         );
-        assert!(mixes.iter().all(|p| p.title != "Heavy Rotation Weekly"));
-        assert!(mixes.iter().all(|p| p.id != "p.mine"));
+        assert!(
+            mixes
+                .iter()
+                .all(|p| p.title != "Heavy Rotation Weekly" && p.id != "p.mine")
+        );
         assert_eq!(mixes.iter().filter(|p| p.title == "Chill Mix").count(), 1);
     }
 
@@ -341,94 +298,41 @@ mod tests {
     fn made_for_you_skips_non_playlists_and_keeps_personal_mix_types() {
         let recs = vec![
             json!({
-                "id": "rec-mfy",
-                "type": "personal-recommendation",
+                "id": "rec-mfy", "type": "personal-recommendation",
                 "attributes": { "title": { "stringForDisplay": "Made for You" } },
-                "relationships": {
-                    "contents": {
-                        "data": [
-                            {
-                                "id": "ra.u-personal",
-                                "type": "stations",
-                                "attributes": { "name": "My Station" }
-                            },
-                            {
-                                "id": "alb.1",
-                                "type": "albums",
-                                "attributes": { "name": "Homework" }
-                            },
-                            {
-                                "id": "pl.heavy",
-                                "type": "playlists",
-                                "attributes": { "name": "Heavy Rotation Mix" }
-                            }
-                        ]
-                    }
-                }
+                "relationships": { "contents": { "data": [
+                    { "id": "ra.u-personal", "type": "stations", "attributes": { "name": "My Station" } },
+                    { "id": "alb.1", "type": "albums", "attributes": { "name": "Homework" } },
+                    { "id": "pl.heavy", "type": "playlists", "attributes": { "name": "Heavy Rotation Mix" } }
+                ] } }
             }),
             json!({
-                "id": "rec-localized",
-                "type": "personal-recommendation",
+                "id": "rec-localized", "type": "personal-recommendation",
                 "attributes": { "title": { "stringForDisplay": "Für dich" } },
-                "relationships": {
-                    "contents": {
-                        "data": [{
-                            "id": "pl.pm-de",
-                            "type": "playlists",
-                            "attributes": {
-                                "name": "Favoriten-Mix",
-                                "playlistType": "personal-mix"
-                            }
-                        }]
-                    }
-                }
+                "relationships": { "contents": { "data": [{ "id": "pl.pm-de", "type": "playlists", "attributes": { "name": "Favoriten-Mix", "playlistType": "personal-mix" } }] } }
             }),
             json!({
-                "id": "rec-playlists-mfy",
-                "type": "personal-recommendation",
+                "id": "rec-playlists-mfy", "type": "personal-recommendation",
                 "attributes": { "title": { "stringForDisplay": "Playlists Made for You" } },
-                "relationships": {
-                    "contents": {
-                        "data": [{
-                            "id": "pl.essentials",
-                            "type": "playlists",
-                            "attributes": { "name": "Your Essentials" }
-                        }]
-                    }
-                }
+                "relationships": { "contents": { "data": [{ "id": "pl.essentials", "type": "playlists", "attributes": { "name": "Your Essentials" } }] } }
             }),
         ];
-        let mixes = made_for_you_playlists(&recs, &[]);
-        let ids: Vec<_> = mixes.iter().map(|p| p.id.as_str()).collect();
+        let ids: Vec<_> = made_for_you_playlists(&recs, &[])
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
         assert_eq!(ids, ["pl.heavy", "pl.pm-de", "pl.essentials"]);
     }
 
     #[test]
     fn made_for_you_walks_nested_recommendations_inside_contents() {
         let recs = vec![json!({
-            "id": "rec-mfy-group",
-            "type": "personal-recommendation",
-            "attributes": {
-                "title": { "stringForDisplay": "Made for You" },
-                "isGroupRecommendation": true
-            },
-            "relationships": {
-                "contents": {
-                    "data": [{
-                        "id": "rec-mfy-child",
-                        "type": "personal-recommendation",
-                        "relationships": {
-                            "contents": {
-                                "data": [{
-                                    "id": "pl.chill",
-                                    "type": "playlists",
-                                    "attributes": { "name": "Chill Mix" }
-                                }]
-                            }
-                        }
-                    }]
-                }
-            }
+            "id": "rec-mfy-group", "type": "personal-recommendation",
+            "attributes": { "title": { "stringForDisplay": "Made for You" }, "isGroupRecommendation": true },
+            "relationships": { "contents": { "data": [{
+                "id": "rec-mfy-child", "type": "personal-recommendation",
+                "relationships": { "contents": { "data": [{ "id": "pl.chill", "type": "playlists", "attributes": { "name": "Chill Mix" } }] } }
+            }] } }
         })];
         let mixes = made_for_you_playlists(&recs, &[]);
         assert_eq!(mixes.len(), 1);

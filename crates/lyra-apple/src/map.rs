@@ -1,13 +1,22 @@
 //! Apple Music JSON → [`lyra_core`] types.
 //!
-//! Field names follow the Apple Music API (`amp-api.music.apple.com`) resource schemas.
+//! Operates directly on typed [`crate::wire`] structs (deserialized straight from HTTP bytes
+//! without intermediate `serde_json::Value` trees), with zero-clone `&Value` adapters for
+//! hydrated recommendations and unit tests.
+
+use std::collections::HashSet;
 
 use lyra_core::{
     Album, Artist, Artwork, AudioTraits, Availability, Item, Playlist, SearchResults, Shelf, Track,
 };
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::text::{normalize_display, strip_html};
+use crate::text::{contains_ignore_ascii_case, normalize_display, strip_html};
+use crate::wire::{
+    RawArtwork, RawAttrs, RawChartsEnvelope, RawNotes, RawRef, RawResource, RawSearchEnvelope,
+    RawSearchSections,
+};
 
 #[derive(Clone, Copy, Default)]
 struct Inherited<'a> {
@@ -19,63 +28,65 @@ struct Inherited<'a> {
     release_date: Option<&'a str>,
 }
 
-#[cfg(test)]
-pub(crate) fn album_from_response(value: &Value) -> Option<Album> {
-    value
-        .get("data")?
-        .as_array()?
-        .first()
-        .and_then(map_album_resource)
+fn from_value<T: for<'de> Deserialize<'de>>(value: &Value) -> Option<T> {
+    T::deserialize(value).ok()
 }
 
-#[cfg(test)]
-pub(crate) fn library_tracks_from_response(value: &Value) -> Vec<Track> {
-    map_collected_tracks(
-        value
-            .get("data")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    )
-}
+// ── Typed top-level mappers ──────────────────────────────────────────────────
 
-pub(crate) fn map_collected_tracks(items: &[Value]) -> Vec<Track> {
-    items.iter().filter_map(map_track).collect()
-}
-
-#[cfg(test)]
-pub(crate) fn search_from_response(value: &Value) -> SearchResults {
-    map_search(value)
-}
-
-pub(crate) fn map_search(value: &Value) -> SearchResults {
-    let results = value.get("results").unwrap_or(value);
+pub(crate) fn into_search(env: RawSearchEnvelope) -> SearchResults {
+    let sections = env.results.unwrap_or(RawSearchSections {
+        top_results: env.top_results,
+        songs: env.songs,
+        albums: env.albums,
+        artists: env.artists,
+        playlists: env.playlists,
+    });
     SearchResults {
-        top: map_item_list(section_data(&results["topResults"])),
-        songs: map_track_list(section_data(&results["songs"])),
-        albums: map_album_list(section_data(&results["albums"])),
-        artists: map_artist_list(section_data(&results["artists"])),
-        playlists: map_playlist_list(section_data(&results["playlists"])),
+        top: sections
+            .top_results
+            .data
+            .into_iter()
+            .filter_map(into_item)
+            .collect(),
+        songs: sections
+            .songs
+            .data
+            .into_iter()
+            .filter_map(into_track)
+            .collect(),
+        albums: sections
+            .albums
+            .data
+            .into_iter()
+            .filter_map(|r| into_album(r, true))
+            .collect(),
+        artists: sections
+            .artists
+            .data
+            .into_iter()
+            .filter_map(into_artist)
+            .collect(),
+        playlists: sections
+            .playlists
+            .data
+            .into_iter()
+            .filter_map(|r| into_playlist(r, Vec::new()))
+            .collect(),
     }
 }
 
-pub(crate) fn map_charts(value: &Value) -> Vec<Shelf> {
-    let Some(results) = value.get("results").and_then(Value::as_object) else {
-        return Vec::new();
-    };
+pub(crate) fn into_charts(env: RawChartsEnvelope) -> Vec<Shelf> {
     let mut shelves = Vec::new();
-    for (key, charts) in results {
-        let groups: Vec<&Value> = match charts {
-            Value::Array(items) => items.iter().collect(),
-            other => vec![other],
-        };
+    for (key, groups) in env.results {
         for (index, chart) in groups.into_iter().enumerate() {
-            let items = map_item_list(&chart["data"]);
+            let items: Vec<Item> = chart.data.into_iter().filter_map(into_item).collect();
             if items.is_empty() {
                 continue;
             }
-            let title = display_str(&chart["name"]).unwrap_or_else(|| title_from_key(key));
-            let id = json_str(&chart["chart"])
+            let title = chart.name.unwrap_or_else(|| title_from_key(&key));
+            let id = chart
+                .chart
                 .map(|chart_id| format!("{key}-{chart_id}"))
                 .unwrap_or_else(|| format!("{key}-{index}"));
             shelves.push(Shelf { id, title, items });
@@ -84,27 +95,441 @@ pub(crate) fn map_charts(value: &Value) -> Vec<Shelf> {
     shelves
 }
 
-#[cfg(test)]
-pub(crate) fn map_recommendations(value: &Value) -> Vec<Shelf> {
-    let items = value
-        .get("data")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    map_recommendation_list(items)
+pub(crate) fn into_item(res: RawResource) -> Option<Item> {
+    match res.kind.as_str() {
+        "songs" | "library-songs" | "music-videos" | "library-music-videos" | "music-video" => {
+            into_track(res).map(Item::Track)
+        }
+        "albums" | "library-albums" => into_album(res, true).map(Item::Album),
+        "playlists" | "library-playlists" => into_playlist(res, Vec::new()).map(Item::Playlist),
+        "artists" => into_artist(res).map(Item::Artist),
+        "library-artists" => into_library_artist_item(res).map(Item::Artist),
+        "stations" => crate::radio::into_station(res).map(Item::Station),
+        _ => {
+            if res
+                .attributes
+                .as_ref()
+                .and_then(|a| a.play_params.as_ref())
+                .is_some_and(|p| p.kind == "musicVideo")
+            {
+                into_track(res).map(Item::Track)
+            } else {
+                None
+            }
+        }
+    }
 }
 
+fn into_library_artist_item(mut res: RawResource) -> Option<Artist> {
+    if let Some(catalog) = res
+        .relationships
+        .as_mut()
+        .and_then(|r| r.catalog.data.drain(..).next())
+    {
+        if catalog.attributes.is_some() {
+            if let Some(artist) = into_artist(catalog) {
+                return Some(artist);
+            }
+        } else if let Some(id) = catalog.id {
+            let mut artist = crate::library_artists::into_artist(res)?;
+            artist.id = id;
+            return Some(artist);
+        }
+    }
+    crate::library_artists::into_artist(res)
+}
+
+pub(crate) fn into_album(mut res: RawResource, include_full: bool) -> Option<Album> {
+    if res.kind == "library-albums"
+        && let Some(catalog) = res
+            .relationships
+            .as_mut()
+            .and_then(|r| r.catalog.data.drain(..).next())
+    {
+        if catalog.attributes.is_some() {
+            if let Some(mut album) = into_album(catalog, include_full) {
+                album.in_library = true;
+                if album.date_added.is_none() {
+                    album.date_added = res.attributes.as_mut().and_then(|a| a.date_added.take());
+                }
+                if include_full
+                    && album.tracks.is_empty()
+                    && let Some(rels) = res.relationships
+                {
+                    album.tracks = rels
+                        .tracks
+                        .data
+                        .into_iter()
+                        .filter_map(into_track)
+                        .collect();
+                }
+                return Some(album);
+            }
+        } else if let Some(id) = catalog.id {
+            let mut album = into_album_body(res, include_full)?;
+            album.id = id;
+            album.in_library = true;
+            return Some(album);
+        }
+    }
+    into_album_body(res, include_full)
+}
+
+fn library_membership(kind: &str, rels: Option<&crate::wire::RawRelationships>) -> bool {
+    kind.starts_with("library-") || rels.is_some_and(|r| r.library.non_empty)
+}
+
+fn into_album_body(res: RawResource, include_full: bool) -> Option<Album> {
+    let id = res.id?;
+    let in_library = library_membership(&res.kind, res.relationships.as_deref());
+    let mut attrs = res.attributes.unwrap_or_default();
+    let title = attrs.name.take().unwrap_or_default();
+    let artist = attrs.artist_name.take().unwrap_or_default();
+    let mut rels = res.relationships.map(|b| *b);
+    let artist_id = rels
+        .as_mut()
+        .and_then(|r| first_ref_id(&mut r.artists.data));
+    let genre = attrs.genre_names.first().cloned();
+    let release = clean_release_date(attrs.release_date.take());
+    let release_year = release.as_deref().and_then(parse_release_year);
+    let tracks = if include_full {
+        let inherited = Inherited {
+            album: &title,
+            album_id: &id,
+            artist: &artist,
+            artist_id: artist_id.as_deref().unwrap_or(""),
+            genre: genre.as_deref(),
+            release_date: release.as_deref(),
+        };
+        rels.map(|r| {
+            r.tracks
+                .data
+                .into_iter()
+                .filter_map(|t| into_track_in(t, inherited))
+                .collect()
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut album = Album {
+        id,
+        title,
+        artist,
+        artist_id,
+        release_year,
+        release_date: release,
+        date_added: attrs.date_added.take(),
+        genre,
+        editorial_notes: notes_html(attrs.editorial_notes.take()),
+        copyright: attrs.copyright.take(),
+        artwork: artwork_from_attrs(&mut attrs),
+        traits: map_traits_slice(&attrs.audio_traits),
+        tracks,
+        explicit: attrs
+            .content_rating
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("explicit")),
+        in_library,
+        ..Album::default()
+    };
+    if include_full && let Some(views) = res.views {
+        crate::album_views::apply(&mut album, *views);
+    }
+    Some(album)
+}
+
+pub(crate) fn into_playlist(res: RawResource, extra_tracks: Vec<Track>) -> Option<Playlist> {
+    let id = res.id?;
+    let is_library = res.kind.starts_with("library-") || id.starts_with("p.");
+    let in_library = is_library || library_membership(&res.kind, res.relationships.as_deref());
+    let mut attrs = res.attributes.unwrap_or_default();
+    let mut rels = res.relationships.map(|b| *b);
+    let mut tracks: Vec<Track> = rels
+        .as_mut()
+        .map(|r| {
+            std::mem::take(&mut r.tracks.data)
+                .into_iter()
+                .filter_map(into_track)
+                .collect()
+        })
+        .unwrap_or_default();
+    tracks.extend(extra_tracks);
+    let curator = attrs
+        .curator_name
+        .take()
+        .or_else(|| {
+            rels.as_mut()
+                .and_then(|r| first_ref_name(&mut r.curator.data))
+        })
+        .or_else(|| {
+            rels.as_mut()
+                .and_then(|r| first_ref_name(&mut r.curators.data))
+        })
+        .unwrap_or_default();
+    Some(Playlist {
+        id,
+        title: attrs.name.take().unwrap_or_default(),
+        curator,
+        description: description_html(attrs.description.take())
+            .or_else(|| notes_html(attrs.editorial_notes.take())),
+        artwork: artwork_from_attrs(&mut attrs),
+        is_library,
+        in_library,
+        can_edit: attrs.can_edit,
+        date_added: attrs.date_added.take(),
+        tracks,
+    })
+}
+
+pub(crate) fn into_artist(res: RawResource) -> Option<Artist> {
+    let id = res.id?;
+    let mut attrs = res.attributes.unwrap_or_default();
+    let name = attrs.name.take().unwrap_or_default();
+    let mut views = res.views.map(|b| *b);
+    let top_songs: Vec<Track> = views
+        .as_mut()
+        .map(|v| {
+            std::mem::take(&mut v.top_songs.data)
+                .into_iter()
+                .filter_map(into_track)
+                .map(|mut t| {
+                    t.source = Some(lyra_core::PlaySource::Artist);
+                    t
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rel_albums = res.relationships.map(|r| r.albums.data).unwrap_or_default();
+    let albums = select_artist_albums(
+        rel_albums,
+        views
+            .as_mut()
+            .map(|v| std::mem::take(&mut v.featured_albums.data)),
+        views
+            .as_mut()
+            .map(|v| std::mem::take(&mut v.full_albums.data)),
+        &name,
+        &id,
+    );
+    let mut artist = Artist {
+        id,
+        genre: attrs.genre_names.first().cloned(),
+        bio: bio_html(attrs.artist_bio.take()).or_else(|| notes_html(attrs.editorial_notes.take())),
+        artwork: artwork_from_attrs(&mut attrs),
+        top_songs,
+        albums,
+        name,
+        ..Artist::default()
+    };
+    crate::artist_views::apply(&mut artist, &mut attrs, views);
+    Some(artist)
+}
+
+/// Lightweight artist-albums mapper for "More by {Artist}", skipping bio, top songs, and views.
+pub(crate) fn into_artist_albums_only(res: RawResource) -> Option<Vec<Album>> {
+    let id = res.id?;
+    let name = res.attributes.and_then(|a| a.name).unwrap_or_default();
+    let rel_albums = res.relationships.map(|r| r.albums.data).unwrap_or_default();
+    let (featured, full) = match res.views {
+        Some(v) => (Some(v.featured_albums.data), Some(v.full_albums.data)),
+        None => (None, None),
+    };
+    Some(select_artist_albums(rel_albums, featured, full, &name, &id))
+}
+
+pub(crate) fn into_track(res: RawResource) -> Option<Track> {
+    into_track_in(res, Inherited::default())
+}
+
+fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
+    let id = resolve_track_id(&res)?;
+    let in_library = library_membership(&res.kind, res.relationships.as_deref());
+    let mut attrs = res.attributes.unwrap_or_default();
+    let play_params = attrs.play_params.take();
+    let playable = play_params.is_some();
+    let cloud_id = play_params
+        .as_ref()
+        .and_then(|p| p.id.as_deref())
+        .or(res.id.as_deref())
+        .filter(|s| s.starts_with("i."))
+        .map(str::to_string);
+    let is_music_video = matches!(
+        res.kind.as_str(),
+        "music-videos" | "library-music-videos" | "music-video"
+    ) || play_params.as_ref().is_some_and(|p| p.kind == "musicVideo");
+    let mut rels = res.relationships.map(|b| *b);
+    let album = attrs
+        .album_name
+        .take()
+        .unwrap_or_else(|| inherited.album.to_string());
+    let artist = attrs
+        .artist_name
+        .take()
+        .or_else(|| {
+            rels.as_mut()
+                .and_then(|r| first_ref_name(&mut r.artists.data))
+        })
+        .unwrap_or_else(|| inherited.artist.to_string());
+    let artist_id = rels
+        .as_mut()
+        .and_then(|r| first_ref_id(&mut r.artists.data))
+        .or_else(|| inherited_artist_id(&artist, inherited));
+    let album_id = rels
+        .as_mut()
+        .and_then(|r| r.albums.data.first_mut().and_then(|a| a.id.take()))
+        .or_else(|| non_empty(inherited.album_id));
+    let composer = attrs.composer_name.take().or_else(|| {
+        let names: Vec<String> = rels
+            .as_mut()?
+            .composers
+            .data
+            .drain(..)
+            .filter_map(|c| c.attributes.name)
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    });
+    let release_date = clean_release_date(attrs.release_date.take())
+        .or_else(|| inherited.release_date.map(str::to_string));
+    Some(Track {
+        cloud_id,
+        source: None,
+        availability: availability(playable, release_date.as_deref()),
+        id,
+        title: attrs.name.take().unwrap_or_default(),
+        artist,
+        album,
+        album_id,
+        artist_id,
+        duration_ms: attrs.duration_in_millis.unwrap_or(0),
+        date_added: attrs.date_added.take(),
+        track_number: positive_u32(attrs.track_number),
+        disc_number: positive_u32(attrs.disc_number),
+        explicit: attrs
+            .content_rating
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("explicit")),
+        artwork: artwork_from_attrs(&mut attrs),
+        traits: map_traits_slice(&attrs.audio_traits),
+        is_music_video,
+        composer,
+        genre: attrs
+            .genre_names
+            .into_iter()
+            .next()
+            .or_else(|| inherited.genre.map(str::to_string)),
+        release_date,
+        isrc: attrs.isrc.take(),
+        in_library,
+    })
+}
+
+/// Library songs play by catalog id: `reportingId` (if catalog), else `catalogId`,
+/// else `relationships.catalog.data[0].id`, else `playParams.id`, else `id`.
+fn resolve_track_id(res: &RawResource) -> Option<String> {
+    if res.kind.starts_with("library-") {
+        if let Some(params) = res.attributes.as_ref().and_then(|a| a.play_params.as_ref()) {
+            if let Some(id) = params
+                .reporting_id
+                .as_deref()
+                .filter(|id| is_catalog_id(id))
+            {
+                return Some(id.to_string());
+            }
+            if let Some(id) = params.catalog_id.as_deref() {
+                return Some(id.to_string());
+            }
+        }
+        if let Some(id) = res
+            .relationships
+            .as_deref()
+            .and_then(|r| r.catalog.data.first())
+            .and_then(|c| c.id.as_deref())
+        {
+            return Some(id.to_string());
+        }
+        if let Some(id) = res
+            .attributes
+            .as_ref()
+            .and_then(|a| a.play_params.as_ref())
+            .and_then(|p| p.id.as_deref())
+        {
+            return Some(id.to_string());
+        }
+    }
+    res.id.clone()
+}
+
+fn is_catalog_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+// ── Value adapters (used by recommendations & tests; zero Value cloning) ────
+
+pub(crate) fn map_item(value: &Value) -> Option<Item> {
+    into_item(from_value(value)?)
+}
+
+#[cfg(test)]
+pub(crate) fn map_track(value: &Value) -> Option<Track> {
+    into_track(from_value(value)?)
+}
+
+#[cfg(test)]
+pub(crate) fn map_album_resource(value: &Value) -> Option<Album> {
+    into_album(from_value(value)?, true)
+}
+
+pub(crate) fn map_playlist_resource(value: &Value, extra_tracks: Vec<Track>) -> Option<Playlist> {
+    into_playlist(from_value(value)?, extra_tracks)
+}
+
+#[cfg(test)]
+pub(crate) fn map_artist_resource(value: &Value) -> Option<Artist> {
+    into_artist(from_value(value)?)
+}
+
+#[cfg(test)]
+pub(crate) fn map_search(value: &Value) -> SearchResults {
+    from_value::<RawSearchEnvelope>(value)
+        .map(into_search)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) fn map_collected_tracks(items: &[Value]) -> Vec<Track> {
+    items.iter().filter_map(map_track).collect()
+}
+
+// ── Recommendations (hydrated Value trees) ───────────────────────────────────
+
 pub(crate) fn dedupe_recommendations(recs: &mut Vec<Value>) {
-    let mut seen = std::collections::HashSet::with_capacity(recs.len());
-    recs.retain(|rec| match rec.get("id").and_then(json_str) {
-        Some(id) => seen.insert(id),
-        None => true,
+    let mut seen = HashSet::with_capacity(recs.len());
+    let keep: Vec<bool> = recs
+        .iter()
+        .map(|rec| {
+            match rec
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => seen.insert(id),
+                None => true,
+            }
+        })
+        .collect();
+    let mut idx = 0;
+    recs.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
     });
 }
 
 pub(crate) fn map_recommendation_list(recs: &[Value]) -> Vec<Shelf> {
     let mut shelves = Vec::new();
-    let mut seen_rec_ids = std::collections::HashSet::with_capacity(recs.len());
+    let mut seen_rec_ids = HashSet::with_capacity(recs.len());
     for rec in recs {
         push_recommendation(rec, &mut shelves, &mut seen_rec_ids, 0);
     }
@@ -120,20 +545,17 @@ pub(crate) fn is_personal_recommendation(value: &Value) -> bool {
 /// it as a `MusicNotesHeroShelf` (works regardless of storefront language).
 pub(crate) fn top_picks_recommendation_id(recs: &[Value]) -> Option<String> {
     let first = recs.first()?;
-    let is_notes_hero = first
+    (first
         .pointer("/attributes/display/kind")
         .and_then(Value::as_str)
-        == Some("MusicNotesHeroShelf");
-    if is_notes_hero {
-        return Some(recommendation_id(first, 0));
-    }
-    None
+        == Some("MusicNotesHeroShelf"))
+    .then(|| recommendation_id(first, 0))
 }
 
 fn push_recommendation(
     rec: &Value,
     shelves: &mut Vec<Shelf>,
-    seen_rec_ids: &mut std::collections::HashSet<String>,
+    seen_rec_ids: &mut HashSet<String>,
     depth: u8,
 ) {
     if depth > 4 {
@@ -155,8 +577,6 @@ fn push_recommendation(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    // `name=listen-now` group recommendations can place nested `personal-recommendation`
-    // children inside `relationships.contents.data` as well as `relationships.recommendations.data`.
     let mut items = Vec::new();
     let mut nested: Vec<&Value> = Vec::with_capacity(nested_recs.len());
     for entry in contents {
@@ -168,29 +588,31 @@ fn push_recommendation(
     }
     nested.extend(nested_recs.iter());
 
-    if !nested.is_empty() {
-        let children_untitled = nested
-            .iter()
-            .all(|child| recommendation_title(child).is_none());
-        if own_title.is_some() && (is_group || children_untitled) {
-            for child in nested {
-                collect_recommendation_items(child, &mut items, depth + 1);
-            }
-            dedupe_items(&mut items);
-            if !items.is_empty() {
-                let title = own_title.unwrap_or_else(|| "Recommended".into());
-                let id = recommendation_id(rec, shelves.len());
-                shelves.push(Shelf { id, title, items });
-            }
-            return;
+    if !nested.is_empty()
+        && own_title.is_some()
+        && (is_group || nested.iter().all(|c| recommendation_title(c).is_none()))
+    {
+        for child in nested {
+            collect_recommendation_items(child, &mut items, depth + 1);
         }
+        dedupe_items(&mut items);
+        if !items.is_empty() {
+            shelves.push(Shelf {
+                id: recommendation_id(rec, shelves.len()),
+                title: own_title.unwrap_or_else(|| "Recommended".into()),
+                items,
+            });
+        }
+        return;
     }
 
     dedupe_items(&mut items);
     if !items.is_empty() {
-        let title = own_title.unwrap_or_else(|| "Recommended".into());
-        let id = recommendation_id(rec, shelves.len());
-        shelves.push(Shelf { id, title, items });
+        shelves.push(Shelf {
+            id: recommendation_id(rec, shelves.len()),
+            title: own_title.unwrap_or_else(|| "Recommended".into()),
+            items,
+        });
     }
     for child in nested {
         push_recommendation(child, shelves, seen_rec_ids, depth + 1);
@@ -227,7 +649,7 @@ pub(crate) fn recommendation_title(rec: &Value) -> Option<String> {
                 .pointer("/relationships/primary-content/data/0/attributes/name")
                 .and_then(display_str);
             Some(match primary_name {
-                Some(name) if !prefix.to_lowercase().contains(&name.to_lowercase()) => {
+                Some(name) if !contains_ignore_ascii_case(&prefix, &name) => {
                     format!("{prefix} {name}")
                 }
                 _ => prefix,
@@ -244,12 +666,21 @@ fn recommendation_id(rec: &Value, index: usize) -> String {
 }
 
 pub(crate) fn dedupe_items(items: &mut Vec<Item>) {
-    let mut seen = std::collections::HashSet::with_capacity(items.len());
-    items.retain(|item| seen.insert((std::mem::discriminant(item), item.id().to_string())));
+    let mut seen = HashSet::with_capacity(items.len());
+    let keep: Vec<bool> = items
+        .iter()
+        .map(|item| seen.insert((std::mem::discriminant(item), item.id())))
+        .collect();
+    let mut idx = 0;
+    items.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
 }
 
 fn dedupe_shelf_ids(shelves: &mut [Shelf]) {
-    let mut seen = std::collections::HashSet::with_capacity(shelves.len());
+    let mut seen = HashSet::with_capacity(shelves.len());
     for (i, shelf) in shelves.iter_mut().enumerate() {
         if shelf.id.is_empty() {
             shelf.id = format!("shelf-{i}");
@@ -257,309 +688,140 @@ fn dedupe_shelf_ids(shelves: &mut [Shelf]) {
         if !seen.insert(shelf.id.clone()) {
             let base = shelf.id.clone();
             let mut n = 2usize;
-            while !seen.insert(format!("{base}-{n}")) {
+            loop {
+                let candidate = format!("{base}-{n}");
+                if seen.insert(candidate.clone()) {
+                    shelf.id = candidate;
+                    break;
+                }
                 n += 1;
             }
-            shelf.id = format!("{base}-{n}");
         }
     }
 }
 
-pub(crate) fn map_item_list(value: &Value) -> Vec<Item> {
-    value
-        .as_array()
-        .map(|items| items.iter().filter_map(map_item).collect())
-        .unwrap_or_default()
-}
+// ── Shared field helpers ─────────────────────────────────────────────────────
 
-pub(crate) fn map_item(value: &Value) -> Option<Item> {
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-    match kind {
-        "songs" | "library-songs" => map_track(value).map(Item::Track),
-        "music-videos" | "library-music-videos" | "music-video" => {
-            map_track(value).map(Item::Track)
-        }
-        "albums" | "library-albums" => map_album_resource(value).map(Item::Album),
-        "playlists" | "library-playlists" => {
-            map_playlist_resource(value, Vec::new()).map(Item::Playlist)
-        }
-        "artists" => map_artist_resource(value).map(Item::Artist),
-        "library-artists" => map_library_artist_item(value).map(Item::Artist),
-        "stations" => crate::radio::map_station(value).map(Item::Station),
-        _ => {
-            if value["attributes"]["playParams"]["kind"].as_str() == Some("musicVideo") {
-                map_track(value).map(Item::Track)
-            } else {
-                None
-            }
+fn map_traits_slice(items: &[String]) -> AudioTraits {
+    let mut traits = AudioTraits::default();
+    for item in items {
+        match item.as_str() {
+            "lossless" => traits.lossless = true,
+            "hi-res-lossless" => traits.hi_res_lossless = true,
+            "atmos" | "spatial" | "dolby-atmos" => traits.atmos = true,
+            _ => {}
         }
     }
+    traits
 }
 
-fn map_library_artist_item(value: &Value) -> Option<Artist> {
-    if let Some(catalog) = value.pointer("/relationships/catalog/data/0") {
-        if catalog.get("attributes").is_some()
-            && let Some(artist) = map_artist_resource(catalog)
-        {
-            return Some(artist);
-        }
-        if let Some(id) = catalog.get("id").and_then(json_str)
-            && let Some(mut artist) = crate::library_artists::map_artist(value)
-        {
-            artist.id = id;
-            return Some(artist);
-        }
-    }
-    crate::library_artists::map_artist(value)
+pub(crate) fn into_artwork(art: RawArtwork) -> Option<Artwork> {
+    Some(Artwork {
+        url_template: art.url?,
+        width: art.width.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+        height: art.height.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+        bg_color: clean_color(art.bg_color),
+        text_color1: clean_color(art.text_color1),
+        text_color2: clean_color(art.text_color2),
+    })
 }
 
-pub(crate) fn map_album_resource(value: &Value) -> Option<Album> {
-    map_album_resource_inner(value, true)
-}
-
-/// Summary-only album mapping (no tracks, no nested views). Used for relationship
-/// views (`related-albums`, `other-versions`, artist shelves) without cloning JSON.
-pub(crate) fn map_album_summary(value: &Value) -> Option<Album> {
-    map_album_resource_inner(value, false)
-}
-
-fn map_album_resource_inner(value: &Value, include_full: bool) -> Option<Album> {
-    if value.get("type").and_then(Value::as_str) == Some("library-albums")
-        && let Some(catalog) = value.pointer("/relationships/catalog/data/0")
-    {
-        if catalog.get("attributes").is_some()
-            && let Some(mut album) = map_album_resource_inner(catalog, include_full)
-        {
-            album.in_library = true;
-            // The catalog object is what we play, but `dateAdded` and library
-            // `tracks` live on the library album.
-            if include_full {
-                merge_library_album(&mut album, value);
-            } else if album.date_added.is_none() {
-                album.date_added = json_str(&value["attributes"]["dateAdded"]);
-            }
-            return Some(album);
-        } else if let Some(id) = catalog.get("id").and_then(json_str) {
-            let mut album = map_album_body(value, include_full)?;
-            album.id = id;
-            album.in_library = true;
-            return Some(album);
-        }
-    }
-    map_album_body(value, include_full)
-}
-
-/// `relationships.library.data` is non-empty only when the signed-in user has
-/// this catalog resource. Library resources are already in the library.
-/// <https://developer.apple.com/documentation/applemusicapi/song/relationships-data.dictionary>
-fn library_membership(value: &Value) -> bool {
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-    if kind.starts_with("library-") {
-        return true;
-    }
-    value
-        .pointer("/relationships/library/data")
-        .and_then(Value::as_array)
-        .is_some_and(|data| !data.is_empty())
-}
-
-/// Catalog stand-ins omit library-only `dateAdded` and often the library track list.
-fn merge_library_album(album: &mut Album, library: &Value) {
-    if album.date_added.is_none() {
-        album.date_added = json_str(&library["attributes"]["dateAdded"]);
-    }
-    if album.tracks.is_empty() {
-        album.tracks = library
-            .pointer("/relationships/tracks/data")
-            .map(map_track_list)
-            .unwrap_or_default();
-    }
-}
-
-fn map_album_body(value: &Value, include_full: bool) -> Option<Album> {
-    let id = json_str(value.get("id")?)?;
-    let attrs = &value["attributes"];
-    let title = display_or_empty(&attrs["name"]);
-    let artist = display_or_empty(&attrs["artistName"]);
-    let artist_id = relationship_id(value, "artists");
-    let genre = first_genre(attrs);
-    let release = release_date(attrs);
-    let tracks = if include_full {
-        let inherited = Inherited {
-            album: &title,
-            album_id: &id,
-            artist: &artist,
-            artist_id: artist_id.as_deref().unwrap_or(""),
-            genre: genre.as_deref(),
-            release_date: release.as_deref(),
-        };
-        value
-            .pointer("/relationships/tracks/data")
-            .map(|data| map_track_list_in(data, inherited))
-            .unwrap_or_default()
+fn clean_color(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim_start_matches('#');
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == raw.len() {
+        Some(raw)
     } else {
-        Vec::new()
-    };
-    let mut album = Album {
-        id,
-        title,
-        artist,
-        artist_id,
-        release_year: release_year(attrs),
-        release_date: release,
-        date_added: json_str(&attrs["dateAdded"]),
-        genre,
-        editorial_notes: notes(attrs),
-        copyright: json_str(&attrs["copyright"]),
-        artwork: artwork_from_attrs(attrs),
-        traits: map_traits(&attrs["audioTraits"]),
-        tracks,
-        explicit: attrs["contentRating"]
-            .as_str()
-            .is_some_and(|rating| rating.eq_ignore_ascii_case("explicit")),
-        in_library: library_membership(value),
-        ..Album::default()
-    };
-    if include_full {
-        crate::album_views::apply(&mut album, value);
+        Some(trimmed.to_string())
     }
-    Some(album)
 }
 
-pub(crate) fn map_playlist_resource(value: &Value, extra_tracks: Vec<Track>) -> Option<Playlist> {
-    let id = json_str(value.get("id")?)?;
-    let attrs = &value["attributes"];
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-    let inherited = Inherited::default();
-    let mut tracks = value
-        .pointer("/relationships/tracks/data")
-        .map(|data| map_track_list_in(data, inherited))
-        .unwrap_or_default();
-    tracks.extend(extra_tracks);
-    let curator = display_str(&attrs["curatorName"])
-        .or_else(|| relationship_name(value, "curator"))
-        .or_else(|| relationship_name(value, "curators"))
-        .unwrap_or_default();
-    let is_library = kind.starts_with("library-") || id.starts_with("p.");
-    Some(Playlist {
-        id,
-        title: display_or_empty(&attrs["name"]),
-        curator,
-        description: playlist_description(attrs),
-        artwork: artwork_from_attrs(attrs),
-        is_library,
-        in_library: is_library || library_membership(value),
-        can_edit: attrs
-            .get("canEdit")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        date_added: json_str(&attrs["dateAdded"]),
-        tracks,
+/// Wide editorial crop for the artist hero.
+pub(crate) fn banner_artwork(entries: &[(String, RawArtwork)]) -> Option<Artwork> {
+    const KEYS: &[&str] = &[
+        "bannerUber",
+        "subscriptionHero",
+        "storeFlowcase",
+        "centeredFullscreenBackground",
+    ];
+    for key in KEYS {
+        if let Some((_, raw)) = entries.iter().find(|(k, _)| k == key)
+            && let Some(art) = into_artwork(raw.clone())
+        {
+            return Some(art);
+        }
+    }
+    None
+}
+
+fn artwork_from_attrs(attrs: &mut RawAttrs) -> Option<Artwork> {
+    attrs.artwork.take().and_then(into_artwork).or_else(|| {
+        let mut best: Option<(i64, Artwork)> = None;
+        for (key, item) in &attrs.editorial_artwork {
+            let Some(art) = into_artwork(item.clone()) else {
+                continue;
+            };
+            let rank = editorial_rank(key, art.width, art.height);
+            if best.as_ref().is_none_or(|(score, _)| rank > *score) {
+                best = Some((rank, art));
+            }
+        }
+        best.map(|(_, art)| art)
     })
 }
 
-pub(crate) fn map_artist_resource(value: &Value) -> Option<Artist> {
-    let id = json_str(value.get("id")?)?;
-    let attrs = &value["attributes"];
-    let name = display_or_empty(&attrs["name"]);
-    let mut artist = Artist {
-        id: id.clone(),
-        genre: first_genre(attrs),
-        bio: artist_bio(attrs),
-        artwork: artwork_from_attrs(attrs),
-        top_songs: map_track_list(
-            value
-                .pointer("/views/top-songs/data")
-                .unwrap_or(&Value::Null),
-        ),
-        albums: artist_albums(value, &name, &id),
-        name,
-        ..Artist::default()
-    };
-    crate::artist_views::apply(&mut artist, value);
-    for track in &mut artist.top_songs {
-        track.source = Some(lyra_core::PlaySource::Artist);
+fn editorial_rank(key: &str, width: u32, height: u32) -> i64 {
+    if width == 0 || height == 0 {
+        return i64::MIN;
     }
-    Some(artist)
+    let (w, h) = (i64::from(width), i64::from(height));
+    let (short, long) = (w.min(h), w.max(h));
+    let mut rank = 1000 * short / long + short / 50;
+    if contains_ignore_ascii_case(key, "square") {
+        rank += 100;
+    }
+    rank
 }
 
-/// Lightweight artist-albums mapper for the "More by {Artist}" shelf, skipping bio,
-/// artwork, top songs, and all secondary artist views.
-pub(crate) fn map_artist_albums_only(value: &Value) -> Option<Vec<Album>> {
-    let id = json_str(value.get("id")?)?;
-    let name = display_or_empty(&value["attributes"]["name"]);
-    Some(artist_albums(value, &name, &id))
+fn notes_html(notes: Option<RawNotes>) -> Option<String> {
+    let n = notes?;
+    let raw = n.standard.or(n.short)?;
+    non_empty_owned(strip_html(&raw))
 }
 
-pub(crate) fn map_track(value: &Value) -> Option<Track> {
-    map_track_in(value, Inherited::default())
+fn description_html(notes: Option<RawNotes>) -> Option<String> {
+    let n = notes?;
+    let raw = n.raw.or(n.standard).or(n.short)?;
+    non_empty_owned(strip_html(&raw))
 }
 
-fn map_track_list(value: &Value) -> Vec<Track> {
-    map_track_list_in(value, Inherited::default())
+fn bio_html(notes: Option<RawNotes>) -> Option<String> {
+    let n = notes?;
+    let raw = n.raw.or(n.standard).or(n.short).or(n.text)?;
+    non_empty_owned(strip_html(&raw))
 }
 
-fn map_track_list_in(value: &Value, inherited: Inherited<'_>) -> Vec<Track> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| map_track_in(item, inherited))
-                .collect()
-        })
-        .unwrap_or_default()
+fn clean_release_date(raw: Option<String>) -> Option<String> {
+    let date = raw?;
+    let trimmed = date.split('T').next().unwrap_or(&date).trim();
+    if trimmed.len() >= 4 && trimmed.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+        if trimmed.len() == date.len() {
+            Some(date)
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        None
+    }
 }
 
-fn map_track_in(value: &Value, inherited: Inherited<'_>) -> Option<Track> {
-    let id = track_id(value)?;
-    let attrs = &value["attributes"];
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-    let play_kind = attrs["playParams"]["kind"].as_str().unwrap_or("");
-    let is_music_video = matches!(
-        kind,
-        "music-videos" | "library-music-videos" | "music-video"
-    ) || play_kind == "musicVideo";
-    let album = display_str(&attrs["albumName"]).unwrap_or_else(|| inherited.album.to_string());
-    let artist = display_str(&attrs["artistName"])
-        .or_else(|| relationship_name(value, "artists"))
-        .unwrap_or_else(|| inherited.artist.to_string());
-    let artist_id =
-        relationship_id(value, "artists").or_else(|| inherited_artist_id(&artist, inherited));
-    let release_date = release_date(attrs).or_else(|| inherited.release_date.map(str::to_string));
-    Some(Track {
-        cloud_id: json_str(&attrs["playParams"]["id"])
-            .or_else(|| json_str(&value["id"]))
-            .filter(|id| id.starts_with("i.")),
-        source: None,
-        availability: availability(attrs["playParams"].is_object(), release_date.as_deref()),
-        id,
-        title: display_or_empty(&attrs["name"]),
-        artist,
-        album,
-        album_id: relationship_id(value, "albums").or_else(|| non_empty(inherited.album_id)),
-        artist_id,
-        duration_ms: json_u64(&attrs["durationInMillis"]).unwrap_or(0),
-        date_added: json_str(&attrs["dateAdded"]),
-        track_number: json_u32(&attrs["trackNumber"]),
-        disc_number: json_u32(&attrs["discNumber"]),
-        explicit: attrs["contentRating"]
-            .as_str()
-            .is_some_and(|r| r.eq_ignore_ascii_case("explicit")),
-        artwork: artwork_from_attrs(attrs),
-        traits: map_traits(&attrs["audioTraits"]),
-        is_music_video,
-        composer: track_composer(value),
-        genre: first_genre(attrs).or_else(|| inherited.genre.map(str::to_string)),
-        release_date,
-        isrc: json_str(&attrs["isrc"]),
-        in_library: library_membership(value),
-    })
+fn parse_release_year(date: &str) -> Option<u32> {
+    let year: u32 = date.get(..4)?.parse().ok()?;
+    (1000..=2999).contains(&year).then_some(year)
 }
 
-/// MusicKit's MediaItem.isPlayable checks playParams for songs. A catalog id
-/// survives removal, and singles can already play on a forthcoming album.
-/// <https://developer.apple.com/documentation/applemusicapi/songs/attributes-data.dictionary>
 fn availability(playable: bool, release: Option<&str>) -> Availability {
     if playable {
         return Availability::Available;
@@ -574,7 +836,6 @@ fn availability(playable: bool, release: Option<&str>) -> Availability {
     }
 }
 
-// Apple also sends year-only dates. Only label them upcoming before that year begins.
 fn release_day(date: &str) -> Option<i64> {
     let mut parts = date.split('-');
     let year = parts.next()?.parse().ok()?;
@@ -586,310 +847,18 @@ fn release_day(date: &str) -> Option<i64> {
     crate::days_from_civil(year, month, day)
 }
 
-/// `composerName` wins over the composers relationship. The relationship is only
-/// a fallback: including it often returns identifiers without names, while
-/// `composerName` is the credit string on the song.
-fn track_composer(value: &Value) -> Option<String> {
-    if let Some(name) = display_str(&value["attributes"]["composerName"]) {
-        return Some(name);
-    }
-    let names: Vec<String> = value
-        .pointer("/relationships/composers/data")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| display_str(&item["attributes"]["name"]))
-                .collect()
-        })
-        .unwrap_or_default();
-    if names.is_empty() {
-        None
-    } else {
-        Some(names.join(", "))
-    }
+fn first_ref_id(refs: &mut [RawRef]) -> Option<String> {
+    refs.first_mut().and_then(|r| r.id.take())
 }
 
-/// Library songs are played by catalog id: `playParams.reportingId` when it is one,
-/// else `playParams.catalogId`, else the `catalog` relationship, else `playParams.id`
-/// (an `i.…` id for songs uploaded to iCloud Music Library with no catalog match).
-///
-/// `catalogId` is the id the song had when it was added to the library and is never
-/// updated. When a label re-releases an album, the old id stops existing in the catalog
-/// and `GET /v1/catalog/{storefront}/songs/{id}` answers 404, while `reportingId` names
-/// the current release (the one Apple Music on the web plays and reports). The
-/// `catalog` relationship does not help here: Apple returns it empty for such songs.
-fn track_id(value: &Value) -> Option<String> {
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-    if kind.starts_with("library-") {
-        let params = &value["attributes"]["playParams"];
-        if let Some(id) = json_str(&params["reportingId"]).filter(|id| is_catalog_id(id)) {
-            return Some(id);
-        }
-        if let Some(id) = json_str(&params["catalogId"]) {
-            return Some(id);
-        }
-        // Before `playParams.id`: a playable library song has one (`i.…`), so a song that only
-        // has its catalog match in the relationship would otherwise never reach it.
-        if let Some(id) = value
-            .pointer("/relationships/catalog/data/0/id")
-            .and_then(json_str)
-        {
-            return Some(id);
-        }
-        if let Some(id) = json_str(&params["id"]) {
-            return Some(id);
-        }
-    }
-    json_str(value.get("id")?)
+fn first_ref_name(refs: &mut [RawRef]) -> Option<String> {
+    refs.first_mut().and_then(|r| r.attributes.name.take())
 }
 
-/// Catalog adamIds are all digits; library ids (`i.…`) and others are not.
-fn is_catalog_id(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+fn positive_u32(n: Option<u64>) -> Option<u32> {
+    n.filter(|&v| v > 0).and_then(|v| u32::try_from(v).ok())
 }
 
-fn map_album_list(value: &Value) -> Vec<Album> {
-    value
-        .as_array()
-        .map(|items| items.iter().filter_map(map_album_resource).collect())
-        .unwrap_or_default()
-}
-
-fn map_artist_list(value: &Value) -> Vec<Artist> {
-    value
-        .as_array()
-        .map(|items| items.iter().filter_map(map_artist_resource).collect())
-        .unwrap_or_default()
-}
-
-fn map_playlist_list(value: &Value) -> Vec<Playlist> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| map_playlist_resource(item, Vec::new()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn map_traits(value: &Value) -> AudioTraits {
-    let mut traits = AudioTraits::default();
-    let Some(items) = value.as_array() else {
-        return traits;
-    };
-    for item in items {
-        match item.as_str().unwrap_or("") {
-            "lossless" => traits.lossless = true,
-            "hi-res-lossless" => traits.hi_res_lossless = true,
-            "atmos" | "spatial" | "dolby-atmos" => traits.atmos = true,
-            _ => {}
-        }
-    }
-    traits
-}
-
-pub(crate) fn map_artwork(value: &Value) -> Option<Artwork> {
-    let url = json_str(&value["url"])?;
-    Some(Artwork {
-        url_template: url,
-        width: json_u64(&value["width"])
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0),
-        height: json_u64(&value["height"])
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0),
-        bg_color: color(value, "bgColor"),
-        text_color1: color(value, "textColor1"),
-        text_color2: color(value, "textColor2"),
-    })
-}
-
-/// Wide editorial crop for the artist hero. Named banner keys beat a square
-/// `artwork` image, which is what the round shelf and the avatar fallback use.
-pub(crate) fn banner_artwork(attrs: &Value) -> Option<Artwork> {
-    let editorial = attrs.get("editorialArtwork")?;
-    const KEYS: &[&str] = &[
-        "bannerUber",
-        "subscriptionHero",
-        "storeFlowcase",
-        "centeredFullscreenBackground",
-    ];
-    for key in KEYS {
-        if let Some(art) = editorial.get(*key).and_then(map_artwork) {
-            return Some(art);
-        }
-    }
-    None
-}
-
-fn artwork_from_attrs(attrs: &Value) -> Option<Artwork> {
-    attrs
-        .get("artwork")
-        .and_then(map_artwork)
-        .or_else(|| editorial_artwork(attrs.get("editorialArtwork")?))
-}
-
-/// Prefer a square crop. Object key order is not a ranking: the first editorial
-/// image is often a wide banner (`bannerUber`), which becomes a blank circle.
-fn editorial_artwork(value: &Value) -> Option<Artwork> {
-    let mut best: Option<(i64, Artwork)> = None;
-    for (key, item) in value.as_object()? {
-        let Some(art) = map_artwork(item) else {
-            continue;
-        };
-        let rank = editorial_rank(key, art.width, art.height);
-        if best.as_ref().is_none_or(|(score, _)| rank > *score) {
-            best = Some((rank, art));
-        }
-    }
-    best.map(|(_, art)| art)
-}
-
-fn editorial_rank(key: &str, width: u32, height: u32) -> i64 {
-    if width == 0 || height == 0 {
-        return i64::MIN;
-    }
-    let width = i64::from(width);
-    let height = i64::from(height);
-    let short = width.min(height);
-    let long = width.max(height);
-    let mut rank = 1000 * short / long;
-    if key.to_ascii_lowercase().contains("square") {
-        rank += 100;
-    }
-    rank + short / 50
-}
-
-fn color(value: &Value, key: &str) -> Option<String> {
-    let raw = value.get(key)?.as_str()?.trim().trim_start_matches('#');
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw.to_string())
-    }
-}
-
-fn json_str_ref(value: &Value) -> Option<&str> {
-    let trimmed = value.as_str()?.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
-}
-
-fn notes(attrs: &Value) -> Option<String> {
-    let notes = attrs.get("editorialNotes")?;
-    let raw = json_str_ref(&notes["standard"]).or_else(|| json_str_ref(&notes["short"]))?;
-    non_empty_owned(strip_html(raw))
-}
-
-fn playlist_description(attrs: &Value) -> Option<String> {
-    let description = &attrs["description"];
-    if let Some(raw) = json_str_ref(description)
-        .or_else(|| json_str_ref(&description["standard"]))
-        .or_else(|| json_str_ref(&description["short"]))
-    {
-        return non_empty_owned(strip_html(raw));
-    }
-    notes(attrs)
-}
-
-fn artist_bio(attrs: &Value) -> Option<String> {
-    match attrs.get("artistBio") {
-        Some(Value::String(text)) => non_empty_owned(strip_html(text)),
-        Some(Value::Object(_)) => notes_object(&attrs["artistBio"]).or_else(|| notes(attrs)),
-        _ => notes(attrs),
-    }
-}
-
-fn notes_object(value: &Value) -> Option<String> {
-    let raw = json_str_ref(&value["standard"])
-        .or_else(|| json_str_ref(&value["short"]))
-        .or_else(|| json_str_ref(&value["text"]))?;
-    non_empty_owned(strip_html(raw))
-}
-
-fn first_genre(attrs: &Value) -> Option<String> {
-    attrs
-        .get("genreNames")?
-        .as_array()?
-        .first()
-        .and_then(json_str)
-}
-
-fn release_year(attrs: &Value) -> Option<u32> {
-    let date = release_date(attrs)?;
-    let year: u32 = date.get(..4)?.parse().ok()?;
-    (1000..=2999).contains(&year).then_some(year)
-}
-
-fn release_date(attrs: &Value) -> Option<String> {
-    let date = attrs.get("releaseDate")?.as_str()?.trim();
-    let date = date.split('T').next().unwrap_or(date).trim();
-    if date.len() >= 4 && date.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
-        Some(date.to_string())
-    } else {
-        None
-    }
-}
-
-fn relationship_id(value: &Value, name: &str) -> Option<String> {
-    value
-        .get("relationships")?
-        .get(name)?
-        .get("data")?
-        .as_array()?
-        .first()?
-        .get("id")
-        .and_then(json_str)
-}
-
-fn relationship_name(value: &Value, name: &str) -> Option<String> {
-    value
-        .get("relationships")?
-        .get(name)?
-        .get("data")?
-        .as_array()?
-        .first()?
-        .pointer("/attributes/name")
-        .and_then(display_str)
-}
-
-fn section_data(value: &Value) -> &Value {
-    if value.get("data").is_some() {
-        &value["data"]
-    } else {
-        value
-    }
-}
-
-fn display_str(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => {
-            let normalized = normalize_display(text);
-            (!normalized.is_empty()).then_some(normalized)
-        }
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    }
-}
-
-fn has_display_text(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text
-            .chars()
-            .any(|ch| !ch.is_whitespace() && ch != '\u{00A0}' && ch != '\u{FEFF}'),
-        Value::Number(_) => true,
-        _ => false,
-    }
-}
-
-fn display_or_empty(value: &Value) -> String {
-    display_str(value).unwrap_or_default()
-}
-
-/// Album artist id is only safe to copy onto a track that is actually by that artist.
-/// Compilation tracks otherwise all link to "Various Artists" (or whoever is listed first).
 fn inherited_artist_id(track_artist: &str, inherited: Inherited<'_>) -> Option<String> {
     if inherited.artist_id.is_empty() {
         return None;
@@ -902,6 +871,13 @@ fn inherited_artist_id(track_artist: &str, inherited: Inherited<'_>) -> Option<S
 }
 
 fn primary_artist_match(credited: &str, artist: &str) -> bool {
+    if artist.is_empty() || credited.is_empty() {
+        return false;
+    }
+    // Zero-allocation fast path: handles ~99% of album tracks & artist discographies.
+    if credited.eq_ignore_ascii_case(artist) {
+        return true;
+    }
     let credited = normalize_display(credited).to_lowercase();
     let artist = normalize_display(artist).to_lowercase();
     if artist.is_empty() || credited.is_empty() {
@@ -914,57 +890,65 @@ fn primary_artist_match(credited: &str, artist: &str) -> bool {
         return false;
     };
     let rest = rest.trim_start();
-    rest.starts_with(',')
-        || rest.starts_with('&')
+    rest.starts_with([',', '&'])
         || rest.starts_with("and ")
         || rest.starts_with("feat")
         || rest.starts_with("ft.")
 }
 
-/// `views.full-albums` is a short, oddly ordered slice (Daft Punk starts at a remix
-/// and omits Homework). `relationships.albums` is the discography, but for composers
-/// it is a firehose of other people's recent recordings. Prefer albums the artist
-/// actually owns; otherwise Apple's Essential Albums view.
-fn artist_albums(value: &Value, name: &str, id: &str) -> Vec<Album> {
-    let owned = value
-        .pointer("/relationships/albums/data")
-        .map(|data| owned_albums(data, name, id))
-        .unwrap_or_default();
+fn select_artist_albums(
+    rel_albums: Vec<RawResource>,
+    featured: Option<Vec<RawResource>>,
+    full: Option<Vec<RawResource>>,
+    name: &str,
+    id: &str,
+) -> Vec<Album> {
+    let owned = owned_albums(rel_albums, name, id);
     if !owned.is_empty() {
         return owned;
     }
-    let featured = map_album_list(
-        value
-            .pointer("/views/featured-albums/data")
-            .unwrap_or(&Value::Null),
-    );
-    if !featured.is_empty() {
-        return featured;
+    if let Some(items) = featured {
+        let list: Vec<Album> = items
+            .into_iter()
+            .filter_map(|r| into_album(r, true))
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
     }
-    map_album_list(
-        value
-            .pointer("/views/full-albums/data")
-            .unwrap_or(&Value::Null),
-    )
+    full.map(|items| {
+        items
+            .into_iter()
+            .filter_map(|r| into_album(r, true))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
-fn owned_albums(data: &Value, name: &str, id: &str) -> Vec<Album> {
-    let Some(items) = data.as_array() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
+fn owned_albums(items: Vec<RawResource>, name: &str, id: &str) -> Vec<Album> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if item["attributes"]["isSingle"].as_bool() == Some(true) {
+        let Some(attrs) = item.attributes.as_ref() else {
+            continue;
+        };
+        if attrs.is_single || attrs.name.is_none() {
             continue;
         }
-        if !has_display_text(&item["attributes"]["name"]) {
+        let owned = (!id.is_empty()
+            && item
+                .relationships
+                .as_deref()
+                .is_some_and(|r| r.artists.data.iter().any(|a| a.id.as_deref() == Some(id))))
+            || attrs
+                .artist_name
+                .as_deref()
+                .is_some_and(|credited| primary_artist_match(credited, name));
+        if !owned {
             continue;
         }
-        if !album_owned_by(item, name, id) {
-            continue;
-        }
-        if let Some(album) = map_album_summary(item)
-            && !out.iter().any(|have: &Album| have.id == album.id)
+        if let Some(album) = into_album(item, false)
+            && seen.insert(album.id.clone())
         {
             out.push(album);
         }
@@ -972,55 +956,31 @@ fn owned_albums(data: &Value, name: &str, id: &str) -> Vec<Album> {
     out
 }
 
-fn album_owned_by(value: &Value, artist_name: &str, artist_id: &str) -> bool {
-    if !artist_id.is_empty()
-        && value
-            .pointer("/relationships/artists/data")
-            .and_then(Value::as_array)
-            .is_some_and(|artists| {
-                artists
-                    .iter()
-                    .any(|artist| artist.get("id").and_then(json_str).as_deref() == Some(artist_id))
-            })
-    {
-        return true;
-    }
-    display_str(&value["attributes"]["artistName"])
-        .is_some_and(|credited| primary_artist_match(&credited, artist_name))
-}
-
 pub(crate) fn json_str(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => {
             let trimmed = text.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
 }
 
-fn json_u64(value: &Value) -> Option<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-}
-
-fn json_u32(value: &Value) -> Option<u32> {
-    let n = json_u64(value)?;
-    if n == 0 { None } else { u32::try_from(n).ok() }
+fn display_str(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => non_empty_owned(normalize_display(text)),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
 }
 
 fn non_empty(value: &str) -> Option<String> {
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_string())
-    }
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn non_empty_owned(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
 }
 
 pub(crate) fn inherit_album(
@@ -1058,10 +1018,6 @@ pub(crate) fn inherit_album(
     }
 }
 
-fn non_empty_owned(value: String) -> Option<String> {
-    if value.is_empty() { None } else { Some(value) }
-}
-
 fn title_from_key(key: &str) -> String {
     let mut out = String::new();
     for (index, word) in key.split(['-', '_']).filter(|w| !w.is_empty()).enumerate() {
@@ -1081,6 +1037,38 @@ fn title_from_key(key: &str) -> String {
 mod tests {
     use super::*;
     use lyra_core::Item;
+
+    fn album_from_response(value: &Value) -> Option<Album> {
+        value
+            .get("data")?
+            .as_array()?
+            .first()
+            .and_then(map_album_resource)
+    }
+
+    fn library_tracks_from_response(value: &Value) -> Vec<Track> {
+        map_collected_tracks(
+            value
+                .get("data")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    }
+
+    fn map_recommendations(value: &Value) -> Vec<Shelf> {
+        map_recommendation_list(
+            value
+                .get("data")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    }
+
+    fn load(name: &str) -> Value {
+        serde_json::from_str(&crate::fixture(name)).unwrap_or_else(|err| panic!("{name}: {err}"))
+    }
 
     #[test]
     fn storefront_availability_is_independent_of_track_identity() {
@@ -1116,10 +1104,6 @@ mod tests {
         let mut old = serde_json::to_value(song).unwrap();
         old.as_object_mut().unwrap().remove("availability");
         assert!(serde_json::from_value::<Track>(old).unwrap().playable());
-    }
-
-    fn load(name: &str) -> Value {
-        serde_json::from_str(&crate::fixture(name)).unwrap_or_else(|err| panic!("{name}: {err}"))
     }
 
     #[test]
@@ -1279,40 +1263,27 @@ mod tests {
     #[test]
     fn library_song_prefers_reporting_id_over_stale_catalog_id() {
         let tracks = library_tracks_from_response(&load("library_song.json"));
-        // A re-released song keeps its old `catalogId`, which now answers 404.
         assert_eq!(tracks[2].id, "1887716036");
-        // A reportingId that is not a catalog id is ignored.
         assert_eq!(tracks[3].id, "123456789");
     }
 
     #[test]
     fn library_song_without_catalog_id_uses_its_catalog_match_then_its_library_id() {
         let tracks = library_tracks_from_response(&load("library_song.json"));
-        // Matched by Apple Music: play the catalog stream, not the uploaded file.
         assert_eq!(tracks[4].id, "1440857781");
-        // Uploaded with no match: the library id is all there is to play.
         assert_eq!(tracks[5].id, "i.upload");
     }
 
     #[test]
     fn search_top_results() {
-        let results = search_from_response(&load("search.json"));
+        let results = map_search(&load("search.json"));
         assert_eq!(results.top.len(), 2);
-        match &results.top[0] {
-            Item::Artist(artist) => {
-                assert_eq!(artist.name, "Daft Punk");
-                assert_eq!(artist.id, "5468295");
-            }
-            other => panic!("expected artist, got {other:?}"),
-        }
-        match &results.top[1] {
-            Item::Track(track) => {
-                assert_eq!(track.title, "One More Time");
-                assert_eq!(track.id, "697195462");
-                assert!(track.playable());
-            }
-            other => panic!("expected track, got {other:?}"),
-        }
+        assert!(
+            matches!(&results.top[0], Item::Artist(a) if a.name == "Daft Punk" && a.id == "5468295")
+        );
+        assert!(
+            matches!(&results.top[1], Item::Track(t) if t.title == "One More Time" && t.id == "697195462" && t.playable())
+        );
         assert_eq!(results.songs[0].artist, "Daft Punk");
         assert!(results.songs[0].playable());
         assert_eq!(results.albums[0].title, "Discovery");
@@ -1351,7 +1322,7 @@ mod tests {
                 }] }
             }
         }"#;
-        let results = search_from_response(&serde_json::from_str(raw).unwrap());
+        let results = map_search(&serde_json::from_str(raw).unwrap());
         assert_eq!(results.songs[0].album_id.as_deref(), Some("697194953"));
         assert_eq!(results.songs[0].artist_id.as_deref(), Some("5468295"));
     }
@@ -1484,11 +1455,7 @@ mod tests {
                                     "attributes": { "reason": { "stringForDisplay": "New Release" } },
                                     "relationships": {
                                         "contents": {
-                                            "data": [{
-                                                "id": "100",
-                                                "type": "albums",
-                                                "attributes": { "name": "Discovery", "artistName": "Daft Punk" }
-                                            }]
+                                            "data": [{ "id": "100", "type": "albums", "attributes": { "name": "Discovery", "artistName": "Daft Punk" } }]
                                         }
                                     }
                                 },
@@ -1499,20 +1466,8 @@ mod tests {
                                     "relationships": {
                                         "contents": {
                                             "data": [
-                                                {
-                                                    "id": "100",
-                                                    "type": "albums",
-                                                    "attributes": { "name": "Discovery", "artistName": "Daft Punk" }
-                                                },
-                                                {
-                                                    "id": "ra.u-discovery",
-                                                    "type": "stations",
-                                                    "attributes": {
-                                                        "name": "Discovery Station",
-                                                        "isLive": false,
-                                                        "playParams": { "format": "tracks" }
-                                                    }
-                                                }
+                                                { "id": "100", "type": "albums", "attributes": { "name": "Discovery", "artistName": "Daft Punk" } },
+                                                { "id": "ra.u-discovery", "type": "stations", "attributes": { "name": "Discovery Station", "isLive": false, "playParams": { "format": "tracks" } } }
                                             ]
                                         }
                                     }
@@ -1530,11 +1485,7 @@ mod tests {
                     },
                     "relationships": {
                         "contents": {
-                            "data": [{
-                                "id": "200",
-                                "type": "albums",
-                                "attributes": { "name": "Cross", "artistName": "Justice" }
-                            }]
+                            "data": [{ "id": "200", "type": "albums", "attributes": { "name": "Cross", "artistName": "Justice" } }]
                         }
                     }
                 },
@@ -1547,15 +1498,7 @@ mod tests {
                     },
                     "relationships": {
                         "contents": {
-                            "data": [{
-                                "id": "ra.u-personal",
-                                "type": "stations",
-                                "attributes": {
-                                    "name": "My Station",
-                                    "isLive": false,
-                                    "playParams": { "format": "tracks" }
-                                }
-                            }]
+                            "data": [{ "id": "ra.u-personal", "type": "stations", "attributes": { "name": "My Station", "isLive": false, "playParams": { "format": "tracks" } } }]
                         }
                     }
                 }
@@ -1579,13 +1522,7 @@ mod tests {
             "type": "library-artists",
             "attributes": { "name": "Daft Punk" },
             "relationships": {
-                "catalog": {
-                    "data": [{
-                        "id": "5468295",
-                        "type": "artists",
-                        "attributes": { "name": "Daft Punk" }
-                    }]
-                }
+                "catalog": { "data": [{ "id": "5468295", "type": "artists", "attributes": { "name": "Daft Punk" } }] }
             }
         });
         assert!(matches!(map_item(&with_catalog), Some(Item::Artist(a)) if a.id == "5468295"));
@@ -1606,11 +1543,7 @@ mod tests {
             "attributes": { "title": { "stringForDisplay": "More from Pink Floyd" } },
             "relationships": {
                 "contents": {
-                    "data": [{
-                        "id": "100",
-                        "type": "albums",
-                        "attributes": { "name": "Animals", "artistName": "Pink Floyd" }
-                    }]
+                    "data": [{ "id": "100", "type": "albums", "attributes": { "name": "Animals", "artistName": "Pink Floyd" } }]
                 }
             }
         });
@@ -1644,11 +1577,7 @@ mod tests {
                                     "attributes": { "reason": { "stringForDisplay": "New Release" } },
                                     "relationships": {
                                         "contents": {
-                                            "data": [{
-                                                "id": "101",
-                                                "type": "albums",
-                                                "attributes": { "name": "Homework", "artistName": "Daft Punk" }
-                                            }]
+                                            "data": [{ "id": "101", "type": "albums", "attributes": { "name": "Homework", "artistName": "Daft Punk" } }]
                                         }
                                     }
                                 },
@@ -1664,23 +1593,13 @@ mod tests {
                 {
                     "id": "rec-more-like",
                     "type": "personal-recommendation",
-                    "attributes": {
-                        "titleWithoutName": { "stringForDisplay": "More Like" }
-                    },
+                    "attributes": { "titleWithoutName": { "stringForDisplay": "More Like" } },
                     "relationships": {
                         "primary-content": {
-                            "data": [{
-                                "id": "5468295",
-                                "type": "artists",
-                                "attributes": { "name": "Daft Punk" }
-                            }]
+                            "data": [{ "id": "5468295", "type": "artists", "attributes": { "name": "Daft Punk" } }]
                         },
                         "contents": {
-                            "data": [{
-                                "id": "202",
-                                "type": "albums",
-                                "attributes": { "name": "Cross", "artistName": "Justice" }
-                            }]
+                            "data": [{ "id": "202", "type": "albums", "attributes": { "name": "Cross", "artistName": "Justice" } }]
                         }
                     }
                 }

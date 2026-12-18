@@ -463,6 +463,22 @@ mod tests {
         format!("HTTP/1.1 {status} Expired\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     }
 
+    fn partial(range: &str, total: u64, body: &str) -> String {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn open_test(source: Source, refresh: Option<Refresh>) -> Result<LibraryReader> {
+        LibraryReader::from_source(
+            ureq::Agent::new_with_defaults(),
+            source,
+            Box::new(|| false),
+            refresh,
+        )
+    }
+
     #[test]
     fn expired_range_resumes_at_the_hole_and_checks_asset_identity() {
         for (path, len, keep_head) in [
@@ -471,9 +487,13 @@ mod tests {
             ("/plain?version=2", 12, false),
         ] {
             let (url, worker) = server_paths(vec![
-                ("/plain?sig=old", format!("0-{}", RANGE_BYTES - 1), "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/12\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhead".into()),
+                (
+                    "/plain?sig=old",
+                    format!("0-{}", RANGE_BYTES - 1),
+                    partial("0-3", 12, "head"),
+                ),
                 ("/plain?sig=old", "8-11".into(), rejection(403)),
-                (path, "8-11".into(), format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-11/{len}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntail")),
+                (path, "8-11".into(), partial("8-11", len, "tail")),
             ]);
             let old = format!("{url}?sig=old");
             let new = url.replace("/plain", path);
@@ -483,13 +503,7 @@ mod tests {
             let source = Source::new(old, 1, false)
                 .unwrap()
                 .with_asset(asset.clone());
-            let mut reader = LibraryReader::from_source(
-                ureq::Agent::new_with_defaults(),
-                source,
-                Box::new(|| false),
-                Some(Box::new(move |_| Ok(new.clone()))),
-            )
-            .unwrap();
+            let mut reader = open_test(source, Some(Box::new(move |_| Ok(new.clone())))).unwrap();
             let mut bytes = [0; 4];
             reader.read_exact(&mut bytes).unwrap();
             assert_eq!(&bytes, b"head");
@@ -552,29 +566,20 @@ mod tests {
         let source = Source::new(url, 1, false)
             .unwrap()
             .with_asset(asset.clone());
-        let mut reader = LibraryReader::from_source(
-            ureq::Agent::new_with_defaults(),
-            source,
-            Box::new(|| false),
-            None,
-        )
-        .unwrap();
+        let mut reader = open_test(source, None).unwrap();
         assert_eq!(reader.file_len(), body.len() as u64);
         let mut bytes = [0; 4];
-        reader.read_exact(&mut bytes).unwrap();
-        assert_eq!(&bytes, b"head");
-        reader.seek(SeekFrom::Start(RANGE_BYTES + 4)).unwrap();
-        reader.read_exact(&mut bytes).unwrap();
-        assert_eq!(&bytes, b"mdat");
-        reader.rewind().unwrap();
-        reader.read_exact(&mut bytes).unwrap();
-        assert_eq!(&bytes, b"head");
-        reader.seek(SeekFrom::End(-4)).unwrap();
-        reader.read_exact(&mut bytes).unwrap();
-        assert_eq!(&bytes, b"moov");
-        reader.seek(SeekFrom::Start(RANGE_BYTES)).unwrap();
-        reader.read_exact(&mut bytes).unwrap();
-        assert_eq!(&bytes, b"aaaa");
+        for (pos, want) in [
+            (SeekFrom::Start(0), b"head"),
+            (SeekFrom::Start(RANGE_BYTES + 4), b"mdat"),
+            (SeekFrom::Start(0), b"head"),
+            (SeekFrom::End(-4), b"moov"),
+            (SeekFrom::Start(RANGE_BYTES), b"aaaa"),
+        ] {
+            reader.seek(pos).unwrap();
+            reader.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, want);
+        }
         worker.join().unwrap();
         assert_eq!(asset.trim(u64::MAX).unwrap(), body.len() as u64);
     }
@@ -585,14 +590,7 @@ mod tests {
             (format!("0-{}", RANGE_BYTES - 1), full_response("headtail")),
             (String::new(), full_response("headtail")),
         ]);
-        let source = Source::new(url, 1, false).unwrap();
-        let mut reader = LibraryReader::from_source(
-            ureq::Agent::new_with_defaults(),
-            source,
-            Box::new(|| false),
-            None,
-        )
-        .unwrap();
+        let mut reader = open_test(Source::new(url, 1, false).unwrap(), None).unwrap();
         let mut bytes = [0; 4];
         reader.seek(SeekFrom::End(-4)).unwrap();
         reader.read_exact(&mut bytes).unwrap();
@@ -606,17 +604,10 @@ mod tests {
     #[test]
     fn a_nonzero_range_can_also_return_the_entire_file() {
         let (url, worker) = server(vec![
-            (format!("0-{}", RANGE_BYTES - 1), "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/12\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhead".into()),
+            (format!("0-{}", RANGE_BYTES - 1), partial("0-3", 12, "head")),
             ("8-11".into(), full_response("headbodytail")),
         ]);
-        let source = Source::new(url, 1, false).unwrap();
-        let mut reader = LibraryReader::from_source(
-            ureq::Agent::new_with_defaults(),
-            source,
-            Box::new(|| false),
-            None,
-        )
-        .unwrap();
+        let mut reader = open_test(Source::new(url, 1, false).unwrap(), None).unwrap();
         reader.seek(SeekFrom::Start(8)).unwrap();
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).unwrap();
@@ -626,21 +617,15 @@ mod tests {
 
     #[test]
     fn sparse_file_ranges_are_counted_reused_and_evicted() {
-        let stop = RANGE_BYTES - 1;
         let total = RANGE_BYTES * 4;
         let at = total - 4;
-        let response = |range, data: &str| {
-            format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
-                data.len()
-            )
-        };
+        let tail_range = format!("{at}-{}", total - 1);
         let (url, worker) = server(vec![
-            (format!("0-{stop}"), response("0-3", "head")),
             (
-                format!("{at}-{}", total - 1),
-                response(format!("{at}-{}", total - 1).as_str(), "tail"),
+                format!("0-{}", RANGE_BYTES - 1),
+                partial("0-3", total, "head"),
             ),
+            (tail_range.clone(), partial(&tail_range, total, "tail")),
         ]);
         let dir = tempfile::tempdir().unwrap();
         let asset = crate::cache::Asset::in_dir(dir.path().into(), &url, 1);
@@ -648,16 +633,10 @@ mod tests {
             let source = Source::new(url.clone(), 1, false)
                 .unwrap()
                 .with_asset(asset.clone());
-            LibraryReader::from_source(
-                ureq::Agent::new_with_defaults(),
-                source,
-                Box::new(|| false),
-                None,
-            )
-            .unwrap()
+            open_test(source, None).unwrap()
         };
-        let mut reader = open();
         let mut bytes = [0; 4];
+        let mut reader = open();
         reader.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"head");
         assert_eq!(reader.seek(SeekFrom::End(-4)).unwrap(), at);
@@ -686,19 +665,9 @@ mod tests {
                 format!("0-{}", RANGE_BYTES - 1),
                 "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhe".into(),
             ),
-            (
-                "2-3".into(),
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\nad".into(),
-            ),
+            ("2-3".into(), partial("2-3", 4, "ad")),
         ]);
-        let source = Source::new(url, 1, false).unwrap();
-        let mut reader = LibraryReader::from_source(
-            ureq::Agent::new_with_defaults(),
-            source,
-            Box::new(|| false),
-            None,
-        )
-        .unwrap();
+        let mut reader = open_test(Source::new(url, 1, false).unwrap(), None).unwrap();
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"head");
@@ -709,15 +678,9 @@ mod tests {
     fn rejects_an_inconsistent_content_range() {
         let (url, worker) = server(vec![(
             format!("0-{}", RANGE_BYTES - 1),
-            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-4/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody".into()
+            partial("1-4", 10, "body"),
         )]);
-        let source = Source::new(url, 1, false).unwrap();
-        let result = LibraryReader::from_source(
-            ureq::Agent::new_with_defaults(),
-            source,
-            Box::new(|| false),
-            None,
-        );
+        let result = open_test(Source::new(url, 1, false).unwrap(), None);
         assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
         worker.join().unwrap();
     }

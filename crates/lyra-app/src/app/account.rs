@@ -42,22 +42,27 @@ fn code_digits(text: &str) -> String {
 /// An error that belongs on the code step, or `None` when the user has to sign in again.
 fn code_step_failure(msg: &str) -> Option<&'static str> {
     let m = msg.to_ascii_lowercase();
-    // The player forgot the password (resend window, or it was never held).
-    if m.contains("sign in again") {
-        return None;
-    }
-    // A locked account or terms gate is not fixed by another code.
-    if m.contains("blocked sign-ins")
-        || m.contains("locked")
-        || m.contains("terms")
-        || m.contains("paused for")
+    // Password forgotten, account locked, or terms gate: user must sign in again.
+    if [
+        "sign in again",
+        "blocked sign-ins",
+        "locked",
+        "terms",
+        "paused for",
+    ]
+    .iter()
+    .any(|s| m.contains(s))
     {
         return None;
     }
-    if m.contains("expired")
-        || m.contains("timed out")
-        || m.contains("no authentication challenge")
-        || m.contains("deadline")
+    if [
+        "expired",
+        "timed out",
+        "no authentication challenge",
+        "deadline",
+    ]
+    .iter()
+    .any(|s| m.contains(s))
     {
         return Some(CODE_EXPIRED);
     }
@@ -110,6 +115,8 @@ pub struct SettingsState {
     // Ignore stale restores and links after sign-out or expiry.
     account_epoch: u64,
     pub runtime_missing: bool,
+    /// First-run auto-install has been evaluated once off the UI thread.
+    runtime_checked: bool,
     pub installing: bool,
     /// Progress of the FairPlay library download while `installing`.
     pub install: Option<crate::setup::Shared>,
@@ -148,6 +155,7 @@ impl Default for SettingsState {
             drm_epoch: 0,
             account_epoch: 0,
             runtime_missing: false,
+            runtime_checked: false,
             installing: false,
             install: None,
             setup_dismissed: false,
@@ -186,6 +194,16 @@ impl Lyra {
         }
     }
 
+    fn clear_library_session(&mut self, notice: Option<&str>) {
+        self.settings.account_epoch = self.settings.account_epoch.wrapping_add(1);
+        self.settings.creds = Credentials::default();
+        self.configure_history();
+        self.settings.account = AccountUi::SignedOut;
+        self.settings.session_notice = notice.map(str::to_string);
+        self.settings.auto_link_tried = true;
+        self.settings.password = SecretInput::empty().single_line();
+    }
+
     /// Drops the developer token and media-user token once and shows the signed-out
     /// account state. The player's DRM session is left alone.
     fn expire_session(&mut self) {
@@ -198,13 +216,7 @@ impl Lyra {
             return;
         }
         self.session_expired = true;
-        self.settings.account_epoch = self.settings.account_epoch.wrapping_add(1);
-        self.settings.creds = Credentials::default();
-        self.configure_history();
-        self.settings.account = AccountUi::SignedOut;
-        self.settings.session_notice = Some(SESSION_EXPIRED.into());
-        self.settings.auto_link_tried = true;
-        self.settings.password = SecretInput::empty().single_line();
+        self.clear_library_session(Some(SESSION_EXPIRED));
         self.settings.code = TextEdit::new("");
         let mock = self.be.mock;
         // Clear stored credentials off the UI thread. Do not reload here: the caller
@@ -248,6 +260,12 @@ impl Lyra {
                 // A download running or failed means the libraries are still missing.
                 s.settings.runtime_missing = missing || s.settings.install.is_some();
                 s.settings.lossless = Load::from(r);
+                if !s.settings.runtime_checked {
+                    s.settings.runtime_checked = true;
+                    if missing && !s.sync && !s.be.mock {
+                        s.install_runtime();
+                    }
+                }
                 s.after_lossless_status();
                 true
             },
@@ -385,6 +403,29 @@ impl Lyra {
         !self.settings.runtime_missing && !self.settings.installing && self.lossless_available()
     }
 
+    fn spawn_drm_action(
+        &mut self,
+        name: &'static str,
+        code_step: bool,
+        submitted: bool,
+        resend: bool,
+        work: impl FnOnce(&crate::backend::Backend) -> lyra_core::Result<DrmAuthStep> + Send + 'static,
+    ) {
+        self.settings.code_error = None;
+        self.settings.code_step = code_step;
+        self.settings.code_submitted = submitted;
+        self.settings.code_resend = resend;
+        let epoch = self.bump_drm();
+        self.settings.drm = DrmUi::Busy;
+        if code_step {
+            self.settings.code.clear();
+        }
+        self.spawn(name, work, move |s, r| {
+            s.on_drm_step(epoch, r);
+            true
+        });
+    }
+
     /// Native sign-in: Apple ID + password to the player's DRM login. On success (after the
     /// 2FA code when asked) the account's token also becomes the library session. The
     /// password leaves UI state as soon as the request is made and is never logged.
@@ -402,24 +443,11 @@ impl Lyra {
         if !matches!(self.settings.account, AccountUi::SignedIn { .. }) {
             self.settings.account = AccountUi::SignedOut;
         }
-        self.settings.code_step = false;
-        self.settings.code_error = None;
-        self.settings.code_submitted = false;
-        self.settings.code_resend = false;
-        let epoch = self.bump_drm();
-        self.settings.drm = DrmUi::Busy;
-        self.spawn(
-            "apple id sign-in",
-            move |be| {
-                let step = be.playback.drm_sign_in(&id, &pw);
-                drop(pw);
-                step
-            },
-            move |s, r| {
-                s.on_drm_step(epoch, r);
-                true
-            },
-        );
+        self.spawn_drm_action("apple id sign-in", false, false, false, move |be| {
+            let step = be.playback.drm_sign_in(&id, &pw);
+            drop(pw);
+            step
+        });
     }
 
     /// The verification-code form is up, including while a code is being checked.
@@ -466,21 +494,9 @@ impl Lyra {
             self.settings.code_error = Some(CODE_SHORT.into());
             return;
         }
-        self.settings.code_error = None;
-        self.settings.code_submitted = true;
-        self.settings.code_resend = false;
-        self.settings.code_step = true;
-        let epoch = self.bump_drm();
-        self.settings.drm = DrmUi::Busy;
-        self.settings.code.clear();
-        self.spawn(
-            "drm code",
-            move |be| be.playback.drm_submit_code(&code),
-            move |s, r| {
-                s.on_drm_step(epoch, r);
-                true
-            },
-        );
+        self.spawn_drm_action("drm code", true, true, false, move |be| {
+            be.playback.drm_submit_code(&code)
+        });
     }
 
     /// Ask Apple for another code. The password stays in the player; this does not send it.
@@ -488,21 +504,9 @@ impl Lyra {
         if !self.on_code_step() || self.settings.drm == DrmUi::Busy {
             return;
         }
-        self.settings.code_error = None;
-        self.settings.code_submitted = false;
-        self.settings.code_resend = true;
-        self.settings.code_step = true;
-        let epoch = self.bump_drm();
-        self.settings.drm = DrmUi::Busy;
-        self.settings.code.clear();
-        self.spawn(
-            "drm resend",
-            |be| be.playback.drm_resend_code(),
-            move |s, r| {
-                s.on_drm_step(epoch, r);
-                true
-            },
-        );
+        self.spawn_drm_action("drm resend", true, false, true, |be| {
+            be.playback.drm_resend_code()
+        });
     }
 
     /// Leave the code step and abort the player's wait. The stored password is forgotten.
@@ -528,6 +532,16 @@ impl Lyra {
         );
     }
 
+    fn enter_code_step(&mut self, error: Option<&str>) -> DrmUi {
+        self.settings.code_submitted = false;
+        self.settings.code_step = true;
+        self.settings.code.clear();
+        if let Some(msg) = error {
+            self.settings.code_error = Some(msg.into());
+        }
+        DrmUi::NeedsCode
+    }
+
     fn on_drm_step(&mut self, epoch: u64, r: lyra_core::Result<DrmAuthStep>) {
         if self.settings.drm_epoch != epoch {
             return;
@@ -548,21 +562,12 @@ impl Lyra {
             Ok(DrmAuthStep::NeedsCode) => {
                 // A new challenge after we submitted a code means Apple rejected it and asked again.
                 // The first prompt, and a resend, just show the field.
-                if self.settings.code_step && self.settings.code_submitted {
-                    self.settings.code_error = Some(CODE_WRONG.into());
-                }
-                self.settings.code_submitted = false;
-                self.settings.code_step = true;
-                self.settings.code.clear();
-                DrmUi::NeedsCode
+                let err =
+                    (self.settings.code_step && self.settings.code_submitted).then_some(CODE_WRONG);
+                self.enter_code_step(err)
             }
             Ok(DrmAuthStep::CodeRetry { expired }) => {
-                self.settings.code_submitted = false;
-                self.settings.code_step = true;
-                self.settings.code.clear();
-                self.settings.code_error =
-                    Some(if expired { CODE_EXPIRED } else { CODE_WRONG }.into());
-                DrmUi::NeedsCode
+                self.enter_code_step(Some(if expired { CODE_EXPIRED } else { CODE_WRONG }))
             }
             Ok(DrmAuthStep::Failed(msg)) => self.fail_drm(msg),
             Err(e) => self.fail_drm(e.to_string()),
@@ -575,11 +580,7 @@ impl Lyra {
         if self.on_code_step()
             && let Some(inline) = code_step_failure(&msg)
         {
-            self.settings.code_submitted = false;
-            self.settings.code_step = true;
-            self.settings.code.clear();
-            self.settings.code_error = Some(inline.into());
-            return DrmUi::NeedsCode;
+            return self.enter_code_step(Some(inline));
         }
         self.leave_code_step();
         DrmUi::Failed(msg)
@@ -657,19 +658,13 @@ impl Lyra {
     /// Signs out of the Apple ID: the library session (OS store and fallback file) and the
     /// player's FairPlay session.
     pub fn sign_out(&mut self) {
-        self.settings.account_epoch = self.settings.account_epoch.wrapping_add(1);
-        self.settings.creds = Credentials::default();
-        self.configure_history();
-        self.settings.account = AccountUi::SignedOut;
+        // A sign-out must not be undone by the next lossless status.
+        self.clear_library_session(None);
         self.settings.restore_since = None;
         self.settings.lossless_seen = false;
         self.lossless_upgrade_pending = false;
-        self.settings.session_notice = None;
-        self.settings.password = SecretInput::empty().single_line();
         self.leave_code_step();
         let _ = self.bump_drm();
-        // A sign-out must not be undone by the next lossless status.
-        self.settings.auto_link_tried = true;
         let drm = self.be.mock || self.lossless_available() || self.settings.drm == DrmUi::Done;
         self.settings.drm = DrmUi::Idle;
         self.spawn(
@@ -761,6 +756,8 @@ impl Lyra {
         self.lib_albums = Load::Idle;
         self.lib_songs = Load::Idle;
         self.lib_artists = Load::Idle;
+        self.lib_view_cache.get_mut().clear();
+        self.playlist_order_cache.get_mut().clear();
         self.lib_artist_detail.clear();
         self.library_artist_id = None;
         self.made_for_you = Load::Idle;
@@ -769,11 +766,7 @@ impl Lyra {
         self.albums.clear();
         self.playlists.clear();
         self.artists.clear();
-        self.album_lru.clear();
-        self.playlist_lru.clear();
-        self.artist_lru.clear();
-        self.genre_lru.clear();
-        self.lib_artist_lru.clear();
+        self.lrus.clear();
         self.lyrics.clear();
         self.lyric_order.clear();
         // Restoring the account can finish after playback starts. Fetch the
@@ -988,16 +981,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn two_factor_code_finishes_the_one_sign_in() {
-        let (mut app, _) = with_drm(FakeDrm {
+    fn code_step_app() -> (Lyra, Arc<FakeDrm>) {
+        let (mut app, fake) = with_drm(FakeDrm {
             needs_code: true,
             ..Default::default()
         });
         type_credentials(&mut app);
         app.sign_in();
+        assert!(app.on_code_step(), "expected the verification-code step");
+        assert!(app.settings.password.is_empty(), "password left UI state");
+        (app, fake)
+    }
+
+    #[test]
+    fn two_factor_code_finishes_the_one_sign_in() {
+        let (mut app, _) = code_step_app();
         assert_eq!(app.settings.drm, DrmUi::NeedsCode);
-        assert!(app.settings.password.is_empty());
         assert!(!app.settings.creds.signed_in());
         app.settings.code = TextEdit::new("123 456");
         app.drm_submit_code();
@@ -1006,20 +1005,9 @@ mod tests {
         assert!(matches!(app.settings.account, AccountUi::SignedIn { .. }));
     }
 
-    fn reach_code_step(app: &mut Lyra) {
-        type_credentials(app);
-        app.sign_in();
-        assert!(app.on_code_step(), "expected the verification-code step");
-        assert!(app.settings.password.is_empty(), "password left UI state");
-    }
-
     #[test]
     fn a_short_code_stays_on_the_code_step() {
-        let (mut app, fake) = with_drm(FakeDrm {
-            needs_code: true,
-            ..Default::default()
-        });
-        reach_code_step(&mut app);
+        let (mut app, fake) = code_step_app();
         app.settings.code = TextEdit::new("12345");
         app.drm_submit_code();
         assert!(app.on_code_step());
@@ -1034,11 +1022,7 @@ mod tests {
 
     #[test]
     fn a_rejected_code_stays_and_a_new_one_needs_no_password() {
-        let (mut app, fake) = with_drm(FakeDrm {
-            needs_code: true,
-            ..Default::default()
-        });
-        reach_code_step(&mut app);
+        let (mut app, fake) = code_step_app();
         *fake.code_result.lock().unwrap() = Some(DrmAuthStep::CodeRetry { expired: false });
         app.settings.code = TextEdit::new("000000");
         app.drm_submit_code();
@@ -1062,11 +1046,7 @@ mod tests {
 
     #[test]
     fn an_expired_code_stays_on_the_step() {
-        let (mut app, fake) = with_drm(FakeDrm {
-            needs_code: true,
-            ..Default::default()
-        });
-        reach_code_step(&mut app);
+        let (mut app, fake) = code_step_app();
         *fake.code_result.lock().unwrap() = Some(DrmAuthStep::CodeRetry { expired: true });
         app.settings.code = TextEdit::new("123456");
         app.drm_submit_code();
@@ -1086,11 +1066,7 @@ mod tests {
 
     #[test]
     fn cancel_leaves_the_code_step_and_aborts_the_engine() {
-        let (mut app, fake) = with_drm(FakeDrm {
-            needs_code: true,
-            ..Default::default()
-        });
-        reach_code_step(&mut app);
+        let (mut app, fake) = code_step_app();
         app.drm_cancel_code();
         assert!(!app.on_code_step());
         assert_eq!(app.settings.drm, DrmUi::Idle);
@@ -1101,11 +1077,7 @@ mod tests {
 
     #[test]
     fn six_digits_typed_or_pasted_submit_themselves() {
-        let (mut app, fake) = with_drm(FakeDrm {
-            needs_code: true,
-            ..Default::default()
-        });
-        reach_code_step(&mut app);
+        let (mut app, fake) = code_step_app();
         app.settings.code = TextEdit::new("12345");
         app.on_code_edited();
         assert!(fake.submits.lock().unwrap().is_empty());
@@ -1115,11 +1087,7 @@ mod tests {
         app.on_code_edited();
         assert_eq!(fake.submits.lock().unwrap().as_slice(), ["123456"]);
 
-        let (mut app, fake) = with_drm(FakeDrm {
-            needs_code: true,
-            ..Default::default()
-        });
-        reach_code_step(&mut app);
+        let (mut app, fake) = code_step_app();
         app.settings.code = TextEdit::new("123-456");
         app.on_code_edited();
         assert_eq!(fake.submits.lock().unwrap().as_slice(), ["123456"]);
@@ -1127,11 +1095,7 @@ mod tests {
 
     #[test]
     fn a_fresh_challenge_after_a_code_says_it_did_not_work() {
-        let (mut app, fake) = with_drm(FakeDrm {
-            needs_code: true,
-            ..Default::default()
-        });
-        reach_code_step(&mut app);
+        let (mut app, fake) = code_step_app();
         *fake.code_result.lock().unwrap() = Some(DrmAuthStep::NeedsCode);
         app.settings.code = TextEdit::new("000000");
         app.drm_submit_code();
@@ -1142,11 +1106,7 @@ mod tests {
 
     #[test]
     fn a_forgotten_password_leaves_the_code_step() {
-        let (mut app, _) = with_drm(FakeDrm {
-            needs_code: true,
-            ..Default::default()
-        });
-        reach_code_step(&mut app);
+        let (mut app, _) = code_step_app();
         // The resend window elapsed: the engine no longer holds the password.
         app.on_drm_step(
             app.settings.drm_epoch,
@@ -1361,39 +1321,28 @@ mod tests {
 
     #[test]
     fn aac_preference_and_paused_or_ending_tracks_are_not_reopened() {
-        let (mut app, fake) = with_drm(restoring_fake());
-        app.pref = QualityPref::High;
-        app.play_tracks(vec![long_track("a")], Start::Track(0));
-        set_drm(&fake, drm_state(true, "ready"));
-        app.clock = 5.0;
-        app.poll_drm_restore();
-        assert_eq!(fake.plays.lock().unwrap().len(), 1, "AAC was asked for");
-
-        let (mut app, fake) = with_drm(restoring_fake());
-        app.pref = QualityPref::Lossless;
-        app.play_tracks(vec![long_track("a")], Start::Track(0));
-        app.toggle_play();
-        assert_eq!(app.status.state, PlayerState::Paused);
-        set_drm(&fake, drm_state(true, "ready"));
-        app.clock = 5.0;
-        app.poll_drm_restore();
-        assert_eq!(
-            fake.plays.lock().unwrap().len(),
-            1,
-            "a paused track stays put"
-        );
-
-        let (mut app, fake) = with_drm(restoring_fake());
-        app.pref = QualityPref::Lossless;
-        app.play_tracks(vec![long_track("a")], Start::Track(0));
-        set_drm(&fake, drm_state(true, "ready"));
-        app.clock = 238.0;
-        app.poll_drm_restore();
-        assert_eq!(
-            fake.plays.lock().unwrap().len(),
-            1,
-            "the next track gets lossless"
-        );
+        for (pref, pause, clock, msg) in [
+            (QualityPref::High, false, 5.0, "AAC was asked for"),
+            (QualityPref::Lossless, true, 5.0, "a paused track stays put"),
+            (
+                QualityPref::Lossless,
+                false,
+                238.0,
+                "the next track gets lossless",
+            ),
+        ] {
+            let (mut app, fake) = with_drm(restoring_fake());
+            app.pref = pref;
+            app.play_tracks(vec![long_track("a")], Start::Track(0));
+            if pause {
+                app.toggle_play();
+                assert_eq!(app.status.state, PlayerState::Paused);
+            }
+            set_drm(&fake, drm_state(true, "ready"));
+            app.clock = clock;
+            app.poll_drm_restore();
+            assert_eq!(fake.plays.lock().unwrap().len(), 1, "{msg}");
+        }
     }
 
     #[test]

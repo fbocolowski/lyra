@@ -129,19 +129,19 @@ fn parse_song(id: &str, body: &[u8]) -> Result<Song> {
     if !attrs["playParams"].is_object() {
         return Err(Error::SongUnavailable(id.to_string()));
     }
-    let text = |key: &str| {
+    let text = |key| {
         attrs
             .get(key)
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .to_string()
+            .to_owned()
     };
     Ok(Song {
         id: data
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or(id)
-            .to_string(),
+            .to_owned(),
         name: text("name"),
         artist: text("artistName"),
         album: text("albumName"),
@@ -153,14 +153,14 @@ fn parse_song(id: &str, body: &[u8]) -> Result<Song> {
             .pointer("/extendedAssetUrls/enhancedHls")
             .and_then(Value::as_str)
             .filter(|u| !u.is_empty())
-            .map(str::to_string),
+            .map(str::to_owned),
         audio_traits: attrs
             .get("audioTraits")
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
                     .filter_map(Value::as_str)
-                    .map(str::to_string)
+                    .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default(),
@@ -251,56 +251,40 @@ mod tests {
             status_error(404, "1", "us"),
             Error::SongUnavailable(_)
         ));
-        assert!(matches!(
-            parse_song("1", br#"{"data":[{"attributes":{"name":"Removed"}}]}"#),
-            Err(Error::SongUnavailable(_))
-        ));
-        assert!(matches!(
-            parse_song("1", br#"{"data":[]}"#),
-            Err(Error::SongUnavailable(_))
-        ));
-        assert!(matches!(
-            parse_song("1", br#"{}"#),
-            Err(Error::SongUnavailable(_))
-        ));
-        assert!(matches!(
-            parse_song("1", br#"{"data":[{"id":"1"}]}"#),
-            Err(Error::Catalog(_))
-        ));
-        assert!(matches!(
-            parse_song("1", b"not json"),
-            Err(Error::Catalog(_))
-        ));
+        for body in [
+            &br#"{"data":[{"attributes":{"name":"Removed"}}]}"#[..],
+            br#"{"data":[]}"#,
+            br#"{}"#,
+        ] {
+            assert!(matches!(
+                parse_song("1", body),
+                Err(Error::SongUnavailable(_))
+            ));
+        }
+        for body in [&br#"{"data":[{"id":"1"}]}"#[..], b"not json"] {
+            assert!(matches!(parse_song("1", body), Err(Error::Catalog(_))));
+        }
     }
 
     #[test]
     fn validates_input_before_any_request() {
         let agent = crate::agent();
-        for (sf, id) in [
-            ("usa", "1"),
-            ("u1", "1"),
-            ("", "1"),
-            ("us", ""),
-            ("us", "12a"),
-            ("us", "1/../2"),
-            ("us", "1?x=1"),
+        for (dev, mut_tok, sf, id) in [
+            ("t", "", "usa", "1"),
+            ("t", "", "u1", "1"),
+            ("t", "", "", "1"),
+            ("t", "", "us", ""),
+            ("t", "", "us", "12a"),
+            ("t", "", "us", "1/../2"),
+            ("t", "", "us", "1?x=1"),
+            ("", "", "us", "1"),
+            ("t\r\nX: y", "", "us", "1"),
+            ("t", "m\n", "us", "1"),
         ] {
-            assert!(
-                matches!(song(&agent, "t", "", sf, id), Err(Error::Catalog(_))),
-                "{sf} {id}"
-            );
+            assert!(matches!(
+                song(&agent, dev, mut_tok, sf, id),
+                Err(Error::Catalog(_))
+            ));
         }
-        assert!(matches!(
-            song(&agent, "", "", "us", "1"),
-            Err(Error::Catalog(_))
-        ));
-        assert!(matches!(
-            song(&agent, "t\r\nX: y", "", "us", "1"),
-            Err(Error::Catalog(_))
-        ));
-        assert!(matches!(
-            song(&agent, "t", "m\n", "us", "1"),
-            Err(Error::Catalog(_))
-        ));
     }
 }

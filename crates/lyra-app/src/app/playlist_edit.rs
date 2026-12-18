@@ -53,34 +53,28 @@ impl Lyra {
             self.new_playlist = Some(editor);
             return;
         }
-        let description = {
-            let text = editor.description.text.trim();
-            if text.is_empty() {
-                None
-            } else {
-                Some(text.to_string())
-            }
-        };
+        let description = Some(editor.description.text.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
         let tracks = editor.tracks;
         let pending = format!("{PENDING_PREFIX}{}", self.playlist_seq);
         self.playlist_seq += 1;
-        let artwork = tracks.iter().find_map(|track| track.artwork.clone());
         let optimistic = Playlist {
             id: pending.clone(),
             title: name.clone(),
-            curator: String::new(),
             description: description.clone(),
-            artwork,
+            artwork: tracks.iter().find_map(|t| t.artwork.clone()),
             is_library: true,
             in_library: true,
             can_edit: true,
-            date_added: None,
             tracks: tracks.clone(),
+            ..Default::default()
         };
         self.playlists
             .insert(pending.clone(), Load::Ready(optimistic.clone()));
         if let Load::Ready(list) = &mut self.lib_playlists {
             list.insert(0, optimistic);
+            self.playlist_order_cache.get_mut().clear();
         }
         self.reveal_playlist(&pending);
         self.go(Page::Playlist(pending.clone()));
@@ -159,29 +153,14 @@ impl Lyra {
         );
     }
 
-    /// Replaces the library list and keeps playlists this session created that
-    /// Apple has not listed yet. Create's response notes that delay.
-    pub(crate) fn store_library_playlists(&mut self, result: lyra_core::Result<Vec<Playlist>>) {
-        if let Ok(list) = &result {
-            for playlist in list.iter().take(24) {
-                self.want_art(playlist.artwork.as_ref(), crate::art::SMALL);
-            }
-        }
+    /// Keeps playlists this session created that Apple has not listed yet.
+    pub(crate) fn reconcile_library_playlists(&mut self) {
+        self.playlist_order_cache.get_mut().clear();
         let pending = pending_playlists(self);
-        self.lib_playlists = self.catalog_load(result);
         let session = self.session_playlists.clone();
-        let Load::Ready(list) = &mut self.lib_playlists else {
-            return;
-        };
-        for playlist in session.into_iter().rev() {
-            if !list.iter().any(|have| have.id == playlist.id) {
-                list.insert(0, playlist);
-            }
-        }
-        for playlist in pending.into_iter().rev() {
-            if !list.iter().any(|have| have.id == playlist.id) {
-                list.insert(0, playlist);
-            }
+        if let Load::Ready(list) = &mut self.lib_playlists {
+            prepend_missing(list, session);
+            prepend_missing(list, pending);
         }
     }
 
@@ -203,29 +182,26 @@ impl Lyra {
             self.revert_created(pending, "the new playlist had no id");
             return;
         }
-        let optimistic = self.playlists.get(pending).and_then(Load::ready).cloned();
-        if let Some(optimistic) = &optimistic {
+        if let Some(opt) = self.playlists.get(pending).and_then(Load::ready).cloned() {
             if created.tracks.is_empty() {
-                created.tracks.clone_from(&optimistic.tracks);
+                created.tracks = opt.tracks;
             }
             if created.title.trim().is_empty() {
-                created.title.clone_from(&optimistic.title);
+                created.title = opt.title;
             }
-            if created.description.is_none() {
-                created.description.clone_from(&optimistic.description);
-            }
-            if created.artwork.is_none() {
-                created.artwork.clone_from(&optimistic.artwork);
-            }
+            created.description = created.description.or(opt.description);
+            created.artwork = created.artwork.or(opt.artwork);
         }
         created.is_library = true;
         for track in &mut created.tracks {
             track.source = Some(lyra_core::PlaySource::Playlist(created.id.clone()));
         }
         self.want_art(created.artwork.as_ref(), crate::art::LARGE);
-        for track in created.tracks.iter().take(20) {
-            self.want_art(track.artwork.as_ref(), crate::art::SMALL);
-        }
+        self.want_arts(
+            created.tracks.iter().map(|t| t.artwork.as_ref()),
+            crate::art::SMALL,
+            16,
+        );
         self.rename_playlist(pending, &created.id);
         if pending != created.id {
             self.playlists.remove(pending);
@@ -234,21 +210,10 @@ impl Lyra {
             .insert(created.id.clone(), Load::Ready(created.clone()));
         if let Load::Ready(list) = &mut self.lib_playlists {
             list.retain(|playlist| playlist.id != pending || playlist.id == created.id);
-            if let Some(slot) = list.iter_mut().find(|playlist| playlist.id == created.id) {
-                *slot = created.clone();
-            } else {
-                list.insert(0, created.clone());
-            }
+            upsert_playlist(list, created.clone());
+            self.playlist_order_cache.get_mut().clear();
         }
-        if let Some(slot) = self
-            .session_playlists
-            .iter_mut()
-            .find(|playlist| playlist.id == created.id)
-        {
-            *slot = created;
-        } else {
-            self.session_playlists.insert(0, created);
-        }
+        upsert_playlist(&mut self.session_playlists, created);
     }
 
     fn revert_created(&mut self, pending: &str, err: &str) {
@@ -268,6 +233,7 @@ impl Lyra {
         self.playlists.remove(id);
         if let Load::Ready(list) = &mut self.lib_playlists {
             list.retain(|playlist| playlist.id != id);
+            self.playlist_order_cache.get_mut().clear();
         }
         self.playlist_order.retain(|have| have != id);
         self.pinned_playlists.retain(|have| have != id);
@@ -276,11 +242,7 @@ impl Lyra {
         self.back.retain(|page| !is_playlist_page(page, id));
         self.fwd.retain(|page| !is_playlist_page(page, id));
         if is_playlist_page(&self.page, id) {
-            if let Some(prev) = self.back.pop() {
-                self.page = prev;
-            } else {
-                self.page = Page::Home;
-            }
+            self.page = self.back.pop().unwrap_or(Page::Home);
             let page = self.page.clone();
             self.ensure_page(&page);
         }
@@ -382,6 +344,22 @@ fn pending_playlists(s: &Lyra) -> Vec<Playlist> {
     ids.into_iter()
         .filter_map(|id| s.playlists.get(&id).and_then(Load::ready).cloned())
         .collect()
+}
+
+fn prepend_missing(list: &mut Vec<Playlist>, extra: Vec<Playlist>) {
+    for playlist in extra.into_iter().rev() {
+        if !list.iter().any(|have| have.id == playlist.id) {
+            list.insert(0, playlist);
+        }
+    }
+}
+
+fn upsert_playlist(list: &mut Vec<Playlist>, playlist: Playlist) {
+    if let Some(slot) = list.iter_mut().find(|have| have.id == playlist.id) {
+        *slot = playlist;
+    } else {
+        list.insert(0, playlist);
+    }
 }
 
 fn is_playlist_page(page: &Page, id: &str) -> bool {

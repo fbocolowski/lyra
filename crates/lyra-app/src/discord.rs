@@ -144,6 +144,9 @@ fn socket_dirs() -> Vec<PathBuf> {
 
 fn connect() -> io::Result<UnixStream> {
     for dir in socket_dirs() {
+        if !dir.is_dir() {
+            continue;
+        }
         for n in 0..10 {
             if let Ok(socket) = UnixStream::connect(dir.join(format!("discord-ipc-{n}"))) {
                 return handshake(socket, APPLICATION_ID);
@@ -225,14 +228,20 @@ fn run(
     let mut socket = None;
     let mut current = None;
     let mut nonce = 0;
+    let max_retry = retry.saturating_mul(6);
+    let mut backoff = retry;
     loop {
         let event = if current.is_some() {
-            rx.recv_timeout(retry)
+            let wait = if socket.is_some() { retry } else { backoff };
+            rx.recv_timeout(wait)
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match event {
-            Ok(next) => current = next,
+            Ok(next) => {
+                current = next;
+                backoff = retry;
+            }
             Err(RecvTimeoutError::Disconnected) => {
                 if let Some(mut stream) = socket {
                     let _ = publish(&mut stream, None, nonce + 1);
@@ -253,6 +262,11 @@ fn run(
         }
         if socket.is_none() && current.is_some() {
             socket = connect().ok();
+            backoff = if socket.is_some() {
+                retry
+            } else {
+                backoff.saturating_mul(2).min(max_retry)
+            };
         }
         // A pause, skip or opt-out may have arrived during the handshake.
         loop {

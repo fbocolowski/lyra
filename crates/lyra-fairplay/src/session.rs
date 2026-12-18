@@ -14,10 +14,15 @@ const LEGACY_ANDROID_ID: &str = "dc28071e981c439e";
 /// Saved sessions are reused only when this marker exists.
 pub(crate) const SESSION_READY: &str = "session-ready";
 
+/// Creates `dir` (and parents) with private 0700 permissions.
+pub(crate) fn mkdir_private(dir: &Path) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
 /// Takes the exclusive session lock: a non-blocking flock on
 /// `dir/session.lock` holding the owner's pid. Keep the file open to keep the lock.
 pub(crate) fn lock(dir: &Path) -> Result<File, Error> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    mkdir_private(dir)?;
     let path = dir.join("session.lock");
     let mut file = OpenOptions::new()
         .read(true)
@@ -75,10 +80,7 @@ pub(crate) fn ensure_device_info(base_dir: &Path) -> Result<String, Error> {
         File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     };
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(base_dir)?;
+    mkdir_private(base_dir)?;
     write_private(&path, format!("{id}\n").as_bytes())?;
     Ok(format!("{DEVICE_INFO_PREFIX}{id}"))
 }
@@ -119,7 +121,7 @@ fn valid_android_id(id: &str) -> bool {
 /// expire within hours and a cached one decrypts to garbage. Account and cookie databases stay.
 pub(crate) fn clear_key_store(base_dir: &Path) -> Result<(), Error> {
     let db = base_dir.join("mpl_db");
-    DirBuilder::new().recursive(true).mode(0o700).create(&db)?;
+    mkdir_private(&db)?;
     let removed: Vec<&str> = [
         "kvs.sqlitedb",
         "kvs.sqlitedb-wal",
@@ -241,11 +243,8 @@ mod tests {
         let t = TempDir::new("device-legacy");
         fs::write(t.0.join("session-ready"), "1").unwrap();
         fs::write(t.0.join("device-id"), "not an id").unwrap();
-        assert!(
-            ensure_device_info(&t.0)
-                .unwrap()
-                .ends_with(LEGACY_ANDROID_ID)
-        );
+        let legacy = ensure_device_info(&t.0).unwrap();
+        assert!(legacy.ends_with(LEGACY_ANDROID_ID));
     }
 
     #[test]
@@ -269,17 +268,14 @@ mod tests {
     #[test]
     fn account_files() {
         let t = TempDir::new("account");
-        assert_eq!(read_trimmed(&t.0.join("MUSIC_TOKEN")), None);
-        fs::write(t.0.join("MUSIC_TOKEN"), "  \n").unwrap();
-        assert_eq!(read_trimmed(&t.0.join("MUSIC_TOKEN")), None);
-        fs::write(t.0.join("MUSIC_TOKEN"), "abc\n").unwrap();
-        assert_eq!(
-            read_trimmed(&t.0.join("MUSIC_TOKEN")).as_deref(),
-            Some("abc")
-        );
+        let tok = t.0.join("MUSIC_TOKEN");
+        assert_eq!(read_trimmed(&tok), None);
+        fs::write(&tok, "  \n").unwrap();
+        assert_eq!(read_trimmed(&tok), None);
+        fs::write(&tok, "abc\n").unwrap();
+        assert_eq!(read_trimmed(&tok).as_deref(), Some("abc"));
         fs::write(t.0.join("big"), vec![b'a'; 64 * 1024 + 1]).unwrap();
         assert_eq!(read_trimmed(&t.0.join("big")), None);
-
         assert_eq!(normalize_storefront("143467-2,31"), "143467");
         assert_eq!(normalize_storefront("143441"), "143441");
         assert_eq!(normalize_storefront("us"), "us");

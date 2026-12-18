@@ -1,195 +1,144 @@
-//! Catalog artist views and the About fields around them.
-//!
-//! View names are the `views` parameter on
-//! [Get a Catalog Artist](https://developer.apple.com/documentation/applemusicapi/get-a-catalog-artist)
-//! and [Artists.Views](https://developer.apple.com/documentation/applemusicapi/artists/views-data.dictionary):
-//! `appears-on-albums`, `compilation-albums`, `featured-albums`, `featured-music-videos`,
-//! `featured-playlists`, `full-albums`, `latest-release`, `live-albums`, `similar-artists`,
-//! `singles`, `top-music-videos`, `top-songs`.
-//!
-//! The public [artist attributes](https://developer.apple.com/documentation/applemusicapi/artists/attributes-data.dictionary)
-//! object lists `editorialNotes`, `genreNames`, `name`, `artwork`, and `url`.
-//! `artistBio`, `origin`, `bornOrFormed`, and `isGroup` are requested with `extend`
-//! and shown only when the response actually carries them.
+//! Catalog artist views and About fields.
 
-use lyra_core::{Artist, Track};
-use serde_json::Value;
+use std::collections::HashSet;
+
+use lyra_core::{Artist, Playlist, Track};
 
 use crate::album_views;
 use crate::map;
 use crate::text::normalize_display;
+use crate::wire::{RawAttrs, RawResource, RawViews};
 
 /// `views` query for the artist page. `featured-music-videos` backs up
 /// `top-music-videos` when that list is empty.
 pub(crate) const VIEWS: &str = "latest-release,top-songs,full-albums,singles,compilation-albums,appears-on-albums,featured-playlists,similar-artists,top-music-videos,featured-music-videos";
 
-/// Attribute extensions. `editorialNotes` and `genreNames` are ordinary attributes;
-/// the rest are extensions the catalog fills in when it has them.
+/// Attribute extensions requested on Get a Catalog Artist.
 pub(crate) const EXTEND: &str =
     "artistBio,editorialArtwork,editorialNotes,origin,bornOrFormed,isGroup,plainEditorialNotes";
 
-pub(crate) fn apply(artist: &mut Artist, value: &Value) {
-    let attrs = &value["attributes"];
-    artist.genres = genre_names(attrs);
-    artist.origin = text_attr(attrs, "origin");
-    artist.born_or_formed = text_attr(attrs, "bornOrFormed");
-    artist.is_group = attrs
-        .get("isGroup")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    artist.banner = map::banner_artwork(attrs);
-    artist.latest_release = album_views::albums_from_view(value, "latest-release", "")
+pub(crate) fn apply(artist: &mut Artist, attrs: &mut RawAttrs, views: Option<RawViews>) {
+    artist.genres = normalize_genres(std::mem::take(&mut attrs.genre_names));
+    artist.origin = attrs.origin.take();
+    artist.born_or_formed = attrs.born_or_formed.take();
+    artist.is_group = attrs.is_group;
+    artist.banner = map::banner_artwork(&attrs.editorial_artwork);
+
+    let Some(views) = views else {
+        return;
+    };
+    artist.latest_release = album_views::albums_from_vec(views.latest_release.data, "")
         .into_iter()
         .next()
         .map(Box::new);
-    artist.singles = album_views::albums_from_view(value, "singles", "");
-    artist.compilations = album_views::albums_from_view(value, "compilation-albums", "");
-    artist.appears_on = album_views::albums_from_view(value, "appears-on-albums", "");
-    artist.playlists = playlists_from_view(value, "featured-playlists");
-    artist.similar_artists = similar_from_view(value, &artist.id);
-    artist.music_videos = videos_from_view(value, "top-music-videos");
+    artist.singles = album_views::albums_from_vec(views.singles.data, "");
+    artist.compilations = album_views::albums_from_vec(views.compilation_albums.data, "");
+    artist.appears_on = album_views::albums_from_vec(views.appears_on_albums.data, "");
+    artist.playlists = playlists_from_vec(views.featured_playlists.data);
+    artist.similar_artists = similar_from_vec(views.similar_artists.data, &artist.id);
+    artist.music_videos = videos_from_vec(views.top_music_videos.data);
     if artist.music_videos.is_empty() {
-        artist.music_videos = videos_from_view(value, "featured-music-videos");
+        artist.music_videos = videos_from_vec(views.featured_music_videos.data);
     }
 
-    let shelf_ids: std::collections::HashSet<&str> = artist
+    let shelf_ids: HashSet<&str> = artist
         .singles
         .iter()
         .chain(&artist.compilations)
-        .map(|album| album.id.as_str())
+        .map(|a| a.id.as_str())
         .collect();
     if !shelf_ids.is_empty() {
-        artist
-            .albums
-            .retain(|album| !shelf_ids.contains(album.id.as_str()));
+        artist.albums.retain(|a| !shelf_ids.contains(a.id.as_str()));
     }
-    let own: std::collections::HashSet<&str> = artist
+    let own: HashSet<&str> = artist
         .albums
         .iter()
         .chain(&artist.singles)
         .chain(&artist.compilations)
-        .map(|album| album.id.as_str())
+        .map(|a| a.id.as_str())
         .collect();
-    artist
-        .appears_on
-        .retain(|album| !own.contains(album.id.as_str()));
+    artist.appears_on.retain(|a| !own.contains(a.id.as_str()));
 }
 
-fn genre_names(attrs: &Value) -> Vec<String> {
-    attrs
-        .get("genreNames")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(map::json_str)
-                .map(|name| normalize_display(&name))
-                .filter(|name| !name.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+fn normalize_genres(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .map(|name| normalize_display(&name))
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
-fn text_attr(attrs: &Value, key: &str) -> Option<String> {
-    attrs
-        .get(key)
-        .and_then(map::json_str)
-        .map(|text| normalize_display(&text))
-        .filter(|text| !text.is_empty())
-}
-
-fn playlists_from_view(root: &Value, view: &str) -> Vec<lyra_core::Playlist> {
-    let Some(items) = album_views::pointer_data(root, view).and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
+fn playlists_from_vec(items: Vec<RawResource>) -> Vec<Playlist> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(mut playlist) = map::map_playlist_resource(item, Vec::new()) else {
+        let Some(mut playlist) = map::into_playlist(item, Vec::new()) else {
             continue;
         };
         if playlist.id.is_empty() || playlist.title.is_empty() {
             continue;
         }
-        if out
-            .iter()
-            .any(|have: &lyra_core::Playlist| have.id == playlist.id)
-        {
-            continue;
+        if seen.insert(playlist.id.clone()) {
+            playlist.tracks.clear();
+            out.push(playlist);
         }
-        playlist.tracks.clear();
-        out.push(playlist);
     }
     out
 }
 
-fn videos_from_view(root: &Value, view: &str) -> Vec<Track> {
-    let Some(items) = album_views::pointer_data(root, view).and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
+fn videos_from_vec(items: Vec<RawResource>) -> Vec<Track> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(mut track) = map::map_track(item) else {
+        let Some(mut track) = map::into_track(item) else {
             continue;
         };
         if track.id.is_empty() || track.title.is_empty() {
             continue;
         }
-        if out.iter().any(|have: &Track| have.id == track.id) {
-            continue;
+        if seen.insert(track.id.clone()) {
+            track.is_music_video = true;
+            out.push(track);
         }
-        track.is_music_video = true;
-        out.push(track);
     }
     out
 }
 
-/// A shelf summary. Does not call [`map::map_artist_resource`], which would
-/// walk this artist's views again.
-fn similar_from_view(root: &Value, self_id: &str) -> Vec<Artist> {
-    let Some(items) = album_views::pointer_data(root, "similar-artists").and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
+/// Summary-only artist mapper so nested shelves stay empty.
+fn similar_from_vec(items: Vec<RawResource>, self_id: &str) -> Vec<Artist> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(artist) = artist_summary(item) else {
+        let Some(id) = item.id else { continue };
+        let Some(mut attrs) = item.attributes else {
             continue;
         };
-        if artist.id.is_empty() || artist.id == self_id || artist.name.is_empty() {
+        let Some(name) = attrs.name.take() else {
+            continue;
+        };
+        if id.is_empty() || id == self_id || name.is_empty() || !seen.insert(id.clone()) {
             continue;
         }
-        if out.iter().any(|have: &Artist| have.id == artist.id) {
-            continue;
-        }
-        out.push(artist);
+        let genres = normalize_genres(std::mem::take(&mut attrs.genre_names));
+        let genre = genres
+            .iter()
+            .find(|g| g.as_str() != "Music")
+            .cloned()
+            .or_else(|| genres.into_iter().next());
+        out.push(Artist {
+            id,
+            name,
+            genre,
+            artwork: attrs.artwork.and_then(map::into_artwork),
+            ..Artist::default()
+        });
     }
     out
-}
-
-fn artist_summary(value: &Value) -> Option<Artist> {
-    let id = map::json_str(value.get("id")?)?;
-    let attrs = &value["attributes"];
-    let name = map::json_str(&attrs["name"])
-        .map(|text| normalize_display(&text))
-        .filter(|text| !text.is_empty())?;
-    let genres = genre_names(attrs);
-    let genre = genres
-        .iter()
-        .find(|name| name.as_str() != "Music")
-        .cloned()
-        .or_else(|| genres.first().cloned());
-    Some(Artist {
-        id,
-        name,
-        genre,
-        artwork: attrs.get("artwork").and_then(map::map_artwork),
-        ..Artist::default()
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn resource(name: &str) -> Value {
         let value: Value = serde_json::from_str(&crate::fixture(name)).unwrap();
@@ -227,8 +176,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["697194953"]
         );
-        let latest = artist.latest_release.expect("latest");
-        assert_eq!(latest.id, "1708115055");
+        assert_eq!(artist.latest_release.expect("latest").id, "1708115055");
         assert_eq!(
             artist
                 .singles

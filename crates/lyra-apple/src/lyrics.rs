@@ -21,23 +21,7 @@ struct RawLine {
     agent: Option<String>,
 }
 
-struct Chunk {
-    raw: String,
-    start: Option<u64>,
-    end: Option<u64>,
-    timed: bool,
-    background: bool,
-}
-
-struct DecodedChunk {
-    text: String,
-    start: Option<u64>,
-    end: Option<u64>,
-    timed: bool,
-    background: bool,
-}
-
-struct Run {
+struct Fragment {
     text: String,
     start: Option<u64>,
     end: Option<u64>,
@@ -64,22 +48,18 @@ pub(crate) fn parse_ttml(ttml: &str) -> Lyrics {
         let open = &cleaned[open_at..=tag_end];
         scan_div_agents(&cleaned[index..open_at], &mut div_agents);
         let (inner, next) = if open.ends_with("/>") {
-            ("", tag_end.saturating_add(1))
+            ("", tag_end + 1)
         } else {
-            match find_close_p(&cleaned, tag_end.saturating_add(1)) {
-                Some(close_at) => (&cleaned[tag_end + 1..close_at], close_at.saturating_add(4)),
+            match find_close_p(&cleaned, tag_end + 1) {
+                Some(close_at) => (&cleaned[tag_end + 1..close_at], close_at + 4),
                 None => (&cleaned[tag_end + 1..], cleaned.len()),
             }
         };
         let start = attr(open, "begin").and_then(parse_time);
         let end = attr(open, "end").and_then(parse_time);
-        if start.is_some() {
-            synced = true;
-        }
-        let preserve = match attr(open, "xml:space") {
-            Some(value) => value.eq_ignore_ascii_case("preserve"),
-            None => doc_preserve,
-        };
+        synced |= start.is_some();
+        let preserve =
+            attr(open, "xml:space").map_or(doc_preserve, |v| v.eq_ignore_ascii_case("preserve"));
         let text = line_text(open, inner, preserve);
         if !text.is_empty() {
             let mut words = line_words(inner, preserve, start, end);
@@ -90,7 +70,7 @@ pub(crate) fn parse_ttml(ttml: &str) -> Lyrics {
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string)
-                .or_else(|| div_agents.iter().rev().find_map(|id| id.clone()));
+                .or_else(|| div_agents.iter().rev().find_map(Clone::clone));
             raw.push(RawLine {
                 start,
                 end,
@@ -133,18 +113,18 @@ fn words_match_text(words: &[LyricWord], text: &str) -> bool {
 
 /// A line with a begin and no end lasts until the next timed line.
 fn fill_missing_ends(lines: &mut [RawLine]) {
-    for index in 0..lines.len() {
-        if lines[index].end.is_some() {
+    for i in 0..lines.len() {
+        if lines[i].end.is_some() {
             continue;
         }
-        let Some(start) = lines[index].start else {
+        let Some(start) = lines[i].start else {
             continue;
         };
-        let inferred = lines[index + 1..]
+        if let Some(end) = lines[i + 1..]
             .iter()
-            .find_map(|line| line.start.filter(|next| *next > start));
-        if let Some(end) = inferred {
-            lines[index].end = Some(end);
+            .find_map(|line| line.start.filter(|&next| next > start))
+        {
+            lines[i].end = Some(end);
         }
     }
 }
@@ -152,77 +132,60 @@ fn fill_missing_ends(lines: &mut [RawLine]) {
 /// Apple times: `1:02.345`, `12.3s`, `00:01:02.345`, `1.5h`, `90m`, `100ms`, `1h2m3.5s`.
 pub(crate) fn parse_time(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_digit()) {
+    if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_digit()) {
         return None;
     }
-    if is_metric_time(trimmed) {
+    if trimmed
+        .bytes()
+        .any(|b| matches!(b, b'h' | b'H' | b'm' | b'M'))
+    {
         return parse_metric_time(trimmed);
     }
-    let trimmed = trimmed
-        .strip_suffix('s')
-        .or_else(|| trimmed.strip_suffix('S'))
-        .unwrap_or(trimmed)
-        .trim();
+    let trimmed = trimmed.strip_suffix(['s', 'S']).unwrap_or(trimmed).trim();
     parse_clock(trimmed)
-}
-
-fn is_metric_time(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.windows(2).any(|w| w.eq_ignore_ascii_case(b"ms"))
-        || bytes
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(&b'h') || b.eq_ignore_ascii_case(&b'm'))
 }
 
 /// `h` / `m` / `s` / `ms` offsets. `1.5h` is an hour and a half, not 1.5 seconds.
 fn parse_metric_time(raw: &str) -> Option<u64> {
     let bytes = raw.as_bytes();
-    let mut index = 0;
+    let mut i = 0;
     let mut total: u64 = 0;
     let mut saw = false;
-    while index < bytes.len() {
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        if index >= bytes.len() {
+        if i >= bytes.len() {
             break;
         }
-        let start = index;
-        if bytes[index] != b'.' && !bytes[index].is_ascii_digit() {
+        let start = i;
+        if bytes[i] != b'.' && !bytes[i].is_ascii_digit() {
             return None;
         }
-        index += 1;
-        while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
-            index += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
         }
-        let number: f64 = std::str::from_utf8(&bytes[start..index])
-            .ok()?
-            .parse()
-            .ok()?;
+        let number: f64 = raw[start..i].parse().ok()?;
         if !number.is_finite() || number < 0.0 {
             return None;
         }
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        if index >= bytes.len() {
-            return None;
-        }
-        let (mult, width) = if bytes[index].eq_ignore_ascii_case(&b'm')
-            && index + 1 < bytes.len()
-            && bytes[index + 1].eq_ignore_ascii_case(&b's')
-        {
-            (1.0, 2)
-        } else if bytes[index].eq_ignore_ascii_case(&b'h') {
-            (3_600_000.0, 1)
-        } else if bytes[index].eq_ignore_ascii_case(&b'm') {
-            (60_000.0, 1)
-        } else if bytes[index].eq_ignore_ascii_case(&b's') {
-            (1_000.0, 1)
-        } else {
-            return None;
+        let (mult, width) = match bytes.get(i).map(u8::to_ascii_lowercase) {
+            Some(b'm')
+                if bytes
+                    .get(i + 1)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(&b's')) =>
+            {
+                (1.0, 2)
+            }
+            Some(b'h') => (3_600_000.0, 1),
+            Some(b'm') => (60_000.0, 1),
+            Some(b's') => (1_000.0, 1),
+            _ => return None,
         };
-        index += width;
+        i += width;
         let millis = number * mult;
         if !millis.is_finite() {
             return None;
@@ -235,9 +198,6 @@ fn parse_metric_time(raw: &str) -> Option<u64> {
 
 /// Clock time `h:m:s.fraction` (at most three fields) or a bare number of seconds.
 fn parse_clock(trimmed: &str) -> Option<u64> {
-    if trimmed.is_empty() {
-        return None;
-    }
     let (int_part, frac) = trimmed.split_once('.').unwrap_or((trimmed, ""));
     if int_part.is_empty() {
         return None;
@@ -246,25 +206,20 @@ fn parse_clock(trimmed: &str) -> Option<u64> {
     let mut count = 0usize;
     for part in int_part.split(':') {
         count += 1;
-        // `hh:mm:ss:ff` is frames, not another hour field. Don't treat it as sexagesimal.
+        // `hh:mm:ss:ff` is frames, not another hour field.
         if part.is_empty() || count > 3 {
             return None;
         }
-        let n: u64 = part.parse().ok()?;
-        seconds = seconds.checked_mul(60)?.checked_add(n)?;
+        seconds = seconds.checked_mul(60)?.checked_add(part.parse().ok()?)?;
     }
     let mut millis = seconds.checked_mul(1000)?;
     if !frac.is_empty() {
-        let mut frac_ms: u64 = 0;
-        let mut scale: u64 = 100;
-        let mut saw_digit = false;
-        for byte in frac.bytes() {
-            if byte.is_ascii_digit() {
-                saw_digit = true;
-                if scale > 0 {
-                    frac_ms += u64::from(byte - b'0') * scale;
-                    scale /= 10;
-                }
+        let (mut frac_ms, mut scale, mut saw_digit) = (0u64, 100u64, false);
+        for b in frac.bytes().filter(u8::is_ascii_digit) {
+            saw_digit = true;
+            if scale > 0 {
+                frac_ms += u64::from(b - b'0') * scale;
+                scale /= 10;
             }
         }
         if !saw_digit {
@@ -284,16 +239,17 @@ fn line_text(open_tag: &str, inner: &str, preserve: bool) -> String {
     }
     let decoded = decode_entities(&text);
     if preserve {
-        // `xml:space="preserve"` keeps internal runs of spaces. Trim only the
-        // indentation a pretty-printer put around the element.
-        let flat: String = decoded
+        let trimmed = decoded.trim();
+        if !trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t')) {
+            return trimmed.to_string();
+        }
+        trimmed
             .chars()
             .map(|ch| match ch {
                 '\n' | '\r' | '\t' => ' ',
                 other => other,
             })
-            .collect();
-        flat.trim().to_string()
+            .collect()
     } else {
         collapse_ws(&decoded)
     }
@@ -307,20 +263,20 @@ fn document_preserves_space(source: &str) -> bool {
         return false;
     };
     attr(&source[open_at..=tag_end], "xml:space")
-        .is_some_and(|value| value.eq_ignore_ascii_case("preserve"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("preserve"))
 }
 
 /// Character data, plus `text="…"` on empty child elements (Apple sometimes uses that).
 fn text_nodes(inner: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(inner.len());
     let mut rest = inner;
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
         let Some(end) = rest[start..].find('>') else {
-            break;
+            return out;
         };
         let tag = &rest[start..=start + end];
-        if tag_is_empty(tag)
+        if tag.ends_with("/>")
             && let Some(value) = attr(tag, "text")
         {
             out.push_str(value);
@@ -331,225 +287,204 @@ fn text_nodes(inner: &str) -> String {
     out
 }
 
-fn tag_is_empty(tag: &str) -> bool {
-    tag.ends_with("/>")
-}
-
-fn find_p_tag(source: &str, from: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let mut index = from;
-    while index + 2 < bytes.len() {
-        if bytes[index] == b'<'
-            && bytes[index + 1].eq_ignore_ascii_case(&b'p')
-            && is_tag_boundary(bytes.get(index + 2).copied())
-        {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
-}
-
+#[inline]
 fn is_tag_boundary(next: Option<u8>) -> bool {
     matches!(next, Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/')
 }
 
-fn find_tag_end(source: &str, open_at: usize) -> Option<usize> {
+fn find_p_tag(source: &str, mut from: usize) -> Option<usize> {
     let bytes = source.as_bytes();
-    let mut index = open_at + 1;
-    let mut quote = 0u8;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if quote == 0 && (byte == b'"' || byte == b'\'') {
-            quote = byte;
-        } else if quote != 0 && byte == quote {
-            quote = 0;
-        } else if quote == 0 && byte == b'>' {
-            return Some(index);
+    while let Some(rel) = source[from..].find('<') {
+        let i = from + rel;
+        if bytes
+            .get(i + 1)
+            .is_some_and(|b| b.eq_ignore_ascii_case(&b'p'))
+            && is_tag_boundary(bytes.get(i + 2).copied())
+        {
+            return Some(i);
         }
-        index += 1;
+        from = i + 1;
     }
     None
 }
 
-fn find_close_p(source: &str, from: usize) -> Option<usize> {
+fn find_tag_end(source: &str, open_at: usize) -> Option<usize> {
     let bytes = source.as_bytes();
-    if from + 4 > bytes.len() {
-        return None;
+    let mut i = open_at + 1;
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == 0 && (b == b'"' || b == b'\'') {
+            quote = b;
+        } else if quote != 0 && b == quote {
+            quote = 0;
+        } else if quote == 0 && b == b'>' {
+            return Some(i);
+        }
+        i += 1;
     }
-    bytes[from..]
-        .windows(4)
-        .position(|w| w.eq_ignore_ascii_case(b"</p>"))
-        .map(|offset| from + offset)
+    None
+}
+
+fn find_close_p(source: &str, mut from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    while let Some(rel) = source[from..].find('<') {
+        let i = from + rel;
+        if bytes
+            .get(i..i + 4)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"</p>"))
+        {
+            return Some(i);
+        }
+        from = i + 1;
+    }
+    None
 }
 
 fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
-    let name_bytes = name.as_bytes();
-    let mut index = 0;
-    while index + name_bytes.len() < bytes.len() {
-        let end = index + name_bytes.len();
-        let boundary = index == 0 || is_name_boundary(bytes[index - 1]);
-        if boundary && bytes[index..end].eq_ignore_ascii_case(name_bytes) {
-            let mut cursor = end;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
+    let nb = name.as_bytes();
+    let mut i = 0;
+    while i + nb.len() < bytes.len() {
+        let boundary =
+            i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b'<' | b'/');
+        if boundary && bytes[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            let mut c = i + nb.len();
+            while c < bytes.len() && bytes[c].is_ascii_whitespace() {
+                c += 1;
             }
-            if cursor < bytes.len() && bytes[cursor] == b'=' {
-                cursor += 1;
-                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                    cursor += 1;
+            if bytes.get(c) == Some(&b'=') {
+                c += 1;
+                while c < bytes.len() && bytes[c].is_ascii_whitespace() {
+                    c += 1;
                 }
-                if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
-                    let quote = bytes[cursor];
-                    let start = cursor + 1;
-                    let mut stop = start;
-                    while stop < bytes.len() && bytes[stop] != quote {
-                        stop += 1;
-                    }
+                if let Some(&q @ (b'"' | b'\'')) = bytes.get(c) {
+                    let start = c + 1;
+                    let stop = bytes[start..]
+                        .iter()
+                        .position(|&b| b == q)
+                        .map_or(bytes.len(), |d| start + d);
                     return Some(&tag[start..stop]);
                 }
             }
         }
-        index += 1;
+        i += 1;
     }
     None
 }
 
-fn is_name_boundary(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || byte == b'<' || byte == b'/'
-}
-
-/// Timed `<span>` leaves in document order. Untimed lines return an empty vec.
-/// Spacing is normalized the same way as [`line_text`], then loose spaces and
-/// punctuation are attached so concatenation equals the displayed line.
+/// Timed `<span>` leaves in document order. Untimed lines return an empty vec immediately.
 fn line_words(
     inner: &str,
     preserve: bool,
     line_start: Option<u64>,
     line_end: Option<u64>,
 ) -> Vec<LyricWord> {
-    let chunks = collect_chunks(inner);
-    if !chunks.iter().any(|chunk| chunk.timed) {
+    if !contains_timed_span(inner) {
         return Vec::new();
     }
-    let decoded: Vec<DecodedChunk> = chunks
-        .into_iter()
-        .map(|chunk| DecodedChunk {
-            text: decode_entities(&chunk.raw).into_owned(),
-            start: chunk.start,
-            end: chunk.end,
-            timed: chunk.timed,
-            background: chunk.background,
-        })
-        .collect();
+    let mut chunks = Vec::new();
+    collect_chunks_in(inner, false, &mut chunks);
+    if !chunks.iter().any(|c| c.timed) {
+        return Vec::new();
+    }
     let mut runs = if preserve {
-        preserve_runs(&decoded)
+        preserve_runs(&chunks)
     } else {
-        collapse_runs(&decoded)
+        collapse_runs(&chunks)
     };
-    attach_loose_space(&mut runs);
-    absorb_loose_punctuation(&mut runs);
-    if !runs.iter().any(|run| run.timed) {
+    runs = attach_loose_space(runs);
+    runs = absorb_loose_punctuation(runs);
+    if !runs.iter().any(|r| r.timed) {
         return Vec::new();
     }
     fill_word_times(&mut runs, line_start, line_end);
     runs.into_iter()
-        .filter(|run| !run.text.is_empty())
-        .map(|run| LyricWord {
-            start_ms: run.start.unwrap_or(0),
-            end_ms: run.end.unwrap_or(0),
-            text: run.text,
-            background: run.background,
+        .filter(|r| !r.text.is_empty())
+        .map(|r| LyricWord {
+            start_ms: r.start.unwrap_or(0),
+            end_ms: r.end.unwrap_or(0),
+            text: r.text,
+            background: r.background,
         })
         .collect()
 }
 
-fn fill_word_times(runs: &mut [Run], line_start: Option<u64>, line_end: Option<u64>) {
-    for index in 0..runs.len() {
-        if runs[index].end.is_some() {
+fn fill_word_times(runs: &mut [Fragment], line_start: Option<u64>, line_end: Option<u64>) {
+    for i in 0..runs.len() {
+        if runs[i].end.is_some() {
             continue;
         }
-        let start = runs[index].start;
-        let inferred = runs[index + 1..]
+        let start = runs[i].start;
+        let inferred = runs[i + 1..]
             .iter()
-            .find_map(|run| run.start)
+            .find_map(|r| r.start)
             .filter(|next| start.is_none_or(|begin| *next > begin));
-        let from_line = line_end.filter(|end| start.is_none_or(|begin| *end > begin));
-        runs[index].end = inferred.or(from_line);
+        runs[i].end =
+            inferred.or_else(|| line_end.filter(|end| start.is_none_or(|begin| *end > begin)));
     }
-    for index in 0..runs.len() {
-        if runs[index].start.is_some() {
-            continue;
+    for i in 0..runs.len() {
+        if runs[i].start.is_none() {
+            let prev = (i > 0)
+                .then(|| runs[i - 1].end.or(runs[i - 1].start))
+                .flatten();
+            runs[i].start = prev.or(line_start);
         }
-        let prev = if index > 0 {
-            runs[index - 1].end.or(runs[index - 1].start)
-        } else {
-            None
-        };
-        runs[index].start = prev.or(line_start);
     }
     for run in runs.iter_mut() {
-        if run.start.is_none() {
-            run.start = Some(0);
-        }
-        if run.end.is_none() {
-            run.end = run.start;
-        }
+        let start = *run.start.get_or_insert(0);
+        run.end.get_or_insert(start);
     }
 }
 
-/// Whitespace that is not its own word is glued onto the following word (or the previous).
-fn attach_loose_space(runs: &mut Vec<Run>) {
-    let mut index = 0;
-    while index < runs.len() {
-        if is_space_only(&runs[index].text) {
-            if index + 1 < runs.len() {
-                let space = runs.remove(index);
-                runs[index].text.insert_str(0, &space.text);
-                continue;
-            }
-            if index > 0 {
-                let space = runs.remove(index);
-                runs[index - 1].text.push_str(&space.text);
-                continue;
-            }
+/// Glues space-only runs onto the following run (or trailing space onto the previous) in O(N).
+fn attach_loose_space(runs: Vec<Fragment>) -> Vec<Fragment> {
+    let mut out: Vec<Fragment> = Vec::with_capacity(runs.len());
+    let mut pending = String::new();
+    for mut run in runs {
+        if !run.text.is_empty() && run.text.chars().all(char::is_whitespace) {
+            pending.push_str(&run.text);
+            continue;
         }
-        index += 1;
-    }
-}
-
-/// A comma sitting between spans belongs to the word it follows, not its own highlight.
-fn absorb_loose_punctuation(runs: &mut Vec<Run>) {
-    let mut index = 0;
-    while index < runs.len() {
-        if !runs[index].timed && is_bare_punctuation(&runs[index].text) {
-            if index > 0 {
-                let punct = runs.remove(index);
-                runs[index - 1].text.push_str(&punct.text);
-                continue;
-            }
-            if runs.len() > 1 {
-                let punct = runs.remove(0);
-                runs[0].text.insert_str(0, &punct.text);
-                continue;
-            }
+        if !pending.is_empty() {
+            pending.push_str(&run.text);
+            run.text = std::mem::take(&mut pending);
         }
-        index += 1;
+        out.push(run);
     }
+    if !pending.is_empty()
+        && let Some(last) = out.last_mut()
+    {
+        last.text.push_str(&pending);
+    }
+    out
 }
 
-fn is_space_only(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(char::is_whitespace)
+/// Glues untimed bare punctuation onto the preceding run (or leading onto the first) in O(N).
+fn absorb_loose_punctuation(runs: Vec<Fragment>) -> Vec<Fragment> {
+    let mut out: Vec<Fragment> = Vec::with_capacity(runs.len());
+    let mut leading = String::new();
+    for mut run in runs {
+        if !run.timed && !run.text.is_empty() && run.text.chars().all(|c| !c.is_alphanumeric()) {
+            if let Some(prev) = out.last_mut() {
+                prev.text.push_str(&run.text);
+            } else {
+                leading.push_str(&run.text);
+            }
+            continue;
+        }
+        if !leading.is_empty() {
+            leading.push_str(&run.text);
+            run.text = std::mem::take(&mut leading);
+        }
+        out.push(run);
+    }
+    out
 }
 
-fn is_bare_punctuation(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|ch| !ch.is_alphanumeric())
-}
-
-fn preserve_runs(chunks: &[DecodedChunk]) -> Vec<Run> {
+fn preserve_runs(chunks: &[Fragment]) -> Vec<Fragment> {
     let mut flat = String::new();
-    let mut ranges = Vec::new();
+    let mut ranges = Vec::with_capacity(chunks.len());
     for (idx, chunk) in chunks.iter().enumerate() {
         let start = flat.len();
         for ch in chunk.text.chars() {
@@ -558,9 +493,8 @@ fn preserve_runs(chunks: &[DecodedChunk]) -> Vec<Run> {
                 other => other,
             });
         }
-        let end = flat.len();
-        if start != end {
-            ranges.push((start, end, idx));
+        if flat.len() > start {
+            ranges.push((start, flat.len(), idx));
         }
     }
     let trim_start = flat.len() - flat.trim_start().len();
@@ -568,58 +502,55 @@ fn preserve_runs(chunks: &[DecodedChunk]) -> Vec<Run> {
     if trim_start >= trim_end {
         return Vec::new();
     }
-    let mut runs = Vec::new();
+    let mut runs = Vec::with_capacity(ranges.len());
     for (start, end, idx) in ranges {
-        let start = start.max(trim_start);
-        let end = end.min(trim_end);
-        if start >= end {
-            continue;
+        let (s, e) = (start.max(trim_start), end.min(trim_end));
+        if s < e {
+            push_run(&mut runs, &flat[s..e], &chunks[idx]);
         }
-        push_run(&mut runs, &flat[start..end], &chunks[idx]);
     }
     runs
 }
 
-fn collapse_runs(chunks: &[DecodedChunk]) -> Vec<Run> {
-    let mut chars = Vec::new();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        for ch in chunk.text.chars() {
-            chars.push((ch, idx));
-        }
-    }
-    let Some(first) = chars.iter().position(|(ch, _)| !ch.is_whitespace()) else {
-        return Vec::new();
-    };
-    let last = chars
-        .iter()
-        .rposition(|(ch, _)| !ch.is_whitespace())
-        .unwrap_or(first);
-    let mut emitted: Vec<(char, usize)> = Vec::new();
-    let mut index = first;
-    while index <= last {
-        if chars[index].0.is_whitespace() {
-            let owner = chars[index].1;
-            while index <= last && chars[index].0.is_whitespace() {
-                index += 1;
-            }
-            emitted.push((' ', owner));
-        } else {
-            emitted.push(chars[index]);
-            index += 1;
-        }
-    }
-    let mut runs = Vec::new();
+/// Single-pass whitespace collapsing preserving chunk ownership without intermediate char Vecs.
+fn collapse_runs(chunks: &[Fragment]) -> Vec<Fragment> {
+    let mut runs = Vec::with_capacity(chunks.len());
     let mut buf = String::new();
-    let mut owner: Option<usize> = None;
-    for (ch, idx) in emitted {
-        if owner.is_some_and(|current| current != idx) {
-            push_run(&mut runs, &buf, &chunks[owner.unwrap()]);
+    let mut cur_owner: Option<usize> = None;
+    let mut seen_non_ws = false;
+    let mut pending_space: Option<usize> = None;
+
+    let emit = |ch: char,
+                owner_idx: usize,
+                cur_owner: &mut Option<usize>,
+                buf: &mut String,
+                runs: &mut Vec<Fragment>| {
+        if let Some(prev) = *cur_owner
+            && prev != owner_idx
+        {
+            push_run(runs, buf, &chunks[prev]);
             buf.clear();
         }
-        owner = Some(idx);
+        *cur_owner = Some(owner_idx);
         buf.push(ch);
+    };
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        for ch in chunk.text.chars() {
+            if ch.is_whitespace() {
+                if seen_non_ws && pending_space.is_none() {
+                    pending_space = Some(idx);
+                }
+            } else {
+                seen_non_ws = true;
+                if let Some(sp_owner) = pending_space.take() {
+                    emit(' ', sp_owner, &mut cur_owner, &mut buf, &mut runs);
+                }
+                emit(ch, idx, &mut cur_owner, &mut buf, &mut runs);
+            }
+        }
     }
-    if let Some(idx) = owner
+    if let Some(idx) = cur_owner
         && !buf.is_empty()
     {
         push_run(&mut runs, &buf, &chunks[idx]);
@@ -627,12 +558,10 @@ fn collapse_runs(chunks: &[DecodedChunk]) -> Vec<Run> {
     runs
 }
 
-fn push_run(runs: &mut Vec<Run>, text: &str, chunk: &DecodedChunk) {
+fn push_run(runs: &mut Vec<Fragment>, text: &str, chunk: &Fragment) {
     if text.is_empty() {
         return;
     }
-    // Adjacent untimed scraps (a tag split them) are one fragment. Timed leaves stay separate
-    // even when two syllables share a timestamp.
     if let Some(prev) = runs.last_mut()
         && !prev.timed
         && !chunk.timed
@@ -641,7 +570,7 @@ fn push_run(runs: &mut Vec<Run>, text: &str, chunk: &DecodedChunk) {
         prev.text.push_str(text);
         return;
     }
-    runs.push(Run {
+    runs.push(Fragment {
         text: text.to_string(),
         start: chunk.start,
         end: chunk.end,
@@ -650,12 +579,7 @@ fn push_run(runs: &mut Vec<Run>, text: &str, chunk: &DecodedChunk) {
     });
 }
 
-fn collect_chunks(source: &str) -> Vec<Chunk> {
-    collect_chunks_in(source, false)
-}
-
-fn collect_chunks_in(source: &str, inherited: bool) -> Vec<Chunk> {
-    let mut chunks = Vec::new();
+fn collect_chunks_in(source: &str, inherited: bool, chunks: &mut Vec<Fragment>) {
     let mut rest = source;
     let mut plain = String::new();
     let mut bg_stack = vec![inherited];
@@ -671,69 +595,65 @@ fn collect_chunks_in(source: &str, inherited: bool) -> Vec<Chunk> {
         };
         let tag = &rest[lt..=tag_end];
         let after = &rest[tag_end + 1..];
-        let bg = bg_stack.last().copied().unwrap_or(false);
-        if is_span_open(tag) && !tag_is_empty(tag) {
-            flush_plain(&mut plain, &mut chunks, bg);
-            let (inner, next) = match find_close_span(after) {
-                Some(close_at) => {
-                    let consumed = find_tag_end(after, close_at)
-                        .map(|end| end + 1)
-                        .unwrap_or(after.len());
-                    (&after[..close_at], &after[consumed..])
-                }
-                None => (after, ""),
-            };
-            push_span(tag, inner, &mut chunks, bg);
-            rest = next;
-            continue;
-        }
-        if tag_is_empty(tag)
-            && is_span_open(tag)
-            && let Some((start, end)) = span_timing(tag)
-        {
-            flush_plain(&mut plain, &mut chunks, bg);
-            if let Some(value) = attr(tag, "text") {
-                chunks.push(Chunk {
-                    raw: value.to_string(),
-                    start,
-                    end,
-                    timed: true,
-                    background: bg || is_background(tag),
-                });
+        let bg = *bg_stack.last().unwrap_or(&false);
+        let empty = tag.ends_with("/>");
+        if is_tag_open_at(tag, 0, b"span") {
+            if !empty {
+                flush_plain(&mut plain, chunks, bg);
+                let (inner, next) = match find_close_span(after) {
+                    Some(close_at) => {
+                        let consumed = find_tag_end(after, close_at).map_or(after.len(), |e| e + 1);
+                        (&after[..close_at], &after[consumed..])
+                    }
+                    None => (after, ""),
+                };
+                push_span(tag, inner, chunks, bg);
+                rest = next;
+                continue;
             }
-            rest = after;
-            continue;
+            if let Some((start, end)) = span_timing(tag) {
+                flush_plain(&mut plain, chunks, bg);
+                if let Some(value) = attr(tag, "text") {
+                    chunks.push(Fragment {
+                        text: decode_entities(value).into_owned(),
+                        start,
+                        end,
+                        timed: true,
+                        background: bg || is_background(tag),
+                    });
+                }
+                rest = after;
+                continue;
+            }
         }
-        if is_container_close(tag) {
-            flush_plain(&mut plain, &mut chunks, bg);
+        if tag.as_bytes().get(1) == Some(&b'/') {
+            flush_plain(&mut plain, chunks, bg);
             if bg_stack.len() > 1 {
                 bg_stack.pop();
             }
-        } else if is_container_open(tag) {
-            flush_plain(&mut plain, &mut chunks, bg);
+        } else if !empty {
+            flush_plain(&mut plain, chunks, bg);
             bg_stack.push(bg || is_background(tag));
         }
-        if tag_is_empty(tag)
-            && let Some(value) = attr(tag, "text")
-        {
+        if empty && let Some(value) = attr(tag, "text") {
             plain.push_str(value);
         }
         rest = after;
     }
-    flush_plain(
-        &mut plain,
-        &mut chunks,
-        bg_stack.last().copied().unwrap_or(false),
-    );
-    chunks
+    flush_plain(&mut plain, chunks, *bg_stack.last().unwrap_or(&false));
 }
 
-fn flush_plain(plain: &mut String, chunks: &mut Vec<Chunk>, background: bool) {
+fn flush_plain(plain: &mut String, chunks: &mut Vec<Fragment>, background: bool) {
     if plain.is_empty() {
         return;
     }
-    chunks.push(Chunk {
-        raw: std::mem::take(plain),
+    let raw = std::mem::take(plain);
+    let text = match decode_entities(&raw) {
+        std::borrow::Cow::Borrowed(_) => raw,
+        std::borrow::Cow::Owned(decoded) => decoded,
+    };
+    chunks.push(Fragment {
+        text,
         start: None,
         end: None,
         timed: false,
@@ -741,7 +661,7 @@ fn flush_plain(plain: &mut String, chunks: &mut Vec<Chunk>, background: bool) {
     });
 }
 
-fn push_span(open_tag: &str, inner: &str, chunks: &mut Vec<Chunk>, inherited: bool) {
+fn push_span(open_tag: &str, inner: &str, chunks: &mut Vec<Fragment>, inherited: bool) {
     let background = inherited || is_background(open_tag);
     if let Some((start, end)) = span_timing(open_tag)
         && !contains_timed_span(inner)
@@ -750,8 +670,12 @@ fn push_span(open_tag: &str, inner: &str, chunks: &mut Vec<Chunk>, inherited: bo
         if raw.is_empty() {
             return;
         }
-        chunks.push(Chunk {
-            raw,
+        let text = match decode_entities(&raw) {
+            std::borrow::Cow::Borrowed(_) => raw,
+            std::borrow::Cow::Owned(decoded) => decoded,
+        };
+        chunks.push(Fragment {
+            text,
             start,
             end,
             timed: true,
@@ -759,7 +683,7 @@ fn push_span(open_tag: &str, inner: &str, chunks: &mut Vec<Chunk>, inherited: bo
         });
         return;
     }
-    chunks.extend(collect_chunks_in(inner, background));
+    collect_chunks_in(inner, background, chunks);
 }
 
 /// `ttm:role="x-bg"` or `itunes:vocal="background"`.
@@ -767,56 +691,30 @@ fn is_background(tag: &str) -> bool {
     attr(tag, "ttm:role").is_some_and(|role| {
         role.split(|c: char| c.is_ascii_whitespace() || c == ',')
             .any(|part| part.eq_ignore_ascii_case("x-bg"))
-    }) || attr(tag, "itunes:vocal").is_some_and(|vocal| vocal.eq_ignore_ascii_case("background"))
-}
-
-fn is_container_open(tag: &str) -> bool {
-    !tag_is_empty(tag) && tag.as_bytes().get(1) != Some(&b'/')
-}
-
-fn is_container_close(tag: &str) -> bool {
-    tag.as_bytes().get(1) == Some(&b'/')
+    }) || attr(tag, "itunes:vocal").is_some_and(|v| v.eq_ignore_ascii_case("background"))
 }
 
 /// Tracks `ttm:agent` on `<div>` elements that wrap the lines about to be read.
 fn scan_div_agents(slice: &str, stack: &mut Vec<Option<String>>) {
-    let mut index = 0;
-    while index < slice.len() {
-        let Some(rel) = slice[index..].find('<') else {
+    let mut i = 0;
+    while let Some(rel) = slice[i..].find('<') {
+        i += rel;
+        let Some(tag_end) = find_tag_end(slice, i) else {
             break;
         };
-        index += rel;
-        let Some(tag_end) = find_tag_end(slice, index) else {
-            break;
-        };
-        let tag = &slice[index..=tag_end];
-        if is_div_tag(tag, false) && !tag_is_empty(tag) {
+        let tag = &slice[i..=tag_end];
+        if is_tag_open_at(tag, 0, b"div") && !tag.ends_with("/>") {
             let own = attr(tag, "ttm:agent")
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string);
-            let inherited = stack.last().and_then(|id| id.clone());
+            let inherited = stack.last().and_then(Clone::clone);
             stack.push(own.or(inherited));
-        } else if is_div_tag(tag, true) && !stack.is_empty() {
+        } else if is_tag_close_at(tag, 0, b"div") {
             stack.pop();
         }
-        index = tag_end + 1;
+        i = tag_end + 1;
     }
-}
-
-fn is_div_tag(tag: &str, close: bool) -> bool {
-    let bytes = tag.as_bytes();
-    let start = if close { 2 } else { 1 };
-    if close && bytes.get(1) != Some(&b'/') {
-        return false;
-    }
-    if !close && bytes.get(1) == Some(&b'/') {
-        return false;
-    }
-    bytes
-        .get(start..start + 3)
-        .is_some_and(|name| name.eq_ignore_ascii_case(b"div"))
-        && is_tag_boundary(bytes.get(start + 3).copied())
 }
 
 fn span_timing(tag: &str) -> Option<(Option<u64>, Option<u64>)> {
@@ -826,72 +724,64 @@ fn span_timing(tag: &str) -> Option<(Option<u64>, Option<u64>)> {
 }
 
 fn contains_timed_span(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let mut index = 0;
-    while index + 5 < bytes.len() {
-        if is_span_open_at(source, index)
-            && let Some(tag_end) = find_tag_end(source, index)
+    let mut i = 0;
+    while let Some(rel) = source[i..].find('<') {
+        i += rel;
+        if is_tag_open_at(source, i, b"span")
+            && let Some(tag_end) = find_tag_end(source, i)
         {
-            if span_timing(&source[index..=tag_end]).is_some() {
+            if span_timing(&source[i..=tag_end]).is_some() {
                 return true;
             }
-            index = tag_end + 1;
+            i = tag_end + 1;
             continue;
         }
-        index += 1;
+        i += 1;
     }
     false
 }
 
-fn is_span_open(tag: &str) -> bool {
-    is_span_open_at(tag, 0)
+#[inline]
+fn is_tag_open_at(source: &str, i: usize, name: &[u8]) -> bool {
+    let b = source.as_bytes();
+    b.get(i) == Some(&b'<')
+        && b.get(i + 1..i + 1 + name.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        && is_tag_boundary(b.get(i + 1 + name.len()).copied())
 }
 
-fn is_span_open_at(source: &str, index: usize) -> bool {
-    let bytes = source.as_bytes();
-    if index + 5 > bytes.len() || bytes[index] != b'<' || bytes.get(index + 1) == Some(&b'/') {
-        return false;
-    }
-    bytes[index + 1..index + 5].eq_ignore_ascii_case(b"span")
-        && is_tag_boundary(bytes.get(index + 5).copied())
-}
-
-fn is_span_close_at(source: &str, index: usize) -> bool {
-    let bytes = source.as_bytes();
-    if index + 6 > bytes.len() || bytes[index] != b'<' || bytes.get(index + 1) != Some(&b'/') {
-        return false;
-    }
-    bytes[index + 2..index + 6].eq_ignore_ascii_case(b"span")
-        && is_tag_boundary(bytes.get(index + 6).copied())
+#[inline]
+fn is_tag_close_at(source: &str, i: usize, name: &[u8]) -> bool {
+    let b = source.as_bytes();
+    b.get(i..i + 2) == Some(b"</")
+        && b.get(i + 2..i + 2 + name.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        && is_tag_boundary(b.get(i + 2 + name.len()).copied())
 }
 
 fn find_close_span(source: &str) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let mut index = 0;
+    let mut i = 0;
     let mut depth = 0i32;
-    while index < bytes.len() {
-        if is_span_open_at(source, index)
-            && let Some(tag_end) = find_tag_end(source, index)
+    while let Some(rel) = source[i..].find('<') {
+        i += rel;
+        if is_tag_open_at(source, i, b"span")
+            && let Some(tag_end) = find_tag_end(source, i)
         {
-            if !tag_is_empty(&source[index..=tag_end]) {
+            if !source[i..=tag_end].ends_with("/>") {
                 depth += 1;
             }
-            index = tag_end + 1;
+            i = tag_end + 1;
             continue;
         }
-        if is_span_close_at(source, index) {
+        if is_tag_close_at(source, i, b"span") {
             if depth == 0 {
-                return Some(index);
+                return Some(i);
             }
             depth -= 1;
-            if let Some(tag_end) = find_tag_end(source, index) {
-                index = tag_end + 1;
-            } else {
-                index += 1;
-            }
+            i = find_tag_end(source, i).map_or(i + 1, |e| e + 1);
             continue;
         }
-        index += 1;
+        i += 1;
     }
     None
 }
@@ -902,8 +792,7 @@ mod tests {
 
     #[test]
     fn parses_fixture_times_entities_and_spans() {
-        let ttml = crate::fixture("lyrics.ttml");
-        let lyrics = parse_ttml(&ttml);
+        let lyrics = parse_ttml(&crate::fixture("lyrics.ttml"));
         assert!(lyrics.synced);
         assert_eq!(lyrics.lines.len(), 4);
         assert_eq!(lyrics.lines[0].start_ms, 62_345);
@@ -924,20 +813,20 @@ mod tests {
         );
         assert!(lyrics.lines[1].words.is_empty());
         assert!(lyrics.lines[3].words.is_empty());
-        assert_eq!(lyrics.lines[2].words.len(), 2);
-        assert_eq!(lyrics.lines[2].words[0].text, "Around");
-        assert_eq!(lyrics.lines[2].words[0].start_ms, 62_345);
-        assert_eq!(lyrics.lines[2].words[0].end_ms, 63_000);
-        assert_eq!(lyrics.lines[2].words[1].text, " the world");
-        assert_eq!(lyrics.lines[2].words[1].start_ms, 63_000);
-        assert_eq!(lyrics.lines[2].words[1].end_ms, 68_000);
+        assert_eq!(
+            lyrics.lines[2].words,
+            vec![
+                word(62_345, 63_000, "Around"),
+                word(63_000, 68_000, " the world")
+            ]
+        );
         assert_words_rebuild(&lyrics);
     }
 
     #[test]
     fn untimed_lyrics_are_not_synced() {
-        let ttml = "<tt><body><div><p>Hello &amp; goodbye</p><p>Second</p></div></body></tt>";
-        let lyrics = parse_ttml(ttml);
+        let lyrics =
+            parse_ttml("<tt><body><div><p>Hello &amp; goodbye</p><p>Second</p></div></body></tt>");
         assert!(!lyrics.synced);
         assert_eq!(lyrics.lines.len(), 2);
         assert_eq!(lyrics.lines[0].text, "Hello & goodbye");
@@ -947,22 +836,25 @@ mod tests {
 
     #[test]
     fn time_formats() {
-        assert_eq!(parse_time("1:02.345"), Some(62_345));
-        assert_eq!(parse_time("12.3s"), Some(12_300));
-        assert_eq!(parse_time("00:01:02.345"), Some(62_345));
-        assert_eq!(parse_time("15.0s"), Some(15_000));
-        assert_eq!(parse_time("1:06.100"), Some(66_100));
-        assert_eq!(parse_time(""), None);
-        assert_eq!(parse_time("nope"), None);
-        // Hours are a real field, not another minute, and metric hours are not seconds.
-        assert_eq!(parse_time("01:02:03.456"), Some(3_723_456));
-        assert_eq!(parse_time("1:00:00"), Some(3_600_000));
-        assert_eq!(parse_time("1.5h"), Some(5_400_000));
-        assert_eq!(parse_time("2h"), Some(7_200_000));
-        assert_eq!(parse_time("90m"), Some(5_400_000));
-        assert_eq!(parse_time("100ms"), Some(100));
-        assert_eq!(parse_time("1h2m3.5s"), Some(3_723_500));
-        assert_eq!(parse_time("01:02:03:15"), None);
+        for (raw, expected) in [
+            ("1:02.345", Some(62_345)),
+            ("12.3s", Some(12_300)),
+            ("00:01:02.345", Some(62_345)),
+            ("15.0s", Some(15_000)),
+            ("1:06.100", Some(66_100)),
+            ("", None),
+            ("nope", None),
+            ("01:02:03.456", Some(3_723_456)),
+            ("1:00:00", Some(3_600_000)),
+            ("1.5h", Some(5_400_000)),
+            ("2h", Some(7_200_000)),
+            ("90m", Some(5_400_000)),
+            ("100ms", Some(100)),
+            ("1h2m3.5s", Some(3_723_500)),
+            ("01:02:03:15", None),
+        ] {
+            assert_eq!(parse_time(raw), expected, "raw={raw}");
+        }
     }
 
     #[test]
@@ -982,19 +874,27 @@ mod tests {
 
     #[test]
     fn xml_space_preserve_keeps_internal_spaces() {
-        let preserved = r#"<tt xml:space="preserve"><body><div><p begin="1s" end="2s">hello  world</p></div></body></tt>"#;
-        assert_eq!(parse_ttml(preserved).lines[0].text, "hello  world");
-        let collapsed =
-            r#"<tt><body><div><p begin="1s" end="2s">hello  world</p></div></body></tt>"#;
-        assert_eq!(parse_ttml(collapsed).lines[0].text, "hello world");
-        let override_default = r#"<tt xml:space="preserve"><body><div><p begin="1s" end="2s" xml:space="default">hello  world</p></div></body></tt>"#;
-        assert_eq!(parse_ttml(override_default).lines[0].text, "hello world");
+        assert_eq!(
+            parse_ttml(r#"<tt xml:space="preserve"><body><div><p begin="1s" end="2s">hello  world</p></div></body></tt>"#).lines[0].text,
+            "hello  world"
+        );
+        assert_eq!(
+            parse_ttml(
+                r#"<tt><body><div><p begin="1s" end="2s">hello  world</p></div></body></tt>"#
+            )
+            .lines[0]
+                .text,
+            "hello world"
+        );
+        assert_eq!(
+            parse_ttml(r#"<tt xml:space="preserve"><body><div><p begin="1s" end="2s" xml:space="default">hello  world</p></div></body></tt>"#).lines[0].text,
+            "hello world"
+        );
     }
 
     #[test]
     fn malformed_ttml_does_not_panic() {
-        let lyrics = parse_ttml("<p begin=\"1:00");
-        assert!(lyrics.lines.is_empty());
+        assert!(parse_ttml("<p begin=\"1:00").lines.is_empty());
         let lyrics = parse_ttml("<p begin=\"1s\">no close");
         assert_eq!(lyrics.lines.len(), 1);
         assert_eq!(lyrics.lines[0].text, "no close");
@@ -1097,9 +997,6 @@ mod tests {
                 bg_word(2_400, 3_200, " tight"),
             ]
         );
-        assert!(lyrics.lines[0].words[2].background);
-        assert!(lyrics.lines[0].words[3].background);
-        assert!(!lyrics.lines[0].words[0].background);
     }
 
     #[test]
@@ -1135,7 +1032,7 @@ mod tests {
             vec![
                 word(1_000, 2_500, "One"),
                 word(2_500, 3_000, " two"),
-                word(4_000, 5_000, " three"),
+                word(4_000, 5_000, " three")
             ]
         );
     }
@@ -1166,10 +1063,11 @@ mod tests {
             serde_json::from_str(r#"{"start_ms":1,"end_ms":2,"text":"hi"}"#).unwrap();
         assert!(line.words.is_empty());
         assert_eq!(line.text, "hi");
-        let word = word(1, 2, "hi");
-        let encoded = serde_json::to_string(&word).unwrap();
-        let decoded: LyricWord = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, word);
+        let w = word(1, 2, "hi");
+        assert_eq!(
+            serde_json::from_str::<LyricWord>(&serde_json::to_string(&w).unwrap()).unwrap(),
+            w
+        );
     }
 
     fn word(start_ms: u64, end_ms: u64, text: &str) -> LyricWord {
@@ -1193,9 +1091,9 @@ mod tests {
             let joined: String = line.words.iter().map(|w| w.text.as_str()).collect();
             if line.words.is_empty() {
                 assert!(joined.is_empty());
-                continue;
+            } else {
+                assert_eq!(joined, line.text);
             }
-            assert_eq!(joined, line.text);
         }
     }
 }

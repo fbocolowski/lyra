@@ -256,24 +256,13 @@ impl Lyra {
                     }
                     sheet.loading = false;
                     if let Ok(full) = res {
-                        if sheet.track.composer.is_none() {
-                            sheet.track.composer = full.composer;
-                        }
-                        if sheet.track.genre.is_none() {
-                            sheet.track.genre = full.genre;
-                        }
-                        if sheet.track.release_date.is_none() {
-                            sheet.track.release_date = full.release_date;
-                        }
-                        if sheet.track.isrc.is_none() {
-                            sheet.track.isrc = full.isrc;
-                        }
-                        if sheet.track.track_number.is_none() {
-                            sheet.track.track_number = full.track_number;
-                        }
-                        if sheet.track.disc_number.is_none() {
-                            sheet.track.disc_number = full.disc_number;
-                        }
+                        let t = &mut sheet.track;
+                        t.composer = t.composer.take().or(full.composer);
+                        t.genre = t.genre.take().or(full.genre);
+                        t.release_date = t.release_date.take().or(full.release_date);
+                        t.isrc = t.isrc.take().or(full.isrc);
+                        t.track_number = t.track_number.or(full.track_number);
+                        t.disc_number = t.disc_number.or(full.disc_number);
                     }
                     true
                 },

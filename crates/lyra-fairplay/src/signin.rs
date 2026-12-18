@@ -94,60 +94,62 @@ pub(crate) const SETUP_PREFIX: &str = "FairPlay setup: ";
 /// Classifies Apple's own wording (from hybris_last_error) or this crate's
 /// error text, matched on words because Apple's numeric codes are not readable.
 pub(crate) fn classify(raw: &str) -> Failure {
+    const RULES: &[(&[&str], FailureKind, &str)] = &[
+        (
+            &[
+                "forgot your password",
+                "more than once",
+                "too many",
+                "locked",
+                "disabled",
+                "temporarily",
+            ],
+            FailureKind::Locked,
+            "Apple has blocked sign-ins for now after several wrong attempts. Wait a while, or reset your password, then try again.",
+        ),
+        (
+            &["terms", "agree"],
+            FailureKind::Terms,
+            "Apple needs you to accept its terms before this account can sign in. Accept them at account.apple.com, then try again.",
+        ),
+        (
+            &[
+                "not yet been used",
+                "has not been used",
+                "never been used",
+                "itunes store",
+                "not been set up",
+            ],
+            FailureKind::NotStoreAccount,
+            "This Apple Account has not been used with Apple Music yet. Open music.apple.com, sign in once to set it up, then try again.",
+        ),
+        (
+            &[
+                "check the account information",
+                "incorrect",
+                "invalid",
+                "wrong password",
+                "verification failed",
+            ],
+            FailureKind::InvalidCredentials,
+            "Apple did not accept that email and password. Check them and try again.",
+        ),
+        (
+            &["timed out", "deadline exceeded", "did not answer"],
+            FailureKind::Timeout,
+            "Apple did not answer in time. Check your connection and try again.",
+        ),
+    ];
+
     let raw = raw.strip_prefix("authenticate: ").unwrap_or(raw);
     if let Some(i) = raw.find(SETUP_PREFIX) {
         return Failure::new(FailureKind::Setup, &raw[i + SETUP_PREFIX.len()..]);
     }
-    let t = raw.to_lowercase();
-    let has = |subs: &[&str]| subs.iter().any(|s| t.contains(s));
-    if has(&[
-        "forgot your password",
-        "more than once",
-        "too many",
-        "locked",
-        "disabled",
-        "temporarily",
-    ]) {
-        return Failure::new(
-            FailureKind::Locked,
-            "Apple has blocked sign-ins for now after several wrong attempts. Wait a while, or reset your password, then try again.",
-        );
-    }
-    if has(&["terms", "agree"]) {
-        return Failure::new(
-            FailureKind::Terms,
-            "Apple needs you to accept its terms before this account can sign in. Accept them at account.apple.com, then try again.",
-        );
-    }
-    if has(&[
-        "not yet been used",
-        "has not been used",
-        "never been used",
-        "itunes store",
-        "not been set up",
-    ]) {
-        return Failure::new(
-            FailureKind::NotStoreAccount,
-            "This Apple Account has not been used with Apple Music yet. Open music.apple.com, sign in once to set it up, then try again.",
-        );
-    }
-    if has(&[
-        "check the account information",
-        "incorrect",
-        "invalid",
-        "wrong password",
-        "verification failed",
-    ]) {
-        return Failure::new(
-            FailureKind::InvalidCredentials,
-            "Apple did not accept that email and password. Check them and try again.",
-        );
-    }
-    if has(&["timed out", "deadline exceeded", "did not answer"]) {
-        return Failure::new(
-            FailureKind::Timeout,
-            "Apple did not answer in time. Check your connection and try again.",
-        );
+    let lower = raw.to_lowercase();
+    for &(needles, kind, message) in RULES {
+        if needles.iter().any(|s| lower.contains(s)) {
+            return Failure::new(kind, message);
+        }
     }
     Failure::new(FailureKind::Unknown, raw)
 }
@@ -194,24 +196,15 @@ fn pause_path(base_dir: &Path) -> PathBuf {
     base_dir.join(PAUSE_FILE)
 }
 
-fn json_u64(text: &str, key: &str) -> Option<u64> {
-    let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
-    let rest = text[at..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
-}
-
 fn read_pause(base_dir: &Path) -> PauseState {
     let Ok(text) = fs::read_to_string(pause_path(base_dir)) else {
         return PauseState::default();
     };
-    match (
-        json_u64(&text, "failures"),
-        json_u64(&text, "last"),
-        json_u64(&text, "until"),
-    ) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return PauseState::default();
+    };
+    let u = |k| v.get(k).and_then(serde_json::Value::as_u64);
+    match (u("failures"), u("last"), u("until")) {
         (Some(failures), Some(last), Some(until)) => PauseState {
             failures: u32::try_from(failures).unwrap_or(u32::MAX),
             last,

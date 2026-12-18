@@ -15,10 +15,13 @@ pub const SMALL: u32 = 360;
 /// Heroes and full-screen Now Playing.
 pub const LARGE: u32 = 600;
 const CAP: usize = 96;
+/// Upper bound on decoded RGBA pixel memory kept in RAM (~48 MiB).
+const MAX_BYTES: usize = 48 * 1024 * 1024;
 
 pub struct Art {
     pub px: Pixels,
     pub palette: Palette,
+    bytes: usize,
 }
 
 /// A decoded image, built on a worker and turned into `Pixels` on the UI thread.
@@ -47,7 +50,6 @@ impl Entry {
     fn slot(&self, large: bool) -> &Slot {
         if large { &self.large } else { &self.small }
     }
-
     fn slot_mut(&mut self, large: bool) -> &mut Slot {
         if large {
             &mut self.large
@@ -55,12 +57,18 @@ impl Entry {
             &mut self.small
         }
     }
-
     fn best(&self) -> Option<&Art> {
         match (&self.large, &self.small) {
             (Slot::Ready(a), _) | (_, Slot::Ready(a)) => Some(a),
             _ => None,
         }
+    }
+    fn bytes(&self) -> usize {
+        let size = |s: &Slot| match s {
+            Slot::Ready(a) => a.bytes,
+            _ => 0,
+        };
+        size(&self.small) + size(&self.large)
     }
 }
 
@@ -70,6 +78,8 @@ pub struct ArtCache {
     map: HashMap<String, Entry>,
     /// Finished entries, least recently requested first.
     order: VecDeque<String>,
+    /// Total decoded RGBA bytes currently held across all entries.
+    bytes: usize,
 }
 
 impl ArtCache {
@@ -112,28 +122,28 @@ impl ArtCache {
         {
             return;
         }
-        let slot = match decoded {
-            Some(d) => {
-                let px = Pixels::new();
-                px.set(d.side, d.side, d.rgba);
-                Slot::Ready(Art {
-                    px,
-                    palette: d.palette,
-                })
-            }
-            None => Slot::Missing,
-        };
+        let slot = decoded.map_or(Slot::Missing, |d| {
+            let bytes = d.rgba.len();
+            let px = Pixels::new();
+            px.set(d.side, d.side, d.rgba);
+            Slot::Ready(Art {
+                px,
+                palette: d.palette,
+                bytes,
+            })
+        });
         let entry = self.map.entry(template.clone()).or_default();
-        let drop_small = large && matches!(slot, Slot::Ready(_));
-        *entry.slot_mut(large) = slot;
+        let before = entry.bytes();
         // Once the large image is ready, release the smaller buffer (~518 KB) immediately.
-        if drop_small {
+        if large && matches!(slot, Slot::Ready(_)) {
             entry.small = Slot::Empty;
         }
+        *entry.slot_mut(large) = slot;
+        self.bytes = self.bytes.saturating_sub(before) + entry.bytes();
         // A failed fetch used to stay in the map forever and not count toward the cap.
         // Remembering it lets a later visit retry once the failure has been evicted,
         // and a second finish of the same cover cannot evict the image it just stored.
-        remember(&mut self.order, &mut self.map, template);
+        remember(&mut self.order, &mut self.map, &mut self.bytes, template);
     }
 
     /// The best decoded image for `art`, large first. Zero allocations.
@@ -158,24 +168,35 @@ fn touch_order(order: &mut VecDeque<String>, key: &str) {
     }
 }
 
-fn remember(order: &mut VecDeque<String>, map: &mut HashMap<String, Entry>, key: String) {
+fn remember(
+    order: &mut VecDeque<String>,
+    map: &mut HashMap<String, Entry>,
+    total_bytes: &mut usize,
+    key: String,
+) {
     order.retain(|existing| existing != &key);
     order.push_back(key);
-    while order.len() > CAP {
+    while order.len() > CAP || (order.len() > 1 && *total_bytes > MAX_BYTES) {
         let Some(old) = order.pop_front() else {
             break;
         };
-        if order.iter().any(|kept| kept == &old) {
-            continue;
+        if let Some(removed) = map.remove(&old) {
+            *total_bytes = total_bytes.saturating_sub(removed.bytes());
         }
-        map.remove(&old);
     }
 }
 
 /// Worker side: bytes → square RGBA → palette.
-pub fn fetch(be: &Backend, template: &str, url: &str, side: u32) -> Option<Decoded> {
+pub fn fetch(
+    be: &Backend,
+    template: &str,
+    url: &str,
+    side: u32,
+    check_downloads: bool,
+) -> Option<Decoded> {
     #[cfg(feature = "real")]
-    if !be.mock
+    if check_downloads
+        && !be.mock
         && let Some(bytes) = lyra_player::download_store()
             .ok()
             .and_then(|store| store.artwork(template))
@@ -183,11 +204,8 @@ pub fn fetch(be: &Backend, template: &str, url: &str, side: u32) -> Option<Decod
     {
         return Some(decoded);
     }
-    let _ = template;
-    let bytes = match be.catalog.image(url) {
-        Ok(b) => b,
-        Err(_) => return None,
-    };
+    let _ = (template, check_downloads);
+    let bytes = be.catalog.image(url).ok()?;
     decode(&bytes, side)
 }
 
@@ -205,10 +223,14 @@ fn decode(bytes: &[u8], side: u32) -> Option<Decoded> {
 /// Dominant colours: the mean colour (background) and the strongest hue bucket weighted by
 /// chroma and brightness (accent).
 pub fn dominant(rgba: &[u8]) -> Palette {
+    const INV_255: f32 = 1.0 / 255.0;
+    let pixels = rgba.as_chunks::<4>().0;
+    // Cap sampled pixels at ~2,048 with an odd stride so large 600×600 covers stay sub-millisecond.
+    let step = ((pixels.len() / 2048) | 1).max(7);
     let mut mean = [0u64; 3];
     let mut n = 0u64;
-    let mut buckets = [[0f64; 4]; 12];
-    for &[r, g, b, a] in rgba.as_chunks::<4>().0.iter().step_by(7) {
+    let mut buckets = [[0f32; 4]; 12];
+    for &[r, g, b, a] in pixels.iter().step_by(step) {
         if a < 128 {
             continue;
         }
@@ -216,7 +238,7 @@ pub fn dominant(rgba: &[u8]) -> Palette {
         mean[1] += g as u64;
         mean[2] += b as u64;
         n += 1;
-        let (rf, gf, bf) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+        let (rf, gf, bf) = (r as f32 * INV_255, g as f32 * INV_255, b as f32 * INV_255);
         let max = rf.max(gf).max(bf);
         let min = rf.min(gf).min(bf);
         let chroma = max - min;
@@ -240,22 +262,14 @@ pub fn dominant(rgba: &[u8]) -> Palette {
     if n == 0 {
         return Palette::default();
     }
-    let bg = [
-        (mean[0] / n) as u8,
-        (mean[1] / n) as u8,
-        (mean[2] / n) as u8,
-    ];
+    let bg = mean.map(|c| (c / n) as u8);
     let best = buckets
         .iter()
         .max_by(|a, b| a[3].total_cmp(&b[3]))
         .copied()
         .unwrap_or_default();
     let accent = if best[3] > 0.0 {
-        [
-            (best[0] / best[3] * 255.0) as u8,
-            (best[1] / best[3] * 255.0) as u8,
-            (best[2] / best[3] * 255.0) as u8,
-        ]
+        [0, 1, 2].map(|i| (best[i] / best[3] * 255.0) as u8)
     } else {
         bg
     };
@@ -294,13 +308,24 @@ mod tests {
     fn finishing_the_same_url_twice_does_not_drop_it_early() {
         let mut map = HashMap::new();
         let mut order = VecDeque::new();
+        let mut bytes = 0;
         let missing = || Entry {
             small: Slot::Missing,
             large: Slot::Empty,
         };
-        remember(&mut order, &mut map, "https://example.test/a.jpg".into());
+        remember(
+            &mut order,
+            &mut map,
+            &mut bytes,
+            "https://example.test/a.jpg".into(),
+        );
         map.insert("https://example.test/a.jpg".into(), missing());
-        remember(&mut order, &mut map, "https://example.test/a.jpg".into());
+        remember(
+            &mut order,
+            &mut map,
+            &mut bytes,
+            "https://example.test/a.jpg".into(),
+        );
         assert_eq!(
             order
                 .iter()
@@ -311,7 +336,7 @@ mod tests {
         for i in 0..CAP - 1 {
             let url = format!("https://example.test/{i}.jpg");
             map.insert(url.clone(), missing());
-            remember(&mut order, &mut map, url);
+            remember(&mut order, &mut map, &mut bytes, url);
         }
         assert!(
             map.contains_key("https://example.test/a.jpg"),
@@ -319,20 +344,43 @@ mod tests {
         );
     }
 
+    fn dummy(side: u32) -> Option<Decoded> {
+        Some(Decoded {
+            side,
+            rgba: vec![255; (side * side * 4) as usize],
+            palette: Palette::default(),
+        })
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_large_covers_before_entry_cap() {
+        let mut cache = ArtCache::default();
+        // Each 600×600 cover is 1.44 MiB; 40 covers exceed the 48 MiB budget well below CAP=96.
+        for i in 0..40 {
+            let tpl = format!("https://example.test/large-{i}/{{w}}x{{h}}.jpg");
+            assert!(cache.claim(&tpl, LARGE));
+            cache.finish(tpl, LARGE, dummy(LARGE));
+        }
+        assert!(cache.bytes <= super::MAX_BYTES);
+        assert!(
+            !cache
+                .map
+                .contains_key("https://example.test/large-0/{w}x{h}.jpg")
+        );
+        assert!(
+            cache
+                .map
+                .contains_key("https://example.test/large-39/{w}x{h}.jpg")
+        );
+    }
+
     #[test]
     fn late_thumbnail_does_not_repopulate_a_replaced_buffer() {
         let mut cache = ArtCache::default();
-        let image = || {
-            Some(Decoded {
-                side: 1,
-                rgba: vec![255; 4],
-                palette: Palette::default(),
-            })
-        };
         assert!(cache.claim("cover", SMALL));
         assert!(cache.claim("cover", LARGE));
-        cache.finish("cover".into(), LARGE, image());
-        cache.finish("cover".into(), SMALL, image());
+        cache.finish("cover".into(), LARGE, dummy(1));
+        cache.finish("cover".into(), SMALL, dummy(1));
         assert!(matches!(cache.map["cover"].small, Slot::Empty));
         assert!(matches!(cache.map["cover"].large, Slot::Ready(_)));
     }
@@ -341,13 +389,6 @@ mod tests {
     fn large_upgrade_releases_small_buffer_and_serves_both_sizes() {
         let mut cache = ArtCache::default();
         let tpl = "https://example.test/cover/{w}x{h}.jpg";
-        let dummy = |side| {
-            Some(Decoded {
-                side,
-                rgba: vec![255; (side * side * 4) as usize],
-                palette: Palette::default(),
-            })
-        };
         assert!(cache.claim(tpl, SMALL));
         cache.finish(tpl.into(), SMALL, dummy(4));
         assert!(matches!(cache.map[tpl].small, Slot::Ready(_)));

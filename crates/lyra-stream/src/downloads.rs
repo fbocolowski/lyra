@@ -2,10 +2,12 @@
 //! samples or FairPlay key material. HLS is stored in its parsed form.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
 };
 
 use lyra_core::{
@@ -27,6 +29,52 @@ use crate::{
 };
 
 const MEDIA: &str = "media.mp4";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(meta),
+    }
+}
+
+type IndexCache = HashMap<PathBuf, (FileStamp, HashSet<String>)>;
+
+fn lock_index_cache() -> std::sync::MutexGuard<'static, IndexCache> {
+    static CACHE: OnceLock<Mutex<IndexCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn store_index_cache(
+    path: PathBuf,
+    stamp: FileStamp,
+    index: &[Collection],
+    check_id: Option<&str>,
+) -> bool {
+    let ids: HashSet<String> = index
+        .iter()
+        .flat_map(|c| c.tracks.iter().map(|song| song.id.clone()))
+        .collect();
+    let found = check_id.is_some_and(|id| ids.contains(id));
+    let mut cache = lock_index_cache();
+    if cache.len() >= 8 && !cache.contains_key(&path) {
+        cache.clear();
+    }
+    cache.insert(path, (stamp, ids));
+    found
+}
 
 #[derive(Deserialize, Serialize)]
 struct Receipt {
@@ -60,9 +108,16 @@ impl Store {
     }
 
     fn write_index(&self, index: &[Collection]) -> Result<()> {
-        atomic_write(&self.root.join("collections.json"), |file| {
-            write_json(file, index)
-        })?;
+        let path = self.root.join("collections.json");
+        atomic_write(&path, |file| write_json(file, index))?;
+        match fs::metadata(&path) {
+            Ok(meta) => {
+                store_index_cache(path, file_stamp(&meta), index, None);
+            }
+            Err(_) => {
+                lock_index_cache().remove(&path);
+            }
+        }
         Ok(())
     }
 
@@ -94,10 +149,22 @@ impl Store {
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.list().is_ok_and(|list| {
-            list.iter()
-                .any(|c| c.tracks.iter().any(|song| song.id == id))
-        })
+        let path = self.root.join("collections.json");
+        let Ok(meta) = fs::metadata(&path) else {
+            lock_index_cache().remove(&path);
+            return false;
+        };
+        let stamp = file_stamp(&meta);
+        if let Some((cached, ids)) = lock_index_cache().get(&path)
+            && *cached == stamp
+            && stamp.modified.is_some()
+        {
+            return ids.contains(id);
+        }
+        let Ok(list) = self.list() else {
+            return false;
+        };
+        store_index_cache(path, stamp, &list, Some(id))
     }
 
     pub fn track(&self, id: &str) -> Result<Option<Track>> {
@@ -515,10 +582,13 @@ mod tests {
         assert_eq!(groups[1].tracks.len(), 2);
         assert!(groups.iter().all(Collection::complete));
         assert_eq!(status.done, 2);
+        assert!(reopened.contains("42") && !reopened.contains("99"));
         assert!(reopened.track("42").unwrap().unwrap().is_downloaded());
         reopened.remove(&single.pin).unwrap();
+        assert!(reopened.contains("42"));
         assert!(reopened.track("42").unwrap().is_some());
         reopened.remove(&playlist.pin).unwrap();
+        assert!(!reopened.contains("42"));
         assert!(!reopened.pack("42").exists());
         assert!(reopened.list().unwrap().is_empty());
     }

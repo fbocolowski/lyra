@@ -6,6 +6,33 @@ use lyra_core::{Playlist, Track};
 
 use super::{Load, Lyra};
 
+/// Cached sidebar playlist indices so unchanged frames avoid rebuilding HashMaps/HashSets.
+#[derive(Default)]
+pub(crate) struct PlaylistOrderCache {
+    ptr: usize,
+    len: usize,
+    first_id: String,
+    last_id: String,
+    pinned: Vec<String>,
+    order: Vec<String>,
+    indices: Vec<usize>,
+}
+
+impl PlaylistOrderCache {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn matches(&self, list: &[Playlist], pinned: &[String], order: &[String]) -> bool {
+        self.ptr == list.as_ptr() as usize
+            && self.len == list.len()
+            && self.first_id == list.first().map_or("", |p| p.id.as_str())
+            && self.last_id == list.last().map_or("", |p| p.id.as_str())
+            && self.pinned == pinned
+            && self.order == order
+    }
+}
+
 /// Sidebar context menu for one playlist, anchored to a row or its "…" button.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaylistMenu {
@@ -45,21 +72,13 @@ pub fn apply_track_order(tracks: Vec<Track>, order: &[String]) -> Vec<Track> {
             positions.entry(t.id.as_str()).or_default().push_back(i);
         }
     }
-    let mut out = Vec::with_capacity(rest.len());
-    let mut claimed: Vec<usize> = Vec::with_capacity(order.len().min(rest.len()));
-    for id in order {
-        if let Some(queue) = positions.get_mut(id.as_str())
-            && let Some(idx) = queue.pop_front()
-        {
-            claimed.push(idx);
-        }
-    }
+    let claimed: Vec<usize> = order
+        .iter()
+        .filter_map(|id| positions.get_mut(id.as_str())?.pop_front())
+        .collect();
     drop(positions);
-    for idx in claimed {
-        if let Some(t) = rest[idx].take() {
-            out.push(t);
-        }
-    }
+    let mut out = Vec::with_capacity(rest.len());
+    out.extend(claimed.into_iter().filter_map(|idx| rest[idx].take()));
     out.extend(rest.into_iter().flatten());
     out
 }
@@ -125,7 +144,7 @@ impl Lyra {
 
     /// Whether `id` is in the Pins section. Stale ids stay pinned until unpinned.
     pub fn is_playlist_pinned(&self, id: &str) -> bool {
-        self.pinned_playlists.iter().any(|p| p == id)
+        !self.pinned_playlists.is_empty() && self.pinned_playlists.iter().any(|p| p == id)
     }
 
     /// Pins `id` at the end of Pins, or unpins it. The detail "…" menu passes the playlist id.
@@ -168,86 +187,78 @@ impl Lyra {
         let Some(list) = self.lib_playlists.ready() else {
             return Vec::new();
         };
-        let mut by_id: HashMap<&str, &Playlist> = HashMap::with_capacity(list.len());
-        for p in list {
-            if !p.id.is_empty() {
-                by_id.entry(p.id.as_str()).or_insert(p);
-            }
-        }
-        let mut out = Vec::with_capacity(list.len());
-        let mut seen: HashSet<&str> = HashSet::with_capacity(list.len());
-        for id in &self.pinned_playlists {
-            if let Some(&p) = by_id.get(id.as_str())
-                && seen.insert(p.id.as_str())
-            {
-                out.push(p);
-            }
-        }
-        for id in &self.playlist_order {
-            if let Some(&p) = by_id.get(id.as_str())
-                && seen.insert(p.id.as_str())
-            {
-                out.push(p);
-            }
-        }
-        for p in list {
-            if !p.id.is_empty() && seen.insert(p.id.as_str()) {
-                out.push(p);
-            }
-        }
-        out
-    }
-
-    /// Saved order, then library ids that are not in it yet.
-    fn ordered_ids(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for id in &self.playlist_order {
-            if !id.is_empty() && !out.iter().any(|p| p == id) {
-                out.push(id.clone());
-            }
-        }
-        if let Some(list) = self.lib_playlists.ready() {
-            for p in list {
-                if !p.id.is_empty() && !out.iter().any(|id| id == &p.id) {
-                    out.push(p.id.clone());
+        let mut cache = self.playlist_order_cache.borrow_mut();
+        if !cache.matches(list, &self.pinned_playlists, &self.playlist_order) {
+            let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(list.len());
+            for (i, p) in list.iter().enumerate() {
+                if !p.id.is_empty() {
+                    by_id.entry(p.id.as_str()).or_insert(i);
                 }
             }
+            let mut indices = Vec::with_capacity(list.len());
+            let mut seen: HashSet<&str> = HashSet::with_capacity(list.len());
+            for id in self.pinned_playlists.iter().chain(&self.playlist_order) {
+                if let Some(&i) = by_id.get(id.as_str())
+                    && seen.insert(list[i].id.as_str())
+                {
+                    indices.push(i);
+                }
+            }
+            for (i, p) in list.iter().enumerate() {
+                if !p.id.is_empty() && seen.insert(p.id.as_str()) {
+                    indices.push(i);
+                }
+            }
+            *cache = PlaylistOrderCache {
+                ptr: list.as_ptr() as usize,
+                len: list.len(),
+                first_id: list.first().map_or_else(String::new, |p| p.id.clone()),
+                last_id: list.last().map_or_else(String::new, |p| p.id.clone()),
+                pinned: self.pinned_playlists.clone(),
+                order: self.playlist_order.clone(),
+                indices,
+            };
         }
-        out
+        cache.indices.iter().map(|&i| &list[i]).collect()
     }
 
     fn rest_ids(&self) -> Vec<String> {
-        self.ordered_ids()
-            .into_iter()
-            .filter(|id| !self.is_playlist_pinned(id))
-            .collect()
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let all = self.playlist_order.iter().map(String::as_str).chain(
+            self.lib_playlists
+                .ready()
+                .into_iter()
+                .flatten()
+                .map(|p| p.id.as_str()),
+        );
+        for id in all {
+            if !id.is_empty() && !self.is_playlist_pinned(id) && seen.insert(id) {
+                out.push(id.to_string());
+            }
+        }
+        out
     }
 
     /// Writes the unpinned sequence back into `playlist_order`, keeping pin slots.
     fn write_rest_order(&mut self, rest: &[String]) {
         let mut rest_iter = rest.iter();
-        let mut next = Vec::new();
+        let mut next = Vec::with_capacity(self.playlist_order.len().max(rest.len()));
         let mut placed = HashSet::new();
+        let mut push_unique = |id: &String| {
+            if placed.insert(id.clone()) {
+                next.push(id.clone());
+            }
+        };
         for id in &self.playlist_order {
             if self.is_playlist_pinned(id) {
-                if placed.insert(id.clone()) {
-                    next.push(id.clone());
-                }
-            } else if let Some(id) = rest_iter.next()
-                && placed.insert(id.clone())
-            {
-                next.push(id.clone());
+                push_unique(id);
+            } else if let Some(id) = rest_iter.next() {
+                push_unique(id);
             }
         }
-        for id in rest_iter {
-            if placed.insert(id.clone()) {
-                next.push(id.clone());
-            }
-        }
-        for id in &self.pinned_playlists {
-            if placed.insert(id.clone()) {
-                next.push(id.clone());
-            }
+        for id in rest_iter.chain(&self.pinned_playlists) {
+            push_unique(id);
         }
         self.playlist_order = next;
     }

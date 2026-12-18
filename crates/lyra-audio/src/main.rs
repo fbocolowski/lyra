@@ -17,13 +17,13 @@ lyra-audio [--check | --exclusive | --strict-rate] [--target NODE] [--standard |
 --aac          stream Apple Music's 256 kbps AAC instead of ALAC";
 
 fn main() {
-    let code = match run() {
-        Ok(()) => 0,
-        Err(e) => {
+    let code = run().map_or_else(
+        |e| {
             eprintln!("lyra-audio: {e}");
             1
-        }
-    };
+        },
+        |()| 0,
+    );
     lyra_fairplay::exit(code)
 }
 
@@ -119,10 +119,9 @@ fn play(
         let mut frames = 0usize;
         // FNV-1a over the PCM, to compare two decodes bit for bit.
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut dump = match dump {
-            Some(path) => Some(std::io::BufWriter::new(std::fs::File::create(path)?)),
-            None => None,
-        };
+        let mut dump = dump
+            .map(|p| std::fs::File::create(p).map(std::io::BufWriter::new))
+            .transpose()?;
         let mut bytes = Vec::new();
         while let Some(block) = decoder.next_block()? {
             if frames == 0 {

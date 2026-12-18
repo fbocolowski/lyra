@@ -14,6 +14,7 @@ mod loader;
 mod recovery;
 
 use crate::ffi::{self, AuthCallback, DrmConfig};
+use crate::lock;
 use apple::Apple;
 use client::Client;
 use loader::Android;
@@ -22,7 +23,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::ptr;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 unsafe extern "C" {
     /// guard.c: calls `body(ctx)`; 0 when it returned, 1 when Apple's code aborted in it.
@@ -181,7 +182,7 @@ unsafe extern "C" fn hybris_backend_init(
             log::error!("FairPlay load: a path is missing");
             return -1;
         };
-        let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _starting = lock(&STARTING);
         if LOADED.get().is_some() {
             return 0;
         }
@@ -222,7 +223,7 @@ unsafe extern "C" fn hybris_fairplay_init(
             (borrow(base_dir), borrow(device_info), account)
         };
         client::set_auth_callback(auth, auth_data);
-        let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _starting = lock(&STARTING);
         if let Some(client) = CLIENT.get() {
             return match account {
                 Some((user, password)) => match client.sign_in(user, password) {
@@ -262,16 +263,12 @@ fn renew_tokens_later() {
     if !client().is_some_and(Client::tokens_saved) {
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("lyra-fairplay-tokens".into())
-        .stack_size(crate::FFI_STACK_SIZE)
-        .spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            if let Some(client) = client() {
-                client.refresh_tokens();
-            }
-        });
-    if let Err(e) = spawned {
+    if let Err(e) = crate::spawn_ffi("lyra-fairplay-tokens", || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if let Some(client) = client() {
+            client.refresh_tokens();
+        }
+    }) {
         log::warn!("FairPlay tokens will not be renewed this run: {e}");
     }
 }

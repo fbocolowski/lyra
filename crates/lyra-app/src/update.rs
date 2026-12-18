@@ -6,17 +6,17 @@
 //! release's own `install.sh`. Every download is checked against the release's `SHA256SUMS`
 //! before anything is replaced. Any other build (a source checkout, a distro package, a
 //! folder Lyra cannot write to) is only told about the release and offered its page.
-use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::Ordering,
 };
 
-use crate::setup::{Progress, agent, hex};
+use serde::Deserialize;
+
+use crate::setup::{CopyError, Progress, agent, stream_verified};
 
 pub const REPO: &str = "vekhyat/lyra";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -27,13 +27,14 @@ const MAX_PACKAGE: u64 = 512 << 20;
 const MAX_SMALL: u64 = 1 << 20;
 
 /// How this copy of Lyra was installed, which decides how it updates.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Install {
     /// Running from this AppImage file, in a folder Lyra can write to.
     AppImage(PathBuf),
     /// `install.sh` put Lyra in `<prefix>/lib/lyra`, and Lyra can write there.
     Prefix(PathBuf),
     /// Built from source, packaged by someone else, or in a read-only folder.
+    #[default]
     Unmanaged,
 }
 
@@ -142,34 +143,47 @@ pub fn check() -> Result<Option<Release>, String> {
     Ok(newer(CURRENT, &release.version).then_some(release))
 }
 
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+}
+
 fn parse_release(body: &str) -> Option<Release> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    if v["draft"].as_bool() == Some(true) || v["prerelease"].as_bool() == Some(true) {
+    let gh: GhRelease = serde_json::from_str(body).ok()?;
+    if gh.draft || gh.prerelease {
         return None;
     }
-    let tag = v["tag_name"].as_str()?.to_string();
-    let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+    let version = gh
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&gh.tag_name)
+        .to_string();
     version_triple(&version)?;
-    let page = v["html_url"]
-        .as_str()
+    let page = gh
+        .html_url
         .filter(|u| u.starts_with("https://github.com/"))
-        .map_or_else(
-            || format!("https://github.com/{REPO}/releases/tag/{tag}"),
-            str::to_string,
-        );
-    let assets = v["assets"]
-        .as_array()
+        .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/tag/{}", gh.tag_name));
+    let assets = gh
+        .assets
         .into_iter()
-        .flatten()
-        .filter_map(|a| {
-            let name = a["name"].as_str()?;
-            let url = a["browser_download_url"].as_str()?;
-            url.starts_with(DOWNLOAD_PREFIX)
-                .then(|| (name.to_string(), url.to_string()))
-        })
+        .filter(|a| a.browser_download_url.starts_with(DOWNLOAD_PREFIX))
+        .map(|a| (a.name, a.browser_download_url))
         .collect();
     Some(Release {
-        tag,
+        tag: gh.tag_name,
         version,
         page,
         assets,
@@ -316,34 +330,25 @@ fn download(url: &str, out: &mut File, expected: &str, progress: &Progress) -> R
         progress.total.store(len, Ordering::Release);
     }
     let mut body = response.body_mut().as_reader();
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0; 1 << 16];
     let mut kept = 0u64;
-    loop {
-        if progress.cancelled.load(Ordering::Acquire) {
-            return Err("The update was cancelled.".into());
+    stream_verified(
+        &mut body,
+        out,
+        expected,
+        MAX_PACKAGE,
+        progress,
+        false,
+        &mut kept,
+    )
+    .map_err(|err| match err {
+        CopyError::Cancelled => "The update was cancelled.".into(),
+        CopyError::Read | CopyError::Limit => failed(),
+        CopyError::Write => "Couldn't save the download. Is the disk full?".into(),
+        CopyError::Sync => "Couldn't save the download.".into(),
+        CopyError::Checksum => {
+            "The download didn't match its checksum, so it wasn't installed.".into()
         }
-        let n = match body.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => return Err(failed()),
-        };
-        kept += n as u64;
-        if kept > MAX_PACKAGE {
-            return Err(failed());
-        }
-        out.write_all(&buf[..n])
-            .map_err(|_| "Couldn't save the download. Is the disk full?".to_string())?;
-        hasher.update(&buf[..n]);
-        progress.done.store(kept, Ordering::Release);
-    }
-    out.sync_all()
-        .map_err(|_| "Couldn't save the download.".to_string())?;
-    if hex(&hasher.finalize()) == expected {
-        Ok(())
-    } else {
-        Err("The download didn't match its checksum, so it wasn't installed.".into())
-    }
+    })
 }
 
 /// Starts the updated Lyra, which waits for this process to exit (Rune's relaunch wait)
@@ -457,10 +462,7 @@ mod tests {
         assert_eq!(prefix_of(Path::new("/src/lyra/dist/lyra/lyra")), None);
     }
 
-    /// Downloads the published v0.1.0 AppImage over a stand-in file, as an update would.
-    #[test]
-    #[ignore = "downloads ~30 MB from GitHub"]
-    fn replaces_an_appimage_from_a_live_release() {
+    fn live_v010() -> Release {
         let mut response = agent()
             .get(format!(
                 "https://api.github.com/repos/{REPO}/releases/tags/v0.1.0"
@@ -468,8 +470,14 @@ mod tests {
             .header("User-Agent", "Lyra-test")
             .call()
             .unwrap();
-        let body = response.body_mut().read_to_string().unwrap();
-        let release = parse_release(&body).unwrap();
+        parse_release(&response.body_mut().read_to_string().unwrap()).unwrap()
+    }
+
+    /// Downloads the published v0.1.0 AppImage over a stand-in file, as an update would.
+    #[test]
+    #[ignore = "downloads ~30 MB from GitHub"]
+    fn replaces_an_appimage_from_a_live_release() {
+        let release = live_v010();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Lyra.AppImage");
         fs::write(&path, b"old").unwrap();
@@ -488,15 +496,7 @@ mod tests {
     #[test]
     #[ignore = "downloads ~30 MB from GitHub"]
     fn reinstalls_a_prefix_from_a_live_release() {
-        let mut response = agent()
-            .get(format!(
-                "https://api.github.com/repos/{REPO}/releases/tags/v0.1.0"
-            ))
-            .header("User-Agent", "Lyra-test")
-            .call()
-            .unwrap();
-        let body = response.body_mut().read_to_string().unwrap();
-        let release = parse_release(&body).unwrap();
+        let release = live_v010();
         let prefix = tempfile::tempdir().unwrap();
         apply(
             &release,

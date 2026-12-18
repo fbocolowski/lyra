@@ -138,7 +138,7 @@ impl Lyra {
             } else {
                 next_start
             };
-            let wait_ms = (wake_at - pos).ceil().clamp(0.0, 250.0) as u64;
+            let wait_ms = (wake_at - pos).ceil().clamp(0.0, 1000.0) as u64;
             Some(Duration::from_millis(wait_ms))
         };
         let Some(l) = self
@@ -158,7 +158,7 @@ impl Lyra {
                 .map_or(l.start_ms as f64, |w| w.end_ms as f64);
             let wake = next
                 .map(|w| {
-                    Duration::from_millis(((w.start_ms as f64 - pos).ceil() as u64).clamp(16, 250))
+                    Duration::from_millis(((w.start_ms as f64 - pos).ceil() as u64).clamp(16, 1000))
                 })
                 .or_else(next_line_wake);
             return (Some(fill), wake.filter(|_| playing));
@@ -257,30 +257,28 @@ impl Lyra {
     }
 
     pub(super) fn lyric_index(&self, pos_ms: f64) -> Option<usize> {
-        let ly = self.current_lyrics()?;
-        if !ly.synced {
-            return None;
-        }
+        let ly = self.current_lyrics().filter(|l| l.synced)?;
         let lines = &ly.lines;
         if let Some(cur) = self.lyric_line
             && let Some(line) = lines.get(cur)
             && (line.start_ms as f64) <= pos_ms
         {
-            match lines.get(cur + 1) {
-                None => return Some(cur),
-                Some(next) if pos_ms < (next.start_ms as f64) => return Some(cur),
-                Some(next)
-                    if (next.start_ms as f64) <= pos_ms
-                        && lines
-                            .get(cur + 2)
-                            .is_none_or(|after| pos_ms < (after.start_ms as f64)) =>
-                {
-                    return Some(cur + 1);
-                }
-                _ => {}
+            if lines
+                .get(cur + 1)
+                .is_none_or(|next| pos_ms < next.start_ms as f64)
+            {
+                return Some(cur);
+            }
+            if lines
+                .get(cur + 2)
+                .is_none_or(|after| pos_ms < after.start_ms as f64)
+            {
+                return Some(cur + 1);
             }
         }
-        lines.iter().rposition(|l| (l.start_ms as f64) <= pos_ms)
+        lines
+            .partition_point(|l| (l.start_ms as f64) <= pos_ms)
+            .checked_sub(1)
     }
 }
 

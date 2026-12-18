@@ -24,19 +24,52 @@ mod lock_tests;
 pub use account::Account;
 pub use paths::Paths;
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
-use std::fs::{DirBuilder, File};
+use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn wait_while<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    pred: impl FnMut(&mut T) -> bool,
+) -> MutexGuard<'a, T> {
+    cv.wait_while(guard, pred)
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn wait_timeout<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+) -> MutexGuard<'a, T> {
+    cv.wait_timeout(guard, dur)
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+}
+
+pub(crate) fn wait_timeout_while<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+    pred: impl FnMut(&mut T) -> bool,
+) -> MutexGuard<'a, T> {
+    cv.wait_timeout_while(guard, dur, pred)
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+}
 
 unsafe extern "C" {
     fn _exit(status: c_int) -> !;
@@ -57,7 +90,8 @@ pub fn exit(code: i32) -> ! {
 pub const FFI_STACK_SIZE: usize = 8 << 20;
 
 /// Every ALAC init segment names this key; its context is shared by all tracks (adam "0").
-const PREFETCH_KEY: &CStr = c"skd://itunes.apple.com/P000000000/s1/e1";
+pub(crate) const PREFETCH_KEY: &CStr = c"skd://itunes.apple.com/P000000000/s1/e1";
+const PREFETCH_KEY_STR: &str = "skd://itunes.apple.com/P000000000/s1/e1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -97,42 +131,20 @@ const OPEN_KEY_BUDGET: Duration = Duration::from_secs(25);
 const SIGNING_IN: &str =
     "FairPlay is busy signing in to Apple Music; try again when the sign-in ends";
 
-/// Who may call into Apple's libraries once FairPlay has started.
+/// Gates every call into Apple's libraries once FairPlay has started.
 ///
-/// Audit of every entry point in [`ffi::Api`] (filled by the `android` module):
+/// - `hybris_open_kd_ctx_from_uri`, `hybris_backend_decrypt` and `hybris_get_m3u8` (plus
+///   `hybris_free_string`) are *ordinary calls*, serialized by [`FfiLock::enter`] (and inside
+///   `android::client`). Lease refreshes run on the recovery worker and bump the client epoch.
+/// - `hybris_fairplay_init` re-authentication is *exclusive* ([`FfiLock::enter_sign_in`]): it
+///   waits for any in-flight ordinary call, then refuses new ordinary calls immediately with
+///   [`SIGNING_IN`] while running (including during 2FA waits, so playback never freezes on
+///   user input and never enters storeservicescore mid-`AuthenticateFlow`).
+/// - Initial startup (`drm_init` → `hybris_backend_init` → `hybris_fairplay_init`) runs under
+///   `STARTED` before any [`FairPlay`] exists.
 ///
-/// - `hybris_open_kd_ctx_from_uri`, `hybris_backend_decrypt` and `hybris_get_m3u8` (with
-///   `hybris_free_string`) are *ordinary calls*. The android client already serializes them on
-///   its `calls` mutex, which its lease-recovery worker also holds while it renews the lease and
-///   frees every key context. The worker bumps the client's epoch there, so a freed context
-///   comes back as `HYBRIS_ERR_STALE_CONTEXT`. [`FfiLock::enter`] runs them one at a time here
-///   as well, which costs nothing (they would queue anyway). Lease refreshes run on the
-///   recovery worker only; this lock does not gate them and does not need to.
-/// - `hybris_fairplay_init` on a running session (a re-authentication) runs Apple's
-///   `AuthenticateFlow` on the request context that key and playlist requests share, and it
-///   deletes and rewrites MUSIC_TOKEN and STOREFRONT_ID. While it runs, the credentials handler
-///   answers a credential request raised on *any* thread with this sign-in's password and asks
-///   our auth callback for a 2FA code. Key opens and decrypts have never run alongside a
-///   sign-in. So it is *exclusive*:
-///   [`FfiLock::enter_sign_in`] waits for the ordinary call in flight, and every ordinary call is
-///   then refused until the sign-in returns.
-/// - The 2FA wait happens inside that exclusive call: [`Ask`] blocks until the user types a code
-///   (minutes). Ordinary calls are **refused at once instead of queued**, so no thread waits on
-///   the user. Playback does not freeze. Lossless key opens, decryption and device playlists fail
-///   fast with [`SIGNING_IN`] and work again when the sign-in ends. lyra-player stops playback
-///   before it signs in, so normally nothing is playing.
-///   The lock is not released for the wait. The waiting thread is parked inside Apple's
-///   `AuthenticateFlow` and may hold storeservicescore locks. A key open let in then could block
-///   on one of those locks while holding this lock, and the sign-in could never take the lock
-///   back after the code arrives. Letting key opens in would also run FairPlay requests in the
-///   middle of a sign-in, which has never been tested.
-/// - `drm_init`, `hybris_backend_init`, the first `hybris_fairplay_init` and `drm_shutdown` run
-///   in [`start_session`] before any [`FairPlay`] exists, under `STARTED`. No other Rust thread
-///   can reach the library then. `hybris_last_error` is read right after `hybris_fairplay_init`,
-///   in the same critical section.
-///
-/// Lock order: `STARTED` → `FfiLock` → `ASK` / `Account` state. No thread that holds `ASK` or an
-/// `Account` lock waits for this lock.
+/// Lock order: `STARTED` → `FfiLock` → `ASK` / `Account` state.
+#[derive(Default)]
 struct FfiLock {
     state: Mutex<FfiState>,
     changed: Condvar,
@@ -155,32 +167,24 @@ struct FfiGuard<'a> {
 }
 
 impl FfiLock {
+    #[cfg(test)]
     fn new() -> FfiLock {
-        FfiLock {
-            state: Mutex::new(FfiState::default()),
-            changed: Condvar::new(),
-        }
+        FfiLock::default()
     }
 
     fn lock(&self) -> MutexGuard<'_, FfiState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
+    }
+
+    fn is_signing_in(&self) -> bool {
+        self.lock().signing_in
     }
 
     /// An ordinary call: waits for another ordinary call to return. Returns None at once while
     /// a sign-in owns the library or waits for it, so it never waits on a 2FA code.
     fn enter(&self) -> Option<FfiGuard<'_>> {
         let mut st = self.lock();
-        loop {
-            if st.signing_in {
-                return None;
-            }
-            if !st.busy {
-                st.busy = true;
-                return Some(FfiGuard {
-                    lock: self,
-                    sign_in: false,
-                });
-            }
+        while st.busy && !st.signing_in {
             #[cfg(test)]
             {
                 st.waiters += 1;
@@ -194,20 +198,22 @@ impl FfiLock {
                 st.waiters -= 1;
             }
         }
+        if st.signing_in {
+            return None;
+        }
+        st.busy = true;
+        Some(FfiGuard {
+            lock: self,
+            sign_in: false,
+        })
     }
 
     /// A re-authentication: refuses new ordinary calls at once. Then waits for an earlier
     /// sign-in and for the ordinary call in flight to return.
     fn enter_sign_in(&self) -> FfiGuard<'_> {
-        let mut st = self
-            .changed
-            .wait_while(self.lock(), |s| s.signing_in)
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut st = wait_while(&self.changed, self.lock(), |s| s.signing_in);
         st.signing_in = true;
-        let mut st = self
-            .changed
-            .wait_while(st, |s| s.busy)
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut st = wait_while(&self.changed, st, |s| s.busy);
         st.busy = true;
         FfiGuard {
             lock: self,
@@ -239,36 +245,236 @@ enum KeyFailure {
     Cancelled,
 }
 
-/// How often a retry delay checks for a cancel.
-const CANCEL_POLL: Duration = Duration::from_millis(50);
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
 
 /// Ends a [`Decryptor`]'s key retries from any thread, so a stopped track's decode thread
 /// and key warm-up do not keep retrying for up to [`OPEN_KEY_BUDGET`]. A native call already
 /// running finishes first.
 #[derive(Clone, Default)]
-pub struct Canceller(Arc<AtomicBool>);
+pub struct Canceller(Arc<CancelState>);
 
 impl Canceller {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
+        let _g = lock(&self.0.mu);
+        self.0.cv.notify_all();
     }
 
-    fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
     }
 
-    /// Sleeps for `delay`; false if cancelled meanwhile.
+    /// Sleeps for `delay`; false if cancelled meanwhile (wakes at once via condvar).
     fn sleep(&self, delay: Duration) -> bool {
-        let until = Instant::now() + delay;
+        if self.is_cancelled() {
+            return false;
+        }
+        let guard = lock(&self.0.mu);
+        let _g = wait_timeout_while(&self.0.cv, guard, delay, |_| !self.is_cancelled());
+        !self.is_cancelled()
+    }
+}
+
+/// Contiguous zero-alloc-on-hit key cache (capped at [`MAX_CACHED_KEYS`]) with LRU
+/// eviction that always keeps the shared prefetch key pinned.
+#[derive(Default)]
+pub(crate) struct KeyCache {
+    entries: Vec<(String, String, KeyContext, u64)>,
+    clock: u64,
+}
+
+impl KeyCache {
+    fn find(&self, adam: &str, uri: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|(a, u, _, _)| a == adam && u == uri)
+    }
+
+    fn get(&mut self, adam: &str, uri: &str) -> Option<KeyContext> {
+        let i = self.find(adam, uri)?;
+        self.clock += 1;
+        self.entries[i].3 = self.clock;
+        Some(self.entries[i].2)
+    }
+
+    fn contains(&self, adam: &str, uri: &str) -> bool {
+        self.find(adam, uri).is_some()
+    }
+
+    fn insert(&mut self, adam: String, uri: String, ctx: KeyContext) {
+        self.clock += 1;
+        if let Some(i) = self.find(&adam, &uri) {
+            self.entries[i].2 = ctx;
+            self.entries[i].3 = self.clock;
+            return;
+        }
+        if self.entries.len() >= MAX_CACHED_KEYS
+            && let Some((idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (a, u, _, _))| !(a == "0" && u.eq_ignore_ascii_case(PREFETCH_KEY_STR)))
+                .min_by_key(|(_, (_, _, _, used))| *used)
+        {
+            self.entries.swap_remove(idx);
+        }
+        self.entries.push((adam, uri, ctx, self.clock));
+    }
+
+    fn evict_stale(&mut self, stale_epoch: c_uint) {
+        self.entries
+            .retain(|(_, _, ctx, _)| ctx.epoch > stale_epoch);
+    }
+}
+
+pub(crate) fn spawn_ffi(
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name(name.into())
+        .stack_size(FFI_STACK_SIZE)
+        .spawn(f)
+}
+
+type FfiJob = Box<dyn FnOnce() + Send>;
+
+/// Reusable 8 MiB-stack worker for synchronous leaf FFI calls (`hls_url`), avoiding
+/// per-call OS thread creation and 8 MiB stack allocation. Dropping closes the channel.
+#[derive(Default)]
+struct FfiWorker(Mutex<Option<mpsc::SyncSender<FfiJob>>>);
+
+impl FfiWorker {
+    fn run<R: Send + 'static>(
+        &self,
+        name: &str,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> Option<R> {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let mut job: Option<FfiJob> = Some(Box::new(move || {
+            let _ = done_tx.send(f());
+        }));
+        for _ in 0..2 {
+            let tx = {
+                let mut slot = lock(&self.0);
+                if slot.is_none() {
+                    let (tx, rx) = mpsc::sync_channel::<FfiJob>(1);
+                    spawn_ffi(name, move || {
+                        while let Ok(job) = rx.recv() {
+                            job();
+                        }
+                    })
+                    .ok()?;
+                    *slot = Some(tx);
+                }
+                slot.clone()?
+            };
+            match tx.send(job.take()?) {
+                Ok(()) => return done_rx.recv().ok(),
+                Err(mpsc::SendError(unsent)) => {
+                    *lock(&self.0) = None;
+                    job = Some(unsent);
+                }
+            }
+        }
+        None
+    }
+}
+
+type WarmJob = (String, String, Canceller, bool);
+
+#[derive(Default)]
+struct WarmQueue {
+    jobs: VecDeque<WarmJob>,
+    started: bool,
+    closed: bool,
+}
+
+/// Single lazily-started 8 MiB-stack worker for background key warm-ups, replacing
+/// per-track/per-seek OS thread spawns and deduplicating queued requests.
+#[derive(Default)]
+struct WarmWorker(Arc<(Mutex<WarmQueue>, Condvar)>);
+
+impl Drop for WarmWorker {
+    fn drop(&mut self) {
+        let mut q = lock(&self.0.0);
+        q.closed = true;
+        q.jobs.clear();
+        drop(q);
+        self.0.1.notify_all();
+    }
+}
+
+impl WarmWorker {
+    fn run_loop(state: Arc<(Mutex<WarmQueue>, Condvar)>, weak: Weak<FairPlay>) {
         loop {
-            if self.is_cancelled() {
-                return false;
+            let job = {
+                let mut q =
+                    wait_while(&state.1, lock(&state.0), |q| !q.closed && q.jobs.is_empty());
+                if q.closed {
+                    return;
+                }
+                q.jobs.pop_front()
+            };
+            let Some((adam, uri, cancel, prefetch)) = job else {
+                continue;
+            };
+            let Some(fp) = weak.upgrade() else { return };
+            if cancel.is_cancelled() || fp.has_cached_key(&adam, &uri) {
+                continue;
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return true;
+            let begun = Instant::now();
+            let ok = fp.open_key_str(&adam, &uri, &cancel).is_ok();
+            let kind = if prefetch { "prefetch" } else { "track" };
+            log::debug!(
+                "FairPlay {kind} key warm-up finished in {:?} (ok={ok})",
+                begun.elapsed()
+            );
+        }
+    }
+
+    fn enqueue(
+        &self,
+        fp: &Arc<FairPlay>,
+        adam: &str,
+        uri: &str,
+        cancel: Canceller,
+        prefetch: bool,
+    ) {
+        if cancel.is_cancelled() || fp.has_cached_key(adam, uri) || fp.ffi.is_signing_in() {
+            return;
+        }
+        let mut q = lock(&self.0.0);
+        if q.closed {
+            return;
+        }
+        q.jobs.retain(|(_, _, c, _)| !c.is_cancelled());
+        if let Some((_, _, existing_cancel, existing_prefetch)) =
+            q.jobs.iter_mut().find(|(a, u, _, _)| a == adam && u == uri)
+        {
+            *existing_cancel = cancel;
+            *existing_prefetch = *existing_prefetch && prefetch;
+            return;
+        }
+        q.jobs
+            .push_back((adam.to_owned(), uri.to_owned(), cancel, prefetch));
+        let start = !q.started;
+        if start {
+            q.started = true;
+        }
+        drop(q);
+        self.0.1.notify_one();
+        if start {
+            let (state, weak) = (self.0.clone(), Arc::downgrade(fp));
+            if let Err(e) = spawn_ffi("lyra-fairplay-warm", move || Self::run_loop(state, weak)) {
+                lock(&self.0.0).started = false;
+                log::warn!("could not start FairPlay key warm-up worker: {e}");
             }
-            thread::sleep(left.min(CANCEL_POLL));
         }
     }
 }
@@ -281,7 +487,9 @@ pub struct FairPlay {
     ffi: FfiLock,
     /// Opened `(adam_id, key_uri)` contexts, reused across `warm_track_key`,
     /// segment 0 → segment 1 transitions, and seeks until `StaleKey` evicts them.
-    keys: Mutex<HashMap<(String, String), KeyContext>>,
+    keys: Mutex<KeyCache>,
+    ffi_worker: FfiWorker,
+    warm_worker: WarmWorker,
     base_dir: PathBuf,
     _lock: File,
 }
@@ -314,7 +522,7 @@ impl FairPlay {
     /// can be retried. Apple asking for a sign-in fails the start (no one can answer here);
     /// the app signs in through [`Account`].
     pub fn start(paths: &Paths) -> Result<Arc<FairPlay>, Error> {
-        start_session(paths, None).map_err(|e| match e {
+        start_session(paths, None, true).map_err(|e| match e {
             Error::Native(why) if why == SIGN_IN_CANCELLED => Error::NotSignedIn(
                 "Apple asked to sign in again; sign in to Apple Music in Lyra's Settings".into(),
             ),
@@ -346,6 +554,18 @@ impl FairPlay {
             .filter(|id| !id.is_empty())
     }
 
+    pub(crate) fn new_session(api: &'static ffi::Api, base_dir: PathBuf, lock: File) -> Arc<Self> {
+        Arc::new(FairPlay {
+            api,
+            ffi: FfiLock::default(),
+            keys: Mutex::default(),
+            ffi_worker: FfiWorker::default(),
+            warm_worker: WarmWorker::default(),
+            base_dir,
+            _lock: lock,
+        })
+    }
+
     /// Ask Apple's FairPlay lease manager for the device-authenticated HLS master
     /// playlist URL for `adam_id` (carries 96/192 kHz ALAC variants that the public
     /// catalog's `enhancedHls` omits on many Hi-Res tracks). Safe from any thread. None while
@@ -354,59 +574,49 @@ impl FairPlay {
         let id: c_ulong = adam_id.parse().ok()?;
         let get_m3u8 = self.api.hybris_get_m3u8?;
         let free_string = self.api.hybris_free_string?;
-        let fairplay = self.clone();
-        thread::scope(|scope| {
-            let worker = thread::Builder::new()
-                .name("lyra-fairplay-m3u8".into())
-                .stack_size(FFI_STACK_SIZE)
-                .spawn_scoped(scope, move || {
-                    let _in = fairplay.ffi.enter()?;
-                    // SAFETY: `get_m3u8` returns NULL or a heap-allocated NUL-terminated string
-                    // freed via `free_string` (both from the android module).
-                    let ptr = unsafe { get_m3u8(id) };
-                    if ptr.is_null() {
-                        return None;
-                    }
-                    // SAFETY: non-NULL, NUL-terminated string valid until `free_string`.
-                    let url = unsafe { CStr::from_ptr(ptr) }
-                        .to_str()
-                        .ok()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    // SAFETY: `ptr` was returned by `get_m3u8` in the same library.
-                    unsafe { free_string(ptr) };
-                    url
-                })
-                .ok()?;
-            worker.join().ok().flatten()
-        })
+        // Acquire FfiLock before touching the reusable 8 MiB-stack worker: fails fast
+        // during sign-in without spawning anything, and guarantees exclusive worker access.
+        let _in = self.ffi.enter()?;
+        self.ffi_worker.run("lyra-fairplay-m3u8", move || {
+            // SAFETY: `get_m3u8` returns NULL or a heap-allocated NUL-terminated string
+            // freed via `free_string` (both from the android module).
+            let ptr = unsafe { get_m3u8(id) };
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: non-NULL, NUL-terminated string valid until `free_string`.
+            let url = unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            // SAFETY: `ptr` was returned by `get_m3u8` in the same library.
+            unsafe { free_string(ptr) };
+            url
+        })?
     }
 
-    /// Opens (or reuses a cached) key context; the handle is owned by
-    /// libandroidappmusic.so and never freed. Retries briefly on transient
-    /// FPS failures (`Invalid CKC`, lease recovery in progress). Gives up at once while a
-    /// sign-in owns the library: that can last as long as the user takes to type a code.
-    fn open_key(
+    fn has_cached_key(&self, adam: &str, uri: &str) -> bool {
+        lock(&self.keys).contains(adam, uri)
+    }
+
+    /// Opens (or reuses a cached) key context without heap allocations on cache hits;
+    /// the handle is owned by libandroidappmusic.so and never freed. Retries briefly on
+    /// transient FPS failures (`Invalid CKC`, lease recovery in progress). Gives up at
+    /// once while a sign-in owns the library.
+    fn open_key_str(
         &self,
-        adam: &CStr,
-        uri: &CStr,
+        adam: &str,
+        uri: &str,
         cancel: &Canceller,
     ) -> Result<KeyContext, KeyFailure> {
-        let cache_key = (
-            adam.to_string_lossy().into_owned(),
-            uri.to_string_lossy().into_owned(),
-        );
-        let cached = || {
-            self.keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&cache_key)
-                .copied()
-        };
-        if let Some(ctx) = cached() {
+        if let Some(ctx) = lock(&self.keys).get(adam, uri) {
             return Ok(ctx);
         }
+        let (Ok(adam_c), Ok(uri_c)) = (CString::new(adam), CString::new(uri)) else {
+            return Err(KeyFailure::Failed);
+        };
         let begun = Instant::now();
         for attempt in 0..=OPEN_KEY_RETRY_DELAYS.len() {
             if let Some(delay) = attempt.checked_sub(1).map(|i| OPEN_KEY_RETRY_DELAYS[i]) {
@@ -433,7 +643,7 @@ impl FairPlay {
             if cancel.is_cancelled() {
                 return Err(KeyFailure::Cancelled);
             }
-            if let Some(ctx) = cached() {
+            if let Some(ctx) = lock(&self.keys).get(adam, uri) {
                 return Ok(ctx);
             }
             if begun.elapsed() >= OPEN_KEY_BUDGET {
@@ -442,15 +652,11 @@ impl FairPlay {
             let mut epoch: c_uint = 0;
             // SAFETY: both strings outlive the call and epoch is a valid out pointer.
             let handle = unsafe {
-                (self.api.hybris_open_kd_ctx_from_uri)(adam.as_ptr(), uri.as_ptr(), &mut epoch)
+                (self.api.hybris_open_kd_ctx_from_uri)(adam_c.as_ptr(), uri_c.as_ptr(), &mut epoch)
             };
             if let Some(handle) = NonNull::new(handle) {
                 let ctx = KeyContext { handle, epoch };
-                let mut cache = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-                if cache.len() >= MAX_CACHED_KEYS {
-                    cache.clear();
-                }
-                cache.insert(cache_key, ctx);
+                lock(&self.keys).insert(adam.to_owned(), uri.to_owned(), ctx);
                 return Ok(ctx);
             }
         }
@@ -458,33 +664,14 @@ impl FairPlay {
     }
 
     fn evict_stale(&self, stale_epoch: c_uint) {
-        self.keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, ctx| ctx.epoch > stale_epoch);
+        lock(&self.keys).evict_stale(stale_epoch);
     }
 
     /// Opens the shared prefetch key so segment 0 of every track decrypts without the
     /// ~5 s first-use class loading.
     fn warm_prefetch_key(self: &Arc<Self>) {
-        let fairplay = self.clone();
-        let warm = move || {
-            let begun = Instant::now();
-            let ok = fairplay
-                .open_key(c"0", PREFETCH_KEY, &Canceller::default())
-                .is_ok();
-            log::info!(
-                "FairPlay prefetch key context warmed in {:?} (ok={ok})",
-                begun.elapsed()
-            );
-        };
-        if let Err(e) = thread::Builder::new()
-            .name("lyra-fairplay-warm".into())
-            .stack_size(FFI_STACK_SIZE)
-            .spawn(warm)
-        {
-            log::warn!("could not warm the FairPlay prefetch key: {e}");
-        }
+        self.warm_worker
+            .enqueue(self, "0", PREFETCH_KEY_STR, Canceller::default(), true);
     }
 
     /// Signs the running session in again (another account, or one that expired) with
@@ -520,45 +707,39 @@ struct AskGuard;
 
 impl AskGuard {
     fn install(ask: Ask) -> AskGuard {
-        *ASK.lock().unwrap_or_else(PoisonError::into_inner) = Some(ask);
+        *lock(&ASK) = Some(ask);
         AskGuard
     }
 }
 
 impl Drop for AskGuard {
     fn drop(&mut self) {
-        *ASK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *lock(&ASK) = None;
     }
 }
 
-/// Starts FairPlay (session reuse when `login` is None) or signs in. A sign-in also runs
-/// when FairPlay is already up: hybris_fairplay_init then signs the running session in with
-/// the new credentials (another account, or one that expired), through [`FairPlay::sign_in`],
-/// which owns the [`FfiLock`]. Blocks on an [`FFI_STACK_SIZE`] thread; with `login`, for as long as `Ask`
-/// blocks waiting for a code. Errors carry Apple's wording in `Error::Native` when it gave
-/// some (`SIGN_IN_CANCELLED` when no code was given).
+/// Starts FairPlay (session reuse when `login` is None) or signs in (also when FairPlay
+/// is already up, via [`FairPlay::sign_in`] under [`FfiLock`]). When `spawn_ffi` is true,
+/// runs the native call on an [`FFI_STACK_SIZE`] thread; otherwise the caller already has one.
 pub(crate) fn start_session(
     paths: &Paths,
     login: Option<(&signin::Login, Ask)>,
+    spawn_ffi: bool,
 ) -> Result<Arc<FairPlay>, Error> {
-    let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut started = lock(&STARTED);
     if let Some(fairplay) = started.fairplay.clone() {
         let Some((login, ask)) = login else {
             return Ok(fairplay);
         };
         // A sign-out removed mpl_db/; storeservicescore needs it to save the account.
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(paths.base_dir.join("mpl_db"))?;
+        session::mkdir_private(&paths.base_dir.join("mpl_db"))?;
         let device_info = session::ensure_device_info(&paths.base_dir)?;
-        on_ffi_thread("lyra-fairplay-signin", || {
-            fairplay.sign_in(paths, &device_info, login, ask)
-        })?;
+        let run = || fairplay.sign_in(paths, &device_info, login, ask);
+        run_ffi(spawn_ffi, "lyra-fairplay-signin", run)?;
         return Ok(fairplay);
     }
 
-    let lock = session::lock(&paths.base_dir)?;
+    let session_lock = session::lock(&paths.base_dir)?;
     let device_info = match login {
         None => {
             if !paths.base_dir.join(session::SESSION_READY).is_file() {
@@ -570,10 +751,7 @@ pub(crate) fn start_session(
             session::device_info(&paths.base_dir)?
         }
         Some(_) => {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(paths.base_dir.join("mpl_db"))?;
+            session::mkdir_private(&paths.base_dir.join("mpl_db"))?;
             session::ensure_device_info(&paths.base_dir)?
         }
     };
@@ -593,21 +771,16 @@ pub(crate) fn start_session(
     }
     session::clear_key_store(&paths.base_dir)?;
 
-    let api = match started.api {
-        Some(api) => api,
-        None => {
-            let api: &'static ffi::Api = Box::leak(Box::new(android::api()));
-            started.api = Some(api);
-            api
-        }
-    };
+    let api = *started
+        .api
+        .get_or_insert_with(|| Box::leak(Box::new(android::api())));
 
     let begun = Instant::now();
     let _ask = login
         .as_ref()
         .map(|(_, ask)| AskGuard::install(ask.clone()));
     let login = login.map(|(login, _)| login);
-    on_ffi_thread("lyra-fairplay-init", || {
+    run_ffi(spawn_ffi, "lyra-fairplay-init", || {
         init(api, paths, &device_info, login)
     })?;
     log::info!(
@@ -616,24 +789,22 @@ pub(crate) fn start_session(
         begun.elapsed()
     );
 
-    let fairplay = Arc::new(FairPlay {
-        api,
-        ffi: FfiLock::new(),
-        keys: Mutex::new(HashMap::new()),
-        base_dir: paths.base_dir.clone(),
-        _lock: lock,
-    });
+    let fairplay = FairPlay::new_session(api, paths.base_dir.clone(), session_lock);
     started.fairplay = Some(fairplay.clone());
     drop(started);
     fairplay.warm_prefetch_key();
     Ok(fairplay)
 }
 
-/// Runs `f` on a thread with [`FFI_STACK_SIZE`] of stack and waits for it.
-fn on_ffi_thread<T: Send>(
+/// Runs `f` directly or on a scoped [`FFI_STACK_SIZE`] thread when `spawn` is true.
+fn run_ffi<T: Send>(
+    spawn: bool,
     name: &str,
     f: impl FnOnce() -> Result<T, Error> + Send,
 ) -> Result<T, Error> {
+    if !spawn {
+        return f();
+    }
     thread::scope(|s| {
         thread::Builder::new()
             .name(name.into())
@@ -672,13 +843,14 @@ fn fairplay_init(
     let base = path_cstring(&paths.base_dir, "session directory")?;
     let lib64 = path_cstring(&paths.lib64_dir, "lib64 directory")?;
     let device = CString::new(device_info).map_err(|_| Error::Nul("device info"))?;
-    let creds = match login {
-        Some(login) => Some((
-            SecretCString::new(login.email.expose(), "Apple ID")?,
-            SecretCString::new(login.password.expose(), "password")?,
-        )),
-        None => None,
-    };
+    let creds = login
+        .map(|l| {
+            Ok::<_, Error>((
+                SecretCString::new(l.email.expose(), "Apple ID")?,
+                SecretCString::new(l.password.expose(), "password")?,
+            ))
+        })
+        .transpose()?;
     let (user, pass) = match &creds {
         Some((user, pass)) => (user.0.as_ptr(), pass.0.as_ptr()),
         None => (ptr::null(), ptr::null()),
@@ -724,8 +896,6 @@ fn init(
     let lib64 = path_cstring(&paths.lib64_dir, "lib64 directory")?;
     let linker = path_cstring(&paths.linker_dir, "linker directory")?;
     let device = CString::new(device_info).map_err(|_| Error::Nul("device info"))?;
-
-    // The credentials go to hybris_fairplay_init alone.
     let config = ffi::DrmConfig {
         base_directory: base.as_ptr(),
         lib64_directory: ptr::null(),
@@ -747,7 +917,6 @@ fn init(
         // SAFETY: drm_init succeeded; drm_shutdown does nothing to a loaded session.
         unsafe { (api.drm_shutdown)() }
     };
-
     let core = path_cstring(&paths.library, "libhybris-core.so path")?;
     // SAFETY: NUL-terminated paths that outlive the call.
     let ret = unsafe { (api.hybris_backend_init)(linker.as_ptr(), lib64.as_ptr(), core.as_ptr()) };
@@ -757,7 +926,6 @@ fn init(
             "the Android runtime could not start (code {ret})"
         )));
     }
-
     fairplay_init(api, paths, device_info, login).inspect_err(|_| shutdown())
 }
 
@@ -797,14 +965,13 @@ unsafe extern "C" fn auth_callback(
     buf.fill(0);
     // SAFETY: the library passes NULL or a NUL-terminated challenge type.
     let kind = unsafe { lossy(kind) };
-    let ask = ASK.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let Some(ask) = ask else {
+    let Some(ask) = lock(&ASK).clone() else {
         log::warn!("Apple asked for {kind:?} with no sign-in in progress; cancelling it");
         return;
     };
-    let reply =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(&kind))).unwrap_or_default();
-    let mut reply = reply.into_bytes();
+    let mut reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(&kind)))
+        .unwrap_or_default()
+        .into_bytes();
     let n = reply.len().min(size - 1);
     buf[..n].copy_from_slice(&reply[..n]);
     signin::zero(&mut reply);
@@ -843,54 +1010,48 @@ impl Decryptor {
 
 impl lyra_stream::SampleDecryptor for Decryptor {
     fn open_key(&mut self, adam_id: &str, key_uri: &str) -> lyra_stream::Result<()> {
-        let nul = |what| lyra_stream::Error::Decrypt(format!("{what} contains a NUL byte"));
-        let adam = CString::new(adam_id).map_err(|_| nul("adam id"))?;
-        let uri = CString::new(key_uri).map_err(|_| nul("key URI"))?;
-        self.key = None;
-        match self.fairplay.open_key(&adam, &uri, &self.cancel) {
-            Ok(key) => {
-                self.key = Some(key);
-                Ok(())
+        for (val, what) in [(adam_id, "adam id"), (key_uri, "key URI")] {
+            if val.as_bytes().contains(&0) {
+                return Err(lyra_stream::Error::Decrypt(format!(
+                    "{what} contains a NUL byte"
+                )));
             }
-            Err(KeyFailure::SigningIn) => Err(lyra_stream::Error::Decrypt(SIGNING_IN.into())),
-            Err(KeyFailure::Cancelled) => {
-                Err(lyra_stream::Error::Decrypt("the track was stopped".into()))
-            }
-            Err(KeyFailure::Failed) => Err(lyra_stream::Error::Decrypt(
-                "FairPlay could not open the playback key".into(),
-            )),
         }
+        self.key = None;
+        self.key = Some(
+            self.fairplay
+                .open_key_str(adam_id, key_uri, &self.cancel)
+                .map_err(|e| {
+                    lyra_stream::Error::Decrypt(
+                        match e {
+                            KeyFailure::SigningIn => SIGNING_IN,
+                            KeyFailure::Cancelled => "the track was stopped",
+                            KeyFailure::Failed => "FairPlay could not open the playback key",
+                        }
+                        .into(),
+                    )
+                })?,
+        );
+        Ok(())
     }
 
     fn warm_key(&self, adam_id: &str, key_uri: &str) {
-        let (Ok(adam), Ok(uri)) = (CString::new(adam_id), CString::new(key_uri)) else {
+        if adam_id.as_bytes().contains(&0) || key_uri.as_bytes().contains(&0) {
             return;
-        };
-        let fairplay = self.fairplay.clone();
-        let cancel = self.cancel.clone();
-        let warm = move || {
-            let started = Instant::now();
-            let ok = fairplay.open_key(&adam, &uri, &cancel).is_ok();
-            log::debug!(
-                "FairPlay track key warm-up finished in {:?} (ok={ok})",
-                started.elapsed()
-            );
-        };
-        if let Err(e) = thread::Builder::new()
-            .name("lyra-fairplay-warm-track".into())
-            .stack_size(FFI_STACK_SIZE)
-            .spawn(warm)
-        {
-            log::warn!("could not spawn FairPlay track key warm-up: {e}");
         }
+        self.fairplay.warm_worker.enqueue(
+            &self.fairplay,
+            adam_id,
+            key_uri,
+            self.cancel.clone(),
+            false,
+        );
     }
 
     fn decrypt(&mut self, data: &mut [u8]) -> lyra_stream::Result<()> {
-        let Some(key) = &self.key else {
-            return Err(lyra_stream::Error::Decrypt(
-                "no FairPlay key is open".into(),
-            ));
-        };
+        let key = self
+            .key
+            .ok_or_else(|| lyra_stream::Error::Decrypt("no FairPlay key is open".into()))?;
         if data.is_empty() {
             return Ok(());
         }
@@ -951,9 +1112,7 @@ pub(crate) mod tests {
     /// Serializes the tests that use process-wide state (`ASK`, the mock library's counters).
     pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock(&SERIAL)
     }
 
     #[test]
@@ -971,18 +1130,13 @@ pub(crate) mod tests {
         let _serial = serial();
         let call = |size: usize| {
             let mut buf = vec![b'x' as c_char; size];
+            let sz = c_int::try_from(size).unwrap();
             // SAFETY: a NUL-terminated kind and a writable buffer of `size` bytes.
             unsafe {
-                super::auth_callback(
-                    c"2fa".as_ptr(),
-                    buf.as_mut_ptr(),
-                    c_int::try_from(size).unwrap(),
-                    std::ptr::null_mut(),
-                )
+                super::auth_callback(c"2fa".as_ptr(), buf.as_mut_ptr(), sz, std::ptr::null_mut())
             };
             buf.iter().map(|&c| c as u8).collect::<Vec<u8>>()
         };
-        // No sign-in in progress: an empty answer, which cancels.
         assert_eq!(call(8), vec![0; 8]);
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = asked.clone();
@@ -999,9 +1153,9 @@ pub(crate) mod tests {
 
     #[test]
     fn busy_names_the_pid() {
-        let e = super::Error::Busy { pid: Some(42) };
+        let e = super::Error::Busy { pid: Some(42) }.to_string();
         assert_eq!(
-            e.to_string(),
+            e,
             "another Lyra process is using the FairPlay session (pid 42); quit it to stream here"
         );
     }

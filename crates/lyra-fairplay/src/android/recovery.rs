@@ -9,8 +9,9 @@
 //!
 //! Apple's callbacks must return at once, so they only queue work here.
 
+use crate::{lock, wait_while};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -40,20 +41,18 @@ pub fn start() -> Result<(), String> {
     if STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    let spawned = thread::Builder::new()
-        .name("lyra-fairplay-recovery".into())
-        .stack_size(crate::FFI_STACK_SIZE)
-        .spawn(worker);
-    spawned.map(drop).map_err(|e| {
-        STARTED.store(false, Ordering::SeqCst);
-        log::error!("could not start FairPlay lease recovery: {e}");
-        format!("FairPlay could not start its lease recovery ({e})")
-    })
+    crate::spawn_ffi("lyra-fairplay-recovery", worker)
+        .map(drop)
+        .map_err(|e| {
+            STARTED.store(false, Ordering::SeqCst);
+            log::error!("could not start FairPlay lease recovery: {e}");
+            format!("FairPlay could not start its lease recovery ({e})")
+        })
 }
 
 /// A sign-in renewed the whole session: forget queued refreshes and a lost lease.
 pub fn reset() {
-    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = 0;
+    *lock(&PENDING) = 0;
     LEASE_LOST.store(false, Ordering::SeqCst);
     STATE.store(RUNNING, Ordering::SeqCst);
 }
@@ -91,7 +90,7 @@ pub fn playback_failed() {
 }
 
 fn schedule() {
-    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    *lock(&PENDING) += 1;
     // Requests are refused from now on, not only once the worker wakes.
     STATE.store(SCHEDULED, Ordering::SeqCst);
     WAKE.notify_one();
@@ -101,10 +100,7 @@ fn worker() {
     let mut failures = 0usize;
     loop {
         {
-            let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut pending = WAKE
-                .wait_while(pending, |n| *n == 0)
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut pending = wait_while(&WAKE, lock(&PENDING), |n| *n == 0);
             // A burst of events makes one refresh.
             *pending = 0;
         }
@@ -124,7 +120,7 @@ fn worker() {
             STATE.store(FAILED, Ordering::SeqCst);
             log::warn!("FairPlay recovery failed ({failures} in a row); retrying");
             // No further event may come (a transient network failure): retry on our own.
-            *PENDING.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            *lock(&PENDING) += 1;
         }
     }
 }

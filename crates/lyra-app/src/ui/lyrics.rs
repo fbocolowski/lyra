@@ -1,9 +1,7 @@
 //! Synced lyrics: the inspector drawer and full-screen Now Playing.
 //!
-//! Lines are laid out from measured wrapped heights (not character estimates), so the active
-//! line rests at a steady anchor however long its neighbours wrap. Lines with word timing fill
-//! word by word: sung words full ink, the word being sung sweeps across its glyphs with a soft
-//! feathered edge, words still to come stay dim. Untimed lyrics are a plain scrollable column.
+//! Lines are laid out from measured wrapped heights so the active line rests at a steady anchor.
+//! Word-timed lines sweep across glyphs with a soft feathered edge; inactive lines are memoized.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -11,58 +9,163 @@ use std::sync::Arc;
 
 use lyra_core::{LyricLine, LyricWord, Lyrics};
 use rune::text::Span;
-use rune::{Beat, Color, El, LoopSpec, Sequence, col, el, row, text};
+use rune::{Beat, Color, El, LoopSpec, Sequence, col, el, memo, row, text};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::Lyra;
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::ui::kit::ic;
+use crate::ui::kit;
 
-/// Drawer geometry, shared with the tick's follow-scroll so both agree to the point.
 pub const DRAWER_PAD_X: f32 = 20.0;
 pub const DRAWER_PAD_Y: f32 = 16.0;
 pub const DRAWER_GAP: f32 = 12.0;
 const DRAWER_DOT: f32 = 6.0;
-/// Where the drawer rests the active line's top, from the top of its viewport.
 pub const DRAWER_ANCHOR: f32 = 96.0;
 
 const BIG_GAP: f32 = 22.0;
 const BIG_DOT: f32 = 11.0;
-/// The active line's centre rests this far down the full-screen panel.
 const BIG_ANCHOR: f32 = 0.36;
-/// Glyphs over which the word fill's edge fades from lit to dim.
 const FEATHER: f32 = 1.8;
-/// How long a hand-scroll keeps auto-follow from pulling the active line back.
 pub const HOLD_SECS: f64 = 5.0;
 pub const FS_SCROLL: &str = "fs-lyric-scroll";
-/// Silence between two sung lines that draws the instrumental dots.
 pub const GAP_MS: u64 = 5_000;
 const BG_BIG: f32 = 22.0;
 const BG_DRAWER: f32 = 13.0;
 
-struct HeightMemo {
+#[derive(Clone)]
+struct LyricsMeta {
+    fp: u64,
+    has_words: Arc<[bool]>,
+    has_bg: Arc<[bool]>,
+    ends_right: Option<Arc<[bool]>>,
+}
+
+#[derive(Clone)]
+struct ColumnMemo {
     key: u64,
     heights: Arc<[f32]>,
+    tops: Arc<[f32]>,
+}
+
+#[derive(Clone, Copy)]
+struct SweepGeometry {
+    key: u64,
+    a: usize,
+    b: usize,
+    x: f32,
+    width: f32,
+    block_min: f32,
+    left: f32,
+    right: f32,
 }
 
 thread_local! {
-    static HEIGHT_MEMO: RefCell<[Option<HeightMemo>; 2]> = const { RefCell::new([None, None]) };
+    static META_MEMO: RefCell<[Option<LyricsMeta>; 2]> = const { RefCell::new([None, None]) };
+    static COLUMN_MEMO: RefCell<[Option<ColumnMemo>; 2]> = const { RefCell::new([None, None]) };
+    static SWEEP_MEMO: RefCell<[Option<SweepGeometry>; 2]> = const { RefCell::new([None, None]) };
 }
 
-/// Laid-out height of every line at `w` points, as the runtime will wrap it.
-/// Repeated calls for the same lyrics and width reuse the last measurement: the fullscreen
-/// column asks again on every word-fill frame.
-pub fn line_heights(ly: &Lyrics, style: rune::TextStyle, w: f32, blank_h: f32) -> Arc<[f32]> {
-    let key = height_key(ly, w, blank_h, style.line_height);
-    if let Some(hit) = HEIGHT_MEMO.with(|memo| {
-        memo.borrow().iter().find_map(|slot| {
-            slot.as_ref()
-                .filter(|s| s.key == key)
-                .map(|s| Arc::clone(&s.heights))
-        })
-    }) {
+fn lru2_get<T: Clone>(
+    slot: &'static std::thread::LocalKey<RefCell<[Option<T>; 2]>>,
+    pred: impl Fn(&T) -> bool,
+) -> Option<T> {
+    slot.with(|m| {
+        m.borrow()
+            .iter()
+            .find_map(|s| s.as_ref().filter(|v| pred(v)).cloned())
+    })
+}
+
+fn lru2_put<T>(slot: &'static std::thread::LocalKey<RefCell<[Option<T>; 2]>>, val: T) {
+    slot.with(|m| {
+        let mut m = m.borrow_mut();
+        m.swap(0, 1);
+        m[0] = Some(val);
+    });
+}
+
+fn mix_u64(acc: u64, v: u64) -> u64 {
+    acc.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(v)
+}
+
+fn mix_bytes(mut acc: u64, bytes: &[u8]) -> u64 {
+    acc = mix_u64(acc, bytes.len() as u64);
+    for chunk in bytes.chunks(8) {
+        let mut word = 0u64;
+        for (j, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (j * 8);
+        }
+        acc = mix_u64(acc, word);
+    }
+    acc
+}
+
+fn lyrics_fingerprint(ly: &Lyrics) -> u64 {
+    let mut fp = mix_u64(ly.lines.len() as u64, u64::from(ly.synced));
+    for line in &ly.lines {
+        fp = mix_u64(fp, line.start_ms);
+        fp = mix_u64(fp, line.end_ms);
+        fp = mix_bytes(fp, line.text.as_bytes());
+        match line.agent.as_deref() {
+            Some(agent) => {
+                fp = mix_u64(fp, 1);
+                fp = mix_bytes(fp, agent.as_bytes());
+            }
+            None => fp = mix_u64(fp, 0),
+        }
+        fp = mix_u64(fp, line.words.len() as u64);
+        for word in &line.words {
+            fp = mix_u64(fp, word.start_ms);
+            fp = mix_u64(fp, word.end_ms);
+            fp = mix_u64(fp, u64::from(word.background));
+            fp = mix_bytes(fp, word.text.as_bytes());
+        }
+    }
+    fp
+}
+
+fn lyrics_meta(ly: &Lyrics, fp: u64) -> LyricsMeta {
+    if let Some(hit) = lru2_get(&META_MEMO, |m| m.fp == fp) {
         return hit;
+    }
+    let meta = LyricsMeta {
+        fp,
+        has_words: ly.lines.iter().map(has_words).collect::<Vec<_>>().into(),
+        has_bg: ly
+            .lines
+            .iter()
+            .map(|l| l.words.iter().any(|w| w.background))
+            .collect::<Vec<_>>()
+            .into(),
+        ends_right: ends_right_opt(&ly.lines).map(Arc::from),
+    };
+    lru2_put(&META_MEMO, meta.clone());
+    meta
+}
+
+fn column_layout(
+    ly: &Lyrics,
+    fp: u64,
+    style: rune::TextStyle,
+    w: f32,
+    gap: f32,
+    blank_h: f32,
+    synced: bool,
+) -> (Arc<[f32]>, Arc<[f32]>) {
+    let key = [
+        fp,
+        w.to_bits() as u64,
+        blank_h.to_bits() as u64,
+        style.line_height.to_bits() as u64,
+        style.size.to_bits() as u64,
+        gap.to_bits() as u64,
+        u64::from(synced),
+    ]
+    .into_iter()
+    .fold(0u64, mix_u64);
+    if let Some(hit) = lru2_get(&COLUMN_MEMO, |c| c.key == key) {
+        return (hit.heights, hit.tops);
     }
     let heights: Arc<[f32]> = ly
         .lines
@@ -78,32 +181,22 @@ pub fn line_heights(ly: &Lyrics, style: rune::TextStyle, w: f32, blank_h: f32) -
         })
         .collect::<Vec<_>>()
         .into();
-    HEIGHT_MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        memo.swap(0, 1);
-        memo[0] = Some(HeightMemo {
+    let tops: Arc<[f32]> = column_tops(&ly.lines, &heights, gap, blank_h, synced).into();
+    lru2_put(
+        &COLUMN_MEMO,
+        ColumnMemo {
             key,
             heights: Arc::clone(&heights),
-        });
-    });
-    heights
+            tops: Arc::clone(&tops),
+        },
+    );
+    (heights, tops)
 }
 
-fn height_key(ly: &Lyrics, w: f32, blank_h: f32, line_h: f32) -> u64 {
-    let mut key = (w.to_bits() as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(blank_h.to_bits() as u64);
-    key = key
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(line_h.to_bits() as u64)
-        .wrapping_add(u64::from(ly.synced));
-    for line in &ly.lines {
-        key = key
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(line.text.len() as u64)
-            .wrapping_add(line.start_ms);
-    }
-    key
+#[cfg(test)]
+pub fn line_heights(ly: &Lyrics, style: rune::TextStyle, w: f32, blank_h: f32) -> Arc<[f32]> {
+    let fp = lyrics_fingerprint(ly);
+    column_layout(ly, fp, style, w, BIG_GAP, blank_h, ly.synced).0
 }
 
 pub fn drawer_blank_h() -> f32 {
@@ -127,8 +220,6 @@ impl HandScroll {
         }
     }
 
-    /// Records a hand-driven scroll (`Direct` / `Momentum`) at `now`. Programmatic scrolls
-    /// pass `by_hand = false` and leave the hold clock alone.
     pub fn note(&self, by_hand: bool, now: f64) {
         if by_hand {
             self.at.set(now);
@@ -153,7 +244,6 @@ pub fn note_scroll(hand: &HandScroll, pos: rune::ScrollPos) {
     hand.note(by_hand, now);
 }
 
-/// A long silence between two sung lines, where the instrumental dots sit.
 pub fn instrumental_gap(prev: &LyricLine, next: &LyricLine) -> bool {
     !prev.text.trim().is_empty()
         && !next.text.trim().is_empty()
@@ -164,7 +254,6 @@ pub fn gap_before(lines: &[LyricLine], i: usize, synced: bool) -> bool {
     i > 0 && synced && instrumental_gap(&lines[i - 1], &lines[i])
 }
 
-/// Top of each line. A long instrumental gap inserts a dot row (and the column's gap around it).
 pub fn column_tops(
     lines: &[LyricLine],
     heights: &[f32],
@@ -187,41 +276,45 @@ pub fn column_tops(
     tops
 }
 
-/// Padding that rests line 0's centre on `anchor` when the scroll offset is 0.
 pub fn lead_pad(heights: &[f32], anchor: f32) -> f32 {
-    let mid0 = heights.first().copied().unwrap_or(0.0) * 0.5;
-    (anchor - mid0).max(0.0)
+    (anchor - heights.first().copied().unwrap_or(0.0) * 0.5).max(0.0)
 }
 
-/// Full-screen lyric type, line gap and anchor (fraction of height). Small or narrow windows
-/// get a compact size so a line still fits; layout and scrolling must agree on this.
 fn fs_metrics(w: f32, h: f32) -> (rune::TextStyle, f32, f32) {
     if h < 360.0 || w < 440.0 {
-        let style = rune::tok::TextStyle::new(24.0, 750.0)
-            .tracking(-0.4)
-            .lh(32.0);
-        (style, 16.0, 0.42)
+        (
+            rune::tok::TextStyle::new(24.0, 750.0)
+                .tracking(-0.4)
+                .lh(32.0),
+            16.0,
+            0.42,
+        )
     } else {
         (theme::LYRIC, BIG_GAP, BIG_ANCHOR)
     }
 }
 
-/// Scroll offset for the full-screen column, so line `i`'s centre meets the anchor.
 pub fn fs_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize) -> f32 {
     let (style, gap, _) = fs_metrics(w, h);
-    let heights = line_heights(ly, style, w, big_blank_h());
-    let tops = column_tops(&ly.lines, &heights, gap, big_blank_h(), true);
+    let fp = lyrics_fingerprint(ly);
+    let (heights, tops) = column_layout(ly, fp, style, w, gap, big_blank_h(), true);
     centered_scroll(&tops, &heights, i)
 }
 
-/// Scroll offset for the drawer, so line `i`'s top rests on [`DRAWER_ANCHOR`].
 pub fn drawer_scroll_y(ly: &Lyrics, w: f32, i: usize) -> f32 {
-    let heights = line_heights(ly, crate::theme::LYRIC_DRAWER, w, drawer_blank_h());
-    let tops = column_tops(&ly.lines, &heights, DRAWER_GAP, drawer_blank_h(), ly.synced);
+    let fp = lyrics_fingerprint(ly);
+    let (_, tops) = column_layout(
+        ly,
+        fp,
+        theme::LYRIC_DRAWER,
+        w,
+        DRAWER_GAP,
+        drawer_blank_h(),
+        ly.synced,
+    );
     (DRAWER_PAD_Y + tops.get(i).copied().unwrap_or(0.0) - DRAWER_ANCHOR).max(0.0)
 }
 
-/// Scroll offset that puts line `i`'s centre on the anchor, matching [`lead_pad`].
 pub fn centered_scroll(tops: &[f32], heights: &[f32], i: usize) -> f32 {
     let h = heights.get(i).copied().unwrap_or(0.0);
     let top = tops.get(i).copied().unwrap_or(0.0);
@@ -229,8 +322,6 @@ pub fn centered_scroll(tops: &[f32], heights: &[f32], i: usize) -> f32 {
     (top + h * 0.5 - mid0).max(0.0)
 }
 
-/// Second (and later odd) singers align to the end. Returns `None` when fewer than two
-/// distinct singers appear so single-singer tracks skip allocating a `Vec<bool>` every frame.
 fn ends_right_opt(lines: &[LyricLine]) -> Option<Vec<bool>> {
     let mut order: Vec<&str> = Vec::new();
     for line in lines {
@@ -246,25 +337,21 @@ fn ends_right_opt(lines: &[LyricLine]) -> Option<Vec<bool>> {
     Some(
         lines
             .iter()
-            .map(|line| {
-                line.agent.as_deref().is_some_and(|agent| {
-                    order
-                        .iter()
-                        .position(|known| *known == agent)
-                        .is_some_and(|at| at % 2 == 1)
-                })
+            .map(|l| {
+                l.agent
+                    .as_deref()
+                    .and_then(|a| order.iter().position(|k| *k == a))
+                    .is_some_and(|at| at % 2 == 1)
             })
             .collect(),
     )
 }
 
-/// Second (and later odd) singers align to the end. One singer, or none, stays at the start.
 #[cfg(test)]
 pub fn ends_right(lines: &[LyricLine]) -> Vec<bool> {
     ends_right_opt(lines).unwrap_or_else(|| vec![false; lines.len()])
 }
 
-/// Resting opacity and soft focus, relative to the singer’s current line.
 fn focus(cur: Option<usize>, i: usize, reduced: bool) -> (f32, f32) {
     let Some(current) = cur else {
         return (0.50, 0.0);
@@ -287,29 +374,27 @@ fn focus(cur: Option<usize>, i: usize, reduced: bool) -> (f32, f32) {
     (opacity, blur)
 }
 
-/// Interpolate focus along the same path as the scroll. In timed lines, let
-/// the incoming word sweep own the brightness rather than fading it twice.
 fn moving_focus(s: &Lyra, i: usize, reduced: bool, timed: bool) -> (f32, f32) {
     let still = focus(s.lyric_line, i, reduced);
     let Some((from, f)) = s.lyric_transition() else {
         return still;
     };
-    let (old_alpha, old_blur) = focus(Some(from), i, reduced);
-    let (new_alpha, new_blur) = focus(Some(from + 1), i, reduced);
+    let (old_a, old_b) = focus(Some(from), i, reduced);
+    let (new_a, new_b) = focus(Some(from + 1), i, reduced);
     let alpha = if timed && i == from + 1 {
         still.0
     } else {
-        old_alpha + (new_alpha - old_alpha) * f
+        old_a + (new_a - old_a) * f
     };
-    (alpha, old_blur + (new_blur - old_blur) * f)
+    (alpha, old_b + (new_b - old_b) * f)
 }
 
-/// Whether a line carries usable word timing (its words spell out the line exactly).
 pub fn has_words(l: &LyricLine) -> bool {
     !l.words.is_empty()
-        && l.words.iter().try_fold(l.text.as_str(), |rest, w| {
-            rest.strip_prefix(w.text.as_str())
-        }) == Some("")
+        && l.words
+            .iter()
+            .try_fold(l.text.as_str(), |r, w| r.strip_prefix(w.text.as_str()))
+            == Some("")
 }
 
 fn voice(span: Span, word: &LyricWord, bg_size: f32) -> Span {
@@ -320,9 +405,6 @@ fn voice(span: Span, word: &LyricWord, bg_size: f32) -> Span {
     }
 }
 
-/// Colour spans for a line being sung at `pos` ms: sung words `lit`, the current word swept
-/// glyph by glyph with a soft feathered edge, the rest `dim`. Background vocals stay smaller
-/// and italic, and never reach full ink.
 fn word_spans(l: &LyricLine, pos: f64, lit: Color, dim: Color, bg_size: f32) -> Vec<Span> {
     let mut spans = Vec::with_capacity(l.words.len() + 8);
     let mut at = 0usize;
@@ -341,8 +423,6 @@ fn word_spans(l: &LyricLine, pos: f64, lit: Color, dim: Color, bg_size: f32) -> 
             spans.push(voice(Span::new(at, at + len).color(dim), w, bg_size));
         } else {
             let f = ((pos - s) / (e - s)) as f32;
-            // Spaces carry no ink. Keep the full duration for the sung text,
-            // including one-letter syllables, and never split a grapheme.
             let visible = w.text.trim();
             let lead = w.text.len() - w.text.trim_start().len();
             let n = visible.graphemes(true).count().max(1) as f32;
@@ -370,38 +450,15 @@ fn word_spans(l: &LyricLine, pos: f64, lit: Color, dim: Color, bg_size: f32) -> 
     spans
 }
 
-/// Word paint for `l`: the fill sweep when it is active, or quieter background vocals on a
-/// line that is waiting.
-fn line_spans(
-    s: &Lyra,
-    l: &LyricLine,
-    on: bool,
-    lit: Color,
-    dim: Color,
-    bg_size: f32,
-) -> Option<Vec<Span>> {
-    if !has_words(l) {
-        return None;
-    }
-    if on {
-        let pos = s.lyric_fill_ms?;
-        return Some(word_spans(l, pos, lit, dim, bg_size));
-    }
-    l.words
-        .iter()
-        .any(|w| w.background)
-        .then(|| word_spans(l, -1.0, lit, dim, bg_size))
-}
-
-/// Short syllables barely move. A held note rises once and eases back to
-/// the baseline. Sampling the playhead also freezes the effect on pause.
 fn emphasis(progress: f32, duration_ms: f32) -> f32 {
     let sustain = ((duration_ms - 160.0) / 750.0).clamp(0.0, 1.0);
-    let envelope = (std::f32::consts::PI * progress).sin().max(0.0);
-    envelope * envelope * (0.12 + 0.88 * sustain)
+    let env = (std::f32::consts::PI * progress).sin().max(0.0);
+    env * env * (0.12 + 0.88 * sustain)
 }
 
 struct Ink {
+    fp: u64,
+    line_idx: usize,
     lit: Color,
     dim: Color,
     style: rune::TextStyle,
@@ -422,32 +479,33 @@ impl Ink {
             })
     }
 
-    /// Lay out the complete sentence once. Only the sung word is painted
-    /// separately, at its shaped caret, so the lift never moves its neighbours.
-    /// Mixed voices and bidirectional lines keep Rune's full shaping and spans.
-    fn sweep(&self, l: &LyricLine, pos: f64) -> Option<El> {
-        if l.words.iter().any(|w| w.background)
-            || l.text
-                .chars()
-                .any(|c| matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfeff))
-        {
-            return None;
-        }
-        let mut byte = 0;
-        let active = l.words.iter().find(|w| {
-            if w.start_ms as f64 <= pos && pos < w.end_ms as f64 {
-                return true;
-            }
-            byte += w.text.len();
-            false
-        })?;
+    fn sweep_geometry(
+        &self,
+        l: &LyricLine,
+        word_idx: usize,
+        byte: usize,
+        active: &LyricWord,
+    ) -> Option<SweepGeometry> {
         let syllable = active.text.trim();
         if syllable.is_empty() {
             return None;
         }
         let start = byte + active.text.len() - active.text.trim_start().len();
         let stop = start + syllable.len();
-        // Multiple timed syllables in one printed word share a single baseline.
+        let key = [
+            self.fp,
+            self.line_idx as u64,
+            word_idx as u64,
+            self.width.to_bits() as u64,
+            self.style.size.to_bits() as u64,
+            self.style.line_height.to_bits() as u64,
+            u64::from(self.end),
+        ]
+        .into_iter()
+        .fold(0u64, mix_u64);
+        if let Some(hit) = lru2_get(&SWEEP_MEMO, |g| g.key == key) {
+            return Some(hit);
+        }
         let a = l.text[..start]
             .trim_end_matches(|c: char| !c.is_whitespace())
             .len();
@@ -473,18 +531,55 @@ impl Ink {
         if width < 1.0 || x + width > self.width + 2.0 {
             return None;
         }
-
-        let duration = (active.end_ms - active.start_ms) as f32;
-        let progress = (pos - active.start_ms as f64) as f32 / duration;
         let left = caret(word, start - a);
         let right = if stop == b {
             width
         } else {
             caret(word, stop - a)
         };
-        let feather = (self.style.size * 0.44).min(width * 0.45);
-        let from = if a == start { -feather } else { left };
-        let to = if b == stop { width + feather } else { right };
+        let geom = SweepGeometry {
+            key,
+            a,
+            b,
+            x,
+            width,
+            block_min: row.block_min,
+            left,
+            right,
+        };
+        lru2_put(&SWEEP_MEMO, geom);
+        Some(geom)
+    }
+
+    fn sweep(&self, l: &LyricLine, pos: f64, has_bg: bool) -> Option<El> {
+        if has_bg
+            || l.text
+                .chars()
+                .any(|c| matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfeff))
+        {
+            return None;
+        }
+        let mut byte = 0;
+        let (word_idx, active) = l.words.iter().enumerate().find(|(_, w)| {
+            if w.start_ms as f64 <= pos && pos < w.end_ms as f64 {
+                return true;
+            }
+            byte += w.text.len();
+            false
+        })?;
+        let g = self.sweep_geometry(l, word_idx, byte, active)?;
+        let syllable = active.text.trim();
+        let start = byte + active.text.len() - active.text.trim_start().len();
+        let stop = start + syllable.len();
+        let duration = (active.end_ms - active.start_ms) as f32;
+        let progress = (pos - active.start_ms as f64) as f32 / duration;
+        let feather = (self.style.size * 0.44).min(g.width * 0.45);
+        let from = if g.a == start { -feather } else { g.left };
+        let to = if g.b == stop {
+            g.width + feather
+        } else {
+            g.right
+        };
         let edge = from + (to - from) * progress;
         let ink_at = |x: f32| {
             self.dim.mix(
@@ -493,25 +588,23 @@ impl Ink {
             )
         };
         let lo = (edge - feather).max(0.0);
-        let hi = (edge + feather).min(width);
+        let hi = (edge + feather).min(g.width);
         let gradient = rune::Gradient::linear(
             std::f32::consts::FRAC_PI_2,
-            [(lo / width, ink_at(lo)), (hi / width, ink_at(hi))],
+            [(lo / g.width, ink_at(lo)), (hi / g.width, ink_at(hi))],
         );
         let strength = emphasis(progress, duration);
-        let lift = self.style.size * 0.085 * strength;
-        let grow = (0.042_f32).min(4.0 / width) * strength;
-        let front = text(word)
-            .key(format!("sung-{a}"))
+        let front = text(&l.text[g.a..g.b])
+            .key(format!("sung-{}", g.a))
             .font(self.style)
             .color(self.lit)
-            .w(width)
-            .pin(Some(x), Some(row.block_min), None, None)
+            .w(g.width)
+            .pin(Some(g.x), Some(g.block_min), None, None)
             .text_gradient(gradient)
             .origin(0.5, 0.75)
-            .scale(1.0 + grow)
+            .scale(1.0 + (0.042_f32).min(4.0 / g.width) * strength)
             .scale_motion(rune::Anim::INSTANT)
-            .offset(0.0, -lift)
+            .offset(0.0, -(self.style.size * 0.085 * strength))
             .offset_motion(rune::Anim::INSTANT)
             .text_shadow(
                 0.0,
@@ -521,10 +614,10 @@ impl Ink {
             )
             .a11y_hidden();
         let mut spans = Vec::with_capacity(2);
-        if a > 0 {
-            spans.push(Span::new(0, a).color(self.lit));
+        if g.a > 0 {
+            spans.push(Span::new(0, g.a).color(self.lit));
         }
-        spans.push(Span::new(a, b).color(self.lit.alpha(0.0)));
+        spans.push(Span::new(g.a, g.b).color(self.lit.alpha(0.0)));
         Some(
             el().w(self.width)
                 .child(self.base(l).color(self.dim).spans(spans))
@@ -532,20 +625,53 @@ impl Ink {
         )
     }
 
-    fn render(&self, s: &Lyra, l: &LyricLine, on: bool, bg: f32) -> El {
+    fn render(&self, s: &Lyra, l: &LyricLine, on: bool, timed: bool, has_bg: bool, bg: f32) -> El {
         if on
             && !s.reduce_motion
-            && has_words(l)
+            && timed
             && let Some(pos) = s.lyric_fill_ms
-            && let Some(swept) = self.sweep(l, pos)
+            && let Some(swept) = self.sweep(l, pos, has_bg)
         {
             return swept;
         }
         let base = self.base(l);
-        if let Some(sp) = line_spans(s, l, on, self.lit, self.dim, bg) {
-            return base.color(self.dim).spans(sp);
+        if timed {
+            if on && let Some(pos) = s.lyric_fill_ms {
+                return base
+                    .color(self.dim)
+                    .spans(word_spans(l, pos, self.lit, self.dim, bg));
+            }
+            if !on && has_bg {
+                return base
+                    .color(self.dim)
+                    .spans(word_spans(l, -1.0, self.lit, self.dim, bg));
+            }
         }
         base.color(if on { self.lit } else { self.dim })
+    }
+}
+
+fn seek_on_press(el: El, start: f64) -> El {
+    el.role("button")
+        .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
+            s.lyric_hand.clear();
+            s.seek_ms(start);
+            s.follow_lyrics(tx);
+        })
+}
+
+fn is_end(meta: &LyricsMeta, i: usize) -> bool {
+    meta.ends_right
+        .as_deref()
+        .and_then(|r| r.get(i).copied())
+        .unwrap_or(false)
+}
+
+fn maybe_memo<H: std::hash::Hash>(key: String, on: bool, ver: H, build: impl FnOnce() -> El) -> El {
+    if on {
+        build().key(key)
+    } else {
+        memo(key, ver, build)
     }
 }
 
@@ -553,7 +679,7 @@ impl Ink {
 
 pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
     let Some(ly) = s.current_lyrics() else {
-        return crate::ui::kit::empty_state(
+        return kit::empty_state(
             "no-lyrics",
             &icons::LYRICS,
             "No lyrics available",
@@ -561,9 +687,13 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
             t,
         );
     };
-    let cur = s.lyric_line;
-    let right = ends_right_opt(&ly.lines);
-    let pos = s.progress.position_ms(s.clock);
+    let (cur, pos, animate) = (
+        s.lyric_line,
+        s.progress.position_ms(s.clock),
+        s.is_playing() && !s.reduce_motion,
+    );
+    let fp = lyrics_fingerprint(ly);
+    let meta = lyrics_meta(ly, fp);
     let mut c = col()
         .key("lyrics-compact")
         .w_full()
@@ -573,14 +703,13 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
         .gap(DRAWER_GAP);
     for (i, l) in ly.lines.iter().enumerate() {
         if gap_before(&ly.lines, i, ly.synced) {
-            let prev = &ly.lines[i - 1];
-            let in_gap = pos >= prev.end_ms as f64 && pos < l.start_ms as f64;
+            let in_gap = pos >= ly.lines[i - 1].end_ms as f64 && pos < l.start_ms as f64;
             c = c.child(breath_dots(
                 &format!("g{i}"),
                 DRAWER_DOT,
                 in_gap,
+                in_gap && animate,
                 if in_gap { t.text } else { t.text3 },
-                s.reduce_motion,
             ));
         }
         let on = cur == Some(i);
@@ -589,175 +718,184 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
                 &format!("l{i}"),
                 DRAWER_DOT,
                 on,
+                on && animate,
                 if on { t.text } else { t.text3 },
-                s.reduce_motion,
             ));
             continue;
         }
         if !ly.synced {
-            c = c.child(
-                text(l.text.as_str())
-                    .key(format!("l{i}"))
-                    .font(theme::LYRIC_DRAWER)
-                    .color(t.text2)
-                    .w(w)
-                    .wrap()
-                    .selectable(true),
-            );
+            c = c.child(memo(
+                format!("l{i}"),
+                (fp, i, w.to_bits(), kit::color_bits(t.text2)),
+                || {
+                    text(l.text.as_str())
+                        .font(theme::LYRIC_DRAWER)
+                        .color(t.text2)
+                        .w(w)
+                        .wrap()
+                        .selectable(true)
+                },
+            ));
             continue;
         }
-        let start = l.start_ms as f64;
+        let (timed, has_bg, end) = (meta.has_words[i], meta.has_bg[i], is_end(&meta, i));
         let dim = match s.lyric_transition() {
             Some((from, f)) if i == from && !on => t.text.mix(t.text3, f),
-            Some((from, f)) if i == from + 1 && !on && !has_words(l) => t.text3.mix(t.text, f),
+            Some((from, f)) if i == from + 1 && !on && !timed => t.text3.mix(t.text, f),
             _ => t.text3,
         };
-        let end = right
-            .as_deref()
-            .and_then(|r| r.get(i).copied())
-            .unwrap_or(false);
-        let ink = Ink {
-            lit: t.text,
-            dim,
-            style: theme::LYRIC_DRAWER,
-            width: w,
-            end,
-        };
-        let line = ink
-            .render(s, l, on, BG_DRAWER)
-            .key(format!("l{i}"))
-            .label(l.text.as_str())
-            .motion(theme::GLIDE)
-            .hover_brightness(1.25)
-            .role("button")
-            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
-                s.lyric_hand.clear();
-                s.seek_ms(start);
-                s.follow_lyrics(tx);
-            });
-        c = c.child(line);
+        c = c.child(maybe_memo(
+            format!("l{i}"),
+            on,
+            (
+                fp,
+                i,
+                w.to_bits(),
+                end,
+                kit::color_bits(dim),
+                kit::color_bits(t.text),
+            ),
+            || {
+                let ink = Ink {
+                    fp,
+                    line_idx: i,
+                    lit: t.text,
+                    dim,
+                    style: theme::LYRIC_DRAWER,
+                    width: w,
+                    end,
+                };
+                seek_on_press(
+                    ink.render(s, l, on, timed, has_bg, BG_DRAWER)
+                        .label(l.text.as_str())
+                        .motion(theme::GLIDE)
+                        .hover_brightness(1.25),
+                    l.start_ms as f64,
+                )
+            },
+        ));
     }
     c
 }
 
 // ── Full screen ──────────────────────────────────────────────────────────────
 
-/// The active lyric stays in focus above centre. Hand scrolling makes the
-/// rest of the lyrics sharp again while the listener looks for a line.
 pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let Some(ly) = s.current_lyrics() else {
-        return el().key("fs-lyrics").w(w).h(h).center().child(
-            col()
-                .gap(8.0)
-                .items_center()
-                .child(ic(&icons::LYRICS, 28.0, Color::WHITE.alpha(0.45)))
-                .child(
-                    text("No lyrics available")
-                        .font(theme::H3)
-                        .color(Color::WHITE.alpha(0.85)),
-                )
-                .child(
-                    text("Lyrics will appear here when provided for this song.")
-                        .font(theme::BODY)
-                        .color(Color::WHITE.alpha(0.50)),
-                ),
-        );
+        return el()
+            .key("fs-lyrics")
+            .w(w)
+            .h(h)
+            .center()
+            .child(kit::dark_empty_state(
+                Some(&icons::LYRICS),
+                "No lyrics available",
+                "Lyrics will appear here when provided for this song.",
+            ));
     };
     let (style, big_gap, anchor_frac) = fs_metrics(w, h);
-    let line_h = style.line_height;
+    let fp = lyrics_fingerprint(ly);
     if !ly.synced {
         let mut c = col().key("lyric-col").w(w).gap(big_gap).py(h * 0.12);
         for (i, l) in ly.lines.iter().enumerate() {
-            c = c.child(if l.text.trim().is_empty() {
-                el().key(format!("L{i}")).h(line_h * 0.5)
-            } else {
-                text(l.text.as_str())
-                    .key(format!("L{i}"))
-                    .font(style)
-                    .color(Color::WHITE.alpha(0.82))
-                    .w(w)
-                    .wrap()
-                    .selectable(true)
-            });
+            c = c.child(memo(
+                format!("L{i}"),
+                (fp, i, w.to_bits(), style.size.to_bits()),
+                || {
+                    if l.text.trim().is_empty() {
+                        el().h(style.line_height * 0.5)
+                    } else {
+                        text(l.text.as_str())
+                            .font(style)
+                            .color(Color::WHITE.alpha(0.82))
+                            .w(w)
+                            .wrap()
+                            .selectable(true)
+                    }
+                },
+            ));
         }
-        return el().key("fs-lyrics").w(w).h(h).clip_rounded(0.0).child(
-            col()
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(48.0)
-                .child(c),
-        );
+        return el()
+            .key("fs-lyrics")
+            .w(w)
+            .h(h)
+            .clip_rounded(0.0)
+            .child(kit::scroll_col("fs-lyrics-plain", 48.0).h_full().child(c));
     }
 
-    let cur = s.lyric_line;
-    let heights = line_heights(ly, style, w, big_blank_h());
+    let (cur, pos, animate) = (
+        s.lyric_line,
+        s.progress.position_ms(s.clock),
+        s.is_playing() && !reduced,
+    );
+    let meta = lyrics_meta(ly, fp);
+    let (heights, _) = column_layout(ly, fp, style, w, big_gap, big_blank_h(), true);
     let anchor = h * anchor_frac;
-    let right = ends_right_opt(&ly.lines);
-    let pos = s.progress.position_ms(s.clock);
+    let sharp = reduced || s.lyric_hand.held(s.clock);
     let mut c = col()
         .key("lyric-col")
         .w(w)
         .gap(big_gap)
         .pt(lead_pad(&heights, anchor))
         .pb((h - anchor).max(0.0));
-
-    let lit = Color::WHITE;
-    // Unsung words on the active line stay legible over bright artwork while giving
-    // the word-by-word sweep clear contrast against full white.
-    let dim = Color::WHITE.alpha(0.48);
+    let (lit, dim) = (Color::WHITE, Color::WHITE.alpha(0.48));
     for (i, l) in ly.lines.iter().enumerate() {
         if gap_before(&ly.lines, i, true) {
-            let prev = &ly.lines[i - 1];
-            let in_gap = pos >= prev.end_ms as f64 && pos < l.start_ms as f64;
+            let in_gap = pos >= ly.lines[i - 1].end_ms as f64 && pos < l.start_ms as f64;
             c = c.child(breath_dots(
                 &format!("G{i}"),
                 BIG_DOT,
                 in_gap,
+                in_gap && animate,
                 Color::WHITE,
-                reduced,
             ));
         }
         let on = cur == Some(i);
-        let start = l.start_ms as f64;
         if l.text.trim().is_empty() {
             c = c.child(
-                breath_dots(&format!("L{i}"), BIG_DOT, on, Color::WHITE, reduced).h(heights[i]),
+                breath_dots(&format!("L{i}"), BIG_DOT, on, on && animate, Color::WHITE)
+                    .h(heights[i]),
             );
             continue;
         }
-        let (opacity, blur) =
-            moving_focus(s, i, reduced || s.lyric_hand.held(s.clock), has_words(l));
-        let end = right
-            .as_deref()
-            .and_then(|r| r.get(i).copied())
-            .unwrap_or(false);
-        let ink = Ink {
-            lit,
-            dim: if on { dim } else { lit },
-            style,
-            width: w,
-            end,
-        };
-        let line = ink
-            .render(s, l, on, BG_BIG)
-            .key(format!("L{i}"))
-            .label(l.text.as_str())
-            .opacity(opacity)
-            .opacity_motion(rune::Anim::INSTANT)
-            .blur(blur)
-            .blur_motion(rune::Anim::INSTANT)
-            .hover_brightness(1.12)
-            .role("button")
-            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
-                s.lyric_hand.clear();
-                s.seek_ms(start);
-                s.follow_lyrics(tx);
-            });
-        c = c.child(line);
+        let (timed, has_bg, end) = (meta.has_words[i], meta.has_bg[i], is_end(&meta, i));
+        let (opacity, blur) = moving_focus(s, i, sharp, timed);
+        let near_focus = cur.is_none_or(|c| c.abs_diff(i) <= 7);
+        c = c.child(maybe_memo(
+            format!("L{i}"),
+            on,
+            (
+                fp,
+                i,
+                w.to_bits(),
+                style.size.to_bits(),
+                opacity.to_bits(),
+                blur.to_bits(),
+                near_focus,
+                end,
+            ),
+            || {
+                let ink = Ink {
+                    fp,
+                    line_idx: i,
+                    lit,
+                    dim: if on { dim } else { lit },
+                    style,
+                    width: w,
+                    end,
+                };
+                let mut el = ink
+                    .render(s, l, on, timed, has_bg, BG_BIG)
+                    .label(l.text.as_str())
+                    .opacity(opacity)
+                    .opacity_motion(rune::Anim::INSTANT)
+                    .hover_brightness(1.12);
+                if blur > 0.0 || near_focus {
+                    el = el.blur(blur).blur_motion(rune::Anim::INSTANT);
+                }
+                seek_on_press(el, l.start_ms as f64)
+            },
+        ));
     }
     let hand = s.lyric_hand.clone();
     col()
@@ -781,8 +919,7 @@ static BREATH: [Beat; 3] = [
     Beat::new(1.8).scale(0.75).opacity(0.35),
 ];
 
-/// Instrumental break indicator: three subtle breathing dots.
-fn breath_dots(key: &str, size: f32, lit: bool, color: Color, reduced: bool) -> El {
+fn breath_dots(key: &str, size: f32, lit: bool, animate: bool, color: Color) -> El {
     let mut r = row()
         .key(key)
         .gap(size * 0.75)
@@ -790,16 +927,17 @@ fn breath_dots(key: &str, size: f32, lit: bool, color: Color, reduced: bool) -> 
         .center_y()
         .label("Instrumental");
     for i in 0..3 {
-        let mut d = el()
+        let d = el()
             .size(size, size)
             .radius(size / 2.0)
             .fill(color.alpha(if lit { 0.95 } else { 0.35 }));
-        if lit && !reduced {
-            d = d.looping(LoopSpec::sequence(
+        r = r.child(if animate {
+            d.looping(LoopSpec::sequence(
                 Sequence::new(&BREATH).repeating().delay(0.28 * i as f64),
-            ));
-        }
-        r = r.child(d);
+            ))
+        } else {
+            d
+        });
     }
     r
 }
@@ -843,7 +981,6 @@ mod tests {
         assert_eq!(sp.last().unwrap().end as usize, l.text.len());
         assert_eq!(sp[0].color, Some(lit));
         assert_eq!(sp.last().unwrap().color, Some(dim));
-        // The word being sung is lit at its start and dim at its end.
         let mid: Vec<_> = sp.iter().filter(|s| s.start >= 5 && s.end <= 9).collect();
         assert!(mid.len() > 1);
         assert_ne!(mid.first().unwrap().color, mid.last().unwrap().color);
@@ -855,14 +992,12 @@ mod tests {
         l.words.truncate(1);
         l.text = "e\u{301}  ".into();
         l.words[0].text = l.text.clone();
-        let lit = Color::WHITE;
-        let dim = lit.alpha(0.4);
+        let (lit, dim) = (Color::WHITE, Color::WHITE.alpha(0.4));
         let mid = word_spans(&l, 500.0, lit, dim, BG_BIG);
         assert_eq!(mid[0].end, 3);
         assert_eq!(mid[0].color, Some(dim.mix(lit, 0.5)));
         assert_eq!(mid.last().unwrap().end as usize, l.text.len());
-        let late = word_spans(&l, 850.0, lit, dim, BG_BIG);
-        assert_ne!(late[0].color, Some(lit));
+        assert_ne!(word_spans(&l, 850.0, lit, dim, BG_BIG)[0].color, Some(lit));
     }
 
     #[test]
@@ -919,8 +1054,7 @@ mod tests {
         let tops = column_tops(&lines, &heights, 10.0, 12.0, true);
         assert_eq!(tops, vec![0.0, 20.0 + 10.0 + 12.0 + 10.0]);
         assert!((centered_scroll(&tops, &heights, 0) - 0.0).abs() < 0.01);
-        let y = centered_scroll(&tops, &heights, 1);
-        assert!((y - (tops[1] + 15.0 - 10.0)).abs() < 0.01);
+        assert!((centered_scroll(&tops, &heights, 1) - (tops[1] + 15.0 - 10.0)).abs() < 0.01);
     }
 
     #[test]
@@ -941,34 +1075,30 @@ mod tests {
 
     #[test]
     fn measuring_the_same_column_again_reuses_the_heights() {
-        let mut lines = Vec::new();
-        for i in 0..80 {
-            let mut l = line();
-            l.text = format!("line {i} holds a few words of a verse");
-            l.start_ms = i * 1000;
-            lines.push(l);
-        }
+        let lines: Vec<_> = (0..80)
+            .map(|i| {
+                let mut l = line();
+                l.text = format!("line {i} holds a few words of a verse");
+                l.start_ms = i * 1000;
+                l
+            })
+            .collect();
         let ly = Lyrics {
             synced: true,
             lines,
         };
         let style = theme::LYRIC;
-        let cold = std::time::Instant::now();
+        let t0 = std::time::Instant::now();
         let first = line_heights(&ly, style, 420.0, 24.0);
-        let cold = cold.elapsed();
-        let warm = std::time::Instant::now();
+        let cold = t0.elapsed();
+        let t1 = std::time::Instant::now();
         for _ in 0..30 {
             assert_eq!(line_heights(&ly, style, 420.0, 24.0), first);
         }
-        let warm = warm.elapsed();
-        eprintln!(
-            "lyric heights: cold {}µs, 30 cached {}µs",
-            cold.as_micros(),
-            warm.as_micros()
-        );
+        let warm = t1.elapsed();
         assert!(
             warm < cold || warm.as_millis() < 40,
-            "cached measures took {warm:?}, first pass {cold:?}"
+            "cached {warm:?}, cold {cold:?}"
         );
     }
 
@@ -1017,13 +1147,9 @@ mod tests {
         let off0 = rt.scroll_offset_f64(FS_SCROLL);
         assert!(
             max.map(|m| m.1).unwrap_or(0.0) > 500.0,
-            "fullscreen lyrics viewport has no vertical scroll range: {max:?}"
+            "no vertical scroll range: {max:?}"
         );
-        assert!(
-            !rt.state.lyric_hand.held(0.016),
-            "initial layout should not count as a hand scroll"
-        );
-        // Wheel over the right-hand lyrics panel (x=900, y=400).
+        assert!(!rt.state.lyric_hand.held(0.016));
         rt.wheel_event(WheelEvent::new(0.0, -180.0).at(900.0, 400.0));
         for _ in 0..20 {
             rt.frame(0.016);
@@ -1031,11 +1157,40 @@ mod tests {
         let off1 = rt.scroll_offset_f64(FS_SCROLL);
         assert!(
             off1.map(|o| o.1).unwrap_or(0.0) > 20.0,
-            "wheel did not scroll fullscreen lyrics: off0={off0:?} off1={off1:?}"
+            "off0={off0:?} off1={off1:?}"
         );
-        assert!(
-            rt.state.lyric_hand.held(0.35),
-            "wheel scroll should hold auto-follow"
-        );
+        assert!(rt.state.lyric_hand.held(0.35));
+    }
+
+    #[test]
+    fn lyrics_fingerprint_distinguishes_text_agent_and_word_changes() {
+        let base = line();
+        let fp = |l: LyricLine| {
+            lyrics_fingerprint(&Lyrics {
+                synced: true,
+                lines: vec![l],
+            })
+        };
+        let base_fp = fp(base.clone());
+
+        let mut text_diff = base.clone();
+        text_diff.text = "Fold the signal".into();
+        assert_ne!(base_fp, fp(text_diff));
+
+        let mut agent_diff = base.clone();
+        agent_diff.agent = Some("v2".into());
+        assert_ne!(base_fp, fp(agent_diff));
+
+        let mut bg_diff = base.clone();
+        bg_diff.words[0].background = true;
+        assert_ne!(base_fp, fp(bg_diff));
+
+        let mut timing_diff = base.clone();
+        timing_diff.words[0].end_ms += 50;
+        assert_ne!(base_fp, fp(timing_diff));
+
+        let mut word_diff = base;
+        word_diff.words[0].text = "Cold ".into();
+        assert_ne!(base_fp, fp(word_diff));
     }
 }

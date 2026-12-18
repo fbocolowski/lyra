@@ -97,8 +97,21 @@ pub struct Reader<R: Read> {
     pos: u64,
     init: Init,
     next_decode_time: u64,
-    /// Unread contiguous samples of the current mdat, in reverse order for pop().
-    remaining: Option<Fragment>,
+    moof_buf: Vec<u8>,
+    /// Current fragment being streamed incrementally by [`next_batch`](Self::next_batch).
+    current: Option<Fragment>,
+    /// Index of the next unread sample in `current`.
+    cursor: usize,
+    /// True once the first playback batch has been delivered.
+    streamed_first: bool,
+}
+
+pub(crate) struct BatchInfo {
+    pub decode_time: u64,
+    pub sample_description_index: u32,
+    pub first_in_fragment: bool,
+    pub samples: Range<usize>,
+    pub data_base: usize,
 }
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -122,28 +135,32 @@ struct TopHeader {
 impl<R: Read> Reader<R> {
     /// Reads ftyp/moov (skipping unknown boxes) and returns the parsed init.
     pub fn new(input: R) -> Result<(Self, Init)> {
-        let mut reader = Reader {
-            input,
-            pos: 0,
-            init: Init::default(),
-            next_decode_time: 0,
-            remaining: None,
-        };
+        let reader = Self::new_reader(input)?;
+        let init = reader.init.clone();
+        Ok((reader, init))
+    }
+
+    pub(crate) fn new_reader(input: R) -> Result<Self> {
+        let mut reader = Self::resume(input, Init::default(), 0);
         for _ in 0..MAX_INIT_BOXES {
             let Some(h) = reader.read_header()? else {
                 return Err(bad("no moov box before end of stream"));
             };
             if &h.typ == b"moov" {
-                let body = reader.read_body(&h)?;
-                let init = parse_moov(&body)?;
-                reader.init = init.clone();
-                return Ok((reader, init));
+                let mut body = Vec::new();
+                reader.read_box_into(h.typ, h.body, &mut body)?;
+                reader.init = parse_moov(&body)?;
+                return Ok(reader);
             }
             reader.skip_body(&h)?;
         }
         Err(bad(format!(
             "no moov box in the first {MAX_INIT_BOXES} boxes"
         )))
+    }
+
+    pub(crate) fn into_init(self) -> Init {
+        self.init
     }
 
     /// Continue reading fragments from `input`, whose first byte is at absolute
@@ -155,7 +172,10 @@ impl<R: Read> Reader<R> {
             pos: position,
             init,
             next_decode_time: 0,
-            remaining: None,
+            moof_buf: Vec::new(),
+            current: None,
+            cursor: 0,
+            streamed_first: false,
         }
     }
 
@@ -170,111 +190,148 @@ impl<R: Read> Reader<R> {
 
     /// Next moof+mdat. Ok(None) at clean EOF. Skips styp/sidx/free/prft/emsg/uuid boxes between fragments.
     pub fn next_fragment(&mut self) -> Result<Option<Fragment>> {
-        self.read_fragment(false)
+        let mut data = Vec::new();
+        let Some(mut frag) = self.read_fragment(false, &mut data)? else {
+            return Ok(None);
+        };
+        frag.data = data;
+        Ok(Some(frag))
     }
 
-    /// Playback only. Yield roughly 1/16 second at a time so a decoder can start
-    /// before a multi-megabyte mdat arrives. The bool marks a new HLS fragment:
-    /// batches within it share a key and must not advance the segment counter.
-    pub(crate) fn next_batch(&mut self) -> Result<Option<(Fragment, bool)>> {
-        let first = self.remaining.is_none();
-        let mut fragment = match self.remaining.take() {
-            Some(rest) => rest,
-            None => {
-                let Some(mut fragment) = self.read_fragment(true)? else {
-                    return Ok(None);
-                };
-                // Unknown lengths and non-contiguous layouts use the whole-box path.
-                if !fragment.data.is_empty() || fragment.samples.is_empty() {
-                    return Ok(Some((fragment, true)));
+    pub(crate) fn current_samples(&self) -> &[Sample] {
+        self.current.as_ref().map_or(&[], |f| f.samples.as_slice())
+    }
+
+    /// Playback only. Deliver the first sample at once for minimum start latency,
+    /// then roughly 1/16 second at a time into `data_buf` (reusing its allocation)
+    /// so a decoder can start before a multi-megabyte mdat arrives.
+    pub(crate) fn next_batch(&mut self, data_buf: &mut Vec<u8>) -> Result<Option<BatchInfo>> {
+        let first_in_fragment = self
+            .current
+            .as_ref()
+            .is_none_or(|f| self.cursor >= f.samples.len());
+        if first_in_fragment {
+            self.current = None;
+            self.cursor = 0;
+            data_buf.clear();
+            let Some(frag) = self.read_fragment(true, data_buf)? else {
+                return Ok(None);
+            };
+            let whole = !data_buf.is_empty() || frag.samples.is_empty();
+            let info = BatchInfo {
+                decode_time: frag.decode_time,
+                sample_description_index: frag.sample_description_index,
+                first_in_fragment: true,
+                samples: 0..frag.samples.len(),
+                data_base: 0,
+            };
+            self.current = Some(frag);
+            if whole {
+                self.cursor = info.samples.end;
+                self.streamed_first = true;
+                return Ok(Some(info));
+            }
+        }
+        let (decode_time, sample_description_index, start_idx, end_idx, data_base, len) = {
+            let frag = self.current.as_mut().expect("current fragment loaded");
+            let decode_time = frag.decode_time;
+            let sdi = frag.sample_description_index;
+            let start_idx = self.cursor;
+            let data_base = frag.samples[start_idx].range.start;
+            let mut end_idx = start_idx;
+            let mut ticks = 0u64;
+            let mut len = 0usize;
+            while end_idx < frag.samples.len() {
+                let sample = &frag.samples[end_idx];
+                ticks += u64::from(sample.duration);
+                len = sample.range.end - data_base;
+                end_idx += 1;
+                // Deliver the very first packet immediately; afterward batch ~1/16 s
+                // (or 64 KiB when sample durations are omitted).
+                if !self.streamed_first
+                    || ticks * 16 >= u64::from(self.init.timescale)
+                    || len >= 64 << 10
+                {
+                    break;
                 }
-                fragment.samples.reverse();
-                fragment
             }
+            frag.decode_time = frag.decode_time.saturating_add(ticks);
+            (decode_time, sdi, start_idx, end_idx, data_base, len)
         };
-        let mut batch = Fragment {
-            sequence: fragment.sequence,
-            decode_time: fragment.decode_time,
-            sample_description_index: fragment.sample_description_index,
-            samples: Vec::new(),
-            data: Vec::new(),
-        };
-        let start = fragment.samples.last().unwrap().range.start;
-        let mut ticks = 0u64;
-        let mut len = 0;
-        while let Some(mut sample) = fragment.samples.pop() {
-            ticks += u64::from(sample.duration);
-            sample.range = sample.range.start - start..sample.range.end - start;
-            len = sample.range.end;
-            batch.samples.push(sample);
-            // Some files omit sample durations. Still deliver packets after
-            // one 64 KiB download chunk instead of waiting for the whole box.
-            if ticks * 16 >= u64::from(self.init.timescale) || len >= 64 << 10 {
-                break;
-            }
-        }
-        fragment.decode_time = fragment.decode_time.saturating_add(ticks);
-        if !fragment.samples.is_empty() {
-            self.remaining = Some(fragment);
-        }
-        batch.data = self.read_box_data(*b"mdat", Some(len as u64))?;
-        Ok(Some((batch, first)))
+        self.cursor = end_idx;
+        self.streamed_first = true;
+        self.read_box_into(*b"mdat", Some(len as u64), data_buf)?;
+        Ok(Some(BatchInfo {
+            decode_time,
+            sample_description_index,
+            first_in_fragment,
+            samples: start_idx..end_idx,
+            data_base,
+        }))
     }
 
-    fn read_fragment(&mut self, incremental: bool) -> Result<Option<Fragment>> {
-        let mut moof: Option<(u64, Vec<u8>)> = None;
+    fn read_fragment(
+        &mut self,
+        incremental: bool,
+        data_buf: &mut Vec<u8>,
+    ) -> Result<Option<Fragment>> {
+        let mut moof_start: Option<u64> = None;
         loop {
             let Some(h) = self.read_header()? else {
-                return match moof {
+                return match moof_start {
                     Some(_) => Err(bad("moof without mdat at end of stream")),
                     None => Ok(None),
                 };
             };
             match &h.typ {
                 b"moof" => {
-                    if moof.is_some() {
+                    if moof_start.is_some() {
                         return Err(bad("moof without mdat"));
                     }
-                    let body = self.read_body(&h)?;
-                    moof = Some((h.start, body));
+                    let mut buf = std::mem::take(&mut self.moof_buf);
+                    let res = self.read_box_into(h.typ, h.body, &mut buf);
+                    self.moof_buf = buf;
+                    res?;
+                    moof_start = Some(h.start);
                 }
                 b"mdat" => {
-                    let Some((moof_start, moof_body)) = moof.take() else {
+                    let Some(moof_start) = moof_start.take() else {
                         return Err(bad(format!("mdat without a preceding moof at {}", h.start)));
                     };
                     let payload_start = self.pos;
-                    let Some(len) = h.body else {
-                        let data = self.read_body(&h)?;
-                        let mut frag = self.build_fragment(
-                            moof_start,
-                            &moof_body,
-                            payload_start,
-                            data.len() as u64,
-                        )?;
-                        frag.data = data;
-                        return Ok(Some(frag));
+                    let moof = std::mem::take(&mut self.moof_buf);
+                    let result = match h.body {
+                        Some(len) => self
+                            .build_fragment(moof_start, &moof, payload_start, len)
+                            .and_then(|frag| {
+                                // Only stream tightly packed samples in file order. Other layouts
+                                // need random access, e.g. multiple truns with reordered offsets.
+                                if !incremental || !packed(&frag.samples, len) {
+                                    self.read_box_into(h.typ, h.body, data_buf)?;
+                                }
+                                Ok(Some(frag))
+                            }),
+                        None => self
+                            .read_box_into(h.typ, None, data_buf)
+                            .and_then(|()| {
+                                self.build_fragment(
+                                    moof_start,
+                                    &moof,
+                                    payload_start,
+                                    data_buf.len() as u64,
+                                )
+                            })
+                            .map(Some),
                     };
-                    let mut frag =
-                        self.build_fragment(moof_start, &moof_body, payload_start, len)?;
-                    // Only stream tightly packed samples in file order. Other layouts
-                    // need random access, e.g. multiple truns with reordered offsets.
-                    if !incremental || !packed(&frag.samples, len) {
-                        frag.data = self.read_body(&h)?;
-                    }
-                    return Ok(Some(frag));
+                    self.moof_buf = moof;
+                    return result;
                 }
                 other => {
-                    if !matches!(
-                        other,
-                        b"styp"
-                            | b"sidx"
-                            | b"free"
-                            | b"skip"
-                            | b"prft"
-                            | b"emsg"
-                            | b"uuid"
-                            | b"ssix"
-                    ) {
+                    const SKIP: &[[u8; 4]] = &[
+                        *b"styp", *b"sidx", *b"free", *b"skip", *b"prft", *b"emsg", *b"uuid",
+                        *b"ssix",
+                    ];
+                    if !SKIP.contains(other) {
                         log::debug!("fmp4: skipping '{}' box", fourcc(*other));
                     }
                     self.skip_body(&h)?;
@@ -341,33 +398,26 @@ impl<R: Read> Reader<R> {
         Ok(Some(TopHeader { typ, start, body }))
     }
 
-    fn read_body(&mut self, h: &TopHeader) -> Result<Vec<u8>> {
-        self.read_box_data(h.typ, h.body)
-    }
-
-    fn read_box_data(&mut self, typ: [u8; 4], body: Option<u64>) -> Result<Vec<u8>> {
-        let limit = body.unwrap_or(MAX_BOX + 1);
-        let mut v = Vec::with_capacity(body.unwrap_or(0).min(MAX_BOX_PREALLOC) as usize);
-        let n = (&mut self.input).take(limit).read_to_end(&mut v)?;
-        self.pos += n as u64;
-        match body {
-            Some(len) if (n as u64) < len => Err(bad(format!("truncated '{}' box", fourcc(typ)))),
-            None if n as u64 > MAX_BOX => {
-                Err(bad(format!("'{}' box larger than 64 MiB", fourcc(typ))))
-            }
-            _ => Ok(v),
+    fn read_box_into(&mut self, typ: [u8; 4], body: Option<u64>, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        let prealloc = body.unwrap_or(0).min(MAX_BOX_PREALLOC) as usize;
+        if out.capacity() < prealloc {
+            out.reserve_exact(prealloc);
         }
+        let n = (&mut self.input)
+            .take(body.unwrap_or(MAX_BOX + 1))
+            .read_to_end(out)? as u64;
+        self.pos += n;
+        check_box_len(typ, body, n)
     }
 
     fn skip_body(&mut self, h: &TopHeader) -> Result<()> {
-        let limit = h.body.unwrap_or(MAX_BOX + 1);
-        let n = std::io::copy(&mut (&mut self.input).take(limit), &mut std::io::sink())?;
+        let n = std::io::copy(
+            &mut (&mut self.input).take(h.body.unwrap_or(MAX_BOX + 1)),
+            &mut std::io::sink(),
+        )?;
         self.pos += n;
-        match h.body {
-            Some(len) if n < len => Err(bad(format!("truncated '{}' box", fourcc(h.typ)))),
-            None if n > MAX_BOX => Err(bad(format!("'{}' box larger than 64 MiB", fourcc(h.typ)))),
-            _ => Ok(()),
-        }
+        check_box_len(h.typ, h.body, n)
     }
 
     fn build_fragment(
@@ -379,22 +429,23 @@ impl<R: Read> Reader<R> {
     ) -> Result<Fragment> {
         let mut sequence = 0;
         let mut traf = None;
-        for child in children(moof)? {
-            match &child.typ {
+        for_each_child(moof, |typ, body| {
+            match &typ {
                 b"mfhd" => {
-                    let mut c = Cur::new(child.body);
+                    let mut c = Cur::new(body);
                     c.full_header()?;
                     sequence = c.u32()?;
                 }
                 b"traf" => {
-                    let t = parse_traf(child.body)?;
+                    let t = parse_traf(body)?;
                     if t.tfhd.track_id == self.init.track_id && traf.is_none() {
                         traf = Some(t);
                     }
                 }
                 _ => {}
             }
-        }
+            Ok(())
+        })?;
         let traf =
             traf.ok_or_else(|| bad(format!("moof has no traf for track {}", self.init.track_id)))?;
         let tfhd = &traf.tfhd;
@@ -405,14 +456,13 @@ impl<R: Read> Reader<R> {
             .ok_or_else(|| bad("mdat offset overflow"))?;
         let mut next = base;
         let sample_count = traf
-            .truns
-            .iter()
+            .truns()
             .try_fold(0usize, |count, trun| {
                 count.checked_add(trun.count).filter(|&n| n <= MAX_SAMPLES)
             })
             .ok_or_else(|| bad("too many samples in fragment"))?;
-        let mut samples = Vec::with_capacity(sample_count.min(1024));
-        for trun in &traf.truns {
+        let mut samples = Vec::with_capacity(sample_count);
+        for trun in traf.truns() {
             if let Some(off) = trun.data_offset {
                 next = u64::try_from(i128::from(base) + i128::from(off))
                     .map_err(|_| bad("trun data offset before start of file"))?;
@@ -477,6 +527,14 @@ impl<R: Read> Reader<R> {
     }
 }
 
+fn check_box_len(typ: [u8; 4], body: Option<u64>, n: u64) -> Result<()> {
+    match body {
+        Some(len) if n < len => Err(bad(format!("truncated '{}' box", fourcc(typ)))),
+        None if n > MAX_BOX => Err(bad(format!("'{}' box larger than 64 MiB", fourcc(typ)))),
+        _ => Ok(()),
+    }
+}
+
 fn packed(samples: &[Sample], len: u64) -> bool {
     let mut next = 0;
     for sample in samples {
@@ -488,7 +546,7 @@ fn packed(samples: &[Sample], len: u64) -> bool {
     next as u64 == len
 }
 
-/// Assign senc IVs/subsamples to samples with bounds and consistency checks.
+/// Validate `senc` layout with zero allocations, then attach IVs/subsamples directly into `samples`.
 fn attach_encryption(tenc: &Tenc, senc: Option<RawSenc<'_>>, samples: &mut [Sample]) -> Result<()> {
     let Some(raw) = senc else {
         // CMAF (ISO/IEC 23000-19 8.2.2.1) omits senc for constant-IV full-sample cbcs.
@@ -497,22 +555,80 @@ fn attach_encryption(tenc: &Tenc, senc: Option<RawSenc<'_>>, samples: &mut [Samp
         }
         return Ok(());
     };
-    let senc = parse_senc(raw, tenc.per_sample_iv_size)?;
+    let has_subsamples = raw.flags & 0x2 != 0;
+    let mut c = Cur::new(raw.body);
+    let count = c.u32()?;
+    let data = c.rest();
+    let known = raw.iv_size.unwrap_or(tenc.per_sample_iv_size);
+    let iv_size = if known != 0 {
+        if !valid_senc(data, count, known, has_subsamples, false) {
+            return Err(bad(format!(
+                "malformed senc ({count} entries, {known}-byte IVs)"
+            )));
+        }
+        known
+    } else {
+        // IV size unknown (constant-IV tenc): infer it like mp4ff does.
+        [0u8, 8, 16]
+            .into_iter()
+            .find(|&iv| valid_senc(data, count, iv, has_subsamples, true))
+            .ok_or_else(|| bad(format!("malformed senc ({count} entries)")))?
+    };
     let n = samples.len();
-    if senc.has_subsamples && senc.count != 0 && (senc.count as usize) < n {
+    if has_subsamples && count != 0 && (count as usize) < n {
         return Err(bad(format!(
-            "senc has {} subsample entries for {n} samples",
-            senc.count
+            "senc has {count} subsample entries for {n} samples"
         )));
     }
-    if senc.iv_size != 0 && (senc.count as usize) < n {
-        return Err(bad(format!("senc has {} IVs for {n} samples", senc.count)));
+    if iv_size != 0 && (count as usize) < n {
+        return Err(bad(format!("senc has {count} IVs for {n} samples")));
     }
-    for (sample, (iv, subs)) in samples.iter_mut().zip(senc.entries) {
-        sample.iv = iv;
-        sample.subsamples = subs;
+    if iv_size == 0 && !has_subsamples {
+        return Ok(());
+    }
+    let mut c = Cur::new(data);
+    for sample in samples.iter_mut().take(count as usize) {
+        if iv_size != 0 {
+            sample.iv = c.bytes(usize::from(iv_size))?.to_vec();
+        }
+        if has_subsamples {
+            let sub_count = c.u16()? as usize;
+            sample.subsamples.reserve(sub_count);
+            for _ in 0..sub_count {
+                sample.subsamples.push((c.u16()?, c.u32()?));
+            }
+        }
     }
     Ok(())
+}
+
+fn valid_senc(data: &[u8], count: u32, iv_size: u8, has_subsamples: bool, exact: bool) -> bool {
+    let min_entry = usize::from(iv_size) + usize::from(has_subsamples) * 2;
+    if min_entry == 0 {
+        return !exact || data.is_empty();
+    }
+    let Some(min_total) = (count as usize).checked_mul(min_entry) else {
+        return false;
+    };
+    if min_total > data.len() {
+        return false;
+    }
+    if !has_subsamples {
+        return !exact || min_total == data.len();
+    }
+    let mut c = Cur::new(data);
+    for _ in 0..count {
+        if c.skip(usize::from(iv_size)).is_err() {
+            return false;
+        }
+        let Ok(n) = c.u16() else {
+            return false;
+        };
+        if c.skip(usize::from(n) * 6).is_err() {
+            return false;
+        }
+    }
+    !exact || c.remaining() == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -570,15 +686,10 @@ impl<'a> Cur<'a> {
     }
 }
 
-struct Child<'a> {
-    typ: [u8; 4],
-    /// Body after the size/type (and largesize) header; for 'uuid' boxes the
-    /// 16-byte user type is still at the front.
-    body: &'a [u8],
-}
-
-fn children(buf: &[u8]) -> Result<Vec<Child<'_>>> {
-    let mut out = Vec::new();
+fn for_each_child<'a>(
+    buf: &'a [u8],
+    mut f: impl FnMut([u8; 4], &'a [u8]) -> Result<()>,
+) -> Result<()> {
     let mut c = Cur::new(buf);
     while c.remaining() > 0 {
         if c.remaining() < 8 {
@@ -588,13 +699,12 @@ fn children(buf: &[u8]) -> Result<Vec<Child<'_>>> {
         let typ = c.array::<4>()?;
         let body_len = match size {
             0 => c.remaining(),
-            1 => {
-                let large = c.u64()?;
-                let b = large
+            1 => usize::try_from(
+                c.u64()?
                     .checked_sub(16)
-                    .ok_or_else(|| bad("child largesize below header size"))?;
-                usize::try_from(b).map_err(|_| bad("child box too large"))?
-            }
+                    .ok_or_else(|| bad("child largesize below header size"))?,
+            )
+            .map_err(|_| bad("child box too large"))?,
             2..=7 => {
                 return Err(bad(format!(
                     "'{}' box size {size} below header size",
@@ -606,20 +716,30 @@ fn children(buf: &[u8]) -> Result<Vec<Child<'_>>> {
         if body_len > c.remaining() {
             return Err(bad(format!("'{}' box overruns its parent", fourcc(typ))));
         }
-        out.push(Child {
-            typ,
-            body: c.bytes(body_len)?,
-        });
+        f(typ, c.bytes(body_len)?)?;
     }
-    Ok(out)
+    Ok(())
 }
 
-fn child<'a>(kids: &[Child<'a>], typ: &[u8; 4]) -> Option<&'a [u8]> {
-    kids.iter().find(|c| &c.typ == typ).map(|c| c.body)
+fn find_children<const N: usize>(buf: &[u8], want: [[u8; 4]; N]) -> Result<[Option<&[u8]>; N]> {
+    let mut found = [None; N];
+    for_each_child(buf, |typ, body| {
+        for (tag, slot) in want.iter().zip(&mut found) {
+            if slot.is_none() && typ == *tag {
+                *slot = Some(body);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
-fn require<'a>(kids: &[Child<'a>], typ: &[u8; 4], parent: &str) -> Result<&'a [u8]> {
-    child(kids, typ).ok_or_else(|| bad(format!("{parent} has no '{}' box", fourcc(*typ))))
+fn require_box<'a>(slot: Option<&'a [u8]>, typ: &[u8; 4], parent: &str) -> Result<&'a [u8]> {
+    slot.ok_or_else(|| bad(format!("{parent} has no '{}' box", fourcc(*typ))))
+}
+
+fn require_child<'a>(buf: &'a [u8], typ: &[u8; 4], parent: &str) -> Result<&'a [u8]> {
+    require_box(find_children(buf, [*typ])?[0], typ, parent)
 }
 
 struct Track {
@@ -639,14 +759,15 @@ struct SampleEntry {
 }
 
 fn parse_moov(body: &[u8]) -> Result<Init> {
-    let kids = children(body)?;
-    let mut track = None;
-    for trak in kids.iter().filter(|c| &c.typ == b"trak") {
-        if let Some(t) = parse_trak(trak.body)? {
-            track = Some(t);
-            break;
+    let (mut track, mut mvex) = (None, None);
+    for_each_child(body, |typ, body| {
+        match &typ {
+            b"trak" if track.is_none() => track = parse_trak(body)?,
+            b"mvex" if mvex.is_none() => mvex = Some(body),
+            _ => {}
         }
-    }
+        Ok(())
+    })?;
     let track = track.ok_or_else(|| bad("moov has no audio track"))?;
 
     let (
@@ -654,17 +775,21 @@ fn parse_moov(body: &[u8]) -> Result<Init> {
         mut default_sample_duration,
         mut default_sample_size,
     ) = (1, 0, 0);
-    if let Some(mvex) = child(&kids, b"mvex") {
-        for trex in children(mvex)?.iter().filter(|c| &c.typ == b"trex") {
-            let mut c = Cur::new(trex.body);
-            c.full_header()?;
-            if c.u32()? == track.track_id {
-                default_sample_description_index = c.u32()?;
-                default_sample_duration = c.u32()?;
-                default_sample_size = c.u32()?;
-                break;
+    if let Some(mvex) = mvex {
+        let mut matched = false;
+        for_each_child(mvex, |typ, body| {
+            if !matched && &typ == b"trex" {
+                let mut c = Cur::new(body);
+                c.full_header()?;
+                if c.u32()? == track.track_id {
+                    default_sample_description_index = c.u32()?;
+                    default_sample_duration = c.u32()?;
+                    default_sample_size = c.u32()?;
+                    matched = true;
+                }
             }
-        }
+            Ok(())
+        })?;
     }
 
     let entry = track.entry;
@@ -768,9 +893,12 @@ impl<'a> Bits<'a> {
 
 /// None for non-audio tracks.
 fn parse_trak(body: &[u8]) -> Result<Option<Track>> {
-    let kids = children(body)?;
-    let mdia = children(require(&kids, b"mdia", "trak")?)?;
-    if let Some(hdlr) = child(&mdia, b"hdlr") {
+    let [tkhd, edts, mdia] = find_children(body, [*b"tkhd", *b"edts", *b"mdia"])?;
+    let [hdlr, mdhd, minf] = find_children(
+        require_box(mdia, b"mdia", "trak")?,
+        [*b"hdlr", *b"mdhd", *b"minf"],
+    )?;
+    if let Some(hdlr) = hdlr {
         let mut c = Cur::new(hdlr);
         c.full_header()?;
         c.skip(4)?;
@@ -779,37 +907,32 @@ fn parse_trak(body: &[u8]) -> Result<Option<Track>> {
         }
     }
 
-    let mut c = Cur::new(require(&kids, b"tkhd", "trak")?);
+    let mut c = Cur::new(require_box(tkhd, b"tkhd", "trak")?);
     let (v, _) = c.full_header()?;
     c.skip(if v == 1 { 16 } else { 8 })?;
     let track_id = c.u32()?;
 
-    let mut c = Cur::new(require(&mdia, b"mdhd", "mdia")?);
+    let mut c = Cur::new(require_box(mdhd, b"mdhd", "mdia")?);
     let (v, _) = c.full_header()?;
     let (timescale, duration) = if v == 1 {
         c.skip(16)?;
         (c.u32()?, c.u64()?)
     } else {
         c.skip(8)?;
-        let ts = c.u32()?;
-        let d = c.u32()?;
+        let (ts, d) = (c.u32()?, c.u32()?);
         // All ones = unknown duration.
         (ts, if d == u32::MAX { 0 } else { u64::from(d) })
     };
     if timescale == 0 {
         return Err(bad("mdhd timescale is 0"));
     }
-    let priming = match child(&kids, b"edts") {
-        Some(edts) => match child(&children(edts)?, b"elst") {
-            Some(elst) => parse_elst(elst)?,
-            None => 0,
-        },
-        None => 0,
+    let priming = match edts.map(|e| find_children(e, [*b"elst"])).transpose()? {
+        Some([Some(elst)]) => parse_elst(elst)?,
+        _ => 0,
     };
 
-    let minf = children(require(&mdia, b"minf", "mdia")?)?;
-    let stbl = children(require(&minf, b"stbl", "minf")?)?;
-    let entry = parse_stsd(require(&stbl, b"stsd", "stbl")?)?;
+    let stbl = require_child(require_box(minf, b"minf", "mdia")?, b"stbl", "minf")?;
+    let entry = parse_stsd(require_child(stbl, b"stsd", "stbl")?)?;
     Ok(Some(Track {
         track_id,
         timescale,
@@ -847,21 +970,20 @@ fn parse_stsd(body: &[u8]) -> Result<SampleEntry> {
     let _count = c.u32()?;
     let mut first: Option<SampleEntry> = None;
     let mut tenc = None;
-    for entry in children(c.rest())? {
-        let e = parse_audio_entry(entry.typ, entry.body)?;
+    for_each_child(c.rest(), |typ, body| {
+        let e = parse_audio_entry(typ, body)?;
         // Apple ships two entries (one per key); the last encrypted entry's
         // tenc wins and the codec config comes from the first.
         if e.tenc.is_some() {
             tenc.clone_from(&e.tenc);
         }
         match &first {
-            Some(f) if f.codec != e.codec => {
-                return Err(bad("stsd entries have different codecs"));
-            }
+            Some(f) if f.codec != e.codec => return Err(bad("stsd entries have different codecs")),
             Some(_) => {}
             None => first = Some(e),
         }
-    }
+        Ok(())
+    })?;
     let mut entry = first.ok_or_else(|| bad("stsd has no sample entry"))?;
     entry.tenc = tenc;
     Ok(entry)
@@ -890,15 +1012,16 @@ fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
         2 => c.skip(36)?,
         v => return Err(bad(format!("unknown audio sample entry version {v}"))),
     }
-    let kids = children(c.rest())?;
+    let [sinf_box, alac_box, esds_box] = find_children(c.rest(), [*b"sinf", *b"alac", *b"esds"])?;
 
-    let mut codec = typ;
-    let mut tenc = None;
+    let (mut codec, mut tenc) = (typ, None);
     if &typ == b"enca" {
-        let sinf = children(require(&kids, b"sinf", "enca")?)?;
-        let mut f = Cur::new(require(&sinf, b"frma", "sinf")?);
-        codec = f.array()?;
-        let mut s = Cur::new(require(&sinf, b"schm", "sinf")?);
+        let [frma, schm, schi] = find_children(
+            require_box(sinf_box, b"sinf", "enca")?,
+            [*b"frma", *b"schm", *b"schi"],
+        )?;
+        codec = Cur::new(require_box(frma, b"frma", "sinf")?).array()?;
+        let mut s = Cur::new(require_box(schm, b"schm", "sinf")?);
         s.full_header()?;
         let scheme = s.array::<4>()?;
         if &scheme != b"cbcs" {
@@ -907,12 +1030,15 @@ fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
                 fourcc(scheme)
             )));
         }
-        let schi = children(require(&sinf, b"schi", "sinf")?)?;
-        tenc = parse_tenc(require(&schi, b"tenc", "schi")?)?;
+        tenc = parse_tenc(require_child(
+            require_box(schi, b"schi", "sinf")?,
+            b"tenc",
+            "schi",
+        )?)?;
     }
     let config = match &codec {
         b"alac" => {
-            let mut a = Cur::new(require(&kids, b"alac", "ALAC sample entry")?);
+            let mut a = Cur::new(require_box(alac_box, b"alac", "ALAC sample entry")?);
             a.full_header()?;
             let cookie = a.rest();
             if cookie.len() != 24 && cookie.len() != 48 {
@@ -923,7 +1049,7 @@ fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
             }
             cookie.to_vec()
         }
-        b"mp4a" => parse_esds(require(&kids, b"esds", "AAC sample entry")?)?,
+        b"mp4a" => parse_esds(require_box(esds_box, b"esds", "AAC sample entry")?)?,
         _ => return Err(unsupported_codec(codec)),
     };
     Ok(SampleEntry {
@@ -1061,42 +1187,52 @@ struct RawSenc<'a> {
 struct Traf<'a> {
     tfhd: Tfhd,
     decode_time: Option<u64>,
-    truns: Vec<Trun<'a>>,
+    /// Inline slot for the common single-trun fragment; extra truns spill to `extra_truns`.
+    first_trun: Option<Trun<'a>>,
+    extra_truns: Vec<Trun<'a>>,
     senc: Option<RawSenc<'a>>,
 }
 
+impl<'a> Traf<'a> {
+    fn truns(&self) -> impl Iterator<Item = &Trun<'a>> {
+        self.first_trun.iter().chain(&self.extra_truns)
+    }
+}
+
 fn parse_traf(body: &[u8]) -> Result<Traf<'_>> {
-    let kids = children(body)?;
-    let tfhd = parse_tfhd(require(&kids, b"tfhd", "traf")?)?;
-    let mut traf = Traf {
-        tfhd,
-        decode_time: None,
-        truns: Vec::new(),
-        senc: None,
-    };
-    for k in &kids {
-        match &k.typ {
+    let (mut tfhd, mut decode_time, mut first_trun, mut extra_truns, mut senc) =
+        (None, None, None, Vec::new(), None);
+    for_each_child(body, |typ, body| {
+        match &typ {
+            b"tfhd" if tfhd.is_none() => tfhd = Some(parse_tfhd(body)?),
             b"tfdt" => {
-                let mut c = Cur::new(k.body);
+                let mut c = Cur::new(body);
                 let (v, _) = c.full_header()?;
-                traf.decode_time = Some(if v == 1 {
+                decode_time = Some(if v == 1 {
                     c.u64()?
                 } else {
                     u64::from(c.u32()?)
                 });
             }
-            b"trun" => traf.truns.push(parse_trun(k.body)?),
-            b"senc" if traf.senc.is_none() => {
-                let mut c = Cur::new(k.body);
+            b"trun" => {
+                let trun = parse_trun(body)?;
+                if first_trun.is_none() {
+                    first_trun = Some(trun);
+                } else {
+                    extra_truns.push(trun);
+                }
+            }
+            b"senc" if senc.is_none() => {
+                let mut c = Cur::new(body);
                 let (_, flags) = c.full_header()?;
-                traf.senc = Some(RawSenc {
+                senc = Some(RawSenc {
                     flags,
                     iv_size: None,
                     body: c.rest(),
                 });
             }
-            b"uuid" if traf.senc.is_none() && k.body.starts_with(&PIFF_SENC) => {
-                let mut c = Cur::new(&k.body[16..]);
+            b"uuid" if senc.is_none() && body.starts_with(&PIFF_SENC) => {
+                let mut c = Cur::new(&body[16..]);
                 let (_, flags) = c.full_header()?;
                 let mut iv_size = None;
                 if flags & 1 != 0 {
@@ -1104,43 +1240,57 @@ fn parse_traf(body: &[u8]) -> Result<Traf<'_>> {
                     iv_size = Some(c.u8()?);
                     c.skip(16)?; // KID
                 }
-                traf.senc = Some(RawSenc {
+                senc = Some(RawSenc {
                     flags,
                     iv_size,
                     body: c.rest(),
                 });
             }
-            _ => {} // saiz, saio, sbgp, sgpd, ...
+            _ => {}
         }
-    }
-    Ok(traf)
+        Ok(())
+    })?;
+    let tfhd = tfhd.ok_or_else(|| bad("traf has no 'tfhd' box"))?;
+    Ok(Traf {
+        tfhd,
+        decode_time,
+        first_trun,
+        extra_truns,
+        senc,
+    })
 }
 
 fn parse_tfhd(body: &[u8]) -> Result<Tfhd> {
     let mut c = Cur::new(body);
     let (_, flags) = c.full_header()?;
-    let mut t = Tfhd {
-        track_id: c.u32()?,
-        ..Tfhd::default()
+    let track_id = c.u32()?;
+    let base_data_offset = if flags & 0x01 != 0 {
+        Some(c.u64()?)
+    } else {
+        None
     };
-    if flags & 0x01 != 0 {
-        t.base_data_offset = Some(c.u64()?);
-    }
-    if flags & 0x02 != 0 {
-        t.sample_description_index = Some(c.u32()?);
-    }
-    if flags & 0x08 != 0 {
-        t.default_sample_duration = Some(c.u32()?);
-    }
-    if flags & 0x10 != 0 {
-        t.default_sample_size = Some(c.u32()?);
-    }
+    let mut opt = |bit| -> Result<Option<u32>> {
+        if flags & bit != 0 {
+            Ok(Some(c.u32()?))
+        } else {
+            Ok(None)
+        }
+    };
+    let sample_description_index = opt(0x02)?;
+    let default_sample_duration = opt(0x08)?;
+    let default_sample_size = opt(0x10)?;
     if flags & 0x20 != 0 {
         c.skip(4)?; // default_sample_flags
     }
     // 0x20000 default-base-is-moof and the no-base case both resolve to the moof
     // start for the (single) traf we read.
-    Ok(t)
+    Ok(Tfhd {
+        track_id,
+        base_data_offset,
+        sample_description_index,
+        default_sample_duration,
+        default_sample_size,
+    })
 }
 
 fn parse_trun(body: &[u8]) -> Result<Trun<'_>> {
@@ -1175,76 +1325,4 @@ fn parse_trun(body: &[u8]) -> Result<Trun<'_>> {
         trailing_bytes: 4 * (flags & 0xc00).count_ones() as usize,
         entries: c.rest(),
     })
-}
-
-type SencEntry = (Vec<u8>, Vec<(u16, u32)>);
-
-struct Senc {
-    count: u32,
-    iv_size: u8,
-    has_subsamples: bool,
-    /// Empty when entries carry no data (no IVs, no subsamples).
-    entries: Vec<SencEntry>,
-}
-
-fn parse_senc(raw: RawSenc<'_>, tenc_iv_size: u8) -> Result<Senc> {
-    let has_subsamples = raw.flags & 0x2 != 0;
-    let mut c = Cur::new(raw.body);
-    let count = c.u32()?;
-    let data = c.rest();
-    let known = raw.iv_size.unwrap_or(tenc_iv_size);
-    if known != 0 {
-        return parse_senc_entries(data, count, known, has_subsamples, false).ok_or_else(|| {
-            bad(format!(
-                "malformed senc ({count} entries, {known}-byte IVs)"
-            ))
-        });
-    }
-    // IV size unknown (constant-IV tenc): infer it like mp4ff does.
-    for iv in [0u8, 8, 16] {
-        if let Some(s) = parse_senc_entries(data, count, iv, has_subsamples, true) {
-            return Ok(s);
-        }
-    }
-    Err(bad(format!("malformed senc ({count} entries)")))
-}
-
-fn parse_senc_entries(
-    data: &[u8],
-    count: u32,
-    iv_size: u8,
-    has_subsamples: bool,
-    exact: bool,
-) -> Option<Senc> {
-    let min_entry = usize::from(iv_size) + if has_subsamples { 2 } else { 0 };
-    let mut senc = Senc {
-        count,
-        iv_size,
-        has_subsamples,
-        entries: Vec::new(),
-    };
-    if min_entry == 0 {
-        return (!exact || data.is_empty()).then_some(senc);
-    }
-    if (count as usize).checked_mul(min_entry)? > data.len() {
-        return None;
-    }
-    let mut c = Cur::new(data);
-    senc.entries.reserve(count as usize);
-    for _ in 0..count {
-        let iv = c.bytes(usize::from(iv_size)).ok()?.to_vec();
-        let mut subs = Vec::new();
-        if has_subsamples {
-            let n = c.u16().ok()? as usize;
-            if n * 6 > c.remaining() {
-                return None;
-            }
-            subs.reserve(n);
-            for _ in 0..n {
-                subs.push((c.u16().ok()?, c.u32().ok()?));
-            }
-        }
-        senc.entries.push((iv, subs));
-    }
-    (!exact || c.remaining() == 0).then_some(senc)
 }

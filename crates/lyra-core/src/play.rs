@@ -146,7 +146,7 @@ impl PlayTracker {
             let elapsed = duration_to_ms(now.saturating_duration_since(at));
             let seek = pos.saturating_add(SEEK_SLOP_MS) < prev
                 || pos.saturating_sub(prev) > elapsed.saturating_add(SEEK_SLOP_MS.max(elapsed / 5));
-            if !seek {
+            if !seek && (!self.history_due || !self.scrobble_due) {
                 add_coverage(&mut self.coverage, prev, pos);
             }
             continuous = playing && !seek;
@@ -174,7 +174,9 @@ impl PlayTracker {
             self.started_ms.get_or_insert(unix_ms);
         }
         self.last = Some((pos, now, status.state));
-        if let Some(started_ms) = self.started_ms {
+        if (!self.history_due || !self.scrobble_due)
+            && let Some(started_ms) = self.started_ms
+        {
             let heard = covered_ms(&self.coverage);
             // Lyra holds Apple events for 30 seconds or half a short track.
             if !self.history_due
@@ -190,6 +192,9 @@ impl PlayTracker {
                     started_ms,
                     duration_ms: self.duration_ms,
                 });
+            }
+            if self.history_due && self.scrobble_due {
+                self.coverage.clear();
             }
         }
         out

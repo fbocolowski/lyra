@@ -11,23 +11,15 @@ type Scene = (&'static str, fn(&mut Lyra));
 
 pub static SCENES: &[Scene] = &[
     ("home", |s| s.boot()),
-    ("home-playing", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-    }),
-    ("radio", |s| {
-        s.boot();
-        s.go(Page::Radio);
-    }),
+    ("home-playing", |s| play72(s, None)),
+    ("radio", |s| on_page(s, Page::Radio)),
     ("radio-playing", |s| {
-        s.boot();
-        s.go(Page::Radio);
+        on_page(s, Page::Radio);
         s.play_station("ra.pop");
         s.seek_ms(48_000.0);
     }),
     ("radio-live", |s| {
-        s.boot();
-        s.go(Page::Radio);
+        on_page(s, Page::Radio);
         s.play_station("ra.am1");
     }),
     ("now-playing-station", |s| {
@@ -41,136 +33,55 @@ pub static SCENES: &[Scene] = &[
         s.recent_searches = vec!["Daft Punk".into(), "Neon".into(), "Lo-fi beats".into()];
         s.go(Page::Search);
     }),
-    ("search-results", |s| {
-        s.boot();
-        s.go(Page::Search);
-        s.query = rune::TextEdit::new("Ne");
-        s.on_query_changed();
-        s.results_for.clear();
-    }),
-    ("album", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Album("album-0".into()));
-    }),
-    ("album-unavailable", |s| {
-        s.boot();
-        s.go(Page::Album("album-0".into()));
-    }),
-    ("playlist", |s| {
-        s.boot();
-        s.go(Page::Playlist("pl-1".into()));
-    }),
-    ("artist", |s| {
-        s.boot();
-        s.go(Page::Artist("artist-2".into()));
-    }),
+    ("search-results", search_res),
+    ("album", |s| play72(s, Some(album0()))),
+    ("album-unavailable", |s| on_page(s, album0())),
+    ("playlist", |s| on_page(s, Page::Playlist("pl-1".into()))),
+    ("artist", |s| on_page(s, Page::Artist("artist-2".into()))),
     ("song-info", |s| {
-        s.boot();
-        s.go(Page::Album("album-0".into()));
-        if let Some(track) = s
+        on_page(s, album0());
+        if let Some(tr) = s
             .albums
             .get("album-0")
             .and_then(Load::ready)
-            .and_then(|album| album.tracks.first().cloned())
+            .and_then(|a| a.tracks.first().cloned())
         {
-            s.open_track_info(track);
+            s.open_track_info(tr);
         }
     }),
-    ("library-recent", |s| {
-        s.boot();
-        s.go(Page::Library(LibTab::Recent));
-    }),
-    ("library-albums", |s| {
-        s.boot();
-        s.go(Page::Library(LibTab::Albums));
-    }),
+    ("library-recent", |s| lib(s, LibTab::Recent)),
+    ("library-albums", |s| lib(s, LibTab::Albums)),
     ("library-songs", |s| {
-        s.boot();
-        playing(s, 30_000.0);
-        s.go(Page::Library(LibTab::Songs));
+        on_playing(s, 30_000.0, Some(Page::Library(LibTab::Songs)))
     }),
-    ("library-artists", |s| {
-        s.boot();
-        s.go(Page::Library(LibTab::Artists));
-    }),
+    ("library-artists", |s| lib(s, LibTab::Artists)),
     ("library-songs-sorted", |s| {
         s.boot();
         s.library_sort.songs = SongSort::Artist;
         s.go(Page::Library(LibTab::Songs));
     }),
-    ("library-made-for-you", |s| {
-        s.boot();
-        s.go(Page::Library(LibTab::MadeForYou));
-    }),
-    ("library-playlists", |s| {
-        s.boot();
-        s.go(Page::Library(LibTab::Playlists));
-    }),
-    ("now-playing", |s| {
-        s.boot();
-        playing(s, 13_000.0);
-        s.fullscreen = true;
-    }),
-    ("now-playing-break", |s| {
-        s.boot();
-        playing(s, 8_500.0);
-        s.fullscreen = true;
-    }),
+    ("library-made-for-you", |s| lib(s, LibTab::MadeForYou)),
+    ("library-playlists", |s| lib(s, LibTab::Playlists)),
+    ("now-playing", np13),
+    ("now-playing-break", |s| now_playing(s, 8_500.0, None)),
     ("now-playing-queue", |s| {
-        s.boot();
-        playing(s, 8_500.0);
-        s.fullscreen = true;
-        s.fs_panel = Panel::Queue;
+        now_playing(s, 8_500.0, Some(Panel::Queue))
     }),
-    ("queue-drawer", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.panel = Panel::Queue;
-    }),
-    ("lyrics-drawer", |s| {
-        s.boot();
-        playing(s, 13_000.0);
-        s.go(Page::Album("album-0".into()));
-        s.panel = Panel::Lyrics;
-    }),
-    ("first-run", |s| {
-        s.boot();
-        s.settings.runtime_missing = true;
-        s.settings.installing = true;
-        let progress = crate::setup::Shared::default();
-        progress
-            .total
-            .store(65_300_000, std::sync::atomic::Ordering::Release);
-        progress
-            .done
-            .store(24_100_000, std::sync::atomic::Ordering::Release);
-        s.settings.install = Some(progress);
-    }),
+    ("queue-drawer", q_drawer),
+    ("lyrics-drawer", ly_drawer),
+    ("first-run", |s| first_run(s, 24_100_000, None)),
     ("first-run-failed", |s| {
-        s.boot();
-        s.settings.runtime_missing = true;
-        let progress = crate::setup::Shared::default();
-        progress
-            .total
-            .store(65_300_000, std::sync::atomic::Ordering::Release);
-        progress
-            .done
-            .store(41_800_000, std::sync::atomic::Ordering::Release);
-        s.settings.install = Some(progress);
-        s.settings.drm = DrmUi::Failed(
-            "Some files could not be downloaded or verified. Check your connection and try again."
-                .into(),
+        first_run(
+            s,
+            41_800_000,
+            Some(
+                "Some files could not be downloaded or verified. Check your connection and try again.",
+            ),
         );
     }),
-    ("settings", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Settings);
-    }),
+    ("settings", settings_playing),
     ("settings-signed-in", |s| {
-        s.boot();
-        playing(s, 72_000.0);
+        play72(s, None);
         s.settings.account = crate::app::AccountUi::SignedIn {
             storefront: "us".into(),
         };
@@ -183,14 +94,12 @@ pub static SCENES: &[Scene] = &[
         s.go(Page::Settings);
     }),
     ("settings-code", |s| {
-        s.boot();
-        s.go(Page::Settings);
+        on_page(s, Page::Settings);
         s.settings.drm = DrmUi::NeedsCode;
         s.settings.code_step = true;
     }),
     ("sidebar-collapsed", |s| {
-        s.boot();
-        playing(s, 72_000.0);
+        play72(s, None);
         s.sidebar_open = false;
     }),
     ("reduced-motion", |s| {
@@ -199,19 +108,8 @@ pub static SCENES: &[Scene] = &[
         playing(s, 72_000.0);
     }),
     // Whatever album leads Home on the current backend (use with `--real` for live charts).
-    ("album-first", |s| {
-        s.boot();
-        if let Some(id) = first_album(s) {
-            s.go(Page::Album(id));
-        }
-    }),
-    ("album-first-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        if let Some(id) = first_album(s) {
-            s.go(Page::Album(id));
-        }
-    }),
+    ("album-first", first_album_scene),
+    ("album-first-light", |s| light(s, first_album_scene)),
     ("home-light", |s| {
         s.appearance = Appearance::Light;
         s.boot();
@@ -219,66 +117,22 @@ pub static SCENES: &[Scene] = &[
             playing(s, 72_000.0);
         }
     }),
-    ("album-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Album("album-0".into()));
-    }),
-    ("now-playing-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 13_000.0);
-        s.fullscreen = true;
-    }),
-    ("search-results-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        s.go(Page::Search);
-        s.query = rune::TextEdit::new("Ne");
-        s.on_query_changed();
-        s.results_for.clear();
-    }),
-    ("settings-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Settings);
-    }),
-    ("playlist-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        s.go(Page::Playlist("pl-1".into()));
-    }),
-    ("queue-drawer-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 72_000.0);
-        s.panel = Panel::Queue;
-    }),
-    ("lyrics-drawer-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 13_000.0);
-        s.go(Page::Album("album-0".into()));
-        s.panel = Panel::Lyrics;
-    }),
+    ("album-light", |s| light(s, |s| play72(s, Some(album0())))),
+    ("now-playing-light", |s| light(s, np13)),
+    ("search-results-light", |s| light(s, search_res)),
+    ("settings-light", |s| light(s, settings_playing)),
+    ("playlist-light", |s| light(s, |s| on_page(s, pl1()))),
+    ("queue-drawer-light", |s| light(s, q_drawer)),
+    ("lyrics-drawer-light", |s| light(s, ly_drawer)),
     ("reduced-transparency", |s| {
         s.boot();
         s.reduce_transparency = true;
         playing(s, 72_000.0);
-        s.go(Page::Album("album-0".into()));
+        s.go(album0());
     }),
-    ("library-albums-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Library(LibTab::Albums));
-    }),
+    ("library-albums-light", |s| light(s, lib_albums_playing)),
     ("playlist-long", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Playlist("pl-1".into()));
+        play72(s, Some(Page::Playlist("pl-1".into())));
         if let Some(Load::Ready(p)) = s.playlists.get_mut("pl-1") {
             p.title = "Late Night Ambient & Analog Synthesisers — Extended Studio Sessions Vol. IV"
                 .into();
@@ -292,58 +146,17 @@ pub static SCENES: &[Scene] = &[
         }
     }),
     ("sidebar-overlay", |s| {
-        s.boot();
-        playing(s, 72_000.0);
+        play72(s, None);
         s.sidebar_overlay = true;
     }),
-    ("output-popover", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Album("album-0".into()));
-        s.toggle_output_picker();
-    }),
-    ("output-popover-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Album("album-0".into()));
-        s.toggle_output_picker();
-    }),
-    ("equalizer", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Settings);
-        s.select_equalizer_preset(lyra_core::EqualizerPreset::Electronic);
-        s.open_equalizer();
-    }),
-    ("equalizer-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Settings);
-        s.select_equalizer_preset(lyra_core::EqualizerPreset::Electronic);
-        s.open_equalizer();
-    }),
-    ("get-info", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Album("album-0".into()));
-        if let Some(tr) = s.now.clone() {
-            s.open_track_info(tr);
-        }
-    }),
-    ("get-info-light", |s| {
-        s.appearance = Appearance::Light;
-        s.boot();
-        playing(s, 72_000.0);
-        s.go(Page::Album("album-0".into()));
-        if let Some(tr) = s.now.clone() {
-            s.open_track_info(tr);
-        }
-    }),
+    ("output-popover", output_scene),
+    ("output-popover-light", |s| light(s, output_scene)),
+    ("equalizer", eq_scene),
+    ("equalizer-light", |s| light(s, eq_scene)),
+    ("get-info", get_info_scene),
+    ("get-info-light", |s| light(s, get_info_scene)),
     ("album-in-library", |s| {
-        s.boot();
-        s.go(Page::Album("album-0".into()));
+        on_page(s, album0());
         if let Some(Load::Ready(album)) = s.albums.get_mut("album-0") {
             album.in_library = true;
             for track in &mut album.tracks {
@@ -352,16 +165,14 @@ pub static SCENES: &[Scene] = &[
         }
     }),
     ("album-share-menu", |s| {
-        s.boot();
-        s.go(Page::Album("album-1".into()));
+        on_page(s, Page::Album("album-1".into()));
         s.menu = Some(crate::ui::menu::OpenMenu {
             target: crate::ui::menu::MenuTarget::Album("album-1".into()),
             anchor: "hero-more-album-1".into(),
         });
     }),
     ("link-copied", |s| {
-        s.boot();
-        s.go(Page::Album("album-1".into()));
+        on_page(s, Page::Album("album-1".into()));
         s.show_toast("Link copied");
         if let Some(toast) = &mut s.toast {
             // Long enough that a headless settle does not expire it, and small
@@ -370,48 +181,19 @@ pub static SCENES: &[Scene] = &[
         }
     }),
     ("miniplayer-square", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.mini.active = true;
-        s.mini.style = MiniStyle::Square;
+        mini_sq(s, 72_000.0, false, false, Panel::None)
     }),
     ("miniplayer-square-controls", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.mini.active = true;
-        s.mini.style = MiniStyle::Square;
-        s.mini.controls_pinned = true;
-        s.mini.on_top = true;
+        mini_sq(s, 72_000.0, true, true, Panel::None)
     }),
     ("miniplayer-square-lyrics", |s| {
-        s.boot();
-        playing(s, 13_000.0);
-        s.mini.active = true;
-        s.mini.style = MiniStyle::Square;
-        s.mini.controls_pinned = true;
-        s.mini.panel = Panel::Lyrics;
+        mini_sq(s, 13_000.0, true, false, Panel::Lyrics)
     }),
     ("miniplayer-square-queue", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.mini.active = true;
-        s.mini.style = MiniStyle::Square;
-        s.mini.controls_pinned = true;
-        s.mini.panel = Panel::Queue;
+        mini_sq(s, 72_000.0, true, false, Panel::Queue)
     }),
-    ("miniplayer-strip", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.mini.active = true;
-        s.mini.style = MiniStyle::Strip;
-    }),
-    ("miniplayer-strip-controls", |s| {
-        s.boot();
-        playing(s, 72_000.0);
-        s.mini.active = true;
-        s.mini.style = MiniStyle::Strip;
-        s.mini.controls_pinned = true;
-    }),
+    ("miniplayer-strip", |s| mini_st(s, false)),
+    ("miniplayer-strip-controls", |s| mini_st(s, true)),
     ("playbar-hour", |s| {
         s.boot();
         s.load_album("album-0");
@@ -424,8 +206,7 @@ pub static SCENES: &[Scene] = &[
         s.seek_ms(3_678_000.0);
     }),
     ("focus-rings", |s| {
-        s.boot();
-        playing(s, 72_000.0);
+        play72(s, None);
         s.focus_preview = true;
     }),
     ("new-playlist", |s| {
@@ -439,35 +220,159 @@ pub static SCENES: &[Scene] = &[
     ("add-to-playlist", |s| {
         s.boot();
         s.toggle_playlist_pin("pl-1");
-        s.go(Page::Album("album-0".into()));
+        s.go(album0());
         let tracks = s
             .albums
             .get("album-0")
             .and_then(Load::ready)
-            .map(|album| album.tracks.clone())
+            .map(|a| a.tracks.clone())
             .unwrap_or_default();
         s.add_playlist = Some(crate::ui::add_playlist::AddPlaylistMenu {
             anchor: "hero-more-album-0".into(),
             tracks,
         });
     }),
-    ("browse", |s| {
-        s.boot();
-        s.go(Page::Browse);
-    }),
-    ("genre", |s| {
-        s.boot();
-        s.go(Page::Genre("14".into()));
-    }),
-    ("search-suggestions", |s| {
-        s.boot();
-        s.go(Page::Search);
-        s.query = rune::TextEdit::new("Ne");
-        s.on_query_changed();
-        s.results = Load::Idle;
-        s.results_for.clear();
-    }),
+    ("browse", |s| on_page(s, Page::Browse)),
+    ("genre", |s| on_page(s, Page::Genre("14".into()))),
+    ("search-suggestions", |s| search_ne(s, true)),
 ];
+
+fn album0() -> Page {
+    Page::Album("album-0".into())
+}
+
+fn pl1() -> Page {
+    Page::Playlist("pl-1".into())
+}
+
+fn lib(s: &mut Lyra, tab: LibTab) {
+    on_page(s, Page::Library(tab));
+}
+
+fn mini_sq(s: &mut Lyra, at_ms: f64, pinned: bool, on_top: bool, panel: Panel) {
+    mini(s, at_ms, MiniStyle::Square, pinned, on_top, panel);
+}
+
+fn mini_st(s: &mut Lyra, pinned: bool) {
+    mini(s, 72_000.0, MiniStyle::Strip, pinned, false, Panel::None);
+}
+
+fn np13(s: &mut Lyra) {
+    now_playing(s, 13_000.0, None);
+}
+
+fn search_res(s: &mut Lyra) {
+    search_ne(s, false);
+}
+
+fn settings_playing(s: &mut Lyra) {
+    play72(s, Some(Page::Settings));
+}
+
+fn lib_albums_playing(s: &mut Lyra) {
+    play72(s, Some(Page::Library(LibTab::Albums)));
+}
+
+fn q_drawer(s: &mut Lyra) {
+    drawer(s, 72_000.0, None, Panel::Queue);
+}
+
+fn ly_drawer(s: &mut Lyra) {
+    drawer(s, 13_000.0, Some(album0()), Panel::Lyrics);
+}
+
+fn on_page(s: &mut Lyra, page: Page) {
+    s.boot();
+    s.go(page);
+}
+
+fn play72(s: &mut Lyra, page: Option<Page>) {
+    on_playing(s, 72_000.0, page);
+}
+
+fn on_playing(s: &mut Lyra, at_ms: f64, page: Option<Page>) {
+    s.boot();
+    playing(s, at_ms);
+    if let Some(p) = page {
+        s.go(p);
+    }
+}
+
+fn first_run(s: &mut Lyra, done: u64, err: Option<&str>) {
+    s.boot();
+    s.settings.runtime_missing = true;
+    s.settings.installing = err.is_none();
+    let p = crate::setup::Shared::default();
+    p.total
+        .store(65_300_000, std::sync::atomic::Ordering::Release);
+    p.done.store(done, std::sync::atomic::Ordering::Release);
+    s.settings.install = Some(p);
+    if let Some(msg) = err {
+        s.settings.drm = DrmUi::Failed(msg.into());
+    }
+}
+
+fn light(s: &mut Lyra, f: fn(&mut Lyra)) {
+    s.appearance = Appearance::Light;
+    f(s);
+}
+
+fn now_playing(s: &mut Lyra, at_ms: f64, panel: Option<Panel>) {
+    on_playing(s, at_ms, None);
+    s.fullscreen = true;
+    if let Some(p) = panel {
+        s.fs_panel = p;
+    }
+}
+
+fn drawer(s: &mut Lyra, at_ms: f64, page: Option<Page>, panel: Panel) {
+    on_playing(s, at_ms, page);
+    s.panel = panel;
+}
+
+fn search_ne(s: &mut Lyra, clear_results: bool) {
+    on_page(s, Page::Search);
+    s.query = rune::TextEdit::new("Ne");
+    s.on_query_changed();
+    if clear_results {
+        s.results = Load::Idle;
+    }
+    s.results_for.clear();
+}
+
+fn mini(s: &mut Lyra, at_ms: f64, style: MiniStyle, pinned: bool, on_top: bool, panel: Panel) {
+    on_playing(s, at_ms, None);
+    s.mini.active = true;
+    s.mini.style = style;
+    s.mini.controls_pinned = pinned;
+    s.mini.on_top = on_top;
+    s.mini.panel = panel;
+}
+
+fn first_album_scene(s: &mut Lyra) {
+    s.boot();
+    if let Some(id) = first_album(s) {
+        s.go(Page::Album(id));
+    }
+}
+
+fn output_scene(s: &mut Lyra) {
+    play72(s, Some(album0()));
+    s.toggle_output_picker();
+}
+
+fn eq_scene(s: &mut Lyra) {
+    play72(s, Some(Page::Settings));
+    s.select_equalizer_preset(lyra_core::EqualizerPreset::Electronic);
+    s.open_equalizer();
+}
+
+fn get_info_scene(s: &mut Lyra) {
+    play72(s, Some(album0()));
+    if let Some(tr) = s.now.clone() {
+        s.open_track_info(tr);
+    }
+}
 
 /// The first album on Home (headless runs resolve it inline).
 fn first_album(s: &Lyra) -> Option<String> {

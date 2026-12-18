@@ -8,8 +8,8 @@ use rune::{Color, El, col, el, row, text};
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::ui::kit::{self, artwork, ic, item_card, rise, section_title};
-use crate::ui::pages::page_header;
+use crate::ui::kit::{self, ItemRef, artwork, ic, rise, section_title};
+use crate::ui::pages::{self, page_header};
 
 const TILES: [u32; 8] = [
     0x2B4C7E, 0x3D5A4C, 0x8F3A2B, 0x274B5A, 0x5C5346, 0x3B3E54, 0xA83248, 0x2F4858,
@@ -23,36 +23,39 @@ pub fn new_page(s: &Lyra, w: f32, t: Theme) -> El {
         .child(page_header("New", None, t));
     match &s.browse {
         Load::Ready(page) if page.charts.is_empty() && page.genres.is_empty() => {
-            column = column.child(kit::empty_state(
+            column.child(kit::empty_state(
                 "browse-empty",
                 &icons::STAR,
                 "Nothing to browse yet",
                 "Charts and genres will show here when Apple Music has them for your storefront.",
                 t,
-            ));
+            ))
         }
         Load::Ready(page) => {
             if !page.genres.is_empty() {
                 column = column.child(genre_row(&page.genres, t));
             }
             for (index, shelf) in page.charts.iter().enumerate() {
-                column = column.child(chart_shelf(s, shelf, 168.0, w, index, t));
+                column = column.child(chart_shelf(s, shelf, w, index, t));
             }
+            column
         }
-        Load::Failed(msg) => column = column.child(failed("browse-failed", msg, t)),
-        _ => column = column.child(loading("browse-loading", t)),
+        Load::Failed(msg) => column.child(failed("browse-failed", msg, t)),
+        _ => column.child(loading("browse-loading", t)),
     }
-    column
 }
 
 pub fn genre_page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
     let mut column = col().key("genre-page").w_full().gap(28.0);
     match s.genre_pages.get(id) {
         Some(Load::Ready(detail)) => {
-            let subtitle = detail.genre.parent_name.as_deref();
-            column = column.child(page_header(&detail.genre.name, subtitle, t));
+            column = column.child(page_header(
+                &detail.genre.name,
+                detail.genre.parent_name.as_deref(),
+                t,
+            ));
             if detail.shelves.is_empty() {
-                column = column.child(kit::empty_state(
+                return column.child(kit::empty_state(
                     "genre-empty",
                     &icons::STAR,
                     "No charts in this genre",
@@ -61,22 +64,19 @@ pub fn genre_page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                 ));
             }
             for (index, shelf) in detail.shelves.iter().enumerate() {
-                column = column.child(chart_shelf(s, shelf, 168.0, w, index, t));
+                column = column.child(chart_shelf(s, shelf, w, index, t));
             }
+            column
         }
         Some(Load::Failed(msg)) => {
-            column =
-                column
-                    .child(page_header("Genre", None, t))
-                    .child(failed("genre-failed", msg, t));
-        }
-        _ => {
-            column = column
+            column
                 .child(page_header("Genre", None, t))
-                .child(loading("genre-loading", t));
+                .child(failed("genre-failed", msg, t))
         }
+        _ => column
+            .child(page_header("Genre", None, t))
+            .child(loading("genre-loading", t)),
     }
-    column
 }
 
 /// Empty-search categories. Replaces the painted placeholder tiles.
@@ -112,17 +112,71 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
         .border(t.hair, t.sep)
         .clip_rounded(10.0)
         .shadow(4.0, 18.0, t.shadow_soft);
-    let terms = s.suggestions.terms.iter().take(6);
-    let hits = s.suggestions.top.iter().take(5);
     let split = !s.suggestions.terms.is_empty() && !s.suggestions.top.is_empty();
-    for (index, term) in terms.enumerate() {
-        list = list.child(term_row(term, index, t));
+    for (index, term) in s.suggestions.terms.iter().take(6).enumerate() {
+        let query = term.clone();
+        list = list.child(
+            row()
+                .key(format!("sug-term-{index}"))
+                .w_full()
+                .h(36.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .hover(t.hover)
+                .role("button")
+                .label(term.as_str())
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| s.pick_suggestion(&query))
+                .child(ic(&icons::SEARCH, 13.0, t.text3))
+                .child(
+                    text(term.as_str())
+                        .font(theme::BODY)
+                        .color(t.text)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        );
     }
     if split {
         list = list.child(el().key("sug-rule").w_full().h(1.0).fill(t.sep));
     }
-    for (index, item) in hits.enumerate() {
-        list = list.child(hit_row(s, item, index, t));
+    for (index, item) in s.suggestions.top.iter().take(5).enumerate() {
+        let saved = item.clone();
+        let radius = if matches!(item, Item::Artist(_)) {
+            16.0
+        } else {
+            4.0
+        };
+        let hit = row()
+            .key(format!("sug-hit-{index}"))
+            .w_full()
+            .h(48.0)
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
+            .hover(t.hover)
+            .child(artwork(s, item.artwork(), 32.0, 32.0, radius, t))
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .shrink()
+                    .child(
+                        text(item.title())
+                            .font(theme::BODY_STRONG)
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(hit_meta(item))
+                            .font(theme::SMALL)
+                            .color(t.text3)
+                            .truncate(),
+                    ),
+            );
+        list = list.child(ItemRef::from(item).action(hit, move |s| s.open_suggestion(&saved)));
     }
     list
 }
@@ -137,13 +191,7 @@ fn genre_row(genres: &[Genre], t: Theme) -> El {
         .w_full()
         .gap(10.0)
         .child(section_title("Genres", t))
-        .child(
-            el().key("genre-scroll")
-                .w_full()
-                .scroll_x()
-                .scroll_edge_fade(20.0)
-                .child(strip),
-        )
+        .child(kit::horizontal_strip("genre-scroll", strip, 20.0))
 }
 
 fn genre_grid(genres: &[Genre], w: f32, t: Theme) -> El {
@@ -168,24 +216,22 @@ fn genre_grid(genres: &[Genre], w: f32, t: Theme) -> El {
 
 fn genre_tile(genre: &Genre, index: usize, w: f32, h: f32, t: Theme) -> El {
     let id = genre.id.clone();
-    let name = genre.name.clone();
-    let key = format!("genre-{id}");
-    el().key(key)
+    el().key(format!("genre-{id}"))
         .w(w)
         .h(h)
         .radius(8.0)
         .clip_rounded(8.0)
-        .fill(tile_color(index))
+        .fill(Color::srgb(TILES[index % TILES.len()]))
         .border(t.hair, t.art_border)
         .hover_scale(1.015)
         .press_scale(0.985)
         .motion(theme::SNAP)
         .role("button")
-        .label(name.as_str())
+        .label(genre.name.as_str())
         .focusable(true)
         .on_press(move |s: &mut Lyra| s.go(Page::Genre(id.clone())))
         .child(
-            text(name.as_str())
+            text(genre.name.as_str())
                 .font(theme::H3)
                 .color(Color::WHITE)
                 .wrap()
@@ -193,94 +239,19 @@ fn genre_tile(genre: &Genre, index: usize, w: f32, h: f32, t: Theme) -> El {
         )
 }
 
-fn tile_color(index: usize) -> Color {
-    Color::srgb(TILES[index % TILES.len()])
-}
-
-fn chart_shelf(s: &Lyra, shelf: &Shelf, card: f32, width: f32, index: usize, t: Theme) -> El {
-    let card = if width < 460.0 {
-        card.min(((width - 18.0) / 2.2).max(132.0))
-    } else {
-        card
-    };
-    let mut strip = row().key("strip").gap(18.0).pb(8.0).pt(4.0).pr(8.0);
-    for item in &shelf.items {
-        strip = strip.child(item_card(s, item, &shelf.id, card, None, t));
-    }
-    rise(
-        col()
-            .key(format!("shelf-{}", shelf.id))
-            .w_full()
-            .gap(10.0)
-            .child(section_title(&shelf.title, t))
-            .child(
-                el().key("strip-scroll")
-                    .w_full()
-                    .scroll_x()
-                    .scroll_edge_fade(20.0)
-                    .child(strip),
-            ),
+fn chart_shelf(s: &Lyra, shelf: &Shelf, width: f32, index: usize, t: Theme) -> El {
+    pages::shelf_iter(
+        s,
+        &format!("shelf-{}", shelf.id),
+        &shelf.title,
+        shelf.items.iter().map(ItemRef::from),
+        168.0,
+        width,
+        false,
+        false,
         index,
+        t,
     )
-}
-
-fn term_row(term: &str, index: usize, t: Theme) -> El {
-    let query = term.to_string();
-    row()
-        .key(format!("sug-term-{index}"))
-        .w_full()
-        .h(36.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .hover(t.hover)
-        .role("button")
-        .label(term)
-        .focusable(true)
-        .on_press(move |s: &mut Lyra| s.pick_suggestion(&query))
-        .child(ic(&icons::SEARCH, 13.0, t.text3))
-        .child(
-            text(term)
-                .font(theme::BODY)
-                .color(t.text)
-                .truncate()
-                .grow(1.0)
-                .shrink(),
-        )
-}
-
-fn hit_row(s: &Lyra, item: &Item, index: usize, t: Theme) -> El {
-    let saved = item.clone();
-    let side = 32.0;
-    let radius = if matches!(item, Item::Artist(_)) {
-        side / 2.0
-    } else {
-        4.0
-    };
-    let meta = hit_meta(item);
-    let hit = row()
-        .key(format!("sug-hit-{index}"))
-        .w_full()
-        .h(48.0)
-        .px(10.0)
-        .gap(10.0)
-        .center_y()
-        .hover(t.hover)
-        .child(artwork(s, item.artwork(), side, side, radius, t))
-        .child(
-            col()
-                .gap(1.0)
-                .grow(1.0)
-                .shrink()
-                .child(
-                    text(item.title())
-                        .font(theme::BODY_STRONG)
-                        .color(t.text)
-                        .truncate(),
-                )
-                .child(text(meta).font(theme::SMALL).color(t.text3).truncate()),
-        );
-    kit::ItemRef::from(item).action(hit, move |s| s.open_suggestion(&saved))
 }
 
 fn hit_meta(item: &Item) -> String {
@@ -302,28 +273,9 @@ fn hit_meta(item: &Item) -> String {
 }
 
 fn loading(key: &str, t: Theme) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .gap(18.0)
-        .pt(8.0)
-        .child(kit::skeleton("sk-title", 180.0, 22.0, 6.0, t))
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .child(kit::skeleton("sk-1", 160.0, 88.0, 8.0, t))
-                .child(kit::skeleton("sk-2", 160.0, 88.0, 8.0, t))
-                .child(kit::skeleton("sk-3", 160.0, 88.0, 8.0, t)),
-        )
+    kit::loading_strip(key, t)
 }
 
 fn failed(key: &str, msg: &str, t: Theme) -> El {
-    kit::empty_state(
-        key,
-        &icons::CLOSE,
-        "Couldn't load this page",
-        &format!("{msg}. Check your connection and try again."),
-        t,
-    )
+    kit::failed_state(key, &icons::CLOSE, "Couldn't load this page", msg, false, t)
 }

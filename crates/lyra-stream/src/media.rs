@@ -11,11 +11,7 @@ use crate::{
     hls::CbcsMedia,
 };
 
-enum Request {
-    Stream,
-    File { sequential: bool, refreshed: bool },
-}
-
+#[derive(Clone)]
 pub(crate) struct Source {
     url: String,
     asset: Option<Asset>,
@@ -49,11 +45,7 @@ impl Source {
 
     /// Whether the bytes at `at` are on disk: pinned, or in the media cache.
     pub fn is_stored_at(&self, at: u64) -> bool {
-        self.url.starts_with("file:")
-            || self
-                .asset
-                .as_ref()
-                .is_some_and(|asset| asset.lookup(at).bytes.is_some())
+        self.url.starts_with("file:") || self.asset.as_ref().is_some_and(|asset| asset.has_span(at))
     }
 
     #[cfg(test)]
@@ -63,7 +55,7 @@ impl Source {
     }
 
     pub fn open(&self, agent: &ureq::Agent, at: u64, stop: Option<u64>) -> Result<Piece> {
-        self.open_piece(agent, at, stop, Request::Stream)
+        self.open_piece(agent, at, stop, false, false, false)
     }
 
     pub fn refresh_file_url(&mut self, url: String) {
@@ -84,11 +76,7 @@ impl Source {
         sequential: bool,
         refreshed: bool,
     ) -> Result<Piece> {
-        let request = Request::File {
-            sequential,
-            refreshed,
-        };
-        self.open_piece(agent, at, Some(stop), request)
+        self.open_piece(agent, at, Some(stop), true, sequential, refreshed)
     }
 
     fn open_piece(
@@ -96,15 +84,10 @@ impl Source {
         agent: &ureq::Agent,
         at: u64,
         stop: Option<u64>,
-        kind: Request,
+        plain_file: bool,
+        sequential: bool,
+        refreshed: bool,
     ) -> Result<Piece> {
-        let (plain_file, sequential, refreshed) = match kind {
-            Request::Stream => (false, false, false),
-            Request::File {
-                sequential,
-                refreshed,
-            } => (true, sequential, refreshed),
-        };
         if self.url.starts_with("file:") {
             let path = url::Url::parse(&self.url)
                 .ok()
@@ -129,12 +112,11 @@ impl Source {
         let hit = self
             .asset
             .as_ref()
-            .map_or_else(Default::default, |asset| asset.lookup(at));
+            .map_or_else(Default::default, |a| a.lookup(at));
         // A new signature needs a network response to verify the file length.
         if !refreshed && let Some((bytes, skip)) = hit.bytes {
-            let end = stop.map_or(at + (bytes.len() - skip) as u64, |end| {
-                end.min(at + (bytes.len() - skip) as u64)
-            });
+            let avail = at + (bytes.len() - skip) as u64;
+            let end = stop.map_or(avail, |end| end.min(avail));
             let mut cursor = Cursor::new(bytes);
             cursor.set_position(skip as u64);
             return Ok(Piece::new(
@@ -174,11 +156,11 @@ impl Source {
         let (end, total) = match status {
             200 if plain_file || at == 0 => (length, length),
             206 => {
-                let invalid_range = |message| {
+                let invalid_range = |msg| {
                     if plain_file {
-                        Error::Io(io::Error::new(io::ErrorKind::InvalidData, message))
+                        Error::Io(io::Error::new(io::ErrorKind::InvalidData, msg))
                     } else {
-                        invalid(message)
+                        invalid(msg)
                     }
                 };
                 let range = headers
@@ -217,12 +199,12 @@ impl Source {
         let writer = self
             .asset
             .as_ref()
-            .filter(|asset| asset.enabled())
+            .filter(|a| a.enabled())
             .zip(total)
-            .map(|(asset, total)| asset.writer(at, total));
+            .map(|(a, total)| a.writer(at, total));
+        let reader = response.into_body().into_reader();
         if whole_file {
-            let mut piece = Piece::new(response.into_body().into_reader(), at, end, total, writer)
-                .over_network();
+            let mut piece = Piece::new(reader, at, end, total, writer).over_network();
             piece.whole_file = true;
             return Ok(piece);
         }
@@ -230,9 +212,8 @@ impl Source {
             (Some(stop), Some(end)) => Some(stop.min(end)),
             (stop, end) => stop.or(end),
         };
-        let reader = response.into_body().into_reader();
         if status == 200
-            && let Some(end) = stop.zip(end).map(|(_, end)| end)
+            && let Some(end) = stop.and(end)
         {
             Ok(Piece::new(reader.take(end - at), at, Some(end), total, writer).over_network())
         } else {

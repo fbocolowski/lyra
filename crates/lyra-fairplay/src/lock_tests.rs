@@ -5,7 +5,6 @@ use crate::signin::{Login, Secret};
 use crate::tests::{TempDir, serial};
 use crate::{Ask, FairPlay, FfiLock, Paths, SIGNING_IN, ffi};
 use lyra_stream::SampleDecryptor;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -53,46 +52,38 @@ fn wait_until(what: &str, cond: impl Fn() -> bool) {
 
 #[test]
 fn ordinary_calls_take_turns_and_a_sign_in_refuses_them() {
-    with_deadline(ordinary_calls_take_turns);
-}
+    with_deadline(|| {
+        let lock = FfiLock::new();
+        let first = lock.enter().expect("free");
+        thread::scope(|s| {
+            let second = s.spawn(|| lock.enter().is_some());
+            thread::sleep(Duration::from_millis(50));
+            assert!(!second.is_finished());
+            drop(first);
+            assert!(second.join().unwrap());
 
-fn ordinary_calls_take_turns() {
-    let lock = FfiLock::new();
-    let first = lock.enter().expect("free");
-    thread::scope(|s| {
-        // A second ordinary call waits for the first.
-        let second = s.spawn(|| lock.enter().is_some());
-        thread::sleep(Duration::from_millis(50));
-        assert!(!second.is_finished());
-        drop(first);
-        assert!(second.join().unwrap());
+            let in_flight = lock.enter().expect("free");
+            let sign_in = s.spawn(|| drop(lock.enter_sign_in()));
+            wait_until("the sign-in to wait", || lock.lock().signing_in);
+            assert!(lock.enter().is_none() && !sign_in.is_finished());
+            drop(in_flight);
+            sign_in.join().unwrap();
+        });
+        assert!(lock.enter().is_some());
 
-        // A sign-in waits for the call in flight, and refuses new ones meanwhile.
-        let in_flight = lock.enter().expect("free");
-        let sign_in = s.spawn(|| drop(lock.enter_sign_in()));
-        wait_until("the sign-in to wait", || lock.lock().signing_in);
-        assert!(lock.enter().is_none(), "refused while the sign-in waits");
-        assert!(!sign_in.is_finished());
-        drop(in_flight);
-        sign_in.join().unwrap();
+        let owner = lock.enter_sign_in();
+        let begun = Instant::now();
+        assert!(lock.enter().is_none() && begun.elapsed() < PROMPT);
+        thread::scope(|s| {
+            let next = s.spawn(|| drop(lock.enter_sign_in()));
+            thread::sleep(Duration::from_millis(50));
+            assert!(!next.is_finished());
+            drop(owner);
+            next.join().unwrap();
+        });
+        let st = lock.lock();
+        assert!(!st.busy && !st.signing_in);
     });
-    // Released: ordinary calls work again.
-    assert!(lock.enter().is_some());
-
-    let owner = lock.enter_sign_in();
-    let begun = Instant::now();
-    assert!(lock.enter().is_none(), "refused while the sign-in runs");
-    assert!(begun.elapsed() < PROMPT);
-    thread::scope(|s| {
-        // A second sign-in waits for the first.
-        let next = s.spawn(|| drop(lock.enter_sign_in()));
-        thread::sleep(Duration::from_millis(50));
-        assert!(!next.is_finished());
-        drop(owner);
-        next.join().unwrap();
-    });
-    let st = lock.lock();
-    assert!(!st.busy && !st.signing_in);
 }
 
 // ── A mock native API ─────────────────────────────────────────────────
@@ -115,9 +106,7 @@ static CODE: Mutex<String> = Mutex::new(String::new());
 static KEY: u8 = 0;
 
 fn release_hold() {
-    *HOLD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    *crate::lock(&HOLD) = false;
     HOLD_CHANGED.notify_all();
 }
 
@@ -137,9 +126,7 @@ fn reset() {
     OVERLAP.store(false, SeqCst);
     FAIL_KEYS.store(false, SeqCst);
     release_hold();
-    CODE.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    crate::lock(&CODE).clear();
 }
 
 fn ordinary<T>(f: impl FnOnce() -> T) -> T {
@@ -245,13 +232,11 @@ fn mock_fairplay(t: &TempDir) -> Arc<FairPlay> {
         hybris_get_m3u8: Some(get_m3u8 as unsafe extern "C" fn(c_ulong) -> *mut c_char),
         hybris_free_string: Some(free_string as unsafe extern "C" fn(*mut c_char)),
     }));
-    Arc::new(FairPlay {
+    FairPlay::new_session(
         api,
-        ffi: FfiLock::new(),
-        keys: Mutex::new(HashMap::new()),
-        base_dir: t.0.clone(),
-        _lock: std::fs::File::create(t.0.join("session.lock")).unwrap(),
-    })
+        t.0.clone(),
+        std::fs::File::create(t.0.join("session.lock")).unwrap(),
+    )
 }
 
 fn paths(t: &TempDir) -> Paths {
@@ -289,148 +274,121 @@ fn signing_in_error() -> String {
 
 #[test]
 fn the_code_wait_blocks_no_other_call_and_nothing_overlaps_the_sign_in() {
-    with_deadline(code_wait_blocks_no_other_call);
-}
+    with_deadline(|| {
+        reset();
+        let t = TempDir::new("lock-code-wait");
+        let fp = mock_fairplay(&t);
+        let mut playing = fp.decryptor();
+        playing.open_key("0", crate::PREFETCH_KEY_STR).unwrap();
+        playing.decrypt(&mut [0; 32]).unwrap();
+        assert_eq!(
+            fp.hls_url("42").as_deref(),
+            Some("https://example.invalid/42.m3u8")
+        );
+        let before = CALLS.load(SeqCst);
 
-fn code_wait_blocks_no_other_call() {
-    reset();
-    let t = TempDir::new("lock-code-wait");
-    let fp = mock_fairplay(&t);
-    let mut playing = fp.decryptor();
-    playing
-        .open_key("0", "skd://itunes.apple.com/P000000000/s1/e1")
-        .unwrap();
-    playing.decrypt(&mut [0; 32]).unwrap();
-    assert_eq!(
-        fp.hls_url("42").as_deref(),
-        Some("https://example.invalid/42.m3u8")
-    );
-    let before = CALLS.load(SeqCst);
+        let (asked, asked_rx) = mpsc::channel();
+        let (code_tx, code) = mpsc::channel();
+        let (fp2, p, ask) = (fp.clone(), paths(&t), user(asked, code));
+        let sign_in = thread::spawn(move || fp2.sign_in(&p, "device", &login(), ask));
+        asked_rx
+            .recv_timeout(PATIENCE)
+            .expect("Apple asks for a code");
 
-    let (asked, asked_rx) = mpsc::channel();
-    let (code_tx, code) = mpsc::channel();
-    let sign_in = {
-        let fp = fp.clone();
-        let paths = paths(&t);
-        let ask = user(asked, code);
-        thread::spawn(move || fp.sign_in(&paths, "device", &login(), ask))
-    };
-    asked_rx
-        .recv_timeout(PATIENCE)
-        .expect("Apple asks for a code");
+        let begun = Instant::now();
+        assert_eq!(
+            playing.decrypt(&mut [0; 32]).unwrap_err().to_string(),
+            signing_in_error()
+        );
+        assert_eq!(fp.hls_url("42"), None);
+        let mut next = fp.decryptor();
+        assert_eq!(
+            next.open_key("7", "skd://itunes.apple.com/7")
+                .unwrap_err()
+                .to_string(),
+            signing_in_error()
+        );
+        // Cached keys open without the library; decrypting with them is still refused.
+        next.open_key("0", crate::PREFETCH_KEY_STR).unwrap();
+        assert!(next.decrypt(&mut [0; 32]).is_err());
+        assert!(begun.elapsed() < PROMPT && CALLS.load(SeqCst) == before);
 
-    // The sign-in waits for the user. Every other call returns at once without entering
-    // the library.
-    let begun = Instant::now();
-    let err = playing.decrypt(&mut [0; 32]).unwrap_err();
-    assert_eq!(err.to_string(), signing_in_error());
-    assert_eq!(fp.hls_url("42"), None);
-    let mut next = fp.decryptor();
-    let err = next.open_key("7", "skd://itunes.apple.com/7").unwrap_err();
-    assert_eq!(err.to_string(), signing_in_error());
-    // Cached keys open without the library; decrypting with them is still refused.
-    next.open_key("0", "skd://itunes.apple.com/P000000000/s1/e1")
-        .unwrap();
-    assert!(next.decrypt(&mut [0; 32]).is_err());
-    assert!(begun.elapsed() < PROMPT, "took {:?}", begun.elapsed());
-    assert_eq!(CALLS.load(SeqCst), before, "nothing entered the library");
+        code_tx.send("123456".into()).unwrap();
+        sign_in.join().unwrap().unwrap();
+        assert_eq!(*CODE.lock().unwrap(), "123456");
+        assert!(crate::ASK.lock().unwrap().is_none());
 
-    code_tx.send("123456".into()).unwrap();
-    sign_in.join().unwrap().unwrap();
-    assert_eq!(*CODE.lock().unwrap(), "123456");
-    assert!(crate::ASK.lock().unwrap().is_none(), "the answerer is gone");
-
-    // The sign-in returned: playback goes on.
-    playing.decrypt(&mut [0; 32]).unwrap();
-    next.open_key("7", "skd://itunes.apple.com/7").unwrap();
-    assert!(fp.hls_url("42").is_some());
-    assert!(!OVERLAP.load(SeqCst), "a call overlapped another");
+        playing.decrypt(&mut [0; 32]).unwrap();
+        next.open_key("7", "skd://itunes.apple.com/7").unwrap();
+        assert!(fp.hls_url("42").is_some() && !OVERLAP.load(SeqCst));
+    });
 }
 
 #[test]
 fn a_sign_in_waits_for_the_call_in_flight() {
-    with_deadline(sign_in_waits_for_the_call_in_flight);
-}
+    with_deadline(|| {
+        reset();
+        let t = TempDir::new("lock-in-flight");
+        let fp = mock_fairplay(&t);
+        let mut playing = fp.decryptor();
+        playing.open_key("1", "skd://itunes.apple.com/1").unwrap();
 
-fn sign_in_waits_for_the_call_in_flight() {
-    reset();
-    let t = TempDir::new("lock-in-flight");
-    let fp = mock_fairplay(&t);
-    let mut playing = fp.decryptor();
-    playing.open_key("1", "skd://itunes.apple.com/1").unwrap();
+        *HOLD.lock().unwrap() = true;
+        thread::scope(|s| {
+            let _release = ReleaseHold;
+            let in_flight = s.spawn(|| {
+                let mut d = fp.decryptor();
+                d.open_key("1", "skd://itunes.apple.com/1").unwrap();
+                d.decrypt(&mut [0; 32])
+            });
+            wait_until("the decrypt to enter the library", || {
+                INSIDE.load(SeqCst) == 1
+            });
 
-    *HOLD.lock().unwrap() = true;
-    thread::scope(|s| {
-        // Dropped first when the body panics, before the scope joins the held decrypt.
-        let _release = ReleaseHold;
-        let in_flight = s.spawn(|| {
-            let mut d = fp.decryptor();
-            d.open_key("1", "skd://itunes.apple.com/1").unwrap();
-            d.decrypt(&mut [0; 32])
+            let (asked, asked_rx) = mpsc::channel();
+            let (code_tx, code) = mpsc::channel();
+            let (fp2, p, ask) = (fp.clone(), paths(&t), user(asked, code));
+            let sign_in = s.spawn(move || fp2.sign_in(&p, "device", &login(), ask));
+            wait_until("the sign-in to wait", || fp.ffi.lock().signing_in);
+            thread::sleep(Duration::from_millis(50));
+            assert!(!IN_SIGN_IN.load(SeqCst) && playing.decrypt(&mut [0; 32]).is_err());
+
+            release_hold();
+            in_flight.join().unwrap().unwrap();
+            asked_rx.recv_timeout(PATIENCE).expect("the sign-in runs");
+            code_tx.send(String::new()).unwrap();
+            sign_in.join().unwrap().unwrap();
         });
-        wait_until("the decrypt to enter the library", || {
-            INSIDE.load(SeqCst) == 1
-        });
-
-        let (asked, asked_rx) = mpsc::channel();
-        let (code_tx, code) = mpsc::channel();
-        let sign_in = {
-            let fp = fp.clone();
-            let paths = paths(&t);
-            let ask = user(asked, code);
-            s.spawn(move || fp.sign_in(&paths, "device", &login(), ask))
-        };
-        wait_until("the sign-in to wait", || fp.ffi.lock().signing_in);
-        // Still inside: the sign-in has not entered the library, and new calls are refused.
-        thread::sleep(Duration::from_millis(50));
-        assert!(!IN_SIGN_IN.load(SeqCst));
-        assert!(playing.decrypt(&mut [0; 32]).is_err());
-
-        release_hold();
-        in_flight.join().unwrap().unwrap();
-        asked_rx.recv_timeout(PATIENCE).expect("the sign-in runs");
-        code_tx.send(String::new()).unwrap();
-        sign_in.join().unwrap().unwrap();
+        assert_eq!(*CODE.lock().unwrap(), "");
+        playing.decrypt(&mut [0; 32]).unwrap();
+        assert!(!OVERLAP.load(SeqCst));
     });
-    assert_eq!(
-        *CODE.lock().unwrap(),
-        "",
-        "no code: the sign-in is cancelled"
-    );
-    playing.decrypt(&mut [0; 32]).unwrap();
-    assert!(!OVERLAP.load(SeqCst), "a call overlapped another");
 }
 
 #[test]
 fn a_cancel_ends_key_retries_at_once() {
-    with_deadline(cancel_ends_key_retries);
-}
+    with_deadline(|| {
+        reset();
+        let t = TempDir::new("lock-cancel");
+        let fp = mock_fairplay(&t);
+        FAIL_KEYS.store(true, SeqCst);
+        let mut stopped = fp.decryptor();
+        let cancel = stopped.canceller();
+        let begun = Instant::now();
+        let opening = thread::spawn(move || stopped.open_key("9", "skd://itunes.apple.com/9"));
+        wait_until("the first attempt", || CALLS.load(SeqCst) == 1);
+        cancel.cancel();
+        assert_eq!(
+            opening.join().unwrap().unwrap_err().to_string(),
+            lyra_stream::Error::Decrypt("the track was stopped".into()).to_string()
+        );
+        assert!(begun.elapsed() < PROMPT && CALLS.load(SeqCst) == 1);
 
-fn cancel_ends_key_retries() {
-    reset();
-    let t = TempDir::new("lock-cancel");
-    let fp = mock_fairplay(&t);
-    FAIL_KEYS.store(true, SeqCst);
-    let mut stopped = fp.decryptor();
-    let cancel = stopped.canceller();
-    let begun = Instant::now();
-    let opening = thread::spawn(move || stopped.open_key("9", "skd://itunes.apple.com/9"));
-    wait_until("the first attempt", || CALLS.load(SeqCst) == 1);
-    cancel.cancel();
-    let err = opening.join().unwrap().unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        lyra_stream::Error::Decrypt("the track was stopped".into()).to_string()
-    );
-    // Without the cancel, the retry delays alone take 3.85 s.
-    assert!(begun.elapsed() < PROMPT, "took {:?}", begun.elapsed());
-    assert_eq!(CALLS.load(SeqCst), 1, "no attempt after the cancel");
-
-    // Other decryptors are unaffected.
-    FAIL_KEYS.store(false, SeqCst);
-    fp.decryptor()
-        .open_key("9", "skd://itunes.apple.com/9")
-        .unwrap();
+        FAIL_KEYS.store(false, SeqCst);
+        fp.decryptor()
+            .open_key("9", "skd://itunes.apple.com/9")
+            .unwrap();
+    });
 }
 
 #[test]
@@ -456,4 +414,43 @@ fn queued_key_opens_skip_stopped_tracks_and_reuse_the_winner() {
             assert_eq!(CALLS.load(SeqCst), 1);
         });
     });
+}
+
+#[test]
+fn key_cache_lru_keeps_prefetch_pinned_and_warm_skips_cached_keys() {
+    with_deadline(|| {
+        reset();
+        let t = TempDir::new("key-lru");
+        let fp = mock_fairplay(&t);
+        let mut d = fp.decryptor();
+        d.open_key("0", "skd://itunes.apple.com/P000000000/s1/e1")
+            .unwrap();
+        // Fill past MAX_CACHED_KEYS (64): prefetch key stays pinned while oldest track evicts.
+        for i in 1..=70 {
+            d.open_key(&i.to_string(), &format!("skd://itunes.apple.com/{i}"))
+                .unwrap();
+        }
+        let calls_before = CALLS.load(SeqCst);
+        d.open_key("0", "skd://itunes.apple.com/P000000000/s1/e1")
+            .unwrap();
+        d.open_key("70", "skd://itunes.apple.com/70").unwrap();
+        // Already-cached warm_key is a zero-FFI no-op.
+        d.warm_key("70", "skd://itunes.apple.com/70");
+        assert_eq!(CALLS.load(SeqCst), calls_before);
+        // Oldest non-prefetch key ("1") was evicted and must call FFI again.
+        d.open_key("1", "skd://itunes.apple.com/1").unwrap();
+        assert_eq!(CALLS.load(SeqCst), calls_before + 1);
+    });
+}
+
+#[test]
+fn canceller_sleep_wakes_immediately_on_cancel() {
+    let cancel = crate::Canceller::default();
+    let c2 = cancel.clone();
+    let worker = thread::spawn(move || c2.sleep(Duration::from_secs(5)));
+    thread::sleep(Duration::from_millis(15));
+    let t0 = Instant::now();
+    cancel.cancel();
+    assert!(!worker.join().unwrap());
+    assert!(t0.elapsed() < Duration::from_millis(100));
 }

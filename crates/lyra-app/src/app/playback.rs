@@ -36,6 +36,7 @@ impl Lyra {
     }
 
     pub(crate) fn close_history(&mut self) {
+        self.flush_prefs();
         self.finish_history(EndReason::Exit);
         #[cfg(feature = "real")]
         if let Some(history) = self.history.take() {
@@ -93,6 +94,23 @@ impl Lyra {
             start,
         });
         self.load_playlist(id);
+    }
+
+    /// Plays an artist's top songs directly from cached state so UI buttons avoid per-frame clones.
+    pub fn play_artist_top_songs(&mut self, id: &str, library: bool, start: Start) {
+        let map = if library {
+            &self.lib_artist_detail
+        } else {
+            &self.artists
+        };
+        if let Some(artist) = map.get(id).and_then(Load::ready) {
+            let tracks = if library {
+                artist.top_songs.iter().take(60).cloned().collect()
+            } else {
+                artist.top_songs.clone()
+            };
+            self.play_tracks(tracks, start);
+        }
     }
 
     /// Starts a waiting play request once its album or playlist has finished loading.
@@ -173,8 +191,7 @@ impl Lyra {
             state: PlayerState::Loading,
             position: Duration::from_millis(start_ms),
             duration: Duration::from_millis(track.duration_ms),
-            disconnected_output: None,
-            quality: None,
+            ..Default::default()
         };
         self.progress
             .sync(start_ms as f64, track.duration_ms as f64, false, self.clock);
@@ -195,11 +212,13 @@ impl Lyra {
             },
             move |s, r| s.finish_play(seq, start_ms, r),
         );
-        self.want_art(track.artwork.as_ref(), crate::art::LARGE);
-        self.load_lyrics(&track.id);
-        self.maybe_notify_track(&track);
+        // Only fetch hero-size artwork ahead of play() when it is immediately on screen;
+        // lyrics, notifications, autoplay, and prefetch run once audio opens so they never
+        // contend with the time-to-first-audio critical path.
+        if self.fullscreen || self.mini.active {
+            self.want_art(track.artwork.as_ref(), crate::art::LARGE);
+        }
         self.sync_mpris();
-        self.refill_recommendations();
     }
 
     /// Applies the answer from `play()`. A pause or seek that landed while the session was
@@ -216,6 +235,7 @@ impl Lyra {
         }
         match result {
             Ok(q) => {
+                self.last_status = self.clock;
                 // Only the current play may prefetch, using the queue as it is now.
                 self.prefetch();
                 self.quality = Some(q);
@@ -231,6 +251,14 @@ impl Lyra {
                     self.status.state = PlayerState::Playing;
                     self.progress.sync(at, d, true, self.clock);
                 }
+                if let Some(track) = self.now.clone() {
+                    self.want_art(track.artwork.as_ref(), crate::art::LARGE);
+                    self.load_lyrics(&track.id);
+                    if !paused {
+                        self.maybe_notify_track(&track);
+                    }
+                }
+                self.refill_recommendations();
                 if moved {
                     self.progress.pin_seek(at);
                     let ms = at.max(0.0) as u64;
@@ -261,6 +289,7 @@ impl Lyra {
                 self.progress = Default::default();
                 if !paused {
                     self.maybe_refill_station();
+                    self.refill_recommendations();
                     if self.queue.can_next() {
                         // Headless backends can finish a refill inline.
                         self.next();
@@ -294,21 +323,14 @@ impl Lyra {
     pub fn toggle_play(&mut self) {
         match self.status.state {
             PlayerState::Playing | PlayerState::Loading => {
-                self.status.state = PlayerState::Paused;
-                let pos = self.progress.position_ms(self.clock);
-                self.progress
-                    .sync(pos, self.progress.duration_ms(), false, self.clock);
+                self.set_transport_running(false);
                 self.spawn("pause", |be| be.playback.pause(), |_, _| false);
-                self.sync_mpris();
             }
             PlayerState::Paused => {
                 self.status.disconnected_output = None;
-                self.status.state = PlayerState::Playing;
-                let pos = self.progress.position_ms(self.clock);
-                self.progress
-                    .sync(pos, self.progress.duration_ms(), true, self.clock);
+                self.last_status = self.clock;
+                self.set_transport_running(true);
                 self.spawn("resume", |be| be.playback.resume(), |_, _| false);
-                self.sync_mpris();
             }
             PlayerState::Ended => {
                 let pos = self.progress.position_ms(self.clock);
@@ -383,11 +405,21 @@ impl Lyra {
         self.sync_mpris();
     }
 
+    fn set_transport_running(&mut self, running: bool) {
+        self.status.state = if running {
+            PlayerState::Playing
+        } else {
+            PlayerState::Paused
+        };
+        let pos = self.progress.position_ms(self.clock);
+        self.progress
+            .sync(pos, self.progress.duration_ms(), running, self.clock);
+        self.sync_mpris();
+    }
+
     pub fn edit_queue(&mut self, k: usize, id: &str, edit: QueueEdit) {
         if self.queue.edit_upcoming(k, id, edit) {
-            self.refill_recommendations();
-            self.prefetch();
-            self.sync_mpris();
+            self.after_queue_change();
         }
     }
 
@@ -555,12 +587,19 @@ impl Lyra {
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
         self.play_seq += 1;
         self.status_failures = 0;
+        self.status_wake = false;
         self.status.state = PlayerState::Idle;
         self.status.position = Duration::ZERO;
         self.progress
             .sync(0.0, self.progress.duration_ms(), false, self.clock);
         self.ended_handled = false;
         self.spawn("stop", |be| be.playback.stop(), |_, _| false);
+        self.sync_mpris();
+    }
+
+    fn after_queue_change(&mut self) {
+        self.refill_recommendations();
+        self.prefetch();
         self.sync_mpris();
     }
 
@@ -571,9 +610,7 @@ impl Lyra {
         let on = !self.queue.shuffle();
         self.reset_recommendations();
         self.queue.set_shuffle(on);
-        self.refill_recommendations();
-        self.prefetch();
-        self.sync_mpris();
+        self.after_queue_change();
     }
 
     pub fn cycle_repeat(&mut self) {
@@ -582,9 +619,7 @@ impl Lyra {
         }
         self.reset_recommendations();
         self.queue.repeat = self.queue.repeat.cycle();
-        self.refill_recommendations();
-        self.prefetch();
-        self.sync_mpris();
+        self.after_queue_change();
     }
 
     pub fn repeat(&self) -> Repeat {
@@ -626,21 +661,13 @@ impl Lyra {
             }
         }
         if self.now.is_some() {
-            let interval = match self.status.state {
-                PlayerState::Loading => 0.25,
-                PlayerState::Playing if !self.be.mock => 0.5,
-                PlayerState::Playing => 0.25,
-                _ => 1.0,
-            };
-            if !self.sync && !self.status_in_flight && t - self.last_status >= interval {
-                self.last_status = t;
-                self.status_in_flight = true;
-                let seq = self.play_seq;
-                self.spawn(
-                    "status",
-                    |be| be.playback.status(),
-                    move |s, r| s.on_status(seq, r),
-                );
+            let playing = self.status.state == PlayerState::Playing;
+            let loading = self.status.state == PlayerState::Loading;
+            let poll_active = playing || loading;
+            let interval = if loading || self.be.mock { 0.25 } else { 1.0 };
+            let poll_due = self.status_wake || (poll_active && t - self.last_status >= interval);
+            if poll_due && !self.sync && !self.status_in_flight {
+                self.poll_status(t);
             }
             self.progress.tick_text(t);
             if !self.lyrics_on_screen() {
@@ -649,8 +676,8 @@ impl Lyra {
                 self.lyric_line = None;
                 self.lyric_glide = None;
                 self.lyric_fill_ms = None;
-                if self.is_playing() {
-                    tx.wake_after(Duration::from_millis(250));
+                if let Some(delay) = self.playing_wake(t, interval) {
+                    tx.wake_after(delay);
                 }
                 return changed;
             }
@@ -661,30 +688,85 @@ impl Lyra {
                 changed = true;
                 self.lyric_scroll_pending = true;
             }
-            let playing = self.status.state == PlayerState::Playing;
             changed |= self.update_lyric_glide(pos, playing, tx);
             let held = self.lyric_hand.held(t);
             let release = self.lyric_was_held && !held;
             self.lyric_was_held = held;
             if held {
-                tx.wake_after(Duration::from_millis(200));
+                if playing || self.lyric_scroll_pending {
+                    tx.wake_after(Duration::from_millis(200));
+                }
             } else if release || self.lyric_scroll_pending {
                 self.follow_lyrics(tx);
             }
-            let (fill, wake) = self.lyric_fill(pos, playing);
+            let (fill, lyric_wake) = self.lyric_fill(pos, playing);
             if fill != self.lyric_fill_ms {
                 self.lyric_fill_ms = fill;
                 changed = true;
             }
-            if playing || self.status.state == PlayerState::Loading {
-                tx.wake_after(wake.unwrap_or(Duration::from_millis(250)));
+            if poll_active {
+                let wake = lyric_wake
+                    .into_iter()
+                    .chain(self.playing_wake(t, interval))
+                    .min()
+                    .unwrap_or(Duration::from_secs(1));
+                tx.wake_after(wake);
             }
         }
         changed
     }
 
+    fn playing_wake(&self, t: f64, interval: f64) -> Option<Duration> {
+        let playing = match self.status.state {
+            PlayerState::Playing => true,
+            PlayerState::Loading => false,
+            _ => return None,
+        };
+        let status = (!self.sync)
+            .then(|| Duration::from_secs_f64((interval - (t - self.last_status)).max(0.05)));
+        if !playing {
+            return status;
+        }
+        self.progress
+            .next_second_delay(t)
+            .into_iter()
+            .chain(status)
+            .min()
+    }
+
+    fn fail_playback(&mut self, toast: Option<String>) -> bool {
+        if self.status.state == PlayerState::Error {
+            return false;
+        }
+        let pos = self.progress.position_ms(self.clock);
+        self.progress
+            .sync(pos, self.progress.duration_ms(), false, self.clock);
+        self.finish_history(EndReason::Other);
+        self.status.state = PlayerState::Error;
+        if let Some(msg) = toast {
+            self.show_toast(msg);
+        }
+        self.sync_mpris();
+        true
+    }
+
+    fn poll_status(&mut self, t: f64) {
+        self.status_wake = false;
+        self.last_status = t;
+        self.status_in_flight = true;
+        let seq = self.play_seq;
+        self.spawn(
+            "status",
+            |be| be.playback.status(),
+            move |s, r| s.on_status(seq, r),
+        );
+    }
+
     fn on_status(&mut self, seq: u64, r: lyra_core::Result<PlayerStatus>) -> bool {
         self.status_in_flight = false;
+        if self.status_wake && self.now.is_some() && !self.sync {
+            self.poll_status(self.clock);
+        }
         if seq != self.play_seq {
             return false;
         }
@@ -694,17 +776,7 @@ impl Lyra {
                 st
             }
             Err(err @ lyra_core::Error::DownloadKey) => {
-                if self.status.state == PlayerState::Error {
-                    return false;
-                }
-                let at = self.progress.position_ms(self.clock);
-                self.progress
-                    .sync(at, self.progress.duration_ms(), false, self.clock);
-                self.finish_history(EndReason::Other);
-                self.status.state = PlayerState::Error;
-                self.show_toast(err.to_string());
-                self.sync_mpris();
-                return true;
+                return self.fail_playback(Some(err.to_string()));
             }
             Err(err) => {
                 self.note_session_error(&err);
@@ -713,16 +785,7 @@ impl Lyra {
                     return false;
                 }
                 log::warn!("playback status failed: {err}");
-                if self.status.state == PlayerState::Error {
-                    return false;
-                }
-                let pos = self.progress.position_ms(self.clock);
-                self.progress
-                    .sync(pos, self.progress.duration_ms(), false, self.clock);
-                self.finish_history(EndReason::Other);
-                self.status.state = PlayerState::Error;
-                self.sync_mpris();
-                return true;
+                return self.fail_playback(None);
             }
         };
         // A session still opening reports Idle; keep showing Loading until play() answers.
@@ -780,7 +843,9 @@ impl Lyra {
             self.show_toast("Could not play this uploaded song");
         }
         self.status = st;
-        self.sync_mpris();
+        if changed || ended {
+            self.sync_mpris();
+        }
         if ended && !self.ended_handled {
             self.ended_handled = true;
             if self.queue.on_ended().is_some() {
@@ -1017,8 +1082,7 @@ mod tests {
             state: PlayerState::Ended,
             position: Duration::from_millis(dur),
             duration: Duration::from_millis(dur),
-            disconnected_output: None,
-            quality: None,
+            ..Default::default()
         }
     }
 
@@ -1148,8 +1212,7 @@ mod tests {
                 state: PlayerState::Playing,
                 position: Duration::from_secs(3),
                 duration: Duration::from_secs(180),
-                disconnected_output: None,
-                quality: None,
+                ..Default::default()
             }),
         );
         assert_eq!(app.status.state, PlayerState::Idle);
@@ -1160,8 +1223,7 @@ mod tests {
 
     #[test]
     fn volume_nudge_clamps_and_go_to_current_opens_the_album_row() {
-        let mut s = Lyra::new(Backend::mock(), Saved::default());
-        s.sync = true;
+        let mut s = player();
         s.volume = 0.98;
         s.nudge_volume(0.05);
         assert!((s.volume - 1.0).abs() < f32::EPSILON);
@@ -1272,16 +1334,7 @@ mod tests {
             PlayerState::Paused,
             "scrubbing to the end while paused ended the transport"
         );
-        app.on_status(
-            app.play_seq,
-            Ok(PlayerStatus {
-                state: PlayerState::Ended,
-                position: Duration::from_millis(180_000),
-                duration: Duration::from_millis(180_000),
-                disconnected_output: None,
-                quality: None,
-            }),
-        );
+        app.on_status(app.play_seq, Ok(ended(180_000)));
         assert_eq!(app.now.as_ref().unwrap().id, "a");
         assert_eq!(app.status.state, PlayerState::Paused);
     }
@@ -1302,8 +1355,7 @@ mod tests {
                 state: PlayerState::Playing,
                 position: Duration::from_secs(2),
                 duration: Duration::from_secs(180),
-                disconnected_output: None,
-                quality: None,
+                ..Default::default()
             }),
         );
         app.on_status(seq, down());
@@ -1315,5 +1367,43 @@ mod tests {
         app.on_status(seq, down());
         app.on_status(seq, down());
         assert_eq!(app.status.state, PlayerState::Error);
+    }
+
+    #[test]
+    fn paused_skips_polls_loading_keeps_polling_and_play_artist_top_songs_works() {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.toggle_play();
+        app.sync = false;
+        let mut tx = Tx::default();
+        assert!(!app.tick(10.0, &mut tx));
+        assert!(!app.status_in_flight, "paused tick must not poll status");
+        assert!(app.playing_wake(10.0, 1.0).is_none());
+
+        // One-shot end_waker signals must still poll while paused (e.g. Bluetooth disconnect).
+        app.status_wake = true;
+        assert!(!app.tick(10.0, &mut tx));
+        assert!(!app.status_wake, "end_waker flag should be consumed");
+        assert!(
+            app.status_in_flight,
+            "end_waker must dispatch one-shot status poll while paused"
+        );
+
+        // Loading state (during seeks, output switches, or slow startups) must keep polling
+        // so the UI transitions back to Playing instead of freezing in Loading.
+        app.status_in_flight = false;
+        app.status.state = PlayerState::Loading;
+        app.last_status = 10.0;
+        assert!(app.playing_wake(10.0, 0.25).is_some());
+        assert!(!app.tick(10.3, &mut tx));
+        assert!(
+            app.status_in_flight,
+            "loading state must keep polling status to observe Playing"
+        );
+
+        app.sync = true;
+        app.load_artist("artist-0");
+        app.play_artist_top_songs("artist-0", false, Start::Play);
+        assert!(app.now.is_some());
     }
 }

@@ -2,16 +2,16 @@
 //! drag or menu reordering. Favorite Songs / Favourite Songs is an Apple-managed library
 //! playlist: it gets a star instead of cover art, and it is never deleted or renamed.
 
+use std::rc::Rc;
+
 use lyra_core::Playlist;
-use rune::{
-    Align, Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Side, Tx, col, el, row, text,
-};
+use rune::{Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Tx, col, el, row, text};
 
 use crate::app::{Lyra, Page, PlaylistDrag, PlaylistMenu};
 use crate::icons;
 use crate::theme::{self, Theme};
 
-use super::kit::{self, Tint, glass, ic};
+use super::kit::{self, ic};
 use super::section_header;
 
 const ART: f32 = 18.0;
@@ -34,8 +34,8 @@ struct Line {
 
 pub use crate::app::is_favorite_songs;
 
-fn menu_lines(pinned: bool, index: usize, len: usize) -> Vec<Line> {
-    vec![
+fn menu_lines(pinned: bool, index: usize, len: usize) -> [Line; 3] {
+    [
         Line {
             id: "pin",
             title: if pinned { "Unpin" } else { "Pin" },
@@ -55,24 +55,18 @@ fn menu_lines(pinned: bool, index: usize, len: usize) -> Vec<Line> {
 }
 
 fn section_place(s: &Lyra, id: &str) -> (usize, usize) {
-    let ordered = s.ordered_playlists();
-    let pins: Vec<_> = ordered
-        .iter()
-        .filter(|p| s.is_playlist_pinned(&p.id))
-        .map(|p| p.id.as_str())
-        .collect();
-    if let Some(i) = pins.iter().position(|p| *p == id) {
-        return (i, pins.len());
+    let want_pinned = s.is_playlist_pinned(id);
+    let mut index = None;
+    let mut count = 0usize;
+    for p in s.ordered_playlists() {
+        if s.is_playlist_pinned(&p.id) == want_pinned {
+            if p.id == id {
+                index = Some(count);
+            }
+            count += 1;
+        }
     }
-    let rest: Vec<_> = ordered
-        .iter()
-        .filter(|p| !s.is_playlist_pinned(&p.id))
-        .map(|p| p.id.as_str())
-        .collect();
-    rest.iter()
-        .position(|p| *p == id)
-        .map(|i| (i, rest.len()))
-        .unwrap_or((0, 1))
+    index.map_or((0, 1), |i| (i, count))
 }
 
 fn apply_menu(s: &mut Lyra, id: &str, action: &str) {
@@ -123,7 +117,17 @@ pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
             rest_rows.push(p);
         }
     }
-    let pins = section(s, "sec-pins", "Pins", &pinned_rows, t);
+    let pins = (!pinned_rows.is_empty()).then(|| {
+        let mut list = col()
+            .key("sec-pins-block")
+            .w_full()
+            .gap(1.0)
+            .child(section_header("sec-pins", "Pins", 16.0, t));
+        for (i, p) in pinned_rows.iter().enumerate() {
+            list = list.child(playlist_row(s, p, i, pinned_rows.len(), t));
+        }
+        list
+    });
     let mut list = col()
         .key("sec-pl-block")
         .w_full()
@@ -171,24 +175,9 @@ fn playlists_header(t: Theme) -> El {
         )
 }
 
-fn section(s: &Lyra, key: &str, label: &str, rows: &[&Playlist], t: Theme) -> Option<El> {
-    if rows.is_empty() {
-        return None;
-    }
-    let mut list = col()
-        .key(format!("{key}-block"))
-        .w_full()
-        .gap(1.0)
-        .child(section_header(key, label, 16.0, t));
-    for (i, p) in rows.iter().enumerate() {
-        list = list.child(playlist_row(s, p, i, rows.len(), t));
-    }
-    Some(list)
-}
-
 fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> El {
-    let id = p.id.clone();
-    let on = s.page == Page::Playlist(p.id.clone());
+    let id: Rc<str> = Rc::from(p.id.as_str());
+    let on = matches!(&s.page, Page::Playlist(cur) if cur == &p.id);
     let row_key = format!("nav-pl-{}", p.id);
     let more_key = format!("nav-pl-{}-more", p.id);
     let menu_open = s.playlist_menu.as_ref().is_some_and(|m| m.id == p.id);
@@ -196,16 +185,20 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
     let armed = drag.is_some_and(|d| d.applied != 0 || d.dy.abs() >= REORDER_SLOP);
     let lift = drag
         .filter(|_| armed)
-        .map(|d| d.dy - d.applied as f32 * STRIDE)
-        .unwrap_or(0.0);
+        .map_or(0.0, |d| d.dy - d.applied as f32 * STRIDE);
 
     let mark = if is_favorite_songs(p) {
-        favorite_badge()
+        el().size(ART, ART)
+            .radius(4.0)
+            .clip_rounded(4.0)
+            .fill(Color::srgb(0xFA2D48))
+            .center()
+            .child(ic(&FAVORITE_STAR, 11.0, Color::WHITE))
     } else {
         kit::artwork(s, p.artwork.as_ref(), ART, ART, 4.0, t)
     };
 
-    let open_id = id.clone();
+    let open_id = Rc::clone(&id);
     let more_anchor = more_key.clone();
     let mut more = el()
         .key(more_key)
@@ -228,9 +221,9 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
         more.group_opacity(0.0, 1.0)
     };
 
-    let nav_id = id.clone();
+    let nav_id = Rc::clone(&id);
+    let drag_id = Rc::clone(&id);
     let menu_anchor = row_key.clone();
-    let drag_id = id.clone();
     let mut row = row()
         .key(row_key)
         .w_full()
@@ -258,7 +251,7 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
         .click_slop(REORDER_SLOP)
         .on_press(move |s: &mut Lyra| {
             s.playlist_menu = None;
-            s.go(Page::Playlist(nav_id.clone()));
+            s.go(Page::Playlist(nav_id.to_string()));
         })
         .on_secondary_press(move |s: &mut Lyra, _press, tx: &mut Tx| {
             open_menu(s, tx, &id, menu_anchor.clone());
@@ -290,9 +283,6 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
     row
 }
 
-// `on_drag` reorders this row. Rune has no in-app drop payload: `on_drop_files`
-// only accepts files from other apps, and `drag_out` is an OS drag that this
-// window does not take back. A song cannot be dropped onto a playlist here.
 fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: &mut Tx) {
     tx.instant();
     match d.phase {
@@ -306,19 +296,15 @@ fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: 
         }
         Phase::Move => {
             let (moved, delta) = {
-                let Some(drag) = s.playlist_drag.as_mut() else {
+                let Some(drag) = s.playlist_drag.as_mut().filter(|drag| drag.id == id) else {
                     return;
                 };
-                if drag.id != id {
-                    return;
-                }
                 drag.dy = d.dy;
                 if d.dy.abs() < REORDER_SLOP && d.dx.abs() < REORDER_SLOP && drag.applied == 0 {
                     return;
                 }
                 let max = len.saturating_sub(1) as i32;
-                let steps = (d.dy / STRIDE).round() as i32;
-                let steps = steps.clamp(-drag.origin, max - drag.origin);
+                let steps = ((d.dy / STRIDE).round() as i32).clamp(-drag.origin, max - drag.origin);
                 let delta = steps - drag.applied;
                 if delta == 0 {
                     return;
@@ -329,23 +315,14 @@ fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: 
             s.move_playlist(&moved, delta);
         }
         Phase::Up => {
-            let Some(drag) = s.playlist_drag.take() else {
-                return;
-            };
-            if d.cancelled() && drag.applied != 0 {
+            if let Some(drag) = s.playlist_drag.take()
+                && d.cancelled()
+                && drag.applied != 0
+            {
                 s.move_playlist(&drag.id, -drag.applied);
             }
         }
     }
-}
-
-fn favorite_badge() -> El {
-    el().size(ART, ART)
-        .radius(4.0)
-        .clip_rounded(4.0)
-        .fill(Color::srgb(0xFA2D48))
-        .center()
-        .child(ic(&FAVORITE_STAR, 11.0, Color::WHITE))
 }
 
 /// In-app menu (Linux and other hosts without a native pop-up). Mounted outside the
@@ -353,58 +330,32 @@ fn favorite_badge() -> El {
 pub fn menu(s: &Lyra, m: &PlaylistMenu, t: Theme) -> El {
     let (index, len) = section_place(s, &m.id);
     let lines = menu_lines(s.is_playlist_pinned(&m.id), index, len);
+    let id: Rc<str> = Rc::from(m.id.as_str());
     let mut list = col().key("pl-menu-items").w(188.0).px(5.0).py(5.0);
     for line in lines {
         if line.id == "up" {
-            list = list.child(
-                el().key("pl-menu-sep")
-                    .w_full()
-                    .pt(4.0)
-                    .pb(4.0)
-                    .px(8.0)
-                    .child(el().w_full().h(t.hair).fill(t.sep)),
-            );
+            list = list.child(kit::padded_divider(8.0, 4.0, t.sep, t).key("pl-menu-sep"));
         }
-        let id = m.id.clone();
+        let id = Rc::clone(&id);
         let action = line.id;
-        let mut item = row()
-            .key(format!("pl-menu-{}", line.id))
-            .w_full()
-            .h(28.0)
-            .px(10.0)
-            .radius(6.0)
-            .center_y()
-            .role("menuitem")
-            .label(line.title)
-            .focusable(line.enabled)
-            .disabled(!line.enabled)
-            .child(
-                text(line.title)
-                    .font(theme::BODY)
-                    .color(if line.enabled { t.text } else { t.text3 })
-                    .group_color(Color::WHITE)
-                    .truncate(),
-            );
-        if line.enabled {
-            item =
-                item.hover_group()
-                    .hover(t.accent)
-                    .press(t.accent)
-                    .on_press(move |s: &mut Lyra| {
-                        apply_menu(s, &id, action);
-                    });
-        }
-        list = list.child(item);
+        list = list.child(kit::menu_row(
+            &format!("pl-menu-{}", line.id),
+            line.title,
+            line.enabled,
+            28.0,
+            None,
+            t,
+            move |s: &mut Lyra, _| apply_menu(s, &id, action),
+        ));
     }
-    glass(
-        list.key("pl-menu").role("menu").label("Playlist options"),
-        10.0,
-        Tint::Panel,
+    kit::menu_popover(
+        list,
+        "pl-menu",
+        Some("Playlist options"),
+        m.anchor.clone(),
         t,
+        |s| s.playlist_menu = None,
     )
-    .anchored(m.anchor.clone(), Side::Bottom, Align::End, 4.0)
-    .modal(true, |s: &mut Lyra| s.playlist_menu = None)
-    .on_escape(|s: &mut Lyra, _| s.playlist_menu = None)
 }
 
 #[cfg(test)]

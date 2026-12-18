@@ -99,19 +99,18 @@ pub struct LibrarySort {
 }
 
 #[cfg(test)]
+fn gather<T: Clone>(items: &[T], idx: Vec<usize>) -> Vec<T> {
+    idx.into_iter().map(|i| items[i].clone()).collect()
+}
+
+#[cfg(test)]
 pub fn prepare_albums(albums: &[Album], sort: AlbumSort, desc: bool, query: &str) -> Vec<Album> {
-    prepare_album_indices(albums, sort, desc, query)
-        .into_iter()
-        .map(|i| albums[i].clone())
-        .collect()
+    gather(albums, prepare_album_indices(albums, sort, desc, query))
 }
 
 #[cfg(test)]
 pub fn prepare_tracks(tracks: &[Track], sort: SongSort, desc: bool, query: &str) -> Vec<Track> {
-    prepare_track_indices(tracks, sort, desc, query)
-        .into_iter()
-        .map(|i| tracks[i].clone())
-        .collect()
+    gather(tracks, prepare_track_indices(tracks, sort, desc, query))
 }
 
 #[cfg(test)]
@@ -121,9 +120,17 @@ pub fn prepare_artists(
     desc: bool,
     query: &str,
 ) -> Vec<Artist> {
-    prepare_artist_indices(artists, sort, desc, query)
-        .into_iter()
-        .map(|i| artists[i].clone())
+    gather(artists, prepare_artist_indices(artists, sort, desc, query))
+}
+
+fn filter_indices<T>(
+    items: &[T],
+    query: &str,
+    matches: impl Fn(&FoldedQuery, &T) -> bool,
+) -> Vec<usize> {
+    let q = FoldedQuery::new(query);
+    (0..items.len())
+        .filter(|&i| matches(&q, &items[i]))
         .collect()
 }
 
@@ -134,10 +141,7 @@ pub fn prepare_album_indices(
     desc: bool,
     query: &str,
 ) -> Vec<usize> {
-    let q = FoldedQuery::new(query);
-    let mut indices: Vec<usize> = (0..albums.len())
-        .filter(|&i| q.matches_any(&[&albums[i].title, &albums[i].artist]))
-        .collect();
+    let mut indices = filter_indices(albums, query, |q, a| q.matches_any(&[&a.title, &a.artist]));
     sort_album_indices(&mut indices, albums, sort, desc);
     indices
 }
@@ -149,10 +153,9 @@ pub fn prepare_track_indices(
     desc: bool,
     query: &str,
 ) -> Vec<usize> {
-    let q = FoldedQuery::new(query);
-    let mut indices: Vec<usize> = (0..tracks.len())
-        .filter(|&i| q.matches_any(&[&tracks[i].title, &tracks[i].artist, &tracks[i].album]))
-        .collect();
+    let mut indices = filter_indices(tracks, query, |q, t| {
+        q.matches_any(&[&t.title, &t.artist, &t.album])
+    });
     sort_track_indices(&mut indices, tracks, sort, desc);
     indices
 }
@@ -164,72 +167,49 @@ pub fn prepare_artist_indices(
     desc: bool,
     query: &str,
 ) -> Vec<usize> {
-    let q = FoldedQuery::new(query);
-    let mut indices: Vec<usize> = (0..artists.len())
-        .filter(|&i| q.matches_any(&[&artists[i].name]))
-        .collect();
+    let mut indices = filter_indices(artists, query, |q, a| q.matches_any(&[&a.name]));
     sort_artist_indices(&mut indices, artists, sort, desc);
     indices
 }
 
-#[cfg(test)]
-pub fn sort_albums(albums: &mut [Album], sort: AlbumSort, desc: bool) {
-    let mut order: Vec<usize> = (0..albums.len()).collect();
-    sort_album_indices(&mut order, albums, sort, desc);
-    apply_permutation(albums, &mut order);
+/// Returns the ID of the artist that sorts first under `(sort, desc)` in O(N) without cloning.
+pub fn first_artist_id(artists: &[Artist], sort: ArtistSort, desc: bool) -> Option<&str> {
+    match sort {
+        ArtistSort::Name => artists
+            .iter()
+            .min_by(|a, b| cmp_text(&a.name, &b.name, desc))
+            .map(|a| a.id.as_str()),
+    }
 }
 
-#[cfg(test)]
-pub fn sort_tracks(tracks: &mut [Track], sort: SongSort, desc: bool) {
-    let mut order: Vec<usize> = (0..tracks.len()).collect();
-    sort_track_indices(&mut order, tracks, sort, desc);
-    apply_permutation(tracks, &mut order);
-}
-
-pub fn sort_artists(artists: &mut [Artist], sort: ArtistSort, desc: bool) {
-    let mut order: Vec<usize> = (0..artists.len()).collect();
-    sort_artist_indices(&mut order, artists, sort, desc);
-    apply_permutation(artists, &mut order);
-}
-
-/// Reorders `slice` in-place so the new `slice[i]` is the old `slice[order[i]]`.
-fn apply_permutation<T>(slice: &mut [T], order: &mut [usize]) {
-    for i in 0..order.len() {
-        let mut cur = i;
-        while order[cur] != i {
-            let next = order[cur];
-            slice.swap(cur, next);
-            order[cur] = cur;
-            cur = next;
+fn sort_by_text<T>(
+    indices: &mut [usize],
+    items: &[T],
+    desc: bool,
+    key: impl Fn(&T) -> &str,
+    tie: Option<fn(&T) -> &str>,
+) {
+    let mut keyed: Vec<(usize, String)> = indices
+        .iter()
+        .map(|&i| (i, music_sort_key(key(&items[i]))))
+        .collect();
+    keyed.sort_by(|a, b| {
+        let primary = orient(a.1.cmp(&b.1), desc);
+        match tie {
+            Some(tie) => primary.then_with(|| cmp_text(tie(&items[a.0]), tie(&items[b.0]), false)),
+            None => primary,
         }
-        order[cur] = cur;
+    });
+    for (dst, (idx, _)) in indices.iter_mut().zip(keyed) {
+        *dst = idx;
     }
 }
 
 fn sort_album_indices(indices: &mut [usize], albums: &[Album], sort: AlbumSort, desc: bool) {
     match sort {
-        AlbumSort::Title => {
-            let mut keyed: Vec<(usize, String)> = indices
-                .iter()
-                .map(|&i| (i, music_sort_key(&albums[i].title)))
-                .collect();
-            keyed.sort_by(|a, b| orient(a.1.cmp(&b.1), desc));
-            for (dst, (idx, _)) in indices.iter_mut().zip(keyed) {
-                *dst = idx;
-            }
-        }
+        AlbumSort::Title => sort_by_text(indices, albums, desc, |a| &a.title, None),
         AlbumSort::Artist => {
-            let mut keyed: Vec<(usize, String)> = indices
-                .iter()
-                .map(|&i| (i, music_sort_key(&albums[i].artist)))
-                .collect();
-            keyed.sort_by(|a, b| {
-                orient(a.1.cmp(&b.1), desc)
-                    .then_with(|| cmp_text(&albums[a.0].title, &albums[b.0].title, false))
-            });
-            for (dst, (idx, _)) in indices.iter_mut().zip(keyed) {
-                *dst = idx;
-            }
+            sort_by_text(indices, albums, desc, |a| &a.artist, Some(|a| &a.title));
         }
         AlbumSort::RecentlyAdded => {
             indices.sort_by(|&a, &b| {
@@ -259,42 +239,9 @@ fn sort_album_indices(indices: &mut [usize], albums: &[Album], sort: AlbumSort, 
 
 fn sort_track_indices(indices: &mut [usize], tracks: &[Track], sort: SongSort, desc: bool) {
     match sort {
-        SongSort::Title => {
-            let mut keyed: Vec<(usize, String)> = indices
-                .iter()
-                .map(|&i| (i, music_sort_key(&tracks[i].title)))
-                .collect();
-            keyed.sort_by(|a, b| orient(a.1.cmp(&b.1), desc));
-            for (dst, (idx, _)) in indices.iter_mut().zip(keyed) {
-                *dst = idx;
-            }
-        }
-        SongSort::Artist => {
-            let mut keyed: Vec<(usize, String)> = indices
-                .iter()
-                .map(|&i| (i, music_sort_key(&tracks[i].artist)))
-                .collect();
-            keyed.sort_by(|a, b| {
-                orient(a.1.cmp(&b.1), desc)
-                    .then_with(|| cmp_text(&tracks[a.0].title, &tracks[b.0].title, false))
-            });
-            for (dst, (idx, _)) in indices.iter_mut().zip(keyed) {
-                *dst = idx;
-            }
-        }
-        SongSort::Album => {
-            let mut keyed: Vec<(usize, String)> = indices
-                .iter()
-                .map(|&i| (i, music_sort_key(&tracks[i].album)))
-                .collect();
-            keyed.sort_by(|a, b| {
-                orient(a.1.cmp(&b.1), desc)
-                    .then_with(|| cmp_text(&tracks[a.0].title, &tracks[b.0].title, false))
-            });
-            for (dst, (idx, _)) in indices.iter_mut().zip(keyed) {
-                *dst = idx;
-            }
-        }
+        SongSort::Title => sort_by_text(indices, tracks, desc, |t| &t.title, None),
+        SongSort::Artist => sort_by_text(indices, tracks, desc, |t| &t.artist, Some(|t| &t.title)),
+        SongSort::Album => sort_by_text(indices, tracks, desc, |t| &t.album, Some(|t| &t.title)),
         SongSort::Duration => {
             indices.sort_by(|&a, &b| {
                 orient(tracks[a].duration_ms.cmp(&tracks[b].duration_ms), desc)
@@ -316,16 +263,7 @@ fn sort_track_indices(indices: &mut [usize], tracks: &[Track], sort: SongSort, d
 
 fn sort_artist_indices(indices: &mut [usize], artists: &[Artist], sort: ArtistSort, desc: bool) {
     match sort {
-        ArtistSort::Name => {
-            let mut keyed: Vec<(usize, String)> = indices
-                .iter()
-                .map(|&i| (i, music_sort_key(&artists[i].name)))
-                .collect();
-            keyed.sort_by(|a, b| orient(a.1.cmp(&b.1), desc));
-            for (dst, (idx, _)) in indices.iter_mut().zip(keyed) {
-                *dst = idx;
-            }
-        }
+        ArtistSort::Name => sort_by_text(indices, artists, desc, |a| &a.name, None),
     }
 }
 
@@ -340,13 +278,6 @@ pub struct LibraryViewCache {
     artists: Option<MemoSlot<ArtistSort>>,
 }
 
-struct SliceStamp<'a> {
-    ptr: usize,
-    len: usize,
-    first_id: &'a str,
-    last_id: &'a str,
-}
-
 struct MemoSlot<S> {
     ptr: usize,
     len: usize,
@@ -359,33 +290,41 @@ struct MemoSlot<S> {
 }
 
 impl<S: Copy + Eq> MemoSlot<S> {
-    fn matches(&self, stamp: &SliceStamp<'_>, sort: S, desc: bool, query: &str) -> bool {
-        self.ptr == stamp.ptr
-            && self.len == stamp.len
-            && self.sort == sort
-            && self.desc == desc
-            && self.query == query
-            && self.first_id == stamp.first_id
-            && self.last_id == stamp.last_id
-    }
-
-    fn store(
-        stamp: &SliceStamp<'_>,
-        sort: S,
-        desc: bool,
-        query: &str,
-        indices: Arc<[usize]>,
-    ) -> Self {
-        Self {
-            ptr: stamp.ptr,
-            len: stamp.len,
-            first_id: stamp.first_id.to_string(),
-            last_id: stamp.last_id.to_string(),
+    fn get_or_build<T>(
+        slot: &mut Option<Self>,
+        items: &[T],
+        id_of: impl Fn(&T) -> &str,
+        (sort, desc, query): (S, bool, &str),
+        build: impl FnOnce() -> Vec<usize>,
+    ) -> Arc<[usize]> {
+        let (ptr, len) = (items.as_ptr() as usize, items.len());
+        let (first_id, last_id) = (
+            items.first().map_or("", &id_of),
+            items.last().map_or("", &id_of),
+        );
+        if let Some(s) = slot.as_ref()
+            && s.ptr == ptr
+            && s.len == len
+            && s.sort == sort
+            && s.desc == desc
+            && s.query == query
+            && s.first_id == first_id
+            && s.last_id == last_id
+        {
+            return Arc::clone(&s.indices);
+        }
+        let indices: Arc<[usize]> = build().into();
+        *slot = Some(Self {
+            ptr,
+            len,
+            first_id: first_id.to_string(),
+            last_id: last_id.to_string(),
             sort,
             desc,
             query: query.to_string(),
-            indices,
-        }
+            indices: Arc::clone(&indices),
+        });
+        indices
     }
 }
 
@@ -395,91 +334,34 @@ impl LibraryViewCache {
         *self = Self::default();
     }
 
-    pub fn albums(
-        &mut self,
-        albums: &[Album],
-        sort: AlbumSort,
-        desc: bool,
-        query: &str,
-    ) -> Arc<[usize]> {
-        let stamp = SliceStamp {
-            ptr: albums.as_ptr() as usize,
-            len: albums.len(),
-            first_id: albums.first().map_or("", |a| a.id.as_str()),
-            last_id: albums.last().map_or("", |a| a.id.as_str()),
-        };
-        if let Some(slot) = &self.albums
-            && slot.matches(&stamp, sort, desc, query)
-        {
-            return Arc::clone(&slot.indices);
-        }
-        let indices: Arc<[usize]> = prepare_album_indices(albums, sort, desc, query).into();
-        self.albums = Some(MemoSlot::store(
-            &stamp,
-            sort,
-            desc,
-            query,
-            Arc::clone(&indices),
-        ));
-        indices
+    pub fn albums(&mut self, a: &[Album], s: AlbumSort, d: bool, q: &str) -> Arc<[usize]> {
+        MemoSlot::get_or_build(
+            &mut self.albums,
+            a,
+            |x| &x.id,
+            (s, d, q),
+            || prepare_album_indices(a, s, d, q),
+        )
     }
 
-    pub fn tracks(
-        &mut self,
-        tracks: &[Track],
-        sort: SongSort,
-        desc: bool,
-        query: &str,
-    ) -> Arc<[usize]> {
-        let stamp = SliceStamp {
-            ptr: tracks.as_ptr() as usize,
-            len: tracks.len(),
-            first_id: tracks.first().map_or("", |t| t.id.as_str()),
-            last_id: tracks.last().map_or("", |t| t.id.as_str()),
-        };
-        if let Some(slot) = &self.songs
-            && slot.matches(&stamp, sort, desc, query)
-        {
-            return Arc::clone(&slot.indices);
-        }
-        let indices: Arc<[usize]> = prepare_track_indices(tracks, sort, desc, query).into();
-        self.songs = Some(MemoSlot::store(
-            &stamp,
-            sort,
-            desc,
-            query,
-            Arc::clone(&indices),
-        ));
-        indices
+    pub fn tracks(&mut self, t: &[Track], s: SongSort, d: bool, q: &str) -> Arc<[usize]> {
+        MemoSlot::get_or_build(
+            &mut self.songs,
+            t,
+            |x| &x.id,
+            (s, d, q),
+            || prepare_track_indices(t, s, d, q),
+        )
     }
 
-    pub fn artists(
-        &mut self,
-        artists: &[Artist],
-        sort: ArtistSort,
-        desc: bool,
-        query: &str,
-    ) -> Arc<[usize]> {
-        let stamp = SliceStamp {
-            ptr: artists.as_ptr() as usize,
-            len: artists.len(),
-            first_id: artists.first().map_or("", |a| a.id.as_str()),
-            last_id: artists.last().map_or("", |a| a.id.as_str()),
-        };
-        if let Some(slot) = &self.artists
-            && slot.matches(&stamp, sort, desc, query)
-        {
-            return Arc::clone(&slot.indices);
-        }
-        let indices: Arc<[usize]> = prepare_artist_indices(artists, sort, desc, query).into();
-        self.artists = Some(MemoSlot::store(
-            &stamp,
-            sort,
-            desc,
-            query,
-            Arc::clone(&indices),
-        ));
-        indices
+    pub fn artists(&mut self, a: &[Artist], s: ArtistSort, d: bool, q: &str) -> Arc<[usize]> {
+        MemoSlot::get_or_build(
+            &mut self.artists,
+            a,
+            |x| &x.id,
+            (s, d, q),
+            || prepare_artist_indices(a, s, d, q),
+        )
     }
 }
 
@@ -493,14 +375,32 @@ pub fn track_matches(track: &Track, query: &str) -> bool {
     FoldedQuery::new(query).matches_any(&[&track.title, &track.artist, &track.album])
 }
 
-/// Section index letter after article and diacritic folding. Digits and symbols are `#`.
-pub fn section_letter(name: &str) -> String {
-    let key = music_sort_key(name);
-    match key.chars().find(|c| c.is_ascii_alphanumeric()) {
-        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
-        Some(_) => "#".into(),
-        None => "#".into(),
+const LETTERS: [&str; 26] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T", "U", "V", "W", "X", "Y", "Z",
+];
+
+/// Zero-allocation section index letter after article and diacritic folding. Digits and symbols are `#`.
+pub fn section_letter_str(name: &str) -> &'static str {
+    for ch in strip_article(name.trim()).chars() {
+        let folded = if ch.is_ascii() {
+            ch.is_ascii_alphanumeric().then(|| ch.to_ascii_lowercase())
+        } else if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            None
+        } else if let Some(s) = fold_latin(ch) {
+            s.chars().find(|c| c.is_ascii_alphanumeric())
+        } else {
+            ch.to_lowercase().find(|c| c.is_ascii_alphanumeric())
+        };
+        if let Some(c) = folded {
+            return if c.is_ascii_alphabetic() {
+                LETTERS[(c as u8 - b'a') as usize]
+            } else {
+                "#"
+            };
+        }
     }
+    "#"
 }
 
 /// Sort key: articles stripped, case and diacritics folded.
@@ -586,39 +486,50 @@ fn strip_article(value: &str) -> &str {
     value
 }
 
+fn fold_latin(c: char) -> Option<&'static str> {
+    Some(match c {
+        'Æ' | 'æ' => "ae",
+        'Œ' | 'œ' => "oe",
+        'ß' => "ss",
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => "a",
+        'Ç' | 'ç' => "c",
+        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => "e",
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => "i",
+        'Ð' | 'ð' => "d",
+        'Ñ' | 'ñ' => "n",
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => "o",
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => "u",
+        'Ý' | 'Ÿ' | 'ý' | 'ÿ' => "y",
+        'Þ' | 'þ' => "t",
+        'Ł' | 'ł' => "l",
+        _ => return None,
+    })
+}
+
 fn push_folded(out: &mut String, c: char) {
     if ('\u{0300}'..='\u{036F}').contains(&c) {
         return;
     }
-    match c {
-        'Æ' | 'æ' => out.push_str("ae"),
-        'Œ' | 'œ' => out.push_str("oe"),
-        'ß' => out.push_str("ss"),
-        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => {
-            out.push('a')
-        }
-        'Ç' | 'ç' => out.push('c'),
-        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => out.push('e'),
-        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => out.push('i'),
-        'Ð' | 'ð' => out.push('d'),
-        'Ñ' | 'ñ' => out.push('n'),
-        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => {
-            out.push('o')
-        }
-        'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
-        'Ý' | 'Ÿ' | 'ý' | 'ÿ' => out.push('y'),
-        'Þ' | 'þ' => out.push('t'),
-        'Ł' | 'ł' => out.push('l'),
-        other => {
-            for lower in other.to_lowercase() {
-                out.push(lower);
-            }
+    if let Some(s) = fold_latin(c) {
+        out.push_str(s);
+    } else {
+        for lower in c.to_lowercase() {
+            out.push(lower);
         }
     }
 }
 
 fn cmp_text(a: &str, b: &str, desc: bool) -> Ordering {
-    orient(music_sort_key(a).cmp(&music_sort_key(b)), desc)
+    let sa = strip_article(a.trim());
+    let sb = strip_article(b.trim());
+    let ord = if sa.is_ascii() && sb.is_ascii() {
+        sa.bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(sb.bytes().map(|b| b.to_ascii_lowercase()))
+    } else {
+        music_fold(sa).cmp(&music_fold(sb))
+    };
+    orient(ord, desc)
 }
 
 /// ISO-8601 strings sort lexicographically. A missing date stays last in either direction.
@@ -703,10 +614,10 @@ mod tests {
         assert_eq!(music_sort_key("Björk"), "bjork");
         assert_eq!(music_sort_key("Édith Piaf"), "edith piaf");
 
-        assert_eq!(section_letter("The Satellites"), "S");
-        assert_eq!(section_letter("Édith Piaf"), "E");
-        assert_eq!(section_letter("10cc"), "#");
-        assert_eq!(section_letter("Æon"), "A");
+        assert_eq!(section_letter_str("The Satellites"), "S");
+        assert_eq!(section_letter_str("Édith Piaf"), "E");
+        assert_eq!(section_letter_str("10cc"), "#");
+        assert_eq!(section_letter_str("Æon"), "A");
 
         let mut names = ["The Satellites", "Sable", "Édith Piaf", "björk"];
         names.sort_by_key(|name| music_sort_key(name));
@@ -733,8 +644,7 @@ mod tests {
             ),
         ];
 
-        let mut by_title = tracks.clone();
-        sort_tracks(&mut by_title, SongSort::Title, false);
+        let by_title = prepare_tracks(&tracks, SongSort::Title, false, "");
         assert_eq!(
             by_title
                 .iter()
@@ -743,8 +653,7 @@ mod tests {
             ["alpha", "Alpha", "The Zephyr"]
         );
 
-        let mut by_artist = tracks.clone();
-        sort_tracks(&mut by_artist, SongSort::Artist, false);
+        let by_artist = prepare_tracks(&tracks, SongSort::Artist, false, "");
         assert_eq!(
             by_artist
                 .iter()
@@ -753,8 +662,7 @@ mod tests {
             ["Aurelie", "björk", "Édith"]
         );
 
-        let mut by_album = tracks.clone();
-        sort_tracks(&mut by_album, SongSort::Album, false);
+        let by_album = prepare_tracks(&tracks, SongSort::Album, false, "");
         assert_eq!(
             by_album
                 .iter()
@@ -763,15 +671,13 @@ mod tests {
             ["Album", "the Glow", "Naïve"]
         );
 
-        let mut by_time = tracks.clone();
-        sort_tracks(&mut by_time, SongSort::Duration, true);
+        let by_time = prepare_tracks(&tracks, SongSort::Duration, true, "");
         assert_eq!(
             by_time.iter().map(|t| t.duration_ms).collect::<Vec<_>>(),
             [300, 200, 100]
         );
 
-        let mut by_added = tracks.clone();
-        sort_tracks(&mut by_added, SongSort::DateAdded, true);
+        let by_added = prepare_tracks(&tracks, SongSort::DateAdded, true, "");
         assert_eq!(
             by_added
                 .iter()
@@ -783,12 +689,12 @@ mod tests {
                 None
             ]
         );
-        sort_tracks(&mut by_added, SongSort::DateAdded, false);
+        let by_added_asc = prepare_tracks(&tracks, SongSort::DateAdded, false, "");
         assert_eq!(
-            by_added[0].date_added.as_deref(),
+            by_added_asc[0].date_added.as_deref(),
             Some("2020-01-01T00:00:00Z")
         );
-        assert!(by_added[2].date_added.is_none());
+        assert!(by_added_asc[2].date_added.is_none());
 
         assert!(track_matches(&tracks[1], "naive"));
         assert!(track_matches(&tracks[0], "the"));
@@ -813,14 +719,12 @@ mod tests {
             album("Glass", "Aurelie", Some("1999-03-02"), None),
             album("Zebra", "Sable", None, Some("2025-08-01T00:00:00Z")),
         ];
-        let mut recent = albums.clone();
-        sort_albums(&mut recent, AlbumSort::RecentlyAdded, true);
+        let recent = prepare_albums(&albums, AlbumSort::RecentlyAdded, true, "");
         assert_eq!(
             recent.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
             ["Zebra", "Midnight", "Glass"]
         );
-        let mut released = albums.clone();
-        sort_albums(&mut released, AlbumSort::ReleaseDate, false);
+        let released = prepare_albums(&albums, AlbumSort::ReleaseDate, false, "");
         assert_eq!(released[0].title, "Glass");
         assert_eq!(released[1].title, "Midnight");
         assert!(album_matches(&albums[0], "NEON"));
@@ -832,8 +736,7 @@ mod tests {
             ..Album::default()
         };
         let dated = album("Later", "A", Some("2001-01-01"), None);
-        let mut pair = vec![dated, year_only];
-        sort_albums(&mut pair, AlbumSort::ReleaseDate, false);
+        let pair = prepare_albums(&[dated, year_only], AlbumSort::ReleaseDate, false, "");
         assert_eq!(pair[0].title, "Early");
     }
 
@@ -858,7 +761,11 @@ mod tests {
             shown.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
             ["Édith Piaf", "Sable", "The Satellites"]
         );
-        assert_eq!(section_letter(&shown[2].name), "S");
+        assert_eq!(
+            first_artist_id(&artists, ArtistSort::Name, false),
+            Some(shown[0].id.as_str())
+        );
+        assert_eq!(section_letter_str(&shown[2].name), "S");
         let filtered = prepare_artists(&artists, ArtistSort::Name, false, "edith");
         assert_eq!(filtered.len(), 1);
         assert!(prepare_artists(&artists, ArtistSort::Name, false, "satellites").len() == 1);

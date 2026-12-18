@@ -4,12 +4,9 @@ use lyra_core::{
     Artwork, QualityPref, Result,
     downloads::{Collection, Progress},
 };
-use lyra_stream::{
-    downloads::Store,
-    stream::{Track, Want},
-};
+use lyra_stream::{downloads::Store, stream::Track};
 
-use super::{NativePlayback, stream_err, wait_fairplay, want_for};
+use super::{NativePlayback, RESTORE_WAIT, stream_err, want_for};
 
 pub use lyra_stream::cache as media_cache;
 
@@ -43,27 +40,22 @@ impl NativePlayback {
                     let (dev, user, storefront) = credentials
                         .as_ref()
                         .map_err(|_| lyra_stream::Error::Status(401))?;
-                    let resolve = |want| {
-                        Track::resolve_with_playlists(
-                            &self.agent,
-                            dev,
-                            user,
-                            storefront,
-                            id,
-                            want,
-                            |id| {
-                                wait_fairplay(account.as_ref()?, || false)
-                                    .ok()??
-                                    .hls_url(id)
-                            },
-                        )
-                    };
-                    match resolve(want) {
-                        Err(lyra_stream::Error::Unavailable(_)) if want != Want::Aac => {
-                            resolve(Want::Aac)
-                        }
-                        result => result,
-                    }
+                    Track::resolve_with_playlists_fallback(
+                        &self.agent,
+                        dev,
+                        user,
+                        storefront,
+                        id,
+                        want,
+                        |id| {
+                            account
+                                .as_ref()?
+                                .wait_fairplay(RESTORE_WAIT, || false)
+                                .ok()??
+                                .hls_url(id)
+                        },
+                    )
+                    .map(|(track, master, _)| (track, master))
                 },
                 image,
                 progress,

@@ -4,7 +4,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration as Elapsed,
 };
@@ -107,6 +107,8 @@ pub struct Handoff(Arc<HandoffShared>);
 struct HandoffShared {
     /// Nanoseconds of audio output so far.
     decoded: AtomicU64,
+    /// Fast lock-free check so `next_pcm` skips locking `next` when no offer is queued.
+    has_offer: AtomicBool,
     next: Mutex<Option<(Decoder, Elapsed)>>,
     switches: AtomicU64,
 }
@@ -123,12 +125,17 @@ impl Handoff {
     /// after `starts_at`, so cancelling a stalled source hands over at once. Replaces an
     /// offer not yet taken. A `next` at another sample rate restarts the output: a short gap.
     pub fn offer(&self, next: Decoder, starts_at: Elapsed) {
-        *self.slot() = Some((next, starts_at));
+        let mut slot = self.slot();
+        *slot = Some((next, starts_at));
+        self.0.has_offer.store(true, Ordering::Release);
     }
 
     /// Drops an offer not taken yet. Whether there was one.
     pub fn withdraw(&self) -> bool {
-        self.slot().take().is_some()
+        let mut slot = self.slot();
+        let had = slot.take().is_some();
+        self.0.has_offer.store(false, Ordering::Release);
+        had
     }
 
     /// Offers taken so far.
@@ -229,12 +236,10 @@ impl Decoder {
         params
             .for_codec(CODEC_ID_ALAC)
             .with_extra_data(cookie.into());
-        // The decoder takes the rate and channels from the cookie.
-        let decoder = AlacDecoder::try_new(&params, &Default::default())?;
-        if decoder.codec_params().channels.as_ref().map(|c| c.count()) != Some(2) {
-            return Err(Error::Source("expected stereo at a constant sample rate"));
-        }
-        Self::new(Packets::Source(source), Box::new(decoder))
+        Self::stereo_source(
+            Box::new(AlacDecoder::try_new(&params, &Default::default())?),
+            source,
+        )
     }
 
     /// Decodes raw AAC-LC access units (no ADTS headers) from `source`. `asc` is
@@ -247,11 +252,20 @@ impl Decoder {
         }
         let mut params = AudioCodecParameters::new();
         params.for_codec(CODEC_ID_AAC).with_extra_data(asc.into());
-        let decoder = AacDecoder::try_new(&params, &Default::default())?;
+        Self::stereo_source(
+            Box::new(AacDecoder::try_new(&params, &Default::default())?),
+            source,
+        )
+    }
+
+    fn stereo_source(
+        decoder: Box<dyn AudioDecoder>,
+        source: Box<dyn PacketSource>,
+    ) -> Result<Self> {
         if decoder.codec_params().channels.as_ref().map(|c| c.count()) != Some(2) {
             return Err(Error::Source("expected stereo at a constant sample rate"));
         }
-        Self::new(Packets::Source(source), Box::new(decoder))
+        Self::new(Packets::Source(source), decoder)
     }
 
     fn new(packets: Packets, decoder: Box<dyn AudioDecoder>) -> Result<Self> {
@@ -307,7 +321,7 @@ impl Decoder {
 
     /// The audio output so far.
     pub fn decoded(&self) -> Elapsed {
-        self.base + frames_to_time(self.frames, self.format.rate)
+        self.base + crate::frames_time(self.frames, self.format.rate)
     }
 
     /// Takes a [`Handoff`] offer due at the decoded position. Whether it did.
@@ -315,6 +329,9 @@ impl Decoder {
         let Some(handoff) = &self.handoff else {
             return false;
         };
+        if !handoff.0.has_offer.load(Ordering::Acquire) {
+            return false;
+        }
         let decoded = self.decoded();
         let (next, starts_at) = {
             let mut slot = handoff.slot();
@@ -324,6 +341,7 @@ impl Decoder {
             let Some(offer) = slot.take() else {
                 return false;
             };
+            handoff.0.has_offer.store(false, Ordering::Release);
             offer
         };
         let handoff = handoff.clone();
@@ -423,9 +441,6 @@ impl Decoder {
             if frames == drop {
                 continue;
             }
-            if drop > 0 {
-                self.samples.drain(..drop * 2);
-            }
             self.frames += (frames - drop) as u64;
             if let Some(handoff) = &self.handoff {
                 let nanos = u64::try_from(self.decoded().as_nanos()).unwrap_or(u64::MAX);
@@ -433,7 +448,7 @@ impl Decoder {
             }
             return Ok(Some(Block {
                 rate: self.format.rate,
-                samples: &self.samples,
+                samples: &self.samples[drop * 2..],
             }));
         }
     }
@@ -504,11 +519,6 @@ impl FileDamage {
         }
         Ok(frames as usize)
     }
-}
-
-fn frames_to_time(frames: u64, rate: u32) -> Elapsed {
-    let nanos = u128::from(frames) * 1_000_000_000 / u128::from(rate.max(1));
-    Elapsed::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
 fn time_to_frames(time: Elapsed, rate: u32) -> u64 {

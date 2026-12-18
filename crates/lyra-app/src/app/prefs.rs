@@ -2,8 +2,12 @@
 //! and background saving via `rune::prefs`.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use lyra_core::{EqualizerSettings, QualityPref};
+use rune::Tx;
 use serde::{Deserialize, Serialize};
 
 use crate::sort::LibrarySort;
@@ -12,6 +16,25 @@ use crate::ui::mini::MiniStyle;
 use super::{Lyra, Page};
 
 const PREFS_ID: &str = "lyra";
+const PREFS_DEBOUNCE_SECS: f64 = 0.6;
+
+static PREFS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static PREFS_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn should_write_prefs(epoch: u64) -> bool {
+    epoch >= PREFS_WRITE_GEN.load(Ordering::Acquire)
+}
+
+fn write_prefs(epoch: u64, saved: &Saved) {
+    let _guard = PREFS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !should_write_prefs(epoch) {
+        return;
+    }
+    let mut prefs = rune::prefs::Prefs::open(PREFS_ID);
+    if let Err(e) = prefs.set("lyra", saved) {
+        log::warn!("prefs: {e}");
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SidebarLogo {
@@ -131,12 +154,8 @@ impl Default for Saved {
 }
 
 impl Lyra {
-    /// Writes prefs on a worker (never the UI thread).
-    pub fn save_soon(&mut self) {
-        if self.sync {
-            return;
-        }
-        let saved = Saved {
+    fn snapshot_saved(&self) -> Saved {
+        Saved {
             page: match &self.page {
                 // Detail pages need their data; come back to where they live.
                 Page::Search => Page::Search,
@@ -172,17 +191,55 @@ impl Lyra {
             notifications: self.notifications,
             discord_presence: self.discord_presence,
             check_updates: self.auto_update_check,
-        };
+        }
+    }
+
+    fn persist_if_changed(&mut self, inline: bool) {
+        let saved = self.snapshot_saved();
         if saved == self.saved {
             return;
         }
-        self.saved = saved.clone();
-        let _ = rune::task::spawn("save prefs", move || {
-            let mut prefs = rune::prefs::Prefs::open(PREFS_ID);
-            if let Err(e) = prefs.set("lyra", &saved) {
-                log::warn!("prefs: {e}");
-            }
-        });
+        self.saved = saved;
+        let epoch = PREFS_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        if inline {
+            write_prefs(epoch, &self.saved);
+        } else {
+            let copy = self.saved.clone();
+            let _ = rune::task::spawn("save prefs", move || write_prefs(epoch, &copy));
+        }
+    }
+
+    /// Schedules a debounced prefs write off the UI thread, coalescing rapid edits.
+    pub fn save_soon(&mut self) {
+        if self.sync {
+            return;
+        }
+        self.prefs_save_at = Some(self.clock + PREFS_DEBOUNCE_SECS);
+    }
+
+    /// Dispatches a debounced prefs write once the quiet window elapses.
+    pub fn tick_prefs(&mut self, t: f64, tx: &mut Tx) {
+        let Some(at) = self.prefs_save_at else {
+            return;
+        };
+        if t < at {
+            tx.wake_after(Duration::from_secs_f64((at - t).max(0.05)));
+            return;
+        }
+        self.prefs_save_at = None;
+        self.persist_if_changed(false);
+    }
+
+    /// Flushes any pending prefs synchronously on exit so recent edits are not dropped,
+    /// and waits for any in-flight background write to finish before `_exit()`.
+    pub(crate) fn flush_prefs(&mut self) {
+        if self.sync {
+            return;
+        }
+        if self.prefs_save_at.take().is_some() {
+            self.persist_if_changed(true);
+        }
+        let _guard = PREFS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -200,42 +257,44 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
     if !value.is_object() {
         return Saved::default();
     }
-    let fallback = Saved::default();
+    let fb = Saved::default();
+    macro_rules! field {
+        ($k:ident) => {
+            json_field(value, stringify!($k), fb.$k)
+        };
+    }
+    let default_logo = if json_field(value, "lyra_wordmark", false) {
+        SidebarLogo::Lyra
+    } else {
+        fb.sidebar_logo
+    };
     Saved {
-        page: json_field(value, "page", fallback.page),
-        autoplay: json_field(value, "autoplay", fallback.autoplay),
-        listening_history: json_field(value, "listening_history", fallback.listening_history),
-        volume: json_field(value, "volume", fallback.volume).clamp(0.0, 1.0),
-        quality: json_field(value, "quality", fallback.quality),
-        sidebar_open: json_field(value, "sidebar_open", fallback.sidebar_open),
-        media_cache_gib: json_field(value, "media_cache_gib", fallback.media_cache_gib).min(10),
-        reduce_motion: json_field(value, "reduce_motion", fallback.reduce_motion),
-        reduce_transparency: json_field(value, "reduce_transparency", fallback.reduce_transparency),
-        appearance: json_field(value, "appearance", fallback.appearance),
-        accent: json_field(value, "accent", fallback.accent),
-        sidebar_logo: json_field(
-            value,
-            "sidebar_logo",
-            if json_field(value, "lyra_wordmark", false) {
-                SidebarLogo::Lyra
-            } else {
-                fallback.sidebar_logo
-            },
-        ),
-        window: json_field(value, "window", fallback.window),
-        pinned_playlists: json_field(value, "pinned_playlists", fallback.pinned_playlists),
-        playlist_order: json_field(value, "playlist_order", fallback.playlist_order),
-        track_order: json_field(value, "track_order", fallback.track_order),
-        recent_searches: json_field(value, "recent_searches", fallback.recent_searches),
-        library_sort: json_field(value, "library_sort", fallback.library_sort),
-        output_device: json_field(value, "output_device", fallback.output_device),
-        equalizer: json_field(value, "equalizer", fallback.equalizer),
-        miniplayer: json_field(value, "miniplayer", fallback.miniplayer),
-        miniplayer_style: json_field(value, "miniplayer_style", fallback.miniplayer_style),
-        miniplayer_on_top: json_field(value, "miniplayer_on_top", fallback.miniplayer_on_top),
-        notifications: json_field(value, "notifications", fallback.notifications),
+        page: field!(page),
+        autoplay: field!(autoplay),
+        listening_history: field!(listening_history),
+        volume: field!(volume).clamp(0.0, 1.0),
+        quality: field!(quality),
+        sidebar_open: field!(sidebar_open),
+        media_cache_gib: field!(media_cache_gib).min(10),
+        reduce_motion: field!(reduce_motion),
+        reduce_transparency: field!(reduce_transparency),
+        appearance: field!(appearance),
+        accent: field!(accent),
+        sidebar_logo: json_field(value, "sidebar_logo", default_logo),
+        window: field!(window),
+        pinned_playlists: field!(pinned_playlists),
+        playlist_order: field!(playlist_order),
+        track_order: field!(track_order),
+        recent_searches: field!(recent_searches),
+        library_sort: field!(library_sort),
+        output_device: field!(output_device),
+        equalizer: field!(equalizer),
+        miniplayer: field!(miniplayer),
+        miniplayer_style: field!(miniplayer_style),
+        miniplayer_on_top: field!(miniplayer_on_top),
+        notifications: field!(notifications),
         discord_presence: json_field(value, "discord_presence", false),
-        check_updates: json_field(value, "check_updates", fallback.check_updates),
+        check_updates: field!(check_updates),
     }
 }
 
@@ -357,5 +416,13 @@ mod tests {
         assert!(!saved.sidebar_open);
         assert_eq!(saved.quality, QualityPref::High);
         assert_eq!(saved.pinned_playlists, vec!["p1".to_string()]);
+    }
+
+    #[test]
+    fn stale_prefs_generation_is_skipped() {
+        let older = PREFS_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let newer = PREFS_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(!should_write_prefs(older));
+        assert!(should_write_prefs(newer));
     }
 }

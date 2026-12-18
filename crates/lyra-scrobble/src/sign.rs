@@ -38,10 +38,6 @@ pub(crate) fn api_sig<'a>(
     format_digest(&digest)
 }
 
-pub(crate) fn sign(params: &[(String, String)], secret: &str) -> String {
-    api_sig(params.iter().map(|(k, v)| (k.as_str(), v.as_str())), secret)
-}
-
 #[cfg(test)]
 mod tests {
     use super::api_sig;

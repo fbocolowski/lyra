@@ -157,6 +157,25 @@ pub struct Toast {
     pub until: f64,
 }
 
+#[derive(Default)]
+pub(super) struct PageLrus {
+    pub albums: VecDeque<String>,
+    pub playlists: VecDeque<String>,
+    pub artists: VecDeque<String>,
+    pub genres: VecDeque<String>,
+    pub lib_artists: VecDeque<String>,
+}
+
+impl PageLrus {
+    pub fn clear(&mut self) {
+        self.albums.clear();
+        self.playlists.clear();
+        self.artists.clear();
+        self.genres.clear();
+        self.lib_artists.clear();
+    }
+}
+
 pub struct Lyra {
     pub be: Backend,
     pub handle: Option<AppHandle<Lyra>>,
@@ -195,11 +214,7 @@ pub struct Lyra {
     pub albums: HashMap<String, Load<Album>>,
     pub playlists: HashMap<String, Load<Playlist>>,
     pub artists: HashMap<String, Load<Artist>>,
-    album_lru: VecDeque<String>,
-    playlist_lru: VecDeque<String>,
-    artist_lru: VecDeque<String>,
-    genre_lru: VecDeque<String>,
-    lib_artist_lru: VecDeque<String>,
+    pub(super) lrus: PageLrus,
     pub lib_albums: Load<Vec<Album>>,
     pub lib_songs: Load<Vec<Track>>,
     pub lib_playlists: Load<Vec<Playlist>>,
@@ -216,6 +231,7 @@ pub struct Lyra {
     pub sort_menu: Option<LibTab>,
     pub library_sort: LibrarySort,
     pub(crate) lib_view_cache: RefCell<LibraryViewCache>,
+    pub(crate) playlist_order_cache: RefCell<playlists::PlaylistOrderCache>,
     pub pinned_playlists: Vec<String>,
     pub playlist_order: Vec<String>,
     pub playlist_menu: Option<PlaylistMenu>,
@@ -294,6 +310,7 @@ pub struct Lyra {
     pub lyric_hand: crate::ui::lyrics::HandScroll,
     pub art: ArtCache,
     status_in_flight: bool,
+    status_wake: bool,
     last_status: f64,
     ended_handled: bool,
     play_seq: u64,
@@ -327,8 +344,8 @@ pub struct Lyra {
     pub accent: crate::theme::Accent,
     pub sidebar_logo: SidebarLogo,
     pub saved: Saved,
-    /// The window moved or resized since prefs were last written.
-    pub placement_dirty: bool,
+    /// Earliest `clock` time to flush coalesced prefs changes (`None` when clean).
+    pub(super) prefs_save_at: Option<f64>,
     /// The window's current frame, as `Saved::window`.
     pub window: Option<(i32, i32, u32, u32, bool)>,
     /// Native window handle for runtime window-level changes (always-on-top).
@@ -357,19 +374,16 @@ impl Lyra {
         #[cfg(feature = "real")]
         lyra_apple::forbid_retries_on_this_thread();
         let startup = startup::Snapshots::new(!be.mock);
+        let loaded = startup.load_all();
         Lyra {
-            home: startup.read("home"),
-            lib_albums: startup.read("albums"),
-            lib_songs: startup.read("songs"),
-            lib_playlists: startup.read("playlists"),
-            lib_artists: startup.read("artists"),
-            made_for_you: startup.read("made-for-you"),
-            heavy_rotation: startup
-                .read("heavy-rotation")
-                .ready()
-                .cloned()
-                .unwrap_or_default(),
-            recent: startup.read("recent"),
+            home: loaded.home,
+            lib_albums: loaded.albums,
+            lib_songs: loaded.songs,
+            lib_playlists: loaded.playlists,
+            lib_artists: loaded.artists,
+            made_for_you: loaded.made_for_you,
+            heavy_rotation: loaded.heavy_rotation,
+            recent: loaded.recent,
             startup,
             listening_history: saved.listening_history,
             #[cfg(feature = "real")]
@@ -403,11 +417,7 @@ impl Lyra {
             albums: HashMap::new(),
             playlists: HashMap::new(),
             artists: HashMap::new(),
-            album_lru: VecDeque::new(),
-            playlist_lru: VecDeque::new(),
-            artist_lru: VecDeque::new(),
-            genre_lru: VecDeque::new(),
-            lib_artist_lru: VecDeque::new(),
+            lrus: PageLrus::default(),
             lib_artist_detail: HashMap::new(),
             library_artist_id: None,
             album_filter: TextEdit::new(""),
@@ -416,6 +426,7 @@ impl Lyra {
             sort_menu: None,
             library_sort: saved.library_sort,
             lib_view_cache: RefCell::new(LibraryViewCache::default()),
+            playlist_order_cache: RefCell::new(playlists::PlaylistOrderCache::default()),
             pinned_playlists: saved.pinned_playlists.clone(),
             playlist_order: saved.playlist_order.clone(),
             playlist_menu: None,
@@ -470,6 +481,7 @@ impl Lyra {
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
             art: ArtCache::default(),
             status_in_flight: false,
+            status_wake: false,
             last_status: -1.0,
             ended_handled: false,
             play_seq: 0,
@@ -501,7 +513,7 @@ impl Lyra {
             discord: Default::default(),
             auto_update_check: saved.check_updates,
             saved,
-            placement_dirty: false,
+            prefs_save_at: None,
             window_handle: None,
             window_focused: true,
             notifier: Notifier::default(),
@@ -517,6 +529,13 @@ impl Lyra {
     /// Runs `work` against the backend on a `rune::task` worker and applies its answer on the
     /// UI thread (`AppHandle::update_if`); `apply` returns whether the view changed. Headless
     /// renders run it inline.
+    fn handle_panic(&mut self, name: &'static str, payload: Box<dyn std::any::Any + Send>) -> bool {
+        let msg = panic_message(name, &payload);
+        log::error!("{msg}");
+        self.fail_inflight(&msg);
+        true
+    }
+
     pub fn spawn<T: Send + 'static>(
         &mut self,
         name: &'static str,
@@ -529,12 +548,7 @@ impl Lyra {
             let changed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)))
             {
                 Ok(out) => apply(self, out),
-                Err(payload) => {
-                    let msg = panic_message(name, &payload);
-                    log::error!("{msg}");
-                    self.fail_inflight(&msg);
-                    true
-                }
+                Err(payload) => self.handle_panic(name, payload),
             };
             self.dirty |= changed;
             return;
@@ -546,12 +560,7 @@ impl Lyra {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             handle.update_if(move |s, _| match out {
                 Ok(value) => apply(s, value),
-                Err(payload) => {
-                    let msg = panic_message(name, &payload);
-                    log::error!("{msg}");
-                    s.fail_inflight(&msg);
-                    true
-                }
+                Err(payload) => s.handle_panic(name, payload),
             });
         }) {
             log::warn!("could not start {name}: {e}");
@@ -574,18 +583,10 @@ impl Lyra {
         fail_slot(&mut self.results, msg);
         fail_slot(&mut self.settings.lossless, msg);
         self.settings.lossless_request = None;
-        for slot in self.albums.values_mut() {
-            fail_slot(slot, msg);
-        }
-        for slot in self.playlists.values_mut() {
-            fail_slot(slot, msg);
-        }
-        for slot in self.artists.values_mut() {
-            fail_slot(slot, msg);
-        }
-        for slot in self.lyrics.values_mut() {
-            fail_slot(slot, msg);
-        }
+        fail_map(&mut self.albums, msg);
+        fail_map(&mut self.playlists, msg);
+        fail_map(&mut self.artists, msg);
+        fail_map(&mut self.lyrics, msg);
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>) {
@@ -605,21 +606,18 @@ impl Lyra {
                 handle.update_if(|s, tx| {
                     // A late wake from a retired track is harmless: fetch the
                     // current status under the usual sequence and seek guards.
+                    s.status_wake = true;
                     s.last_status = -1.0;
                     tx.wake_after(Duration::ZERO);
                     false
                 });
             });
         }
-        // Lossless status initializes the playback backend. Headless real renders only need the catalog.
+        // Lossless status initializes the playback backend and checks FairPlay runtime
+        // availability off the UI thread. Headless real renders only need the catalog.
         if !self.sync || self.be.mock {
             self.refresh_lossless();
             self.restore_audio_prefs();
-        }
-        // A fresh install: fetch the FairPlay libraries before anything else, with progress.
-        if !self.sync && !self.be.mock && !crate::setup::installed() {
-            self.settings.runtime_missing = true;
-            self.install_runtime();
         }
         self.prefetch_startup_art();
         self.boot_downloads();
@@ -704,6 +702,12 @@ thread_local! {
 fn fail_slot<T>(slot: &mut Load<T>, msg: &str) {
     if matches!(slot, Load::Loading) {
         *slot = Load::Failed(msg.to_string());
+    }
+}
+
+fn fail_map<T>(map: &mut HashMap<String, Load<T>>, msg: &str) {
+    for slot in map.values_mut() {
+        fail_slot(slot, msg);
     }
 }
 

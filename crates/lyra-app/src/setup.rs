@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -79,15 +79,18 @@ impl Progress {
     }
 }
 
-pub(crate) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_per_read(Some(Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+pub(crate) fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .https_only(true)
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    })
 }
 
 fn sha256_file(path: &Path) -> Option<String> {
@@ -105,7 +108,74 @@ fn sha256_file(path: &Path) -> Option<String> {
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+pub(crate) enum CopyError {
+    Cancelled,
+    Read,
+    Limit,
+    Write,
+    Sync,
+    Checksum,
+}
+
+/// Streams `body` to `out`, enforcing `max_bytes`, checking cancellation, hashing with SHA-256,
+/// syncing to disk, and verifying against `expected` lowercase hex.
+pub(crate) fn stream_verified(
+    body: &mut dyn Read,
+    out: &mut File,
+    expected: &str,
+    max_bytes: u64,
+    progress: &Progress,
+    add_progress: bool,
+    kept: &mut u64,
+) -> Result<(), CopyError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        if progress.cancelled.load(Ordering::Acquire) {
+            return Err(CopyError::Cancelled);
+        }
+        let n = body.read(&mut buf).map_err(|_| CopyError::Read)?;
+        if n == 0 {
+            break;
+        }
+        *kept += n as u64;
+        if *kept > max_bytes {
+            return Err(CopyError::Limit);
+        }
+        out.write_all(&buf[..n]).map_err(|_| CopyError::Write)?;
+        hasher.update(&buf[..n]);
+        if add_progress {
+            progress.done.fetch_add(n as u64, Ordering::AcqRel);
+        } else {
+            progress.done.store(*kept, Ordering::Release);
+        }
+    }
+    out.sync_all().map_err(|_| CopyError::Sync)?;
+    (hex(&hasher.finalize()) == expected)
+        .then_some(())
+        .ok_or(CopyError::Checksum)
+}
+
+fn run_parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS.min(items.len()) {
+            scope.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::AcqRel)) {
+                    work(item);
+                }
+            });
+        }
+    });
 }
 
 /// Downloads every library not already in place and verified, then installs the stubs.
@@ -116,21 +186,13 @@ pub fn install(progress: &Progress) -> Result<(), String> {
         .filter(|(hash, name)| sha256_file(&dest.join(name)).as_deref() != Some(*hash))
         .collect();
     let agent = agent();
-    sizes(&agent, &todo, progress);
-    let next = AtomicUsize::new(0);
+    sizes(agent, &todo, progress);
     let failed = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..WORKERS.min(todo.len()) {
-            scope.spawn(|| {
-                while let Some(&(hash, name)) = todo.get(next.fetch_add(1, Ordering::AcqRel)) {
-                    if progress.cancelled.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if !fetch_one(&agent, &dest, name, hash, progress) {
-                        failed.lock().unwrap_or_else(|e| e.into_inner()).push(name);
-                    }
-                }
-            });
+    run_parallel(&todo, |&(hash, name)| {
+        if !progress.cancelled.load(Ordering::Acquire)
+            && !fetch_one(agent, &dest, name, hash, progress)
+        {
+            failed.lock().unwrap_or_else(|e| e.into_inner()).push(name);
         }
     });
     if progress.cancelled.load(Ordering::Acquire) {
@@ -157,24 +219,17 @@ fn sizes(agent: &ureq::Agent, todo: &[(&str, &str)], progress: &Progress) {
     let Some(source) = sources().next() else {
         return;
     };
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..WORKERS.min(todo.len()) {
-            scope.spawn(|| {
-                while let Some(&(_, name)) = todo.get(next.fetch_add(1, Ordering::AcqRel)) {
-                    let len = agent
-                        .head(format!("{source}/{name}"))
-                        .call()
-                        .ok()
-                        .filter(|r| r.status() == 200)
-                        .and_then(|r| r.body().content_length())
-                        .filter(|len| *len <= MAX_BYTES);
-                    // Unknown sizes are added when their download starts.
-                    if let Some(len) = len {
-                        progress.total.fetch_add(len, Ordering::AcqRel);
-                    }
-                }
-            });
+    run_parallel(todo, |&(_, name)| {
+        let len = agent
+            .head(format!("{source}/{name}"))
+            .call()
+            .ok()
+            .filter(|r| r.status() == 200)
+            .and_then(|r| r.body().content_length())
+            .filter(|len| *len <= MAX_BYTES);
+        // Unknown sizes are added when their download starts.
+        if let Some(len) = len {
+            progress.total.fetch_add(len, Ordering::AcqRel);
         }
     });
 }
@@ -241,25 +296,7 @@ fn download(
         return false;
     };
     let mut body = response.body_mut().as_reader();
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0; 1 << 16];
-    loop {
-        if progress.cancelled.load(Ordering::Acquire) {
-            return false;
-        }
-        let n = match body.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => return false,
-        };
-        *kept += n as u64;
-        if *kept > MAX_BYTES || file.write_all(&buf[..n]).is_err() {
-            return false;
-        }
-        hasher.update(&buf[..n]);
-        progress.done.fetch_add(n as u64, Ordering::AcqRel);
-    }
-    file.sync_all().is_ok() && hex(&hasher.finalize()) == hash
+    stream_verified(&mut body, &mut file, hash, MAX_BYTES, progress, true, kept).is_ok()
 }
 
 /// The libandroid/libOpenSLES/libdl stubs ship beside the helper script, which copies
@@ -296,17 +333,15 @@ mod tests {
     use super::*;
     #[test]
     fn require_every_runtime_file() {
-        let dir = std::env::temp_dir().join(format!("lyra-runtime-test-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         assert!(libraries().any(|n| n == "libCoreFP.so"));
-        assert!(!complete(&dir));
+        assert!(!complete(dir.path()));
         for file in libraries() {
-            std::fs::write(dir.join(file), [1]).unwrap();
+            std::fs::write(dir.path().join(file), [1]).unwrap();
         }
-        assert!(complete(&dir));
-        std::fs::write(dir.join("libCoreFP.so"), []).unwrap();
-        assert!(!complete(&dir));
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(complete(dir.path()));
+        std::fs::write(dir.path().join("libCoreFP.so"), []).unwrap();
+        assert!(!complete(dir.path()));
     }
 
     #[test]
@@ -318,13 +353,13 @@ mod tests {
 
     #[test]
     fn hashes_a_file() {
-        let path = std::env::temp_dir().join(format!("lyra-sha-test-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("abc");
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(
             sha256_file(&path).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

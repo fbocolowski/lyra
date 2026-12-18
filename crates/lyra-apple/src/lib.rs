@@ -19,7 +19,9 @@ mod playlists;
 mod radio;
 mod text;
 mod token;
+mod wire;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -30,20 +32,19 @@ use lyra_core::{
     Album, Artist, BrowseHome, Catalog, Credentials, Genre, GenreDetail, Item, Lyrics, Playlist,
     SearchResults, SearchSuggestions, Shelf, StationGenre, Track,
 };
+use serde::de::DeserializeOwned;
+
+use wire::{
+    ApiPage, RawChartsEnvelope, RawLyricsItem, RawResource, RawSearchEnvelope, RawStorefront,
+};
 
 pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const API_BASE: &str = "https://amp-api.music.apple.com";
-/// Library "Recently Added". Documented as Get Recently Added Resources.
 const RECENTLY_ADDED_PATH: &str = "/v1/me/library/recently-added";
-/// Play history. Documented as Get Recently Played Resources. Not the library list.
 const RECENTLY_PLAYED_PATH: &str = "/v1/me/recent/played";
-/// Apple requires `types` and caps `limit` at 10 on Get Recently Played Resources.
 const RECENTLY_PLAYED_TYPES: &str =
     "albums,library-albums,playlists,library-playlists,stations,artists";
 const MAX_HOME_REC_PAGES: usize = 4;
-/// Home ("Listen Now") recommendation query matching Apple Music's web client so the feed
-/// includes the leading "Top Picks for You" (`MusicNotesHeroShelf`) group alongside
-/// library-aware shelves.
 const HOME_REC_QUERY: &[(&str, &str)] = &[
     ("name", "listen-now"),
     ("platform", "web"),
@@ -67,12 +68,8 @@ const MAX_REC_CONTENTS_PAGES: usize = 2;
 const MAX_REC_EXPAND_REQUESTS: usize = 12;
 const MAX_RECENTLY_PLAYED_PAGES: usize = 2;
 const JSON_BODY_LIMIT: u64 = 16 * 1024 * 1024;
-/// Catalog album `include`. `library` is the signed-in user's copy.
-/// <https://developer.apple.com/documentation/applemusicapi/album/relationships-data.dictionary>
 const ALBUM_INCLUDE: &str = "tracks,artists,library";
-/// Nested songs on an album. `library` is each song's own membership.
 const ALBUM_SONG_INCLUDE: &str = "artists,composers,library";
-/// Catalog playlist `include`.
 const PLAYLIST_INCLUDE: &str = "tracks,library";
 const PLAYLIST_SONG_INCLUDE: &str = "library";
 const MAX_PAGES: usize = 40;
@@ -119,24 +116,56 @@ where
     })
 }
 
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct CredsState {
     creds: Credentials,
-    /// Parsed `exp` claim of `creds.developer_token`, updated once on set so hot
-    /// catalog requests do not base64-decode and JSON-parse the JWT on every call.
+    /// Parsed `exp` claim of `creds.developer_token`.
     developer_token_exp: Option<u64>,
+    /// Pre-formatted `"Bearer <jwt>"`, validated once on set to avoid per-request allocs/scans.
+    authorization: Arc<str>,
+    /// Pre-validated `Media-User-Token` header value (`None` when signed out).
+    media_user_token: Option<Arc<str>>,
+    dev_header_safe: bool,
+    mut_header_safe: bool,
+}
+
+struct AuthHeaders {
+    authorization: Arc<str>,
+    media_user_token: Option<Arc<str>>,
 }
 
 impl CredsState {
     fn new(creds: Credentials) -> Self {
         let developer_token_exp = token::jwt_exp(&creds.developer_token);
+        let dev_header_safe = header_safe(&creds.developer_token);
+        let mut_header_safe =
+            creds.media_user_token.is_empty() || header_safe(&creds.media_user_token);
+        let authorization = if creds.developer_token.is_empty() {
+            Arc::from("")
+        } else {
+            Arc::from(format!("Bearer {}", creds.developer_token))
+        };
+        let media_user_token = (!creds.media_user_token.is_empty())
+            .then(|| Arc::from(creds.media_user_token.as_str()));
         Self {
             creds,
             developer_token_exp,
+            authorization,
+            media_user_token,
+            dev_header_safe,
+            mut_header_safe,
         }
     }
 
     fn set_developer_token(&mut self, jwt: String) {
         self.developer_token_exp = token::jwt_exp(&jwt);
+        self.dev_header_safe = header_safe(&jwt);
+        self.authorization = Arc::from(format!("Bearer {jwt}"));
         self.creds.developer_token = jwt;
     }
 
@@ -144,6 +173,23 @@ impl CredsState {
         self.creds.developer_token.clear();
         self.creds.media_user_token.clear();
         self.developer_token_exp = None;
+        self.authorization = Arc::from("");
+        self.media_user_token = None;
+        self.dev_header_safe = false;
+        self.mut_header_safe = true;
+    }
+
+    fn auth_headers(&self, require_user: bool) -> lyra_core::Result<AuthHeaders> {
+        if !self.dev_header_safe {
+            return Err(lyra_core::Error::Other("invalid developer token".into()));
+        }
+        if !self.mut_header_safe || (require_user && self.media_user_token.is_none()) {
+            return Err(lyra_core::Error::Unauthorized);
+        }
+        Ok(AuthHeaders {
+            authorization: Arc::clone(&self.authorization),
+            media_user_token: self.media_user_token.clone(),
+        })
     }
 }
 
@@ -153,12 +199,14 @@ struct Timed<K, V> {
     at: Instant,
 }
 
+type CachedRecommendations = Timed<(String, String), Arc<[serde_json::Value]>>;
+
 #[derive(Default)]
 struct CatalogCache {
     genres: Option<Timed<(String, String), Vec<Genre>>>,
     station_genres: Option<Timed<String, Vec<StationGenre>>>,
     recommendations_epoch: u64,
-    recommendations: Option<Timed<(String, String), Vec<serde_json::Value>>>,
+    recommendations: Option<CachedRecommendations>,
     artist_albums: Vec<Timed<(String, String), Vec<Album>>>,
     lyrics: Vec<Timed<(String, String), Lyrics>>,
 }
@@ -178,12 +226,15 @@ impl CatalogCache {
     }
 }
 
-fn lru_get<K: PartialEq, V: Clone>(
-    entries: &mut Vec<Timed<K, V>>,
-    key: &K,
+fn lru_get<V: Clone>(
+    entries: &mut Vec<Timed<(String, String), V>>,
+    k0: &str,
+    k1: &str,
     ttl: Duration,
 ) -> Option<V> {
-    let pos = entries.iter().position(|e| &e.key == key)?;
+    let pos = entries
+        .iter()
+        .position(|e| e.key.0 == k0 && e.key.1 == k1)?;
     if entries[pos].at.elapsed() >= ttl {
         entries.remove(pos);
         return None;
@@ -196,14 +247,20 @@ fn lru_get<K: PartialEq, V: Clone>(
     Some(val)
 }
 
-fn lru_put<K: PartialEq, V>(entries: &mut Vec<Timed<K, V>>, key: K, value: V, cap: usize) {
-    if let Some(pos) = entries.iter().position(|e| e.key == key) {
+fn lru_put<V>(
+    entries: &mut Vec<Timed<(String, String), V>>,
+    k0: &str,
+    k1: &str,
+    value: V,
+    cap: usize,
+) {
+    if let Some(pos) = entries.iter().position(|e| e.key.0 == k0 && e.key.1 == k1) {
         entries.remove(pos);
     } else if entries.len() >= cap {
         entries.remove(0);
     }
     entries.push(Timed {
-        key,
+        key: (k0.to_string(), k1.to_string()),
         value,
         at: Instant::now(),
     });
@@ -212,12 +269,8 @@ fn lru_put<K: PartialEq, V>(entries: &mut Vec<Timed<K, V>>, key: K, value: V, ca
 struct Inner {
     agent: ureq::Agent,
     creds: Mutex<CredsState>,
-    /// Singleflight lock so concurrent startup calls don't race `/v1/me/storefront`
-    /// or `/v1/storefronts/{id}`.
     storefront_lock: Mutex<()>,
-    /// Language tag for the current storefront (`l` on catalog calls).
     locale: Mutex<Option<locale::Cache>>,
-    /// Bounded, short-TTL in-memory cache for repeated catalog/home lookups.
     cache: Mutex<CatalogCache>,
     #[cfg(test)]
     api_base: String,
@@ -325,30 +378,35 @@ impl AppleMusic {
     }
 
     pub fn set_credentials(&self, creds: Credentials) {
-        *lock_creds(&self.inner.creds) = CredsState::new(creds);
-        *lock_locale(&self.inner.locale) = None;
-        lock_cache(&self.inner.cache).clear();
+        *lock(&self.inner.creds) = CredsState::new(creds);
+        *lock(&self.inner.locale) = None;
+        lock(&self.inner.cache).clear();
     }
 
     pub fn credentials(&self) -> Credentials {
-        lock_creds(&self.inner.creds).creds.clone()
+        lock(&self.inner.creds).creds.clone()
     }
 
-    /// `GET /v1/me/storefront` → `"us"`. Needs a media-user-token.
-    /// Also extracts and caches the storefront's language tag so the first
-    /// catalog call does not need a second round-trip to `GET /v1/storefronts/{id}`.
+    pub(crate) fn is_signed_in(&self) -> bool {
+        lock(&self.inner.creds).media_user_token.is_some()
+    }
+
+    /// `GET /v1/me/storefront` → `"us"`. Also caches the storefront's language tag so the
+    /// first catalog call does not need a second round-trip to `GET /v1/storefronts/{id}`.
     pub fn account_storefront(&self) -> lyra_core::Result<String> {
         self.require_user()?;
-        let value = self.get_api("/v1/me/storefront")?;
-        let code = map::json_str(&value["data"][0]["id"]).ok_or(lyra_core::Error::NotFound)?;
+        let page: ApiPage<RawStorefront> = self.get_api_typed("/v1/me/storefront")?;
+        let sf = page.data.first().ok_or(lyra_core::Error::NotFound)?;
+        let code = sf.id.clone().ok_or(lyra_core::Error::NotFound)?;
         let encoded = encode_segment(&code);
         let fallback = locale::fallback_language(&encoded);
-        let tag = locale::language_from_storefront(locale::system_language_tag(), fallback, &value);
+        let tag =
+            locale::language_from_storefront(locale::system_language_tag(), fallback, Some(sf));
         if !tag.is_empty() {
             if !self.is_custom_test_base() {
                 locale::remember_storefront_language(&encoded, &tag);
             }
-            *lock_locale(&self.inner.locale) = Some(locale::Cache {
+            *lock(&self.inner.locale) = Some(locale::Cache {
                 storefront: encoded,
                 tag,
             });
@@ -357,38 +415,37 @@ impl AppleMusic {
     }
 
     fn require_user(&self) -> lyra_core::Result<()> {
-        if lock_creds(&self.inner.creds)
-            .creds
-            .media_user_token
-            .is_empty()
-        {
-            Err(lyra_core::Error::Unauthorized)
-        } else {
+        if self.is_signed_in() {
             Ok(())
+        } else {
+            Err(lyra_core::Error::Unauthorized)
         }
     }
 
-    /// Storefront path segment. A signed-in account with an empty storefront loads
-    /// `GET /v1/me/storefront` and caches it. It does not fall back to `us`.
     pub(crate) fn storefront(&self) -> lyra_core::Result<String> {
-        {
-            let state = lock_creds(&self.inner.creds);
-            let signed_in = !state.creds.media_user_token.is_empty();
+        let check = || {
+            let state = lock(&self.inner.creds);
+            let signed_in = state.media_user_token.is_some();
             if !state.creds.storefront.trim().is_empty() || !signed_in {
-                return locale::resolve_storefront(&state.creds.storefront, signed_in, None);
+                Some(locale::resolve_storefront(
+                    &state.creds.storefront,
+                    signed_in,
+                    None,
+                ))
+            } else {
+                None
             }
+        };
+        if let Some(res) = check() {
+            return res;
         }
-        let _guard = lock_unit(&self.inner.storefront_lock);
-        {
-            let state = lock_creds(&self.inner.creds);
-            let signed_in = !state.creds.media_user_token.is_empty();
-            if !state.creds.storefront.trim().is_empty() || !signed_in {
-                return locale::resolve_storefront(&state.creds.storefront, signed_in, None);
-            }
+        let _guard = lock(&self.inner.storefront_lock);
+        if let Some(res) = check() {
+            return res;
         }
         let code = self.account_storefront()?;
         {
-            let mut state = lock_creds(&self.inner.creds);
+            let mut state = lock(&self.inner.creds);
             if state.creds.storefront.trim().is_empty() {
                 state.creds.storefront = code.clone();
             }
@@ -396,43 +453,25 @@ impl AppleMusic {
         locale::resolve_storefront(&code, true, Some(&code))
     }
 
-    /// Catalog GET with the `l` language parameter.
-    ///
-    /// `l` is the storefront default, or the system locale when that tag is in
-    /// the storefront's `supportedLanguageTags` (`GET /v1/storefronts/{id}`).
-    pub(crate) fn get_catalog(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> lyra_core::Result<serde_json::Value> {
-        let tag = self.locale_tag()?;
-        let pairs = locale::catalog_pairs(&tag, query);
-        self.get_query(path, &pairs)
-    }
-
     pub(crate) fn locale_tag(&self) -> lyra_core::Result<String> {
         let storefront = self.storefront()?;
-        {
-            let cache = lock_locale(&self.inner.locale);
-            if let Some(cache) = cache.as_ref()
-                && cache.storefront == storefront
-            {
-                return Ok(cache.tag.clone());
-            }
+        let check = || {
+            lock(&self.inner.locale)
+                .as_ref()
+                .filter(|c| c.storefront == storefront)
+                .map(|c| c.tag.clone())
+        };
+        if let Some(tag) = check() {
+            return Ok(tag);
         }
-        let _guard = lock_unit(&self.inner.storefront_lock);
-        {
-            let cache = lock_locale(&self.inner.locale);
-            if let Some(cache) = cache.as_ref()
-                && cache.storefront == storefront
-            {
-                return Ok(cache.tag.clone());
-            }
+        let _guard = lock(&self.inner.storefront_lock);
+        if let Some(tag) = check() {
+            return Ok(tag);
         }
         if !self.is_custom_test_base()
             && let Some(tag) = locale::cached_storefront_language(&storefront)
         {
-            *lock_locale(&self.inner.locale) = Some(locale::Cache {
+            *lock(&self.inner.locale) = Some(locale::Cache {
                 storefront,
                 tag: tag.clone(),
             });
@@ -442,7 +481,7 @@ impl AppleMusic {
         if !self.is_custom_test_base() {
             locale::remember_storefront_language(&storefront, &tag);
         }
-        *lock_locale(&self.inner.locale) = Some(locale::Cache {
+        *lock(&self.inner.locale) = Some(locale::Cache {
             storefront,
             tag: tag.clone(),
         });
@@ -452,70 +491,90 @@ impl AppleMusic {
     fn lookup_language(&self, storefront: &str) -> String {
         let system = locale::system_language_tag();
         let fallback = locale::fallback_language(storefront);
-        match self.get_query(&format!("/v1/storefronts/{storefront}"), &[]) {
-            Ok(value) => locale::language_from_storefront(system, fallback, &value),
+        match self.get_query_typed::<ApiPage<RawStorefront>>(
+            &format!("/v1/storefronts/{storefront}"),
+            &[],
+        ) {
+            Ok(page) => locale::language_from_storefront(system, fallback, page.data.first()),
             Err(err) => {
                 log::warn!("storefront language unavailable: {err}");
-                let empty: [&str; 0] = [];
-                locale::pick_language(system, fallback, &empty)
+                locale::pick_language(system, fallback, &[])
             }
         }
     }
 
-    fn developer_token(&self) -> lyra_core::Result<String> {
+    fn auth_headers(&self, require_user: bool) -> lyra_core::Result<AuthHeaders> {
         let now = token::unix_now();
         {
-            let mut state = lock_creds(&self.inner.creds);
+            let mut state = lock(&self.inner.creds);
             if signed_in_exp_expired(&state, now) {
                 state.clear_session();
                 drop(state);
-                lock_cache(&self.inner.cache).clear();
+                lock(&self.inner.cache).clear();
                 return Err(lyra_core::Error::SessionExpired);
             }
             if stored_token_reusable(&state, now) {
-                return Ok(state.creds.developer_token.clone());
+                return state.auth_headers(require_user);
+            }
+            if require_user && state.media_user_token.is_none() {
+                return Err(lyra_core::Error::Unauthorized);
             }
         }
         let jwt = token::fetch_developer_token_with(&self.inner.agent)?;
-        let mut state = lock_creds(&self.inner.creds);
+        let mut state = lock(&self.inner.creds);
         let now = token::unix_now();
         if signed_in_exp_expired(&state, now) {
             state.clear_session();
             drop(state);
-            lock_cache(&self.inner.cache).clear();
+            lock(&self.inner.cache).clear();
             return Err(lyra_core::Error::SessionExpired);
         }
-        if stored_token_reusable(&state, now) {
-            return Ok(state.creds.developer_token.clone());
+        if !stored_token_reusable(&state, now) {
+            state.set_developer_token(jwt);
         }
-        state.set_developer_token(jwt.clone());
-        Ok(jwt)
+        state.auth_headers(require_user)
     }
 
-    /// Drops the developer token and media-user token together, once. A later call
-    /// sees an empty pair and does not report expiry again.
+    #[cfg(test)]
+    fn developer_token(&self) -> lyra_core::Result<String> {
+        let headers = self.auth_headers(false)?;
+        Ok(headers
+            .authorization
+            .strip_prefix("Bearer ")
+            .unwrap_or(&headers.authorization)
+            .to_string())
+    }
+
     fn drop_user_session(&self) {
-        let mut state = lock_creds(&self.inner.creds);
+        let mut state = lock(&self.inner.creds);
         if state.creds.developer_token.is_empty() && state.creds.media_user_token.is_empty() {
             return;
         }
         state.clear_session();
         drop(state);
-        lock_cache(&self.inner.cache).clear();
+        lock(&self.inner.cache).clear();
     }
 
+    // ── Cache accessors ──────────────────────────────────────────────────────
+
     pub(crate) fn cached_genres(&self, sf: &str, tag: &str) -> Option<Vec<Genre>> {
-        let cache = lock_cache(&self.inner.cache);
-        let entry = cache.genres.as_ref()?;
-        if entry.key.0 == sf && entry.key.1 == tag && entry.at.elapsed() < GENRES_TTL {
-            Some(entry.value.clone())
+        let cache = lock(&self.inner.cache);
+        let e = cache.genres.as_ref()?;
+        (e.key.0 == sf && e.key.1 == tag && e.at.elapsed() < GENRES_TTL).then(|| e.value.clone())
+    }
+
+    pub(crate) fn cached_genre(&self, sf: &str, tag: &str, id: &str) -> Option<Genre> {
+        let cache = lock(&self.inner.cache);
+        let e = cache.genres.as_ref()?;
+        if e.key.0 == sf && e.key.1 == tag && e.at.elapsed() < GENRES_TTL {
+            e.value.iter().find(|g| g.id == id).cloned()
         } else {
             None
         }
     }
 
     pub(crate) fn cache_genres(&self, sf: &str, tag: &str, genres: &[Genre]) {
-        lock_cache(&self.inner.cache).genres = Some(Timed {
+        lock(&self.inner.cache).genres = Some(Timed {
             key: (sf.to_string(), tag.to_string()),
             value: genres.to_vec(),
             at: Instant::now(),
@@ -523,99 +582,174 @@ impl AppleMusic {
     }
 
     pub(crate) fn cached_station_genres(&self, sf: &str) -> Option<Vec<StationGenre>> {
-        let cache = lock_cache(&self.inner.cache);
-        let entry = cache.station_genres.as_ref()?;
-        if entry.key == sf && entry.at.elapsed() < STATION_GENRES_TTL {
-            Some(entry.value.clone())
-        } else {
-            None
-        }
+        let cache = lock(&self.inner.cache);
+        let e = cache.station_genres.as_ref()?;
+        (e.key == sf && e.at.elapsed() < STATION_GENRES_TTL).then(|| e.value.clone())
     }
 
     pub(crate) fn cache_station_genres(&self, sf: &str, genres: &[StationGenre]) {
-        lock_cache(&self.inner.cache).station_genres = Some(Timed {
+        lock(&self.inner.cache).station_genres = Some(Timed {
             key: sf.to_string(),
             value: genres.to_vec(),
             at: Instant::now(),
         });
     }
 
-    fn cached_recommendations(&self, sf: &str, tag: &str) -> Option<Vec<serde_json::Value>> {
-        let cache = lock_cache(&self.inner.cache);
-        let entry = cache.recommendations.as_ref()?;
-        if entry.key.0 == sf && entry.key.1 == tag && entry.at.elapsed() < RECOMMENDATIONS_TTL {
-            Some(entry.value.clone())
-        } else {
-            None
-        }
+    fn cached_recommendations(&self, sf: &str, tag: &str) -> Option<Arc<[serde_json::Value]>> {
+        let cache = lock(&self.inner.cache);
+        let e = cache.recommendations.as_ref()?;
+        (e.key.0 == sf && e.key.1 == tag && e.at.elapsed() < RECOMMENDATIONS_TTL)
+            .then(|| Arc::clone(&e.value))
     }
 
-    fn cache_recommendations(&self, epoch: u64, sf: &str, tag: &str, recs: &[serde_json::Value]) {
-        let mut cache = lock_cache(&self.inner.cache);
-        // A request started before a successful play report may finish after it.
+    fn cache_recommendations(
+        &self,
+        epoch: u64,
+        sf: &str,
+        tag: &str,
+        recs: impl Into<Arc<[serde_json::Value]>>,
+    ) {
+        let mut cache = lock(&self.inner.cache);
         if cache.recommendations_epoch != epoch {
             return;
         }
         cache.recommendations = Some(Timed {
             key: (sf.to_string(), tag.to_string()),
-            value: recs.to_vec(),
+            value: recs.into(),
             at: Instant::now(),
         });
     }
 
     fn cached_artist_albums(&self, sf: &str, artist_id: &str) -> Option<Vec<Album>> {
-        let mut cache = lock_cache(&self.inner.cache);
         lru_get(
-            &mut cache.artist_albums,
-            &(sf.to_string(), artist_id.to_string()),
+            &mut lock(&self.inner.cache).artist_albums,
+            sf,
+            artist_id,
             ARTIST_ALBUMS_TTL,
         )
     }
 
     fn cache_artist_albums(&self, sf: &str, artist_id: &str, albums: &[Album]) {
-        let mut cache = lock_cache(&self.inner.cache);
         lru_put(
-            &mut cache.artist_albums,
-            (sf.to_string(), artist_id.to_string()),
+            &mut lock(&self.inner.cache).artist_albums,
+            sf,
+            artist_id,
             albums.to_vec(),
             ARTIST_ALBUMS_CAP,
         );
     }
 
     fn cached_lyrics(&self, sf: &str, track_id: &str) -> Option<Lyrics> {
-        let mut cache = lock_cache(&self.inner.cache);
         lru_get(
-            &mut cache.lyrics,
-            &(sf.to_string(), track_id.to_string()),
+            &mut lock(&self.inner.cache).lyrics,
+            sf,
+            track_id,
             LYRICS_TTL,
         )
     }
 
     fn cache_lyrics(&self, sf: &str, track_id: &str, lyrics: &Lyrics) {
-        let mut cache = lock_cache(&self.inner.cache);
         lru_put(
-            &mut cache.lyrics,
-            (sf.to_string(), track_id.to_string()),
+            &mut lock(&self.inner.cache).lyrics,
+            sf,
+            track_id,
             lyrics.clone(),
             LYRICS_CAP,
         );
     }
 
-    fn get_api(&self, url_or_path: &str) -> lyra_core::Result<serde_json::Value> {
-        self.fetch_json(&self.absolute_url(url_or_path), &[])
+    // ── HTTP transport & typed/streaming pagination ──────────────────────────
+
+    fn check_status(&self, status: u16, retry_after: Option<Duration>) -> lyra_core::Result<()> {
+        if status == 401 {
+            self.drop_user_session();
+            return Err(lyra_core::Error::SessionExpired);
+        }
+        if let Some(err) = map_http_status(status, retry_after) {
+            return Err(err);
+        }
+        Ok(())
     }
 
-    fn get_query(
+    fn fetch_bytes(&self, url: &str, query: &[(&str, &str)]) -> lyra_core::Result<Vec<u8>> {
+        let auth = self.auth_headers(false)?;
+        let mut headers = [
+            ("Authorization", auth.authorization.as_ref()),
+            ("Origin", "https://music.apple.com"),
+            ("Referer", "https://music.apple.com/"),
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/json"),
+            (
+                "Media-User-Token",
+                auth.media_user_token.as_deref().unwrap_or(""),
+            ),
+        ];
+        let header_slice = if auth.media_user_token.is_some() {
+            &mut headers[..6]
+        } else {
+            &headers[..5]
+        };
+        let fetched = get_limited(
+            &self.inner.agent,
+            url,
+            header_slice,
+            query,
+            JSON_BODY_LIMIT,
+            |candidate| self.url_allowed(candidate),
+        )?;
+        self.check_status(fetched.status, fetched.retry_after)?;
+        Ok(fetched.body)
+    }
+
+    fn fetch_typed<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+    ) -> lyra_core::Result<T> {
+        let body = self.fetch_bytes(url, query)?;
+        serde_json::from_slice(&body)
+            .map_err(|_| lyra_core::Error::Other("invalid JSON response".into()))
+    }
+
+    pub(crate) fn get_api_typed<T: DeserializeOwned>(
+        &self,
+        url_or_path: &str,
+    ) -> lyra_core::Result<T> {
+        self.fetch_typed(&self.absolute_url(url_or_path), &[])
+    }
+
+    pub(crate) fn get_query_typed<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> lyra_core::Result<T> {
+        self.fetch_typed(&self.absolute_url(path), query)
+    }
+
+    pub(crate) fn get_catalog_typed<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> lyra_core::Result<T> {
+        let tag = self.locale_tag()?;
+        let pairs = locale::catalog_pairs(&tag, query);
+        self.get_query_typed(path, &pairs)
+    }
+
+    fn get_api(&self, url_or_path: &str) -> lyra_core::Result<serde_json::Value> {
+        self.get_api_typed(url_or_path)
+    }
+
+    fn get_catalog(
         &self,
         path: &str,
         query: &[(&str, &str)],
     ) -> lyra_core::Result<serde_json::Value> {
-        self.fetch_json(&self.absolute_url(path), query)
+        self.get_catalog_typed(path, query)
     }
 
     /// Authenticated POST helper shared by library adds, favorites, playlist writes,
-    /// and station next-tracks. Retries only on pre-send resolve/connect timeouts so
-    /// a stalled TCP connect cannot hang a write while never double-submitting.
+    /// and station next-tracks. Retries only on pre-send resolve/connect timeouts.
     pub(crate) fn post_api(
         &self,
         url: &str,
@@ -625,23 +759,16 @@ impl AppleMusic {
         if !self.url_allowed(&target) {
             return Err(lyra_core::Error::Other("refused request url".into()));
         }
-        let token = self.developer_token()?;
-        if !header_safe(&token) {
-            return Err(lyra_core::Error::Other("invalid developer token".into()));
-        }
-        let media_user_token = lock_creds(&self.inner.creds).creds.media_user_token.clone();
-        if media_user_token.is_empty() || !header_safe(&media_user_token) {
-            return Err(lyra_core::Error::Unauthorized);
-        }
-        let authorization = format!("Bearer {token}");
+        let auth = self.auth_headers(true)?;
+        let mut_token = auth.media_user_token.as_deref().unwrap_or("");
         let mut attempt = 1u32;
         let mut response = loop {
             let req = self
                 .inner
                 .agent
                 .post(&target)
-                .header("Authorization", &authorization)
-                .header("Media-User-Token", &media_user_token)
+                .header("Authorization", auth.authorization.as_ref())
+                .header("Media-User-Token", mut_token)
                 .header("Origin", "https://music.apple.com")
                 .header("Referer", "https://music.apple.com/")
                 .header("User-Agent", USER_AGENT)
@@ -665,7 +792,7 @@ impl AppleMusic {
         let retry_after = response
             .headers()
             .get("retry-after")
-            .and_then(|value| value.to_str().ok())
+            .and_then(|v| v.to_str().ok())
             .and_then(parse_retry_after);
         let bytes = response
             .body_mut()
@@ -673,92 +800,97 @@ impl AppleMusic {
             .limit(JSON_BODY_LIMIT)
             .read_to_vec()
             .map_err(map_ureq)?;
-        if status == 401 {
-            self.drop_user_session();
-            return Err(lyra_core::Error::SessionExpired);
-        }
-        if let Some(err) = map_http_status(status, retry_after) {
-            return Err(err);
-        }
+        self.check_status(status, retry_after)?;
         Ok(bytes)
     }
 
-    fn fetch_json(
-        &self,
-        url: &str,
-        query: &[(&str, &str)],
-    ) -> lyra_core::Result<serde_json::Value> {
-        let token = self.developer_token()?;
-        if !header_safe(&token) {
-            return Err(lyra_core::Error::Other("invalid developer token".into()));
-        }
-        let media_user_token = lock_creds(&self.inner.creds).creds.media_user_token.clone();
-        if !media_user_token.is_empty() && !header_safe(&media_user_token) {
-            return Err(lyra_core::Error::Unauthorized);
-        }
-        let authorization = format!("Bearer {token}");
-        let mut headers = [
-            ("Authorization", authorization.as_str()),
-            ("Origin", "https://music.apple.com"),
-            ("Referer", "https://music.apple.com/"),
-            ("User-Agent", USER_AGENT),
-            ("Accept", "application/json"),
-            ("Media-User-Token", media_user_token.as_str()),
-        ];
-        let header_slice = if media_user_token.is_empty() {
-            &headers[..5]
-        } else {
-            &mut headers[..6]
-        };
-        let fetched = get_limited(
-            &self.inner.agent,
-            url,
-            header_slice,
-            query,
-            JSON_BODY_LIMIT,
-            |candidate| self.url_allowed(candidate),
-        )?;
-        if fetched.status == 401 {
-            self.drop_user_session();
-            return Err(lyra_core::Error::SessionExpired);
-        }
-        if let Some(err) = map_http_status(fetched.status, fetched.retry_after) {
-            return Err(err);
-        }
-        serde_json::from_slice(&fetched.body)
-            .map_err(|_| lyra_core::Error::Other("invalid JSON response".into()))
-    }
-
-    pub(crate) fn paged(&self, first_url: &str) -> lyra_core::Result<Vec<serde_json::Value>> {
-        self.paged_max(first_url, MAX_PAGES)
-    }
-
-    fn paged_max(
+    /// Streams typed pages directly through `on_item`, freeing each page before fetching the next.
+    fn paged_typed<T: DeserializeOwned>(
         &self,
         first_url: &str,
         max_pages: usize,
-    ) -> lyra_core::Result<Vec<serde_json::Value>> {
-        paginate_max_with(
-            first_url,
-            max_pages,
-            |u| self.absolute_url(u),
-            |u| self.url_allowed(u),
-            |url| self.get_api(url),
-        )
+        mut on_item: impl FnMut(T),
+    ) -> lyra_core::Result<()> {
+        let mut next = Some(self.absolute_url(first_url));
+        let mut seen = HashSet::new();
+        for _ in 0..max_pages {
+            let Some(candidate) = next.take() else {
+                return Ok(());
+            };
+            let Some(url) = accept_page_url_with(
+                &candidate,
+                &mut seen,
+                |u| self.absolute_url(u),
+                |u| self.url_allowed(u),
+            )?
+            else {
+                return Ok(());
+            };
+            let page: ApiPage<T> = self.get_api_typed(&url)?;
+            next = page.next;
+            for item in page.data {
+                on_item(item);
+            }
+        }
+        if next.is_some() {
+            log::warn!("stopped pagination after {max_pages} pages");
+        }
+        Ok(())
     }
 
-    fn collect(
+    fn collect_typed<T: DeserializeOwned, U>(
         &self,
         path: &str,
         query: &[(&str, &str)],
-    ) -> lyra_core::Result<Vec<serde_json::Value>> {
-        let mut page = self.get_query(path, query)?;
-        let next = next_link(&page);
-        let mut items = take_data_array(&mut page);
-        if let Some(next) = next {
-            items.extend(self.paged(&next)?);
+        mut f: impl FnMut(T) -> Option<U>,
+    ) -> lyra_core::Result<Vec<U>> {
+        let page: ApiPage<T> = self.get_query_typed(path, query)?;
+        let mut out = Vec::with_capacity(page.data.len());
+        for item in page.data {
+            if let Some(mapped) = f(item) {
+                out.push(mapped);
+            }
         }
-        Ok(items)
+        if let Some(next) = page.next {
+            self.paged_typed(&next, MAX_PAGES, |item| {
+                if let Some(mapped) = f(item) {
+                    out.push(mapped);
+                }
+            })?;
+        }
+        Ok(out)
+    }
+
+    fn collect_catalog_typed_max<T: DeserializeOwned, U>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        max_pages: usize,
+        mut f: impl FnMut(T) -> Option<U>,
+    ) -> lyra_core::Result<Vec<U>> {
+        let page: ApiPage<T> = self.get_catalog_typed(path, query)?;
+        let mut out = Vec::with_capacity(page.data.len());
+        for item in page.data {
+            if let Some(mapped) = f(item) {
+                out.push(mapped);
+            }
+        }
+        if max_pages > 1
+            && let Some(next) = page.next
+        {
+            match self.paged_typed(&next, max_pages - 1, |item| {
+                if let Some(mapped) = f(item) {
+                    out.push(mapped);
+                }
+            }) {
+                Ok(()) => {}
+                Err(lyra_core::Error::SessionExpired) => {
+                    return Err(lyra_core::Error::SessionExpired);
+                }
+                Err(err) => log::warn!("pagination stopped early for {path}: {err}"),
+            }
+        }
+        Ok(out)
     }
 
     fn collect_catalog_max(
@@ -773,14 +905,18 @@ impl AppleMusic {
         if max_pages > 1
             && let Some(next) = next
         {
-            match self.paged_max(&next, max_pages - 1) {
+            match paginate_max_with(
+                &next,
+                max_pages - 1,
+                |u| self.absolute_url(u),
+                |u| self.url_allowed(u),
+                |url| self.get_api(url),
+            ) {
                 Ok(more) => items.extend(more),
                 Err(lyra_core::Error::SessionExpired) => {
                     return Err(lyra_core::Error::SessionExpired);
                 }
-                Err(err) => {
-                    log::warn!("pagination stopped early for {path}: {err}");
-                }
+                Err(err) => log::warn!("pagination stopped early for {path}: {err}"),
             }
         }
         Ok(items)
@@ -788,7 +924,7 @@ impl AppleMusic {
 
     fn charts_home(&self) -> lyra_core::Result<Vec<Shelf>> {
         let sf = self.storefront()?;
-        let value = self.get_catalog(
+        let env: RawChartsEnvelope = self.get_catalog_typed(
             &format!("/v1/catalog/{sf}/charts"),
             &[
                 ("types", "albums,playlists,songs"),
@@ -796,17 +932,13 @@ impl AppleMusic {
                 ("include[songs]", "albums,artists,library"),
             ],
         )?;
-        Ok(map::map_charts(&value))
+        Ok(map::into_charts(env))
     }
 
-    /// Loads, deduplicates, and expands `/v1/me/recommendations`, caching the result
-    /// briefly so Home → Made for You reuses the exact same recommendation tree.
-    ///
-    /// Queries Apple's `name=listen-now` Home feed first so "Top Picks for You"
-    /// (`MusicNotesHeroShelf`) is included, falling back to plain `/v1/me/recommendations`
-    /// on non-auth errors or empty responses.
-    fn load_recommendations(&self) -> lyra_core::Result<Vec<serde_json::Value>> {
-        let epoch = lock_cache(&self.inner.cache).recommendations_epoch;
+    /// Loads, deduplicates, and expands `/v1/me/recommendations`, caching as `Arc<[Value]>`
+    /// so Home → Made for You shares the recommendation tree with zero deep cloning.
+    fn load_recommendations(&self) -> lyra_core::Result<Arc<[serde_json::Value]>> {
+        let epoch = lock(&self.inner.cache).recommendations_epoch;
         let sf = self.storefront()?;
         let tag = self.locale_tag()?;
         if let Some(cached) = self.cached_recommendations(&sf, &tag) {
@@ -835,29 +967,20 @@ impl AppleMusic {
         };
         map::dedupe_recommendations(&mut recs);
         self.expand_recommendations_parallel(&mut recs)?;
-        if !recs.is_empty() {
-            self.cache_recommendations(epoch, &sf, &tag, &recs);
+        let shared: Arc<[serde_json::Value]> = recs.into();
+        if !shared.is_empty() {
+            self.cache_recommendations(epoch, &sf, &tag, Arc::clone(&shared));
         }
-        Ok(recs)
+        Ok(shared)
     }
 
     fn expand_recommendations_parallel(
         &self,
         recs: &mut [serde_json::Value],
     ) -> lyra_core::Result<()> {
-        if recs.len() <= 1 {
-            let mut budget = MAX_REC_EXPAND_REQUESTS;
-            for rec in recs {
-                self.expand_recommendation_best_effort(
-                    rec,
-                    0,
-                    MAX_REC_CONTENTS_PAGES,
-                    &mut budget,
-                )?;
-            }
-            return Ok(());
-        }
-        // Only spawn workers for recommendations that actually have `next` links or nested children.
+        let budget = AtomicUsize::new(MAX_REC_EXPAND_REQUESTS);
+        let expired = AtomicBool::new(false);
+        let fetch = |url: &str| self.get_api(url);
         let work_items: Vec<(usize, serde_json::Value)> = recs
             .iter_mut()
             .enumerate()
@@ -867,26 +990,35 @@ impl AppleMusic {
         if work_items.is_empty() {
             return Ok(());
         }
+        if work_items.len() == 1 {
+            let (idx, mut rec) = work_items.into_iter().next().unwrap();
+            let res = expand_recommendation_inner(
+                &mut rec,
+                0,
+                MAX_REC_CONTENTS_PAGES,
+                &budget,
+                &expired,
+                |u| self.absolute_url(u),
+                |u| self.url_allowed(u),
+                &fetch,
+            );
+            recs[idx] = rec;
+            return res;
+        }
         let workers = work_items.len().min(MAX_REC_EXPAND_WORKERS);
         let queue = Mutex::new(work_items.into_iter());
-        let done: Mutex<Vec<(usize, serde_json::Value)>> = Mutex::new(Vec::new());
-        let budget = AtomicUsize::new(MAX_REC_EXPAND_REQUESTS);
-        let expired = AtomicBool::new(false);
+        let done: Mutex<Vec<(usize, serde_json::Value)>> =
+            Mutex::new(Vec::with_capacity(recs.len()));
 
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     spawn_inheriting(s, || {
-                        while let Some((idx, mut rec)) = {
-                            let mut q = queue
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            q.next()
-                        } {
+                        while let Some((idx, mut rec)) = lock(&queue).next() {
                             if !expired.load(Ordering::Relaxed)
                                 && budget.load(Ordering::Relaxed) > 0
                                 && matches!(
-                                    expand_recommendation_atomic(
+                                    expand_recommendation_inner(
                                         &mut rec,
                                         0,
                                         MAX_REC_CONTENTS_PAGES,
@@ -894,16 +1026,14 @@ impl AppleMusic {
                                         &expired,
                                         |u| self.absolute_url(u),
                                         |u| self.url_allowed(u),
-                                        &|url| self.get_api(url),
+                                        &fetch,
                                     ),
                                     Err(lyra_core::Error::SessionExpired)
                                 )
                             {
                                 expired.store(true, Ordering::Relaxed);
                             }
-                            done.lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push((idx, rec));
+                            lock(&done).push((idx, rec));
                         }
                     })
                 })
@@ -926,12 +1056,8 @@ impl AppleMusic {
     }
 
     fn personal_home(&self) -> lyra_core::Result<Vec<Shelf>> {
-        // Apple rebuilds the recommendations feed, its Recently Played shelf
-        // included, on its own schedule (`nextUpdateDate`, minutes apart).
-        // `/v1/me/recent/played` is live, so a play reported a moment ago
-        // shows on the next Home load. Fetch it alongside the feed.
         let (recs, recent) = std::thread::scope(|scope| {
-            let recent = scope.spawn(|| self.optional_recent_played_shelf());
+            let recent = spawn_inheriting(scope, || self.optional_recent_played_shelf());
             let recs = self.load_recommendations();
             (recs, recent.join().unwrap_or(Ok(None)))
         });
@@ -954,7 +1080,6 @@ impl AppleMusic {
             let titles: Vec<&str> = shelves.iter().map(|s| s.title.as_str()).collect();
             log::debug!("home shelves ({}): {:?}", shelves.len(), titles);
         }
-
         if shelves.is_empty() {
             if let Some(err) = rec_err {
                 return Err(err);
@@ -965,23 +1090,19 @@ impl AppleMusic {
     }
 
     fn optional_recent_played_shelf(&self) -> lyra_core::Result<Option<Shelf>> {
-        match self.collect_catalog_max(
+        match self.collect_catalog_typed_max(
             RECENTLY_PLAYED_PATH,
             &[("types", RECENTLY_PLAYED_TYPES), ("limit", "10")],
             MAX_RECENTLY_PLAYED_PAGES,
+            map::into_item,
         ) {
-            Ok(raw) => {
-                let mut items: Vec<Item> = raw.iter().filter_map(map::map_item).collect();
+            Ok(mut items) => {
                 map::dedupe_items(&mut items);
-                if items.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(Shelf {
-                        id: "recently-played".into(),
-                        title: "Recently Played".into(),
-                        items,
-                    }))
-                }
+                Ok((!items.is_empty()).then(|| Shelf {
+                    id: "recently-played".into(),
+                    title: "Recently Played".into(),
+                    items,
+                }))
             }
             Err(lyra_core::Error::SessionExpired) => Err(lyra_core::Error::SessionExpired),
             Err(err) => {
@@ -991,23 +1112,21 @@ impl AppleMusic {
         }
     }
 
-    /// Other albums by this artist. A failure here leaves the shelf empty; the
-    /// album the caller asked for is already in hand.
-    fn more_by(&self, sf: &str, artist_id: &str, album_id: &str) -> Vec<lyra_core::Album> {
-        let filter_albums = |albums: Vec<lyra_core::Album>| {
+    fn more_by(&self, sf: &str, artist_id: &str, album_id: &str) -> Vec<Album> {
+        let filter = |albums: Vec<Album>| {
             albums
                 .into_iter()
-                .filter(|album| album.id != album_id && !album.title.is_empty())
+                .filter(|a| a.id != album_id && !a.title.is_empty())
                 .take(24)
                 .collect()
         };
         if let Some(cached) = self.cached_artist_albums(sf, artist_id) {
-            return filter_albums(cached);
+            return filter(cached);
         }
         let Ok(id) = path_id(artist_id) else {
             return Vec::new();
         };
-        let Ok(value) = self.get_query(
+        let Ok(page) = self.get_query_typed::<ApiPage<RawResource>>(
             &format!("/v1/catalog/{sf}/artists/{id}"),
             &[
                 ("include", "albums"),
@@ -1017,100 +1136,67 @@ impl AppleMusic {
         ) else {
             return Vec::new();
         };
-        let Ok(resource) = first_data(&value) else {
-            return Vec::new();
-        };
-        let Some(albums) = map::map_artist_albums_only(resource) else {
+        let Some(albums) = page
+            .data
+            .into_iter()
+            .next()
+            .and_then(map::into_artist_albums_only)
+        else {
             return Vec::new();
         };
         if !albums.is_empty() {
             self.cache_artist_albums(sf, artist_id, &albums);
         }
-        filter_albums(albums)
+        filter(albums)
     }
 
-    fn extend_tracks(
-        &self,
-        value: &serde_json::Value,
-        tracks: &mut Vec<Track>,
-    ) -> lyra_core::Result<()> {
-        let Some(next) = value
-            .pointer("/relationships/tracks/next")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
+    fn extend_tracks(&self, next: Option<&str>, tracks: &mut Vec<Track>) -> lyra_core::Result<()> {
+        let Some(next) = next.filter(|s| !s.is_empty()) else {
             return Ok(());
         };
-        let pages = self.paged(next)?;
-        tracks.extend(pages.iter().filter_map(map::map_track));
-        Ok(())
-    }
-
-    /// Follows a recommendation's `contents.next` and `recommendations.next`, then
-    /// expands nested groups within a shared request `budget`. Only `SessionExpired`
-    /// aborts; other link failures keep the items already loaded.
-    fn expand_recommendation_best_effort(
-        &self,
-        rec: &mut serde_json::Value,
-        depth: u8,
-        max_pages: usize,
-        budget: &mut usize,
-    ) -> lyra_core::Result<()> {
-        expand_recommendation_with_urls(
-            rec,
-            depth,
-            max_pages,
-            budget,
-            |u| self.absolute_url(u),
-            |u| self.url_allowed(u),
-            &mut |url| self.get_api(url),
-        )
+        self.paged_typed(next, MAX_PAGES, |res: RawResource| {
+            if let Some(track) = map::into_track(res) {
+                tracks.push(track);
+            }
+        })
     }
 
     fn catalog_album(&self, id: &str) -> lyra_core::Result<Album> {
         let sf = self.storefront()?;
         let id = path_id(id)?;
-        let value = self.get_catalog(
+        let page: ApiPage<RawResource> = self.get_catalog_typed(
             &format!("/v1/catalog/{sf}/albums/{id}"),
             &[
                 ("include", ALBUM_INCLUDE),
-                // Track resources omit artist relationships unless asked. Compilations then
-                // have no way to tell Owl City from the album's "Various Artists".
-                // `library` is membership. `composers` fills the credit when
-                // `composerName` is absent.
                 ("include[songs]", ALBUM_SONG_INCLUDE),
                 ("extend", "editorialNotes,extendedAssetUrls"),
-                // Albums.Views: related-albums, other-versions.
                 ("views", album_views::VIEWS),
             ],
         )?;
-        let resource = first_data(&value)?;
-        let mut album = map::map_album_resource(resource).ok_or(lyra_core::Error::NotFound)?;
+        let mut resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
         let tracks_next = resource
-            .pointer("/relationships/tracks/next")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty());
-        match (tracks_next, album.artist_id.as_deref()) {
+            .relationships
+            .as_mut()
+            .and_then(|r| r.tracks.next.take());
+        let mut album = map::into_album(resource, true).ok_or(lyra_core::Error::NotFound)?;
+        match (tracks_next.as_deref(), album.artist_id.as_deref()) {
             (Some(next), Some(artist_id)) => {
                 let album_id = &album.id;
-                let (more_tracks, more_by) = std::thread::scope(|s| {
+                let (tracks_res, more_by) = std::thread::scope(|s| {
                     let more_h = spawn_inheriting(s, || self.more_by(&sf, artist_id, album_id));
-                    let tracks_res = self.paged(next);
-                    let more_by = more_h.join().unwrap_or_default();
-                    (tracks_res, more_by)
+                    let mut extra = Vec::new();
+                    let tracks_res = self.extend_tracks(Some(next), &mut extra).map(|()| extra);
+                    (tracks_res, more_h.join().unwrap_or_default())
                 });
-                album
-                    .tracks
-                    .extend(more_tracks?.iter().filter_map(map::map_track));
+                album.tracks.extend(tracks_res?);
                 album.more_by = more_by;
             }
-            (Some(next), None) => {
-                let pages = self.paged(next)?;
-                album.tracks.extend(pages.iter().filter_map(map::map_track));
-            }
-            (None, Some(artist_id)) => {
-                album.more_by = self.more_by(&sf, artist_id, &album.id);
-            }
+            (Some(next), None) => self.extend_tracks(Some(next), &mut album.tracks)?,
+            (None, Some(artist_id)) => album.more_by = self.more_by(&sf, artist_id, &album.id),
             (None, None) => {}
         }
         map::inherit_album(
@@ -1128,21 +1214,27 @@ impl AppleMusic {
     fn library_album(&self, id: &str) -> lyra_core::Result<Album> {
         self.require_user()?;
         let encoded = path_id(id)?;
-        let value = self.get_query(
+        let page: ApiPage<RawResource> = self.get_query_typed(
             &format!("/v1/me/library/albums/{encoded}"),
             &[("include", "tracks,catalog")],
         )?;
-        let resource = first_data(&value)?;
+        let mut resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
         if let Some(catalog_id) = resource
-            .pointer("/relationships/catalog/data/0/id")
-            .and_then(map::json_str)
-            && !catalog_id.starts_with("l.")
+            .relationships
+            .as_deref()
+            .and_then(|r| r.catalog.data.first())
+            .and_then(|c| c.id.as_deref())
+            .filter(|id| !id.starts_with("l."))
         {
-            match self.catalog_album(&catalog_id) {
+            match self.catalog_album(catalog_id) {
                 Ok(mut album) => {
                     album.in_library = true;
                     if album.date_added.is_none() {
-                        album.date_added = map::json_str(&resource["attributes"]["dateAdded"]);
+                        album.date_added = resource.attributes.and_then(|a| a.date_added);
                     }
                     return Ok(album);
                 }
@@ -1150,13 +1242,17 @@ impl AppleMusic {
                     return Err(lyra_core::Error::SessionExpired);
                 }
                 Err(err) => {
-                    log::warn!("library album catalog lookup failed for {catalog_id}: {err}");
+                    log::warn!("library album catalog lookup failed for {catalog_id}: {err}")
                 }
             }
         }
-        let mut album = map::map_album_resource(resource).ok_or(lyra_core::Error::NotFound)?;
+        let tracks_next = resource
+            .relationships
+            .as_mut()
+            .and_then(|r| r.tracks.next.take());
+        let mut album = map::into_album(resource, true).ok_or(lyra_core::Error::NotFound)?;
         album.in_library = true;
-        self.extend_tracks(resource, &mut album.tracks)?;
+        self.extend_tracks(tracks_next.as_deref(), &mut album.tracks)?;
         map::inherit_album(
             &mut album.tracks,
             &album.id,
@@ -1172,30 +1268,28 @@ impl AppleMusic {
 
 impl Catalog for AppleMusic {
     fn home(&self) -> lyra_core::Result<Vec<Shelf>> {
-        if self.credentials().media_user_token.is_empty() {
-            self.charts_home()
-        } else {
+        if self.is_signed_in() {
             self.personal_home()
+        } else {
+            self.charts_home()
         }
     }
 
     fn search(&self, query: &str) -> lyra_core::Result<SearchResults> {
         let sf = self.storefront()?;
-        let value = self.get_catalog(
+        let env: RawSearchEnvelope = self.get_catalog_typed(
             &format!("/v1/catalog/{sf}/search"),
             &[
                 ("term", query),
                 ("types", "songs,albums,artists,playlists"),
                 ("limit", "25"),
                 ("with", "topResults"),
-                // Without this, songs have a title but no album or artist id, so Now Playing
-                // cannot tell two search hits apart and cannot open the album.
                 ("include[songs]", "albums,artists,library"),
                 ("include[albums]", "library"),
                 ("include[playlists]", "library"),
             ],
         )?;
-        Ok(map::map_search(&value))
+        Ok(map::into_search(env))
     }
 
     fn suggestions(&self, query: &str) -> lyra_core::Result<Vec<String>> {
@@ -1209,11 +1303,9 @@ impl Catalog for AppleMusic {
     fn genres(&self) -> lyra_core::Result<Vec<Genre>> {
         browse::genres(self)
     }
-
     fn genre(&self, id: &str) -> lyra_core::Result<GenreDetail> {
         browse::genre_detail(self, id)
     }
-
     fn browse(&self) -> lyra_core::Result<BrowseHome> {
         browse::browse_home(self)
     }
@@ -1228,15 +1320,15 @@ impl Catalog for AppleMusic {
 
     fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
         let encoded = path_id(id)?;
-        let value = if id.starts_with("p.") {
+        let page: ApiPage<RawResource> = if id.starts_with("p.") {
             self.require_user()?;
-            self.get_query(
+            self.get_query_typed(
                 &format!("/v1/me/library/playlists/{encoded}"),
                 &[("include", "tracks,catalog")],
             )?
         } else {
             let sf = self.storefront()?;
-            self.get_catalog(
+            self.get_catalog_typed(
                 &format!("/v1/catalog/{sf}/playlists/{encoded}"),
                 &[
                     ("include", PLAYLIST_INCLUDE),
@@ -1244,13 +1336,21 @@ impl Catalog for AppleMusic {
                 ],
             )?
         };
-        let resource = first_data(&value)?;
+        let mut resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
+        let tracks_next = resource
+            .relationships
+            .as_mut()
+            .and_then(|r| r.tracks.next.take());
         let mut playlist =
-            map::map_playlist_resource(resource, Vec::new()).ok_or(lyra_core::Error::NotFound)?;
+            map::into_playlist(resource, Vec::new()).ok_or(lyra_core::Error::NotFound)?;
         if id.starts_with("p.") {
             playlist.is_library = true;
         }
-        self.extend_tracks(resource, &mut playlist.tracks)?;
+        self.extend_tracks(tracks_next.as_deref(), &mut playlist.tracks)?;
         for track in &mut playlist.tracks {
             track.source = Some(lyra_core::PlaySource::Playlist(playlist.id.clone()));
         }
@@ -1263,12 +1363,9 @@ impl Catalog for AppleMusic {
         }
         let sf = self.storefront()?;
         let id = path_id(id)?;
-        let value = self.get_catalog(
+        let page: ApiPage<RawResource> = self.get_catalog_typed(
             &format!("/v1/catalog/{sf}/artists/{id}"),
             &[
-                // `views=full-albums` is a short newest-first slice and, for composers,
-                // other people's recordings. The albums relationship is the discography.
-                // The other view names are Artists.Views on Get a Catalog Artist.
                 ("include", "albums"),
                 ("include[songs]", "library"),
                 ("limit[albums]", "100"),
@@ -1276,17 +1373,23 @@ impl Catalog for AppleMusic {
                 ("extend", artist_views::EXTEND),
             ],
         )?;
-        let mut resource = take_first_data(value)?;
+        let mut resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
         if let Some(next) = resource
-            .pointer("/relationships/albums/next")
-            .and_then(serde_json::Value::as_str)
-            .filter(|next| !next.is_empty())
-            .map(str::to_string)
+            .relationships
+            .as_mut()
+            .and_then(|r| r.albums.next.take())
         {
-            let more = self.paged(&next)?;
-            append_relationship(&mut resource, "albums", more);
+            let mut extra = Vec::new();
+            self.paged_typed(&next, MAX_PAGES, |item: RawResource| extra.push(item))?;
+            if let Some(rels) = resource.relationships.as_mut() {
+                rels.albums.data.extend(extra);
+            }
         }
-        let artist = map::map_artist_resource(&resource).ok_or(lyra_core::Error::NotFound)?;
+        let artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
         if !artist.albums.is_empty() {
             self.cache_artist_albums(&sf, &artist.id, &artist.albums);
         }
@@ -1303,7 +1406,7 @@ impl Catalog for AppleMusic {
             return Ok(cached);
         }
         let parsed = fetch_lyrics(|kind| {
-            self.get_catalog(
+            self.get_catalog_typed(
                 &format!("/v1/catalog/{sf}/songs/{id}/{kind}"),
                 &[("extend", "ttmlLocalizations")],
             )
@@ -1314,81 +1417,77 @@ impl Catalog for AppleMusic {
 
     fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
         self.require_user()?;
-        let items = self.collect("/v1/me/library/playlists", &[("limit", "100")])?;
-        Ok(items
-            .iter()
-            .filter_map(|item| map::map_playlist_resource(item, Vec::new()))
-            .collect())
+        self.collect_typed("/v1/me/library/playlists", &[("limit", "100")], |r| {
+            map::into_playlist(r, Vec::new())
+        })
     }
 
     fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
         self.require_user()?;
-        let items = self.collect(
+        self.collect_typed(
             "/v1/me/library/albums",
             &[("limit", "100"), ("include", "catalog")],
-        )?;
-        Ok(items.iter().filter_map(map::map_album_resource).collect())
+            |r| map::into_album(r, true),
+        )
     }
 
     fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
         self.require_user()?;
         let offset = offset.to_string();
-        // Follow `next`, same as library albums. One page is 100 songs.
-        let items = self.collect(
+        self.collect_typed(
             "/v1/me/library/songs",
             &[
                 ("limit", "100"),
                 ("offset", offset.as_str()),
                 ("include", "catalog"),
             ],
-        )?;
-        Ok(map::map_collected_tracks(&items))
+            map::into_track,
+        )
     }
 
     fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
         self.require_user()?;
-        let raw = self.collect_catalog_max(
+        let mut items = self.collect_catalog_typed_max(
             RECENTLY_PLAYED_PATH,
             &[("types", RECENTLY_PLAYED_TYPES), ("limit", "10")],
             MAX_RECENTLY_PLAYED_PAGES,
+            map::into_item,
         )?;
-        let mut items: Vec<Item> = raw.iter().filter_map(map::map_item).collect();
         map::dedupe_items(&mut items);
         Ok(items)
     }
 
     fn recently_added(&self) -> lyra_core::Result<Vec<Item>> {
         self.require_user()?;
-        let items = self.collect(
+        self.collect_typed(
             RECENTLY_ADDED_PATH,
             &[("limit", "25"), ("include", "catalog")],
-        )?;
-        Ok(items.iter().filter_map(map::map_item).collect())
+            map::into_item,
+        )
     }
 
     fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
         self.require_user()?;
-        // https://developer.apple.com/documentation/applemusicapi/get-all-library-artists
-        let items = self.collect(
+        self.collect_typed(
             "/v1/me/library/artists",
             &[("limit", "100"), ("include", "catalog")],
-        )?;
-        Ok(library_artists::map_artists(&items))
+            library_artists::into_artist,
+        )
     }
 
     fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
         self.require_user()?;
         let id = path_id(id)?;
-        // Artist resource and its albums relationship are independent; fetch concurrently.
         let (artist_res, albums_res) = std::thread::scope(|s| {
             let albums_path = format!("/v1/me/library/artists/{id}/albums");
             let albums_h = spawn_inheriting(s, move || {
-                self.collect(
+                self.collect_typed(
                     &albums_path,
                     &[("limit", "100"), ("include", "catalog,tracks")],
+                    |r| map::into_album(r, true),
                 )
             });
-            let artist_res = self.get_query(
+            let artist_res = self.get_query_typed::<ApiPage<RawResource>>(
                 &format!("/v1/me/library/artists/{id}"),
                 &[("include", "catalog")],
             );
@@ -1399,11 +1498,13 @@ impl Catalog for AppleMusic {
             });
             (artist_res, albums_res)
         });
-        let value = artist_res?;
-        let mut artist =
-            library_artists::map_artist(first_data(&value)?).ok_or(lyra_core::Error::NotFound)?;
-        let albums = albums_res?;
-        artist.albums = albums.iter().filter_map(map::map_album_resource).collect();
+        let mut artist = artist_res?
+            .data
+            .into_iter()
+            .next()
+            .and_then(library_artists::into_artist)
+            .ok_or(lyra_core::Error::NotFound)?;
+        artist.albums = albums_res?;
         artist.top_songs = artist
             .albums
             .iter()
@@ -1418,11 +1519,7 @@ impl Catalog for AppleMusic {
 
     fn made_for_you(&self) -> lyra_core::Result<Vec<Playlist>> {
         self.require_user()?;
-        // Prime storefront + locale once before fanning out so recommendations and
-        // library playlists run concurrently without racing locale resolution.
         let _ = self.locale_tag()?;
-        // https://developer.apple.com/documentation/applemusicapi/get-a-recommendation
-        // Replay is a library playlist. No separate Replay endpoint is documented.
         let (recs_res, library_res) = std::thread::scope(|s| {
             let library_h = spawn_inheriting(s, || self.library_playlists());
             let recs_res = self.load_recommendations();
@@ -1431,19 +1528,17 @@ impl Catalog for AppleMusic {
             });
             (recs_res, library_res)
         });
-        let recommendations = recs_res?;
-        let library = library_res?;
         Ok(library_artists::made_for_you_playlists(
-            &recommendations,
-            &library,
+            &recs_res?,
+            &library_res?,
         ))
     }
 
     fn heavy_rotation(&self) -> lyra_core::Result<Vec<Item>> {
         self.require_user()?;
-        // Apple caps this endpoint at 10; a larger limit is a 400.
-        let value = self.get_catalog("/v1/me/history/heavy-rotation", &[("limit", "10")])?;
-        let mut items = map::map_item_list(&value["data"]);
+        let page: ApiPage<RawResource> =
+            self.get_catalog_typed("/v1/me/history/heavy-rotation", &[("limit", "10")])?;
+        let mut items: Vec<Item> = page.data.into_iter().filter_map(map::into_item).collect();
         map::dedupe_items(&mut items);
         Ok(items)
     }
@@ -1469,34 +1564,32 @@ impl Catalog for AppleMusic {
     fn song(&self, id: &str) -> lyra_core::Result<Track> {
         let sf = self.storefront()?;
         let id = path_id(id)?;
-        let value = self.get_query(
+        let page: ApiPage<RawResource> = self.get_query_typed(
             &format!("/v1/catalog/{sf}/songs/{id}"),
             &[("include", "albums,artists,library")],
         )?;
-        let resource = first_data(&value)?;
-        map::map_track(resource).ok_or(lyra_core::Error::NotFound)
+        page.data
+            .into_iter()
+            .next()
+            .and_then(map::into_track)
+            .ok_or(lyra_core::Error::NotFound)
     }
 
     fn radio(&self) -> lyra_core::Result<lyra_core::RadioHome> {
         self.load_radio()
     }
-
     fn station(&self, id: &str) -> lyra_core::Result<lyra_core::Station> {
         self.load_station(id)
     }
-
     fn station_for_song(&self, id: &str) -> lyra_core::Result<lyra_core::Station> {
         self.load_song_station(id)
     }
-
     fn station_for_artist(&self, id: &str) -> lyra_core::Result<lyra_core::Station> {
         self.load_artist_station(id)
     }
-
     fn autoplay_station(&self, ids: &[String]) -> lyra_core::Result<String> {
         self.create_continuous_station(ids)
     }
-
     fn autoplay_tracks(
         &self,
         id: &str,
@@ -1505,7 +1598,6 @@ impl Catalog for AppleMusic {
     ) -> lyra_core::Result<lyra_core::StationTracks> {
         self.load_station_page(id, limit)
     }
-
     fn station_tracks(
         &self,
         id: &str,
@@ -1513,11 +1605,9 @@ impl Catalog for AppleMusic {
     ) -> lyra_core::Result<lyra_core::StationTracks> {
         self.load_station_tracks(id, offset)
     }
-
     fn add_to_library(&self, kind: lyra_core::LibraryAdd, id: &str) -> lyra_core::Result<()> {
         self.add_catalog_to_library(kind, id)
     }
-
     fn create_library_playlist(
         &self,
         name: &str,
@@ -1526,25 +1616,26 @@ impl Catalog for AppleMusic {
     ) -> lyra_core::Result<Playlist> {
         playlists::create_library_playlist(self, name, description, tracks)
     }
-
     fn add_playlist_tracks(&self, id: &str, tracks: &[Track]) -> lyra_core::Result<()> {
         playlists::add_playlist_tracks(self, id, tracks)
     }
 }
 
-/// Some storefronts only provide ordinary line-timed lyrics. An absent
-/// syllable resource must not hide a usable transcript.
+/// Prefer syllable lyrics, falling back to line-timed lyrics unless rate-limited/offline.
 fn fetch_lyrics(
-    mut get: impl FnMut(&str) -> lyra_core::Result<serde_json::Value>,
+    mut get: impl FnMut(&str) -> lyra_core::Result<ApiPage<RawLyricsItem>>,
 ) -> lyra_core::Result<Lyrics> {
-    let parse = |value: serde_json::Value| {
-        let attrs = &first_data(&value)?["attributes"];
-        for key in ["ttml", "ttmlLocalizations"] {
-            if let Some(ttml) = attrs[key].as_str() {
-                let parsed = lyrics::parse_ttml(ttml);
-                if !parsed.lines.is_empty() {
-                    return Ok(parsed);
-                }
+    let parse = |page: ApiPage<RawLyricsItem>| {
+        let attrs = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?
+            .attributes;
+        for candidate in [attrs.ttml, attrs.ttml_localizations].into_iter().flatten() {
+            let parsed = lyrics::parse_ttml(&candidate);
+            if !parsed.lines.is_empty() {
+                return Ok(parsed);
             }
         }
         Err(lyra_core::Error::NotFound)
@@ -1556,16 +1647,12 @@ fn fetch_lyrics(
     }
 }
 
-/// A rate limit or a transport failure hits both lyric URLs. An HTTP 5xx on the
-/// syllable resource can still leave ordinary line lyrics usable.
 fn lyric_failure_blocks_fallback(err: &lyra_core::Error) -> bool {
-    match err {
-        lyra_core::Error::Network(msg) => {
-            let msg = msg.to_ascii_lowercase();
-            msg.contains("429") || !msg.contains("http ")
-        }
-        _ => false,
-    }
+    matches!(
+        err,
+        lyra_core::Error::Network(msg)
+            if msg.contains("429") || !text::contains_ignore_ascii_case(msg, "http ")
+    )
 }
 
 pub(crate) fn agent() -> ureq::Agent {
@@ -1595,8 +1682,7 @@ pub(crate) struct HttpText {
     pub body: Vec<u8>,
 }
 
-/// Map an HTTP status. 429 keeps `Retry-After` so callers can back off.
-/// Response bodies are not included: they can echo tokens.
+/// Map an HTTP status. 429 keeps `Retry-After`; response bodies are never included.
 pub(crate) fn map_http_status(
     status: u16,
     retry_after: Option<Duration>,
@@ -1607,7 +1693,7 @@ pub(crate) fn map_http_status(
         404 => Some(lyra_core::Error::NotFound),
         429 => {
             let wait = retry_after
-                .map(|delay| format!("; retry after {}s", delay.as_secs().max(1)))
+                .map(|d| format!("; retry after {}s", d.as_secs().max(1)))
                 .unwrap_or_default();
             Some(lyra_core::Error::Network(format!("HTTP 429{wait}")))
         }
@@ -1619,7 +1705,6 @@ pub(crate) fn parse_retry_after(value: &str) -> Option<Duration> {
     parse_retry_after_at(value, unix_secs())
 }
 
-/// `Retry-After` as delta-seconds or an IMF-fix HTTP date. Capped by [`retry_delay`].
 pub(crate) fn parse_retry_after_at(value: &str, now: u64) -> Option<Duration> {
     let value = value.trim();
     if value.is_empty() {
@@ -1628,12 +1713,9 @@ pub(crate) fn parse_retry_after_at(value: &str, now: u64) -> Option<Duration> {
     if let Ok(secs) = value.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
-    let when = http_date(value)?;
-    Some(Duration::from_secs(when.saturating_sub(now)))
+    Some(Duration::from_secs(http_date(value)?.saturating_sub(now)))
 }
 
-/// Wait before another GET. 429 prefers `Retry-After`. 5xx and transport errors
-/// use bounded exponential backoff with jitter. Never longer than 30 seconds.
 pub(crate) fn retry_delay(attempt: u32, status: u16, retry_after: Option<Duration>) -> Duration {
     let wait = if status == 429 {
         retry_after.unwrap_or_else(|| backoff(attempt))
@@ -1645,8 +1727,9 @@ pub(crate) fn retry_delay(attempt: u32, status: u16, retry_after: Option<Duratio
 
 fn backoff(attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(4);
-    let base = Duration::from_millis(400).saturating_mul(1u32 << shift);
-    let capped = base.min(RETRY_CAP);
+    let capped = Duration::from_millis(400)
+        .saturating_mul(1u32 << shift)
+        .min(RETRY_CAP);
     let half = capped / 2;
     (half + jitter(half)).min(RETRY_CAP)
 }
@@ -1657,25 +1740,21 @@ fn jitter(span: Duration) -> Duration {
         return Duration::ZERO;
     }
     static STATE: AtomicU64 = AtomicU64::new(0);
-    let mut current = STATE.load(Ordering::Relaxed);
-    if current == 0 {
-        let seed = SystemTime::now()
+    let mut x = STATE.load(Ordering::Relaxed);
+    if x == 0 {
+        x = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9E37_79B9_7F4A_7C15)
             ^ (std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             | 1;
-        let _ = STATE.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
-        current = seed;
+        let _ = STATE.compare_exchange(0, x, Ordering::Relaxed, Ordering::Relaxed);
     }
-    // Lock-free xorshift64* step; no `/dev/urandom` open/read per retry.
-    let mut x = current;
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
     STATE.store(x | 1, Ordering::Relaxed);
-    let n = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-    Duration::from_nanos((n as u128 % nanos) as u64)
+    Duration::from_nanos((x.wrapping_mul(0x2545_F491_4F6C_DD1D) as u128 % nanos) as u64)
 }
 
 fn unix_secs() -> u64 {
@@ -1686,56 +1765,49 @@ fn unix_secs() -> u64 {
 }
 
 fn http_date(value: &str) -> Option<u64> {
-    // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
-    let rest = value.split_once(',')?.1.trim();
-    let mut parts = rest.split_whitespace();
+    let mut parts = value.split_once(',')?.1.split_whitespace();
     let day: u32 = parts.next()?.parse().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
+    let month_str = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|&m| m == month_str)? as u32
+        + 1;
     let year: i32 = parts.next()?.parse().ok()?;
     let clock = parts.next()?;
     if parts.next() != Some("GMT") {
         return None;
     }
     let mut hm = clock.split(':');
-    let hour: u32 = hm.next()?.parse().ok()?;
-    let min: u32 = hm.next()?.parse().ok()?;
-    let sec: u32 = hm.next()?.parse().ok()?;
+    let (hour, min, sec): (u32, u32, u32) = (
+        hm.next()?.parse().ok()?,
+        hm.next()?.parse().ok()?,
+        hm.next()?.parse().ok()?,
+    );
     if hour > 23 || min > 59 || sec > 60 || !(1..=31).contains(&day) {
         return None;
     }
-    let days = days_from_civil(year, month, day)?;
-    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec);
+    let secs = days_from_civil(year, month, day)? * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(min) * 60
+        + i64::from(sec);
     u64::try_from(secs).ok()
 }
 
 /// Howard Hinnant's civil-from-days, inverted. `None` if the day is not in the month.
 fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
-    let month_len = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    const MONTH_LEN: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let len = month_len.get(month as usize - 1).copied()?;
-    let len = if month == 2 && leap { 29 } else { len };
-    if day == 0 || day > len {
+    let len = MONTH_LEN.get(month.checked_sub(1)? as usize).copied()?;
+    if day == 0 || day > if month == 2 && leap { 29 } else { len } {
         return None;
     }
     let y = i64::from(year) - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let m = i64::from(month);
-    let doy = (153 * (m + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doy =
+        (153 * (i64::from(month) + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some(era * 146_097 + doe - 719_468)
 }
@@ -1753,12 +1825,7 @@ pub(crate) fn map_ureq(err: ureq::Error) -> lyra_core::Error {
     }
 }
 
-/// GET with a hard redirect cap. Redirects are followed only when `allow` accepts
-/// the next URL, so a `Location` cannot carry the bearer token off-host.
-///
-/// Idempotent GETs retry 429 (honoring `Retry-After`) and 5xx/transport errors
-/// with bounded backoff, at most 3 attempts. POSTs do not use this. The UI thread
-/// calls [`forbid_retries_on_this_thread`] so a retry never sleeps there.
+/// Idempotent GET with redirect allowlist and bounded retry/backoff.
 pub(crate) fn get_limited(
     agent: &ureq::Agent,
     start_url: &str,
@@ -1773,29 +1840,23 @@ pub(crate) fn get_limited(
     let mut attempt = 1u32;
     loop {
         match get_once(agent, start_url, headers, query, limit, &allow) {
-            Ok(fetched) if retryable_status(fetched.status) && attempt < MAX_ATTEMPTS => {
-                let wait = retry_delay(attempt, fetched.status, fetched.retry_after);
-                std::thread::sleep(wait);
+            Ok(fetched)
+                if (fetched.status == 429 || (500..600).contains(&fetched.status))
+                    && attempt < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(retry_delay(attempt, fetched.status, fetched.retry_after));
                 attempt += 1;
             }
             Ok(fetched) => return Ok(fetched),
-            Err(err) if retryable_transport(&err) && attempt < MAX_ATTEMPTS => {
+            Err(err)
+                if matches!(&err, lyra_core::Error::Network(m) if !m.contains("HTTP "))
+                    && attempt < MAX_ATTEMPTS =>
+            {
                 std::thread::sleep(retry_delay(attempt, 0, None));
                 attempt += 1;
             }
             Err(err) => return Err(err),
         }
-    }
-}
-
-fn retryable_status(status: u16) -> bool {
-    status == 429 || (500..600).contains(&status)
-}
-
-fn retryable_transport(err: &lyra_core::Error) -> bool {
-    match err {
-        lyra_core::Error::Network(msg) => !msg.contains("HTTP "),
-        _ => false,
     }
 }
 
@@ -1810,16 +1871,16 @@ fn get_once(
     if !allow(start_url) {
         return Err(lyra_core::Error::Other("refused request url".into()));
     }
-    let mut url = start_url.to_string();
+    let mut url = Cow::Borrowed(start_url);
     let mut send_query = true;
     for _ in 0..5 {
-        let mut request = agent.get(&url);
-        for (key, value) in headers {
-            request = request.header(*key, *value);
+        let mut request = agent.get(url.as_ref());
+        for &(key, value) in headers {
+            request = request.header(key, value);
         }
         if send_query {
-            for (key, value) in query {
-                request = request.query(*key, *value);
+            for &(key, value) in query {
+                request = request.query(key, value);
             }
         }
         let mut response = request.call().map_err(map_ureq)?;
@@ -1827,22 +1888,26 @@ fn get_once(
         let retry_after = response
             .headers()
             .get("retry-after")
-            .and_then(|value| value.to_str().ok())
+            .and_then(|v| v.to_str().ok())
             .and_then(parse_retry_after);
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .headers()
                 .get("location")
-                .and_then(|value| value.to_str().ok())
+                .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let _ = response.body_mut().with_config().limit(limit).read_to_vec();
+            let _ = response
+                .body_mut()
+                .with_config()
+                .limit(64 * 1024)
+                .read_to_vec();
             let next = resolve_redirect(&url, &location)
                 .ok_or_else(|| lyra_core::Error::Other("invalid redirect".into()))?;
             if !allow(&next) {
                 return Err(lyra_core::Error::Other("refused redirect".into()));
             }
-            url = next;
+            url = Cow::Owned(next);
             send_query = false;
             continue;
         }
@@ -1861,119 +1926,30 @@ fn get_once(
     Err(lyra_core::Error::Other("too many redirects".into()))
 }
 
+// ── Recommendation expansion & shelf merge ───────────────────────────────────
+
 fn recommendation_needs_expand(rec: &serde_json::Value) -> bool {
-    let has_next = |rel: &str| {
-        rec.get("relationships")
-            .and_then(|r| r.get(rel))
-            .and_then(|r| r.get("next"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    };
-    if has_next("contents") || has_next("recommendations") {
+    if relationship_next(rec, "contents").is_some()
+        || relationship_next(rec, "recommendations").is_some()
+    {
         return true;
     }
-    let nested_recs = rec
-        .pointer("/relationships/recommendations/data")
+    rec.pointer("/relationships/recommendations/data")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|children| children.iter().any(recommendation_needs_expand));
-    if nested_recs {
-        return true;
-    }
-    rec.pointer("/relationships/contents/data")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .filter(|item| map::is_personal_recommendation(item))
-                .any(recommendation_needs_expand)
-        })
-}
-
-#[cfg(test)]
-fn expand_recommendation_with(
-    rec: &mut serde_json::Value,
-    depth: u8,
-    max_pages: usize,
-    budget: &mut usize,
-    fetch: &mut impl FnMut(&str) -> lyra_core::Result<serde_json::Value>,
-) -> lyra_core::Result<()> {
-    expand_recommendation_with_urls(
-        rec,
-        depth,
-        max_pages,
-        budget,
-        absolute_api,
-        api_host_allowed,
-        fetch,
-    )
-}
-
-fn expand_recommendation_with_urls(
-    rec: &mut serde_json::Value,
-    depth: u8,
-    max_pages: usize,
-    budget: &mut usize,
-    to_absolute: impl Fn(&str) -> String + Copy,
-    allow: impl Fn(&str) -> bool + Copy,
-    fetch: &mut impl FnMut(&str) -> lyra_core::Result<serde_json::Value>,
-) -> lyra_core::Result<()> {
-    if depth > 4 || *budget == 0 {
-        return Ok(());
-    }
-    for rel in ["contents", "recommendations"] {
-        if *budget == 0 {
-            return Ok(());
-        }
-        if let Some(next) = relationship_next(rec, rel) {
-            let limit = max_pages.min(*budget);
-            match paginate_max_with(&next, limit, to_absolute, allow, |url| {
-                *budget = budget.saturating_sub(1);
-                fetch(url)
-            }) {
-                Ok(more) => append_relationship(rec, rel, more),
-                Err(lyra_core::Error::SessionExpired) => {
-                    return Err(lyra_core::Error::SessionExpired);
-                }
-                Err(err) => log::warn!("recommendation {rel} next unavailable: {err}"),
-            }
-        }
-    }
-    if *budget == 0 {
-        return Ok(());
-    }
-    for pointer in [
-        "/relationships/recommendations/data",
-        "/relationships/contents/data",
-    ] {
-        let only_recs = pointer == "/relationships/contents/data";
-        if let Some(nested) = rec
-            .pointer_mut(pointer)
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            for child in nested {
-                if *budget == 0 {
-                    break;
-                }
-                if only_recs && !map::is_personal_recommendation(child) {
-                    continue;
-                }
-                expand_recommendation_with_urls(
-                    child,
-                    depth + 1,
-                    max_pages,
-                    budget,
-                    to_absolute,
-                    allow,
-                    fetch,
-                )?;
-            }
-        }
-    }
-    Ok(())
+        .is_some_and(|c| c.iter().any(recommendation_needs_expand))
+        || rec
+            .pointer("/relationships/contents/data")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .filter(|i| map::is_personal_recommendation(i))
+                    .any(recommendation_needs_expand)
+            })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expand_recommendation_atomic(
+fn expand_recommendation_inner(
     rec: &mut serde_json::Value,
     depth: u8,
     max_pages: usize,
@@ -2006,7 +1982,10 @@ fn expand_recommendation_atomic(
                 else {
                     break;
                 };
-                if !claim_budget(budget) {
+                if budget
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_err()
+                {
                     break;
                 }
                 pages_left -= 1;
@@ -2033,11 +2012,10 @@ fn expand_recommendation_atomic(
     if expired.load(Ordering::Relaxed) || budget.load(Ordering::Relaxed) == 0 {
         return Ok(());
     }
-    for pointer in [
-        "/relationships/recommendations/data",
-        "/relationships/contents/data",
+    for (pointer, only_recs) in [
+        ("/relationships/recommendations/data", false),
+        ("/relationships/contents/data", true),
     ] {
-        let only_recs = pointer == "/relationships/contents/data";
         if let Some(nested) = rec
             .pointer_mut(pointer)
             .and_then(serde_json::Value::as_array_mut)
@@ -2049,7 +2027,7 @@ fn expand_recommendation_atomic(
                 if only_recs && !map::is_personal_recommendation(child) {
                     continue;
                 }
-                expand_recommendation_atomic(
+                expand_recommendation_inner(
                     child,
                     depth + 1,
                     max_pages,
@@ -2065,28 +2043,13 @@ fn expand_recommendation_atomic(
     Ok(())
 }
 
-fn claim_budget(budget: &AtomicUsize) -> bool {
-    budget
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-        .is_ok()
-}
-
 fn relationship_next(rec: &serde_json::Value, rel: &str) -> Option<String> {
     rec.get("relationships")?
         .get(rel)?
         .get("next")?
         .as_str()
-        .filter(|next| !next.is_empty())
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
-}
-
-/// Puts Recently Played near the top unless Apple's feed has it, and takes Heavy Rotation
-/// off Home: Lyra shows it with Made for You.
-/// The live Recently Played list replaces the feed's copy in place, which can
-/// lag by minutes. Without the live list, the feed's copy stays.
-#[cfg(test)]
-fn merge_home_shelves(shelves: &mut Vec<Shelf>, recent: Option<Shelf>) {
-    merge_home_shelves_with_top_picks(shelves, recent, None);
 }
 
 fn merge_home_shelves_with_top_picks(
@@ -2095,28 +2058,19 @@ fn merge_home_shelves_with_top_picks(
     top_picks_id: Option<&str>,
 ) {
     shelves.retain(|sh| !sh.title.trim().eq_ignore_ascii_case("heavy rotation"));
-    if let Some(recent_shelf) = recent {
-        if let Some(existing) = shelves
-            .iter_mut()
-            .find(|sh| sh.title.trim().eq_ignore_ascii_case("recently played"))
-        {
-            existing.items = recent_shelf.items;
-            return;
-        }
-        let pos = if shelves.first().is_some_and(|sh| {
-            top_picks_id.is_some_and(|id| sh.id == id)
-                || sh
-                    .title
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("top picks")
-        }) {
-            1
-        } else {
-            0
-        };
-        shelves.insert(pos, recent_shelf);
+    let Some(recent_shelf) = recent else { return };
+    if let Some(existing) = shelves
+        .iter_mut()
+        .find(|sh| sh.title.trim().eq_ignore_ascii_case("recently played"))
+    {
+        existing.items = recent_shelf.items;
+        return;
     }
+    let pos = usize::from(shelves.first().is_some_and(|sh| {
+        top_picks_id.is_some_and(|id| sh.id == id)
+            || text::starts_with_ignore_ascii_case(sh.title.trim(), "top picks")
+    }));
+    shelves.insert(pos, recent_shelf);
 }
 
 #[cfg(test)]
@@ -2150,19 +2104,13 @@ fn paginate_max_with(
     }
     if next.is_some() {
         log::warn!(
-            "stopped pagination after {max_pages} pages; returning the {} resources already loaded",
+            "stopped pagination after {max_pages} pages; returning {} resources",
             out.len()
         );
     }
     Ok(out)
 }
 
-#[cfg(test)]
-fn accept_page_url(url: &str, seen: &mut HashSet<String>) -> lyra_core::Result<Option<String>> {
-    accept_page_url_with(url, seen, absolute_api, api_host_allowed)
-}
-
-/// `None` stops pagination without requesting (off-host `next` must not receive the token).
 fn accept_page_url_with(
     url: &str,
     seen: &mut HashSet<String>,
@@ -2174,7 +2122,7 @@ fn accept_page_url_with(
         log::warn!("stopped pagination: next link is not on amp-api");
         return Ok(None);
     }
-    let canonical = strip_fragment(&absolute);
+    let canonical = absolute.split('#').next().unwrap_or(&absolute).to_string();
     if !seen.insert(canonical.clone()) {
         return Err(lyra_core::Error::Other("pagination loop".into()));
     }
@@ -2184,7 +2132,7 @@ fn accept_page_url_with(
 fn next_link(page: &serde_json::Value) -> Option<String> {
     page.get("next")
         .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
         .map(str::to_string)
 }
 
@@ -2202,8 +2150,7 @@ fn take_data_array(page: &mut serde_json::Value) -> Vec<serde_json::Value> {
     items
 }
 
-/// Resolves JSON:API `{id, type}` resource stubs from a top-level `resources[type][id]` map
-/// (as returned by amp-api `format[resources]=map` responses), preserving stub `meta`.
+/// Resolves JSON:API `{id, type}` resource stubs from `resources[type][id]` (`format[resources]=map`).
 fn hydrate_resource(
     value: &mut serde_json::Value,
     resources: &serde_json::Map<String, serde_json::Value>,
@@ -2225,14 +2172,10 @@ fn hydrate_resource(
             .and_then(|bucket| bucket.get(id))
             .and_then(serde_json::Value::as_object)
     {
-        let stub_meta = obj.get("meta").cloned();
         for (k, v) in full {
             if !obj.contains_key(k) {
                 obj.insert(k.clone(), v.clone());
             }
-        }
-        if let Some(meta) = stub_meta {
-            obj.entry("meta".to_string()).or_insert(meta);
         }
     }
     if let Some(rels) = obj
@@ -2252,12 +2195,14 @@ fn hydrate_resource(
     }
 }
 
+// ── URL validation & secret redaction ────────────────────────────────────────
+
 fn api_host_allowed(url: &str) -> bool {
-    https_host(url).is_some_and(|host| host.eq_ignore_ascii_case("amp-api.music.apple.com"))
+    https_host(url).is_some_and(|h| h.eq_ignore_ascii_case("amp-api.music.apple.com"))
 }
 
 pub(crate) fn browse_host_allowed(url: &str) -> bool {
-    https_host(url).is_some_and(|host| host.eq_ignore_ascii_case("music.apple.com"))
+    https_host(url).is_some_and(|h| h.eq_ignore_ascii_case("music.apple.com"))
 }
 
 fn https_no_userinfo(url: &str) -> bool {
@@ -2265,24 +2210,26 @@ fn https_no_userinfo(url: &str) -> bool {
 }
 
 fn https_host(url: &str) -> Option<&str> {
-    let rest = url.trim().strip_prefix("https://")?;
-    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = url
+        .trim()
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
     if hostport.is_empty() || hostport.contains('@') {
         return None;
     }
-    let host = match hostport.rsplit_once(':') {
+    match hostport.rsplit_once(':') {
         Some((host, port))
             if !host.is_empty()
                 && !host.contains(':')
                 && !port.is_empty()
-                && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            host
+            Some(host)
         }
-        None => hostport,
-        Some(_) => return None,
-    };
-    Some(host)
+        None => Some(hostport),
+        Some(_) => None,
+    }
 }
 
 fn resolve_redirect(current: &str, location: &str) -> Option<String> {
@@ -2299,43 +2246,35 @@ fn resolve_redirect(current: &str, location: &str) -> Option<String> {
     let origin = current.split(['?', '#']).next()?;
     if location.starts_with('/') {
         let mut parts = origin.splitn(4, '/');
-        let scheme = parts.next()?;
-        let empty = parts.next()?;
-        let host = parts.next()?;
-        if empty.is_empty() {
-            return Some(format!("{scheme}//{host}{location}"));
-        }
-        return None;
+        let (scheme, empty, host) = (parts.next()?, parts.next()?, parts.next()?);
+        return empty
+            .is_empty()
+            .then(|| format!("{scheme}//{host}{location}"));
     }
-    let base = origin
-        .rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .unwrap_or(origin);
+    let base = origin.rsplit_once('/').map_or(origin, |(dir, _)| dir);
     Some(format!("{base}/{location}"))
 }
 
-fn strip_fragment(url: &str) -> String {
-    url.split('#').next().unwrap_or(url).to_string()
-}
-
 fn redact_secrets(input: &str) -> String {
-    let mut out = redact_jwts(input);
+    let mut s = redact_jwts(Cow::Borrowed(input));
     for field in ["musicUserToken", "mediaUserToken", "music_user_token"] {
-        out = redact_json_string_field(&out, field);
+        s = redact_json_string_field(s, field);
     }
-    out = redact_header_value(&out, "Media-User-Token");
-    out = redact_header_value(&out, "Authorization");
-    out = redact_cookie(&out, "media-user-token");
-    out
+    s = redact_header_value(s, "Media-User-Token");
+    s = redact_header_value(s, "Authorization");
+    redact_cookie(s, "media-user-token").into_owned()
 }
 
-fn redact_jwts(input: &str) -> String {
+fn redact_jwts(input: Cow<'_, str>) -> Cow<'_, str> {
+    if !input.contains("eyJ") {
+        return input;
+    }
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    let mut rest = input.as_ref();
     while let Some(start) = rest.find("eyJ") {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        let len = jwt_len(tail);
+        let len = token::jwt_span(tail);
         if len >= 8 {
             out.push_str("<redacted>");
             rest = &tail[len..];
@@ -2345,13 +2284,19 @@ fn redact_jwts(input: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
-fn redact_json_string_field(input: &str, field: &str) -> String {
+fn redact_json_string_field<'a>(input: Cow<'a, str>, field: &str) -> Cow<'a, str> {
+    if !input.contains(field) {
+        return input;
+    }
     let needle = format!("\"{field}\"");
+    if !input.contains(&needle) {
+        return input;
+    }
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    let mut rest = input.as_ref();
     while let Some(start) = rest.find(&needle) {
         out.push_str(&rest[..start + needle.len()]);
         rest = &rest[start + needle.len()..];
@@ -2373,13 +2318,16 @@ fn redact_json_string_field(input: &str, field: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
-fn redact_header_value(input: &str, header: &str) -> String {
+fn redact_header_value<'a>(input: Cow<'a, str>, header: &str) -> Cow<'a, str> {
+    if !text::contains_ignore_ascii_case(&input, header) {
+        return input;
+    }
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = find_ignore_ascii_case(rest, header) {
+    let mut rest = input.as_ref();
+    while let Some(start) = text::find_ignore_ascii_case(rest, header) {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
         let after_name = &tail[header.len()..];
@@ -2389,117 +2337,60 @@ fn redact_header_value(input: &str, header: &str) -> String {
             continue;
         };
         let value = after_name[colon + 1..].trim_start();
-        let prefix_len = tail.len() - value.len();
-        out.push_str(&tail[..prefix_len]);
-        if header.eq_ignore_ascii_case("authorization")
-            && value.len() >= 7
-            && value[..7].eq_ignore_ascii_case("bearer ")
+        out.push_str(&tail[..tail.len() - value.len()]);
+        let after_val = if header.eq_ignore_ascii_case("authorization")
+            && text::starts_with_ignore_ascii_case(value, "bearer ")
         {
             out.push_str("Bearer <redacted>");
-            rest = skip_token(&value[7..]);
+            &value[7..]
         } else {
             out.push_str("<redacted>");
-            rest = skip_token(value);
-        }
+            value
+        };
+        let end = after_val
+            .find(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .unwrap_or(after_val.len());
+        rest = &after_val[end..];
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
-fn redact_cookie(input: &str, name: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+fn redact_cookie<'a>(input: Cow<'a, str>, name: &str) -> Cow<'a, str> {
+    if !text::contains_ignore_ascii_case(&input, name) {
+        return input;
+    }
     let needle = format!("{name}=");
-    while let Some(start) = find_ignore_ascii_case(rest, &needle) {
+    if !text::contains_ignore_ascii_case(&input, &needle) {
+        return input;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input.as_ref();
+    while let Some(start) = text::find_ignore_ascii_case(rest, &needle) {
         out.push_str(&rest[..start + needle.len()]);
         let value = &rest[start + needle.len()..];
         out.push_str("<redacted>");
-        rest = skip_cookie(value);
+        let end = value
+            .find(|c: char| c.is_whitespace() || c == ';')
+            .unwrap_or(value.len());
+        rest = &value[end..];
     }
     out.push_str(rest);
-    out
-}
-
-fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
-fn skip_token(value: &str) -> &str {
-    let end = value
-        .find(|c: char| c.is_whitespace() || c == ',' || c == ';')
-        .unwrap_or(value.len());
-    &value[end..]
-}
-
-fn skip_cookie(value: &str) -> &str {
-    let end = value
-        .find(|c: char| c.is_whitespace() || c == ';')
-        .unwrap_or(value.len());
-    &value[end..]
-}
-
-fn jwt_len(input: &str) -> usize {
-    let bytes = input.as_bytes();
-    let mut dots = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' => index += 1,
-            b'.' => {
-                dots += 1;
-                index += 1;
-                if dots > 2 {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    if dots == 2 { index } else { 0 }
+    Cow::Owned(out)
 }
 
 fn signed_in_exp_expired(state: &CredsState, now: u64) -> bool {
-    !state.creds.media_user_token.is_empty()
+    state.media_user_token.is_some()
         && state
             .developer_token_exp
             .is_some_and(|exp| !token::token_fresh(exp, now))
 }
 
 fn stored_token_reusable(state: &CredsState, now: u64) -> bool {
-    if state.creds.developer_token.is_empty() {
-        return false;
-    }
-    match state.developer_token_exp {
-        Some(exp) => token::token_fresh(exp, now),
-        None => true,
-    }
-}
-
-fn lock_creds(mutex: &Mutex<CredsState>) -> MutexGuard<'_, CredsState> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn lock_locale(mutex: &Mutex<Option<locale::Cache>>) -> MutexGuard<'_, Option<locale::Cache>> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn lock_cache(mutex: &Mutex<CatalogCache>) -> MutexGuard<'_, CatalogCache> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn lock_unit(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    !state.creds.developer_token.is_empty()
+        && state
+            .developer_token_exp
+            .is_none_or(|exp| token::token_fresh(exp, now))
 }
 
 fn append_relationship(resource: &mut serde_json::Value, name: &str, more: Vec<serde_json::Value>) {
@@ -2510,26 +2401,12 @@ fn append_relationship(resource: &mut serde_json::Value, name: &str, more: Vec<s
     else {
         return;
     };
-    let entry = rel
+    if let Some(data) = rel
         .entry("data")
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    if let Some(data) = entry.as_array_mut() {
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+    {
         data.extend(more);
-    }
-}
-
-fn first_data(value: &serde_json::Value) -> lyra_core::Result<&serde_json::Value> {
-    value
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|items| items.first())
-        .ok_or(lyra_core::Error::NotFound)
-}
-
-fn take_first_data(mut value: serde_json::Value) -> lyra_core::Result<serde_json::Value> {
-    match value.get_mut("data").map(serde_json::Value::take) {
-        Some(serde_json::Value::Array(mut items)) if !items.is_empty() => Ok(items.swap_remove(0)),
-        _ => Err(lyra_core::Error::NotFound),
     }
 }
 
@@ -2572,7 +2449,7 @@ pub(crate) fn encode_segment(value: &str) -> String {
 }
 
 fn header_safe(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| (32..127).contains(&byte))
+    !value.is_empty() && value.bytes().all(|b| (32..127).contains(&b))
 }
 
 #[cfg(test)]
@@ -2587,11 +2464,43 @@ pub(crate) fn fixture(name: &str) -> String {
 mod tests {
     use super::*;
 
+    fn accept_page_url(url: &str, seen: &mut HashSet<String>) -> lyra_core::Result<Option<String>> {
+        accept_page_url_with(url, seen, absolute_api, api_host_allowed)
+    }
+
+    fn merge_home_shelves(shelves: &mut Vec<Shelf>, recent: Option<Shelf>) {
+        merge_home_shelves_with_top_picks(shelves, recent, None);
+    }
+
+    fn expand_recommendation_with(
+        rec: &mut serde_json::Value,
+        depth: u8,
+        max_pages: usize,
+        budget: &mut usize,
+        fetch: &mut impl FnMut(&str) -> lyra_core::Result<serde_json::Value>,
+    ) -> lyra_core::Result<()> {
+        let atomic_budget = AtomicUsize::new(*budget);
+        let expired = AtomicBool::new(false);
+        let fetch = Mutex::new(fetch);
+        let res = expand_recommendation_inner(
+            rec,
+            depth,
+            max_pages,
+            &atomic_budget,
+            &expired,
+            absolute_api,
+            api_host_allowed,
+            &|url| (lock(&fetch))(url),
+        );
+        *budget = atomic_budget.load(Ordering::Relaxed);
+        res
+    }
+
     #[test]
     fn catalog_reads_ask_for_the_library_relationship() {
-        assert!(ALBUM_INCLUDE.split(',').any(|part| part == "library"));
-        assert!(ALBUM_SONG_INCLUDE.split(',').any(|part| part == "library"));
-        assert!(PLAYLIST_INCLUDE.split(',').any(|part| part == "library"));
+        assert!(ALBUM_INCLUDE.split(',').any(|p| p == "library"));
+        assert!(ALBUM_SONG_INCLUDE.split(',').any(|p| p == "library"));
+        assert!(PLAYLIST_INCLUDE.split(',').any(|p| p == "library"));
         assert_eq!(PLAYLIST_SONG_INCLUDE, "library");
     }
 
@@ -2600,8 +2509,10 @@ mod tests {
         assert_eq!(RECENTLY_ADDED_PATH, "/v1/me/library/recently-added");
         assert_eq!(RECENTLY_PLAYED_PATH, "/v1/me/recent/played");
         let signed_out = AppleMusic::new(Credentials::default());
-        let err = Catalog::recently_added(&signed_out).unwrap_err();
-        assert!(matches!(err, lyra_core::Error::Unauthorized));
+        assert!(matches!(
+            Catalog::recently_added(&signed_out),
+            Err(lyra_core::Error::Unauthorized)
+        ));
     }
 
     #[test]
@@ -2609,31 +2520,16 @@ mod tests {
         let first = "https://amp-api.music.apple.com/v1/me/library/songs?limit=100&offset=0";
         let second = "https://amp-api.music.apple.com/v1/me/library/songs?limit=100&offset=100";
         let pages = paginate(first, |url| {
-            let (id, next) = if url.contains("offset=100") {
-                ("9002", None)
-            } else {
-                ("9001", Some(second))
-            };
+            let (id, next) = if url.contains("offset=100") { ("9002", None) } else { ("9001", Some(second)) };
             Ok(serde_json::json!({
-                "data": [{
-                    "id": format!("i.{id}"),
-                    "type": "library-songs",
-                    "attributes": {
-                        "name": id,
-                        "artistName": "A",
-                        "playParams": { "catalogId": id }
-                    }
-                }],
+                "data": [{ "id": format!("i.{id}"), "type": "library-songs", "attributes": { "name": id, "artistName": "A", "playParams": { "catalogId": id } } }],
                 "next": next,
             }))
         })
         .unwrap();
         let tracks = map::map_collected_tracks(&pages);
         assert_eq!(
-            tracks
-                .iter()
-                .map(|track| track.id.as_str())
-                .collect::<Vec<_>>(),
+            tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             ["9001", "9002"]
         );
     }
@@ -2672,9 +2568,7 @@ mod tests {
         assert!(matches!(err, lyra_core::Error::SessionExpired));
         assert!(!err.to_string().contains("mut-secret"));
         let creds = client.credentials();
-        assert!(creds.developer_token.is_empty());
-        assert!(creds.media_user_token.is_empty());
-        // Already dropped: a repeat must not invent a new pair or loop.
+        assert!(creds.developer_token.is_empty() && creds.media_user_token.is_empty());
         client.drop_user_session();
         assert!(client.credentials().media_user_token.is_empty());
     }
@@ -2699,11 +2593,11 @@ mod tests {
             storefront: String::new(),
         });
         let rendered = format!("{client:?}");
-        assert!(!rendered.contains("secret-token"));
-        assert!(!rendered.contains("secret-mut"));
-        assert!(rendered.contains("<redacted>"));
-        // A signed-in account must not be reported as the US storefront until
-        // GET /v1/me/storefront says so. Calling storefront() here would hit the network.
+        assert!(
+            !rendered.contains("secret-token")
+                && !rendered.contains("secret-mut")
+                && rendered.contains("<redacted>")
+        );
         assert!(locale::resolve_storefront("", true, None).is_err());
         assert_eq!(
             locale::resolve_storefront("", true, Some("gb")).unwrap(),
@@ -2727,9 +2621,7 @@ mod tests {
         ));
         let limited = map_http_status(429, Some(Duration::from_secs(30))).expect("429");
         let text = limited.to_string();
-        assert!(text.contains("429"));
-        assert!(text.contains("30"));
-        assert!(!text.contains("eyJ"));
+        assert!(text.contains("429") && text.contains("30") && !text.contains("eyJ"));
         assert_eq!(parse_retry_after(" 12 "), Some(Duration::from_secs(12)));
         assert_eq!(parse_retry_after("soon"), None);
         assert_eq!(
@@ -2752,30 +2644,31 @@ mod tests {
         let mut seen = HashSet::new();
         let first = accept_page_url("/v1/me/library/songs?offset=0", &mut seen)
             .unwrap()
-            .expect("first page");
+            .unwrap();
         assert!(first.starts_with("https://amp-api.music.apple.com/"));
-        let err = accept_page_url(&first, &mut seen).unwrap_err();
-        assert!(err.to_string().contains("pagination loop"));
+        assert!(
+            accept_page_url(&first, &mut seen)
+                .unwrap_err()
+                .to_string()
+                .contains("pagination loop")
+        );
 
         let mut seen = HashSet::new();
-        let stolen =
-            accept_page_url("https://evil.example/next?token=secret-token", &mut seen).unwrap();
-        assert!(stolen.is_none(), "off-host next must not be requested");
+        assert!(
+            accept_page_url("https://evil.example/next?token=secret-token", &mut seen)
+                .unwrap()
+                .is_none()
+        );
 
+        static N: AtomicU64 = AtomicU64::new(1);
         let pages = paginate("/v1/catalog/us/albums", |_| {
             Ok(serde_json::json!({
                 "data": [{"id": "1"}],
-                "next": format!("/v1/catalog/us/albums?cursor={}", uuid_like())
+                "next": format!("/v1/catalog/us/albums?cursor={}", N.fetch_add(1, Ordering::Relaxed))
             }))
         })
-        .expect("the page cap returns what was already loaded");
+        .unwrap();
         assert_eq!(pages.len(), MAX_PAGES);
-    }
-
-    fn uuid_like() -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(1);
-        N.fetch_add(1, Ordering::Relaxed).to_string()
     }
 
     #[test]
@@ -2823,8 +2716,6 @@ mod tests {
             ["Top Picks for You", "Recently Played", "Made for You"]
         );
 
-        // Already present in recommendations: the live list replaces the
-        // feed's stale items in place, without a duplicate shelf.
         let item = |id: &str| {
             Item::Album(Album {
                 id: id.into(),
@@ -2846,15 +2737,13 @@ mod tests {
             }),
         );
         assert_eq!(stale.len(), 2);
-        assert_eq!(stale[1].title, "Recently Played");
-        let ids: Vec<_> = stale[1].items.iter().map(|i| i.id()).collect();
-        assert_eq!(ids, ["new", "old"]);
-
-        // The live list failed: the feed's copy stays.
+        assert_eq!(
+            stale[1].items.iter().map(Item::id).collect::<Vec<_>>(),
+            ["new", "old"]
+        );
         merge_home_shelves(&mut stale, None);
         assert_eq!(stale[1].items.len(), 2);
 
-        // Without Top Picks, Recently Played leads Home.
         let mut no_top = vec![make("mfy", "Made for You")];
         merge_home_shelves(
             &mut no_top,
@@ -2867,12 +2756,12 @@ mod tests {
     fn library_album_and_artist_ids_require_user_and_recent_types_cover_containers() {
         let signed_out = AppleMusic::new(Credentials::default());
         assert!(matches!(
-            Catalog::album(&signed_out, "l.12345").unwrap_err(),
-            lyra_core::Error::Unauthorized
+            Catalog::album(&signed_out, "l.12345"),
+            Err(lyra_core::Error::Unauthorized)
         ));
         assert!(matches!(
-            Catalog::artist(&signed_out, "r.12345").unwrap_err(),
-            lyra_core::Error::Unauthorized
+            Catalog::artist(&signed_out, "r.12345"),
+            Err(lyra_core::Error::Unauthorized)
         ));
         for required in [
             "albums",
@@ -2882,14 +2771,9 @@ mod tests {
             "stations",
             "artists",
         ] {
-            assert!(
-                RECENTLY_PLAYED_TYPES.split(',').any(|t| t == required),
-                "missing {required} in RECENTLY_PLAYED_TYPES"
-            );
+            assert!(RECENTLY_PLAYED_TYPES.split(',').any(|t| t == required));
         }
-        let mut rec = serde_json::json!({
-            "relationships": { "contents": { "next": "/v1/me/recommendations/1/contents?offset=10" } }
-        });
+        let mut rec = serde_json::json!({ "relationships": { "contents": { "next": "/v1/me/recommendations/1/contents?offset=10" } } });
         append_relationship(&mut rec, "contents", vec![serde_json::json!({"id": "1"})]);
         assert_eq!(
             rec.pointer("/relationships/contents/data")
@@ -2904,30 +2788,11 @@ mod tests {
         let mut tree = serde_json::json!({
             "id": "rec-root",
             "relationships": {
-                "contents": {
-                    "data": [{ "id": "a0" }],
-                    "next": "/v1/me/recommendations/root/contents?offset=1"
-                },
+                "contents": { "data": [{ "id": "a0" }], "next": "/v1/me/recommendations/root/contents?offset=1" },
                 "recommendations": {
                     "data": [
-                        {
-                            "id": "rec-c1",
-                            "relationships": {
-                                "contents": {
-                                    "data": [],
-                                    "next": "/v1/me/recommendations/c1/contents?offset=1"
-                                }
-                            }
-                        },
-                        {
-                            "id": "rec-c2",
-                            "relationships": {
-                                "contents": {
-                                    "data": [],
-                                    "next": "/v1/me/recommendations/c2/contents?offset=1"
-                                }
-                            }
-                        }
+                        { "id": "rec-c1", "relationships": { "contents": { "data": [], "next": "/v1/me/recommendations/c1/contents?offset=1" } } },
+                        { "id": "rec-c2", "relationships": { "contents": { "data": [], "next": "/v1/me/recommendations/c2/contents?offset=1" } } }
                     ],
                     "next": "/v1/me/recommendations/root/recs?offset=2"
                 }
@@ -2938,16 +2803,13 @@ mod tests {
         expand_recommendation_with(&mut tree, 0, 2, &mut budget, &mut |url| {
             calls += 1;
             if url.contains("/root/contents") {
-                Ok(serde_json::json!({
-                    "data": [{ "id": "a1" }],
-                    "next": format!("/v1/me/recommendations/root/contents?offset={}", calls + 1)
-                }))
+                Ok(serde_json::json!({ "data": [{ "id": "a1" }], "next": format!("/v1/me/recommendations/root/contents?offset={}", calls + 1) }))
             } else {
                 Err(lyra_core::Error::Network("HTTP 500".into()))
             }
         })
-        .expect("non-SessionExpired error keeps already-loaded items");
-        assert_eq!(calls, 3, "expansion must not exceed shared request budget");
+        .unwrap();
+        assert_eq!(calls, 3);
         assert_eq!(budget, 0);
         assert_eq!(
             tree.pointer("/relationships/contents/data")
@@ -2956,24 +2818,25 @@ mod tests {
             Some(3)
         );
 
-        let mut expired_rec = serde_json::json!({
-            "id": "rec-exp",
-            "relationships": {
-                "contents": { "next": "/v1/me/recommendations/exp/contents?offset=1" }
-            }
-        });
+        let mut expired_rec = serde_json::json!({ "id": "rec-exp", "relationships": { "contents": { "next": "/v1/me/recommendations/exp/contents?offset=1" } } });
         let mut budget = 4;
-        let err = expand_recommendation_with(&mut expired_rec, 0, 2, &mut budget, &mut |_| {
+        assert!(matches!(
+            expand_recommendation_with(&mut expired_rec, 0, 2, &mut budget, &mut |_| Err(
+                lyra_core::Error::SessionExpired
+            )),
             Err(lyra_core::Error::SessionExpired)
-        })
-        .unwrap_err();
-        assert!(matches!(err, lyra_core::Error::SessionExpired));
+        ));
     }
 }
 
 #[cfg(test)]
 mod lyric_fetch_tests {
     use super::*;
+
+    fn page(json: &str) -> ApiPage<RawLyricsItem> {
+        serde_json::from_str(json).unwrap()
+    }
+
     #[test]
     fn prefers_syllables_and_falls_back_on_empty_resources() {
         for has_syllables in [true, false] {
@@ -2981,9 +2844,11 @@ mod lyric_fetch_tests {
             let got = fetch_lyrics(|kind| {
                 calls.push(kind.to_string());
                 if kind == "syllable-lyrics" && !has_syllables {
-                    return Ok(serde_json::json!({"data":[]}));
+                    return Ok(page(r#"{"data":[]}"#));
                 }
-                Ok(serde_json::json!({"data":[{"attributes":{"ttml":"<p begin='0s'>Hello</p>"}}]}))
+                Ok(page(
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Hello</p>"}}]}"#,
+                ))
             })
             .unwrap();
             assert_eq!(got.lines[0].text, "Hello");
@@ -3000,29 +2865,25 @@ mod lyric_fetch_tests {
             if kind == "syllable-lyrics" {
                 return Err(lyra_core::Error::Network("HTTP 500".into()));
             }
-            Ok(serde_json::json!({"data":[{"attributes":{"ttml":"<p begin='0s'>Hello</p>"}}]}))
+            Ok(page(
+                r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Hello</p>"}}]}"#,
+            ))
         })
         .unwrap();
         assert_eq!(got.lines[0].text, "Hello");
         assert_eq!(calls, ["syllable-lyrics", "lyrics"]);
 
-        let mut calls = Vec::new();
-        let limited = fetch_lyrics(|kind| {
-            calls.push(kind.to_string());
-            Err(lyra_core::Error::Network(
-                "HTTP 429; retry after 30s".into(),
-            ))
-        });
-        assert!(limited.is_err());
-        assert_eq!(calls, ["syllable-lyrics"]);
-
-        let mut calls = Vec::new();
-        let offline = fetch_lyrics(|kind| {
-            calls.push(kind.to_string());
-            Err(lyra_core::Error::Network("connection reset".into()))
-        });
-        assert!(offline.is_err());
-        assert_eq!(calls, ["syllable-lyrics"]);
+        for err_msg in ["HTTP 429; retry after 30s", "connection reset"] {
+            let mut calls = Vec::new();
+            assert!(
+                fetch_lyrics(|kind| {
+                    calls.push(kind.to_string());
+                    Err(lyra_core::Error::Network(err_msg.into()))
+                })
+                .is_err()
+            );
+            assert_eq!(calls, ["syllable-lyrics"]);
+        }
     }
 }
 
@@ -3052,8 +2913,7 @@ mod network_and_cache_tests {
             let stop = Arc::new(AtomicBool::new(false));
             let counter = Arc::new(AtomicUsize::new(0));
             let handler = Arc::new(handler);
-            let paths_bg = Arc::clone(&paths);
-            let stop_bg = Arc::clone(&stop);
+            let (paths_bg, stop_bg) = (Arc::clone(&paths), Arc::clone(&stop));
             let join = thread::spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     let Ok((stream, _)) = listener.accept() else {
@@ -3062,9 +2922,11 @@ mod network_and_cache_tests {
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
-                    let handler = Arc::clone(&handler);
-                    let paths = Arc::clone(&paths_bg);
-                    let counter = Arc::clone(&counter);
+                    let (handler, paths, counter) = (
+                        Arc::clone(&handler),
+                        Arc::clone(&paths_bg),
+                        Arc::clone(&counter),
+                    );
                     thread::spawn(move || {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let Some((method, target)) = read_req(&stream) else {
@@ -3075,7 +2937,6 @@ mod network_and_cache_tests {
                         if let Some((status, body)) = handler(&method, &target, seq) {
                             write_resp(&stream, status, &body);
                         }
-                        // If handler returns None, drop/hang simulation is handled inside handler.
                     });
                 }
             });
@@ -3100,7 +2961,6 @@ mod network_and_cache_tests {
         fn total_requests(&self) -> usize {
             self.paths.lock().unwrap().len()
         }
-
         fn clear_requests(&self) {
             self.paths.lock().unwrap().clear();
         }
@@ -3119,32 +2979,25 @@ mod network_and_cache_tests {
     fn read_req(mut stream: &TcpStream) -> Option<(String, String)> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
-        let header_end;
-        loop {
+        let header_end = loop {
             let n = stream.read(&mut chunk).ok()?;
             if n == 0 {
                 return None;
             }
             buf.extend_from_slice(&chunk[..n]);
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                header_end = pos + 4;
-                break;
+                break pos + 4;
             }
-        }
+        };
         let head = String::from_utf8_lossy(&buf[..header_end]);
         let mut lines = head.lines();
-        let first = lines.next()?;
-        let mut parts = first.split_whitespace();
-        let method = parts.next()?.to_string();
-        let target = parts.next()?.to_string();
-        let mut content_len = 0usize;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':')
-                && k.eq_ignore_ascii_case("content-length")
-            {
-                content_len = v.trim().parse().unwrap_or(0);
-            }
-        }
+        let mut parts = lines.next()?.split_whitespace();
+        let (method, target) = (parts.next()?.to_string(), parts.next()?.to_string());
+        let content_len: usize = lines
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(0);
         let mut have = buf.len() - header_end;
         while have < content_len {
             let n = stream.read(&mut chunk).ok()?;
@@ -3192,8 +3045,7 @@ mod network_and_cache_tests {
 
     #[test]
     fn account_storefront_caches_language_and_skips_second_storefront_request() {
-        let sf_json = fixture("storefront.json");
-        let genres_json = fixture("genres.json");
+        let (sf_json, genres_json) = (fixture("storefront.json"), fixture("genres.json"));
         let server = FakeAmp::start(move |_, path, _| {
             if path.starts_with("/v1/me/storefront") {
                 Some((200, sf_json.clone()))
@@ -3207,23 +3059,19 @@ mod network_and_cache_tests {
         let genres = client.genres().unwrap();
         assert_eq!(genres.len(), 3);
         assert_eq!(server.count_matching("/v1/me/storefront"), 1);
-        assert_eq!(
-            server.count_matching("/v1/storefronts/"),
-            0,
-            "language must come from /v1/me/storefront without a second lookup"
-        );
+        assert_eq!(server.count_matching("/v1/storefronts/"), 0);
         assert_eq!(server.count_matching("/v1/catalog/in/genres"), 1);
-        // Second genres() call hits cache: 0 additional requests.
-        let genres2 = client.genres().unwrap();
-        assert_eq!(genres2, genres);
+        assert_eq!(client.genres().unwrap(), genres);
         assert_eq!(server.total_requests(), 2);
     }
 
     #[test]
     fn browse_runs_in_parallel_and_genre_detail_reuses_cached_genre() {
-        let sf_json = fixture("storefront.json");
-        let genres_json = fixture("genres.json");
-        let charts_json = fixture("charts_genre.json");
+        let (sf_json, genres_json, charts_json) = (
+            fixture("storefront.json"),
+            fixture("genres.json"),
+            fixture("charts_genre.json"),
+        );
         let server = FakeAmp::start(move |_, path, _| {
             if path.starts_with("/v1/storefronts/") {
                 return Some((200, sf_json.clone()));
@@ -3238,7 +3086,6 @@ mod network_and_cache_tests {
             }
         });
         let client = test_client(&server.base, "us");
-        // Prime locale once so we measure Browse itself.
         let _ = client.locale_tag().unwrap();
         server.clear_requests();
 
@@ -3248,24 +3095,18 @@ mod network_and_cache_tests {
         assert_eq!(home.genres.len(), 3);
         assert!(!home.charts.is_empty());
         assert_eq!(server.total_requests(), 2);
-        // Sequential would be >= 90ms; parallel finishes around 45-75ms.
         assert!(browse_ms < 88, "browse was not parallel: {browse_ms}ms");
 
         server.clear_requests();
         let pop = client.genre("14").unwrap();
         assert_eq!(pop.genre.name, "Pop");
-        assert_eq!(
-            server.count_matching("/genres/14"),
-            0,
-            "warm genres cache should skip GET /genres/14"
-        );
+        assert_eq!(server.count_matching("/genres/14"), 0);
         assert_eq!(server.count_matching("/charts"), 1);
         assert_eq!(server.total_requests(), 1);
     }
 
     #[test]
     fn catalog_requests_keep_song_play_params() {
-        // The fixture server returns all attributes even for sparse fieldsets.
         let server = FakeAmp::start(|_, path, _| {
             let name = match path.split('?').next()? {
                 "/v1/storefronts/us" => "storefront.json",
@@ -3306,9 +3147,11 @@ mod network_and_cache_tests {
 
     #[test]
     fn artist_populates_more_by_cache_for_subsequent_album_opens() {
-        let sf_json = fixture("storefront.json");
-        let artist_json = fixture("artist_views.json");
-        let album_json = fixture("album_views.json");
+        let (sf_json, artist_json, album_json) = (
+            fixture("storefront.json"),
+            fixture("artist_views.json"),
+            fixture("album_views.json"),
+        );
         let server = FakeAmp::start(move |_, path, _| {
             if path.starts_with("/v1/storefronts/") {
                 Some((200, sf_json.clone()))
@@ -3324,34 +3167,25 @@ mod network_and_cache_tests {
         let _ = client.locale_tag().unwrap();
         server.clear_requests();
 
-        let artist = client.artist("5468295").unwrap();
-        assert_eq!(artist.id, "5468295");
+        assert_eq!(client.artist("5468295").unwrap().id, "5468295");
         assert_eq!(server.count_matching("/artists/5468295"), 1);
 
         server.clear_requests();
-        let album = client.album("697194953").unwrap();
-        assert_eq!(album.title, "Discovery");
-        assert_eq!(
-            server.count_matching("/artists/5468295"),
-            0,
-            "more_by must reuse artist albums cached from artist()"
-        );
+        assert_eq!(client.album("697194953").unwrap().title, "Discovery");
+        assert_eq!(server.count_matching("/artists/5468295"), 0);
         assert_eq!(server.total_requests(), 1);
     }
 
     #[test]
     fn home_and_made_for_you_share_recommendations_cache() {
-        let sf_json = fixture("storefront.json");
-        let recs_json = fixture("recommendations_made_for_you.json");
+        let (sf_json, recs_json) = (
+            fixture("storefront.json"),
+            fixture("recommendations_made_for_you.json"),
+        );
         let playlists_json = serde_json::json!({
-            "data": [{
-                "id": "p.replay",
-                "type": "library-playlists",
-                "attributes": { "name": "Replay 2025", "canEdit": false }
-            }]
+            "data": [{ "id": "p.replay", "type": "library-playlists", "attributes": { "name": "Replay 2025", "canEdit": false } }]
         })
         .to_string();
-        let empty = r#"{"data":[]}"#.to_string();
         let server = FakeAmp::start(move |_, path, _| {
             if path.starts_with("/v1/storefronts/") {
                 Some((200, sf_json.clone()))
@@ -3360,45 +3194,39 @@ mod network_and_cache_tests {
             } else if path.starts_with("/v1/me/library/playlists") {
                 Some((200, playlists_json.clone()))
             } else {
-                Some((200, empty.clone()))
+                Some((200, r#"{"data":[]}"#.into()))
             }
         });
         let client = test_client(&server.base, "us");
-        let shelves = client.home().unwrap();
-        assert!(!shelves.is_empty());
+        assert!(!client.home().unwrap().is_empty());
         assert_eq!(server.count_matching("/v1/me/recommendations"), 1);
 
         server.clear_requests();
         let mixes = client.made_for_you().unwrap();
         assert!(mixes.iter().any(|p| p.title == "Favourites Mix"));
         assert!(mixes.iter().any(|p| p.title == "Replay 2025"));
-        assert_eq!(
-            server.count_matching("/v1/me/recommendations"),
-            0,
-            "made_for_you should reuse recommendations cached by home()"
-        );
+        assert_eq!(server.count_matching("/v1/me/recommendations"), 0);
         assert_eq!(server.count_matching("/v1/me/library/playlists"), 1);
     }
 
     #[test]
     fn radio_runs_requests_in_parallel_and_caches_station_genres() {
-        let live_json = r#"{"data":[{"id":"ra.live","type":"stations","attributes":{"name":"AM1","isLive":true,"playParams":{"format":"stream"}}}]}"#.to_string();
-        let personal_json = r#"{"data":[{"id":"ra.p","type":"stations","attributes":{"name":"My Station","isLive":false,"playParams":{"format":"tracks"}}}]}"#.to_string();
-        let recent_json = r#"{"data":[]}"#.to_string();
-        let genres_json = r#"{"data":[{"id":"sg.1","type":"station-genres","attributes":{"name":"Pop"}},{"id":"sg.2","type":"station-genres","attributes":{"name":"Rock"}}]}"#.to_string();
-        let genre_stations_json = r#"{"data":[{"id":"ra.g","type":"stations","attributes":{"name":"Genre Radio","isLive":false,"playParams":{"format":"tracks"}}}]}"#.to_string();
+        let live_json = r#"{"data":[{"id":"ra.live","type":"stations","attributes":{"name":"AM1","isLive":true,"playParams":{"format":"stream"}}}]}"#;
+        let personal_json = r#"{"data":[{"id":"ra.p","type":"stations","attributes":{"name":"My Station","isLive":false,"playParams":{"format":"tracks"}}}]}"#;
+        let genres_json = r#"{"data":[{"id":"sg.1","type":"station-genres","attributes":{"name":"Pop"}},{"id":"sg.2","type":"station-genres","attributes":{"name":"Rock"}}]}"#;
+        let genre_stations_json = r#"{"data":[{"id":"ra.g","type":"stations","attributes":{"name":"Genre Radio","isLive":false,"playParams":{"format":"tracks"}}}]}"#;
         let server = FakeAmp::start(move |_, path, _| {
             thread::sleep(Duration::from_millis(35));
             if path.contains("apple-music-live-radio") {
-                Some((200, live_json.clone()))
+                Some((200, live_json.into()))
             } else if path.contains("personal") {
-                Some((200, personal_json.clone()))
+                Some((200, personal_json.into()))
             } else if path.contains("/recent/radio-stations") {
-                Some((200, recent_json.clone()))
+                Some((200, r#"{"data":[]}"#.into()))
             } else if path.contains("/station-genres/") {
-                Some((200, genre_stations_json.clone()))
+                Some((200, genre_stations_json.into()))
             } else if path.contains("/station-genres") {
-                Some((200, genres_json.clone()))
+                Some((200, genres_json.into()))
             } else {
                 Some((404, "{}".into()))
             }
@@ -3413,13 +3241,10 @@ mod network_and_cache_tests {
         assert_eq!(radio.genres[0].stations.len(), 1);
         assert_eq!(radio.genres[1].stations.len(), 1);
         assert_eq!(server.total_requests(), 6);
-        // 6 sequential requests @ 35ms = >=210ms; parallel 2 waves = ~70-130ms.
         assert!(elapsed_ms < 190, "radio was not parallel: {elapsed_ms}ms");
 
-        // Second radio() hits cached station_genres: only 3 requests (live, personal, recent).
         server.clear_requests();
-        let radio2 = client.radio().unwrap();
-        assert_eq!(radio2.genres.len(), 2);
+        assert_eq!(client.radio().unwrap().genres.len(), 2);
         assert_eq!(server.total_requests(), 3);
         assert_eq!(server.count_matching("station-genres"), 0);
     }
@@ -3427,45 +3252,31 @@ mod network_and_cache_tests {
     #[test]
     fn post_endpoints_drop_session_on_401() {
         let server = FakeAmp::start(|_, _, _| Some((401, "{}".into())));
-
-        let client = test_client(&server.base, "us");
-        let err = client
-            .add_to_library(lyra_core::LibraryAdd::Song, "123")
-            .unwrap_err();
-        assert!(matches!(err, lyra_core::Error::SessionExpired));
-        assert!(client.credentials().media_user_token.is_empty());
-
-        let client = test_client(&server.base, "us");
-        let err = client
-            .create_library_playlist("Test", None, &[])
-            .unwrap_err();
-        assert!(matches!(err, lyra_core::Error::SessionExpired));
-        assert!(client.credentials().media_user_token.is_empty());
-
-        let client = test_client(&server.base, "us");
-        let err = client.station_tracks("ra.1", 0).unwrap_err();
-        assert!(matches!(err, lyra_core::Error::SessionExpired));
-        assert!(client.credentials().media_user_token.is_empty());
-
-        let client = test_client(&server.base, "us");
-        let err = client.set_favorite_song("123", true).unwrap_err();
-        assert!(matches!(err, lyra_core::Error::SessionExpired));
-        assert!(client.credentials().media_user_token.is_empty());
+        for call in [
+            |c: &AppleMusic| c.add_to_library(lyra_core::LibraryAdd::Song, "123"),
+            |c: &AppleMusic| c.create_library_playlist("Test", None, &[]).map(|_| ()),
+            |c: &AppleMusic| c.station_tracks("ra.1", 0).map(|_| ()),
+            |c: &AppleMusic| c.set_favorite_song("123", true),
+        ] {
+            let client = test_client(&server.base, "us");
+            assert!(matches!(
+                call(&client),
+                Err(lyra_core::Error::SessionExpired)
+            ));
+            assert!(client.credentials().media_user_token.is_empty());
+        }
     }
 
     #[test]
     fn stalled_response_times_out_and_retries_successfully() {
-        let genres_json = fixture("genres.json");
-        let sf_json = fixture("storefront.json");
-        let genre_hits = Arc::new(AtomicUsize::new(0));
-        let genre_hits_bg = Arc::clone(&genre_hits);
+        let (genres_json, sf_json) = (fixture("genres.json"), fixture("storefront.json"));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
         let server = FakeAmp::start(move |_, path, _| {
             if path.starts_with("/v1/storefronts/") {
                 return Some((200, sf_json.clone()));
             }
-            let n = genre_hits_bg.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                // Simulate a stalled connection that never replies within recv timeout.
+            if hits_bg.fetch_add(1, Ordering::SeqCst) == 0 {
                 thread::sleep(Duration::from_millis(600));
                 return None;
             }
@@ -3480,13 +3291,8 @@ mod network_and_cache_tests {
             server.base.clone(),
             test_agent(Duration::from_millis(200)),
         );
-        let genres = client.genres().unwrap();
-        assert_eq!(genres.len(), 3);
-        assert_eq!(
-            genre_hits.load(Ordering::SeqCst),
-            2,
-            "stalled first attempt must time out and retry"
-        );
+        assert_eq!(client.genres().unwrap().len(), 3);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -3500,67 +3306,33 @@ mod network_and_cache_tests {
             "resources": {
                 "personal-recommendation": {
                     "rec-top": {
-                        "id": "rec-top",
-                        "type": "personal-recommendation",
-                        "attributes": {
-                            "title": { "stringForDisplay": "Ausgewählt für dich" },
-                            "display": { "kind": "MusicNotesHeroShelf" }
-                        },
-                        "relationships": {
-                            "contents": {
-                                "data": [
-                                    { "id": "100", "type": "albums" },
-                                    { "id": "pl.mix", "type": "playlists" }
-                                ]
-                            }
-                        }
+                        "id": "rec-top", "type": "personal-recommendation",
+                        "attributes": { "title": { "stringForDisplay": "Ausgewählt für dich" }, "display": { "kind": "MusicNotesHeroShelf" } },
+                        "relationships": { "contents": { "data": [{ "id": "100", "type": "albums" }, { "id": "pl.mix", "type": "playlists" }] } }
                     },
                     "rec-mfy": {
-                        "id": "rec-mfy",
-                        "type": "personal-recommendation",
-                        "attributes": {
-                            "title": { "stringForDisplay": "Made for You" }
-                        },
-                        "relationships": {
-                            "contents": {
-                                "data": [{ "id": "pl.mix", "type": "playlists" }]
-                            }
-                        }
+                        "id": "rec-mfy", "type": "personal-recommendation",
+                        "attributes": { "title": { "stringForDisplay": "Made for You" } },
+                        "relationships": { "contents": { "data": [{ "id": "pl.mix", "type": "playlists" }] } }
                     }
                 },
-                "albums": {
-                    "100": {
-                        "id": "100",
-                        "type": "albums",
-                        "attributes": { "name": "Discovery", "artistName": "Daft Punk" }
-                    }
-                },
-                "playlists": {
-                    "pl.mix": {
-                        "id": "pl.mix",
-                        "type": "playlists",
-                        "attributes": { "name": "Favorites Mix", "curatorName": "Apple Music" }
-                    }
-                }
+                "albums": { "100": { "id": "100", "type": "albums", "attributes": { "name": "Discovery", "artistName": "Daft Punk" } } },
+                "playlists": { "pl.mix": { "id": "pl.mix", "type": "playlists", "attributes": { "name": "Favorites Mix", "curatorName": "Apple Music" } } }
             }
         })
         .to_string();
         let recent_json = serde_json::json!({
-            "data": [{
-                "id": "200",
-                "type": "albums",
-                "attributes": { "name": "Cross", "artistName": "Justice" }
-            }]
+            "data": [{ "id": "200", "type": "albums", "attributes": { "name": "Cross", "artistName": "Justice" } }]
         })
         .to_string();
-        let seen_listen_now = Arc::new(AtomicBool::new(false));
-        let seen_listen_now_bg = Arc::clone(&seen_listen_now);
+        let seen = Arc::new(AtomicBool::new(false));
+        let seen_bg = Arc::clone(&seen);
         let server = FakeAmp::start(move |_, path, _| {
             if path.starts_with("/v1/storefronts/") {
                 Some((200, sf_json.clone()))
             } else if path.starts_with("/v1/me/recommendations") {
                 if path.contains("name=listen-now") && path.contains("MusicNotesHeroShelf") {
-                    seen_listen_now_bg.store(true, Ordering::SeqCst);
+                    seen_bg.store(true, Ordering::SeqCst);
                 }
                 Some((200, listen_now_json.clone()))
             } else if path.starts_with("/v1/me/recent/played") {
@@ -3571,23 +3343,21 @@ mod network_and_cache_tests {
         });
         let client = test_client(&server.base, "us");
         let shelves = client.home().unwrap();
-        assert!(
-            seen_listen_now.load(Ordering::SeqCst),
-            "home() must query /v1/me/recommendations with name=listen-now and MusicNotesHeroShelf"
-        );
+        assert!(seen.load(Ordering::SeqCst));
         let titles: Vec<_> = shelves.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(
             titles,
-            ["Ausgewählt für dich", "Recently Played", "Made for You"],
-            "localized MusicNotesHeroShelf must stay ahead of Recently Played"
+            ["Ausgewählt für dich", "Recently Played", "Made for You"]
         );
         assert_eq!(shelves[0].items.len(), 2);
     }
 
     #[test]
     fn home_falls_back_to_plain_recommendations_when_listen_now_fails() {
-        let sf_json = fixture("storefront.json");
-        let plain_json = fixture("recommendations_made_for_you.json");
+        let (sf_json, plain_json) = (
+            fixture("storefront.json"),
+            fixture("recommendations_made_for_you.json"),
+        );
         let server = FakeAmp::start(move |_, path, _| {
             if path.starts_with("/v1/storefronts/") {
                 Some((200, sf_json.clone()))
@@ -3602,11 +3372,15 @@ mod network_and_cache_tests {
             }
         });
         let client = test_client(&server.base, "us");
-        let shelves = client.home().unwrap();
-        assert!(shelves.iter().any(|s| s.title == "Made for You"));
+        assert!(
+            client
+                .home()
+                .unwrap()
+                .iter()
+                .any(|s| s.title == "Made for You")
+        );
         assert_eq!(server.count_matching("/v1/me/recommendations"), 2);
 
-        // 401 must expire the session immediately without falling back.
         let expired_server = FakeAmp::start(|_, path, _| {
             if path.starts_with("/v1/me/recommendations") {
                 Some((401, "{}".into()))
@@ -3615,8 +3389,10 @@ mod network_and_cache_tests {
             }
         });
         let expired_client = test_client(&expired_server.base, "us");
-        let err = expired_client.home().unwrap_err();
-        assert!(matches!(err, lyra_core::Error::SessionExpired));
+        assert!(matches!(
+            expired_client.home(),
+            Err(lyra_core::Error::SessionExpired)
+        ));
         assert_eq!(expired_server.count_matching("/v1/me/recommendations"), 1);
     }
 }

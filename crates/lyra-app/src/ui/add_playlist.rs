@@ -2,16 +2,17 @@
 //! front. Playlists Apple marks `canEdit: false` stay in the list and do not
 //! accept songs. Favorite Songs is one of those even when `canEdit` is missing
 //! or true: it is Apple's own list.
-//!
-//! <https://developer.apple.com/documentation/applemusicapi/get-a-library-playlist>
+
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use lyra_core::{Playlist, Track};
-use rune::{Align, Color, Side, col, el, row, text};
+use rune::{col, text};
 
 use crate::app::Lyra;
 use crate::theme::{self, Theme};
 
-use super::kit::{Tint, glass};
+use super::kit;
 use super::playlists::is_favorite_songs;
 
 /// The in-app Add to Playlist menu and the songs it will append.
@@ -51,32 +52,24 @@ pub fn rows(s: &Lyra) -> Vec<AddRow> {
     let Some(list) = s.lib_playlists.ready() else {
         return Vec::new();
     };
+    let pin_pos: HashMap<&str, usize> = s
+        .pinned_playlists
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
     let mut indexed: Vec<(usize, &Playlist)> = list
         .iter()
         .enumerate()
         .filter(|(_, playlist)| playlist.is_library && !playlist.id.is_empty())
         .collect();
     indexed.sort_by(|(ia, a), (ib, b)| {
-        let group = |playlist: &Playlist| {
-            if s.is_playlist_pinned(&playlist.id) {
-                0
-            } else {
-                1
-            }
-        };
-        group(a).cmp(&group(b)).then_with(|| {
-            if group(a) == 0 {
-                let pin = |playlist: &Playlist| {
-                    s.pinned_playlists
-                        .iter()
-                        .position(|id| id == &playlist.id)
-                        .unwrap_or(usize::MAX)
-                };
-                pin(a).cmp(&pin(b))
-            } else {
-                b.date_added.cmp(&a.date_added).then_with(|| ia.cmp(ib))
-            }
-        })
+        match (pin_pos.get(a.id.as_str()), pin_pos.get(b.id.as_str())) {
+            (Some(pa), Some(pb)) => pa.cmp(pb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.date_added.cmp(&a.date_added).then_with(|| ia.cmp(ib)),
+        }
     });
     indexed
         .into_iter()
@@ -90,7 +83,8 @@ pub fn rows(s: &Lyra) -> Vec<AddRow> {
 
 /// The in-app menu. Native menus use the same rows as a submenu.
 pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
-    let label = new_playlist_label(open.tracks.len());
+    let tracks = Rc::new(open.tracks.clone());
+    let new_tracks = Rc::clone(&tracks);
     let mut list = col()
         .key("add-pl-items")
         .w(260.0)
@@ -108,89 +102,44 @@ pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
                 .px(10.0)
                 .pt(4.0)
                 .pb(6.0),
-        );
-    let tracks = open.tracks.clone();
-    list = list.child(menu_row(
-        "add-pl-new",
-        label,
-        true,
-        t,
-        move |s: &mut Lyra| {
-            let tracks = tracks.clone();
-            s.open_new_playlist(tracks);
-        },
-    ));
+        )
+        .child(kit::menu_row(
+            "add-pl-new",
+            new_playlist_label(open.tracks.len()),
+            true,
+            28.0,
+            None,
+            t,
+            move |s: &mut Lyra, _| s.open_new_playlist((*new_tracks).clone()),
+        ));
     let playlist_rows = rows(s);
     if !playlist_rows.is_empty() {
-        list = list.child(
-            el().key("add-pl-sep")
-                .w_full()
-                .pt(4.0)
-                .pb(4.0)
-                .px(8.0)
-                .child(el().w_full().h(t.hair).fill(t.sep)),
-        );
+        list = list.child(kit::padded_divider(8.0, 4.0, t.sep, t).key("add-pl-sep"));
     }
     for row in playlist_rows {
-        let id = row.id.clone();
-        let tracks = open.tracks.clone();
-        list = list.child(menu_row(
-            &format!("add-pl-{}", row.id),
+        let id = row.id;
+        let row_tracks = Rc::clone(&tracks);
+        list = list.child(kit::menu_row(
+            &format!("add-pl-{id}"),
             &row.title,
             row.enabled,
+            28.0,
+            None,
             t,
-            move |s: &mut Lyra| {
-                let id = id.clone();
-                let tracks = tracks.clone();
+            move |s: &mut Lyra, _| {
                 s.add_playlist = None;
-                s.add_tracks_to_playlist(&id, tracks);
+                s.add_tracks_to_playlist(&id, (*row_tracks).clone());
             },
         ));
     }
-    glass(
-        list.key("add-pl").role("menu").label("Add to Playlist"),
-        10.0,
-        Tint::Panel,
+    kit::menu_popover(
+        list,
+        "add-pl",
+        Some("Add to Playlist"),
+        open.anchor.clone(),
         t,
+        Lyra::close_add_playlist,
     )
-    .anchored(open.anchor.clone(), Side::Bottom, Align::End, 4.0)
-    .modal(true, |s: &mut Lyra| s.close_add_playlist())
-    .on_escape(|s: &mut Lyra, _| s.close_add_playlist())
-}
-
-fn menu_row(
-    key: &str,
-    title: &str,
-    enabled: bool,
-    t: Theme,
-    on_press: impl Fn(&mut Lyra) + 'static,
-) -> rune::El {
-    let mut item = row()
-        .key(key)
-        .w_full()
-        .h(28.0)
-        .px(10.0)
-        .radius(6.0)
-        .center_y()
-        .role("menuitem")
-        .label(title)
-        .focusable(enabled)
-        .disabled(!enabled)
-        .child(
-            text(title)
-                .font(theme::BODY)
-                .color(if enabled { t.text } else { t.text3 })
-                .group_color(Color::WHITE)
-                .truncate(),
-        );
-    if enabled {
-        item = item
-            .hover_group()
-            .hover(t.accent)
-            .press(t.accent)
-            .on_press(on_press);
-    }
-    item
 }
 
 #[cfg(test)]

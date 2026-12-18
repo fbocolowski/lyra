@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     io::{self, Read},
-    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -107,23 +110,29 @@ pub struct Track {
 /// hdnea=st=...~exp=...~hmac=... . Decode the query before splitting the token.
 fn url_expiry(raw: &str) -> Option<SystemTime> {
     fn expiry(name: &str, value: &str) -> Option<SystemTime> {
-        match name.to_ascii_lowercase().as_str() {
-            "exp" | "expires" | "expiration" => {
-                UNIX_EPOCH.checked_add(Duration::from_secs(value.parse().ok()?))
-            }
-            _ => None,
+        if name.eq_ignore_ascii_case("exp")
+            || name.eq_ignore_ascii_case("expires")
+            || name.eq_ignore_ascii_case("expiration")
+        {
+            UNIX_EPOCH.checked_add(Duration::from_secs(value.parse().ok()?))
+        } else {
+            None
         }
     }
 
+    const TOKEN_KEYS: &[&str] = &["hdnea", "hdnts", "hdntl", "token", "auth", "x-apple-token"];
     let url = url::Url::parse(raw).ok()?;
     url.query_pairs()
-        .filter_map(|(key, value)| match key.to_ascii_lowercase().as_str() {
-            "hdnea" | "hdnts" | "hdntl" | "token" | "auth" | "x-apple-token" => value
-                .split('~')
-                .filter_map(|field| field.split_once('='))
-                .filter_map(|(key, value)| expiry(key, value))
-                .min(),
-            _ => expiry(&key, &value),
+        .filter_map(|(key, value)| {
+            if TOKEN_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k)) {
+                value
+                    .split('~')
+                    .filter_map(|field| field.split_once('='))
+                    .filter_map(|(k, v)| expiry(k, v))
+                    .min()
+            } else {
+                expiry(&key, &value)
+            }
         })
         .min()
 }
@@ -171,10 +180,8 @@ impl Track {
         )
     }
 
-    /// Like [`Self::resolve`], but asks `device_hls` (FairPlay lease manager) for
-    /// the device-authenticated master playlist when `Want::Alac { hi_res: true }`
-    /// is requested on a `hi-res-lossless` song whose public catalog `enhancedHls`
-    /// only lists ≤48 kHz ALAC (or when `enhancedHls` is absent).
+    /// Like [`Self::resolve`], asking `device_hls` for a device-authenticated master
+    /// playlist when catalog `enhancedHls` lacks a hi-res (or any) match.
     pub fn resolve_with_device_hls(
         agent: &ureq::Agent,
         developer_token: &str,
@@ -187,16 +194,47 @@ impl Track {
         if library::is_library_id(id) {
             return library::resolve(agent, developer_token, media_user_token, id);
         }
-        Self::resolve_with_playlists(
+        Self::resolve_catalog(
             agent,
             developer_token,
             media_user_token,
             storefront,
             id,
             want,
+            false,
             device_hls,
         )
-        .map(|(track, _)| track)
+        .map(|(track, _, _)| track)
+    }
+
+    /// Like [`Self::resolve_with_device_hls`], falling back to [`Want::Aac`] in one pass
+    /// without re-fetching the catalog or master playlist. Returns `(track, actual_want)`.
+    pub fn resolve_with_fallback(
+        agent: &ureq::Agent,
+        developer_token: &str,
+        media_user_token: &str,
+        storefront: &str,
+        id: &str,
+        want: Want,
+        device_hls: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<(Track, Want)> {
+        if library::is_library_id(id) {
+            return Ok((
+                library::resolve(agent, developer_token, media_user_token, id)?,
+                want,
+            ));
+        }
+        Self::resolve_catalog(
+            agent,
+            developer_token,
+            media_user_token,
+            storefront,
+            id,
+            want,
+            true,
+            device_hls,
+        )
+        .map(|(track, _, actual)| (track, actual))
     }
 
     pub fn resolve_with_playlists(
@@ -208,56 +246,112 @@ impl Track {
         want: Want,
         device_hls: impl FnOnce(&str) -> Option<String>,
     ) -> Result<(Track, hls::Master)> {
+        Self::resolve_catalog(
+            agent,
+            developer_token,
+            media_user_token,
+            storefront,
+            id,
+            want,
+            false,
+            device_hls,
+        )
+        .map(|(track, master, _)| (track, master))
+    }
+
+    /// Like [`Self::resolve_with_playlists`], falling back to [`Want::Aac`] in one pass.
+    pub fn resolve_with_playlists_fallback(
+        agent: &ureq::Agent,
+        developer_token: &str,
+        media_user_token: &str,
+        storefront: &str,
+        id: &str,
+        want: Want,
+        device_hls: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<(Track, hls::Master, Want)> {
+        Self::resolve_catalog(
+            agent,
+            developer_token,
+            media_user_token,
+            storefront,
+            id,
+            want,
+            true,
+            device_hls,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_catalog(
+        agent: &ureq::Agent,
+        developer_token: &str,
+        media_user_token: &str,
+        storefront: &str,
+        id: &str,
+        want: Want,
+        fallback_to_aac: bool,
+        device_hls: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<(Track, hls::Master, Want)> {
         let song = catalog::song(agent, developer_token, media_user_token, storefront, id)?;
-        if matches!(want, Want::Alac { .. }) && !song.lossless() {
-            return Err(Error::Unavailable(
-                "this song has no lossless version".into(),
-            ));
-        }
-        let mut aac = None;
-        let mut chosen = match song.enhanced_hls.as_deref() {
-            Some(master_url) => {
-                let master = hls::fetch_master(agent, master_url)?;
-                aac = master.select_aac();
-                select_variant(&master, want).map(|variant| (variant, master))
+        let mut effective_want = want;
+        if matches!(effective_want, Want::Alac { .. }) && !song.lossless() {
+            if fallback_to_aac {
+                effective_want = Want::Aac;
+            } else {
+                return Err(Error::Unavailable(
+                    "this song has no lossless version".into(),
+                ));
             }
-            None => None,
-        };
-        let needs_device_hires = match (&want, chosen.as_ref().map(|(variant, _)| variant)) {
+        }
+        let (mut aac, mut variant, mut master) = (None, None, None);
+        if let Some(master_url) = song.enhanced_hls.as_deref() {
+            let m = hls::fetch_master(agent, master_url)?;
+            aac = m.select_aac();
+            variant = select_variant(&m, effective_want);
+            master = Some(m);
+        }
+        let needs_device = match (effective_want, variant.as_ref()) {
             (Want::Alac { hi_res: true }, Some(Selected::Alac(v))) => {
                 song.hi_res() && v.rate <= 48_000
             }
             (_, None) => true,
             _ => false,
         };
-        if needs_device_hires && let Some(dev_url) = device_hls(&song.id) {
+        if needs_device && let Some(dev_url) = device_hls(&song.id) {
             match hls::fetch_master(agent, &dev_url) {
                 Ok(dev_master) => {
-                    if aac.is_none() {
-                        aac = dev_master.select_aac();
-                    }
-                    if let Some(dev_var) = select_variant(&dev_master, want)
-                        && is_better_variant(&dev_var, chosen.as_ref().map(|(variant, _)| variant))
+                    aac = aac.or_else(|| dev_master.select_aac());
+                    if let Some(dev_var) = select_variant(&dev_master, effective_want)
+                        && is_better_variant(&dev_var, variant.as_ref())
                     {
                         log::info!(
                             "upgraded {} via device HLS master ({:?} → {:?})",
                             song.id,
-                            chosen.as_ref().and_then(|(variant, _)| variant.codec()),
+                            variant.as_ref().and_then(Selected::codec),
                             dev_var.codec()
                         );
-                        chosen = Some((dev_var, dev_master));
+                        variant = Some(dev_var);
+                        master = Some(dev_master);
+                    } else if master.is_none() {
+                        master = Some(dev_master);
                     }
                 }
-                Err(e) => {
-                    log::warn!(
-                        "device HLS master for {} failed ({e}); keeping catalog",
-                        song.id
-                    );
-                }
+                Err(e) => log::warn!(
+                    "device HLS master for {} failed ({e}); keeping catalog",
+                    song.id
+                ),
             }
         }
-        let (variant, master) = chosen.ok_or_else(|| {
-            Error::Unavailable(match want {
+        if variant.is_none()
+            && fallback_to_aac
+            && matches!(effective_want, Want::Alac { .. })
+            && let Some(aac_var) = aac.take()
+        {
+            effective_want = Want::Aac;
+            variant = Some(Selected::Aac(aac_var));
+        }
+        let (variant, master) = variant.zip(master).ok_or_else(|| {
+            Error::Unavailable(match effective_want {
                 Want::Alac { .. } => "no ALAC variant in the master playlist".into(),
                 Want::Aac => "no stereo AAC variant in the master playlist".into(),
             })
@@ -272,6 +366,7 @@ impl Track {
                 aac,
             },
             master,
+            effective_want,
         ))
     }
 
@@ -374,6 +469,7 @@ impl Track {
 const STALL: Duration = Duration::from_secs(30);
 const ATTEMPTS: u32 = 3;
 const CHUNK: usize = 64 << 10;
+const MAX_SPARE_CHUNKS: usize = 4;
 /// Compressed bytes kept ahead of the decoder. Bounds memory while paused, yet
 /// covers ~50 s of 192 kHz ALAC (~600 KB/s) so connection stalls of several
 /// seconds never reach the 4 s PCM ring buffer.
@@ -393,7 +489,11 @@ fn playback_read_ahead(bits_per_sec: Option<f64>) -> usize {
 
 #[derive(Default)]
 struct Shared {
-    buf: VecDeque<u8>,
+    /// Queued `(buffer, valid_len)` chunks; pointer-moved without copying under the lock.
+    chunks: VecDeque<(Vec<u8>, usize)>,
+    buffered: usize,
+    /// Recycled `CHUNK`-sized buffers to avoid steady-state allocations without hoarding RAM.
+    spare: Vec<Vec<u8>>,
     received: u64,
     /// Keep HTTP failures typed across the reader boundary.
     end: Option<Result<()>>,
@@ -403,15 +503,20 @@ struct Shared {
     read_ahead: usize,
 }
 
+type SharedState = (Mutex<Shared>, Condvar, AtomicBool);
+
 /// A body downloaded ahead on a worker thread. Dropping it stops the worker
 /// at its next chunk.
 pub struct Download {
-    shared: Arc<(Mutex<Shared>, Condvar)>,
+    shared: Arc<SharedState>,
+    local: Vec<u8>,
+    local_pos: usize,
+    local_len: usize,
 }
 
 /// A [`Canceller`] for a download that may already be gone.
 #[derive(Clone)]
-pub struct WeakCanceller(Weak<(Mutex<Shared>, Condvar)>);
+pub struct WeakCanceller(Weak<SharedState>);
 
 impl WeakCanceller {
     pub fn cancel(&self) {
@@ -430,11 +535,12 @@ impl WeakCanceller {
 /// fails at once instead of waiting up to [`STALL`] for bytes. The worker stops at
 /// its next chunk.
 #[derive(Clone)]
-pub struct Canceller(Arc<(Mutex<Shared>, Condvar)>);
+pub struct Canceller(Arc<SharedState>);
 
 impl Canceller {
     pub fn cancel(&self) {
-        let (lock, ready) = &*self.0;
+        let (lock, ready, cancelled) = &*self.0;
+        cancelled.store(true, Ordering::Release);
         guard(lock).cancelled = true;
         ready.notify_all();
     }
@@ -446,7 +552,7 @@ impl Canceller {
 
     /// Downloaded bytes the reader has not taken yet.
     pub fn buffered(&self) -> usize {
-        guard(&self.0.0).buf.len()
+        guard(&self.0.0).buffered
     }
 
     /// Whether the whole body arrived.
@@ -499,17 +605,23 @@ impl Download {
                 ..Shared::default()
             }),
             Condvar::new(),
+            AtomicBool::new(false),
         ));
         let worker_shared = shared.clone();
         thread::Builder::new()
             .name("lyra-download".into())
             .spawn(move || {
                 let result = fetch(&agent, &source, start, &worker_shared);
-                let (lock, ready) = &*worker_shared;
+                let (lock, ready, _) = &*worker_shared;
                 guard(lock).end = Some(result);
                 ready.notify_all();
             })?;
-        Ok(Download { shared })
+        Ok(Download {
+            shared,
+            local: Vec::new(),
+            local_pos: 0,
+            local_len: 0,
+        })
     }
 
     /// Bytes downloaded so far, including those already read.
@@ -527,19 +639,14 @@ impl Download {
     }
 
     fn set_read_ahead(&self, bytes: usize) {
-        let (lock, ready) = &*self.shared;
+        let (lock, ready, _) = &*self.shared;
         guard(lock).read_ahead = bytes;
         ready.notify_all();
     }
 }
 
-fn fetch(
-    agent: &ureq::Agent,
-    source: &Source,
-    start: u64,
-    shared: &(Mutex<Shared>, Condvar),
-) -> Result<()> {
-    let (lock, ready) = shared;
+fn fetch(agent: &ureq::Agent, source: &Source, start: u64, shared: &SharedState) -> Result<()> {
+    let (lock, ready, _) = shared;
     let mut offset = start;
     let mut failures = 0;
     let mut window = Window::default();
@@ -568,51 +675,62 @@ fn fetch(
     }
 }
 
+fn recycle(spare: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
+    if spare.len() < MAX_SPARE_CHUNKS && buf.len() == CHUNK {
+        spare.push(buf);
+    }
+}
+
 fn fetch_from(
     agent: &ureq::Agent,
     source: &Source,
     offset: &mut u64,
-    (lock, ready): &(Mutex<Shared>, Condvar),
+    (lock, ready, _): &SharedState,
     window: &mut Window,
 ) -> Result<bool> {
     let mut body = source.open(agent, *offset, None)?;
-    let mut chunk = vec![0u8; CHUNK];
     loop {
-        let remaining = {
-            let s = ready
-                .wait_while(guard(lock), |s| !s.cancelled && s.buf.len() >= s.read_ahead)
+        let (remaining, mut chunk) = {
+            let mut s = ready
+                .wait_while(guard(lock), |s| !s.cancelled && s.buffered >= s.read_ahead)
                 .unwrap_or_else(|e| e.into_inner());
             if s.cancelled {
                 return Ok(true);
             }
-            (s.read_ahead - s.buf.len()).min(CHUNK)
+            let remaining = (s.read_ahead - s.buffered).min(CHUNK);
+            let chunk = s.spare.pop().unwrap_or_else(|| vec![0u8; CHUNK]);
+            (remaining, chunk)
         };
         let began = Instant::now();
         let read = body.read(&mut chunk[..remaining]);
-        let got = match &read {
-            Ok(n) => *n as u64,
-            Err(_) => 0,
-        };
         // Bytes from the cache or a download say nothing about the network.
         if body.is_network() {
-            if let Some(limit) = net_limit_bps() {
-                let due = Duration::from_secs_f64(got as f64 * 8.0 / limit);
-                if let Some(wait) = due.checked_sub(began.elapsed()) {
-                    thread::sleep(wait);
-                }
+            let got = read.as_ref().map_or(0, |&n| n as u64);
+            if let Some(limit) = net_limit_bps()
+                && let Some(wait) =
+                    Duration::from_secs_f64(got as f64 * 8.0 / limit).checked_sub(began.elapsed())
+            {
+                thread::sleep(wait);
             }
             window.add(Meter::global(), got, began.elapsed());
         }
         let n = match read {
-            Ok(0) => return Ok(body.is_last()),
+            Ok(0) => {
+                recycle(&mut guard(lock).spare, chunk);
+                return Ok(body.is_last());
+            }
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                recycle(&mut guard(lock).spare, chunk);
+                continue;
+            }
             Err(e) => return Err(e.into()),
         };
         *offset += n as u64;
         let mut s = guard(lock);
-        let was_empty = s.buf.is_empty();
-        s.buf.extend(&chunk[..n]);
+        let was_empty = s.buffered == 0;
+        s.chunks.push_back((chunk, n));
+        s.buffered += n;
         s.received += n as u64;
         s.progress = Some(Instant::now());
         drop(s);
@@ -651,29 +769,46 @@ impl Read for Download {
         if out.is_empty() {
             return Ok(0);
         }
-        let (lock, ready) = &*self.shared;
+        let (lock, ready, cancelled) = &*self.shared;
+        let aborted = || {
+            io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the download was cancelled",
+            )
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Err(aborted());
+        }
+        // Serve small reads (MP4 headers, 8 KiB reads) from the local chunk lock-free.
+        if self.local_pos < self.local_len {
+            let n = (self.local_len - self.local_pos).min(out.len());
+            out[..n].copy_from_slice(&self.local[self.local_pos..self.local_pos + n]);
+            self.local_pos += n;
+            return Ok(n);
+        }
         let mut s = guard(lock);
+        if !self.local.is_empty() {
+            recycle(&mut s.spare, std::mem::take(&mut self.local));
+            self.local_pos = 0;
+            self.local_len = 0;
+        }
         let waiting = Instant::now();
         loop {
             if s.cancelled {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "the download was cancelled",
-                ));
+                return Err(aborted());
             }
-            let available = s.buf.len();
-            if available > 0 {
-                let n = available.min(out.len());
-                let (first, second) = s.buf.as_slices();
-                let head = n.min(first.len());
-                out[..head].copy_from_slice(&first[..head]);
-                out[head..n].copy_from_slice(&second[..n - head]);
-                s.buf.drain(..n);
-                let was_full = available >= s.read_ahead;
+            if let Some((buf, len)) = s.chunks.pop_front() {
+                let was_full = s.buffered >= s.read_ahead;
+                s.buffered -= len;
                 drop(s);
                 if was_full {
                     ready.notify_all();
                 }
+                let n = len.min(out.len());
+                out[..n].copy_from_slice(&buf[..n]);
+                self.local = buf;
+                self.local_pos = n;
+                self.local_len = len;
                 return Ok(n);
             }
             match &s.end {
@@ -705,11 +840,16 @@ impl Drop for Download {
     }
 }
 
+struct PendingBatch {
+    index: usize,
+    end: usize,
+    data_base: usize,
+}
+
 /// Decrypted ALAC or AAC packets of one track, in order.
 pub struct AudioStream<D: SampleDecryptor> {
     reader: fmp4::Reader<Download>,
     canceller: Canceller,
-    init: Init,
     codec: Codec,
     media: CbcsMedia,
     adam_id: String,
@@ -717,7 +857,9 @@ pub struct AudioStream<D: SampleDecryptor> {
     armed: Option<String>,
     defer_warmup: bool,
     segment: usize,
-    pending: Option<(fmp4::Fragment, usize)>,
+    pending: Option<PendingBatch>,
+    batch_data: Vec<u8>,
+    decrypt_buf: Vec<u8>,
     cut: Cut,
 }
 
@@ -740,14 +882,14 @@ struct Cut {
 }
 
 impl Cut {
-    fn first_packet(&mut self, fragment: &fmp4::Fragment) -> Option<usize> {
+    fn first_packet(&mut self, decode_time: u64, samples: &[fmp4::Sample]) -> Option<usize> {
         if self.started {
             return Some(0);
         }
         // tfdt may be absolute or, without one, count from the first fragment read.
-        let base = *self.base.get_or_insert(fragment.decode_time);
-        let mut time = fragment.decode_time;
-        for (index, sample) in fragment.samples.iter().enumerate() {
+        let base = *self.base.get_or_insert(decode_time);
+        let mut time = decode_time;
+        for (index, sample) in samples.iter().enumerate() {
             let at = time.saturating_sub(base);
             time = time.saturating_add(u64::from(sample.duration));
             if at < self.skip && time.saturating_sub(base) <= self.skip {
@@ -759,19 +901,13 @@ impl Cut {
             let mut first = index;
             if self.preroll && index > 0 {
                 first -= 1;
-                discard = discard.saturating_add(u64::from(fragment.samples[first].duration));
+                discard = discard.saturating_add(u64::from(samples[first].duration));
                 self.dropped = None;
             } else if let Some((_, duration)) = &self.dropped {
                 discard = discard.saturating_add(u64::from(*duration));
             }
             self.discard_frames = self.frames(discard);
             return Some(first);
-        }
-        // Preserve only one pre-roll packet if the seek passes this whole fragment.
-        if self.preroll
-            && let Some(last) = fragment.samples.last()
-        {
-            self.dropped = Some((fragment.data[last.range.clone()].to_vec(), last.duration));
         }
         None
     }
@@ -809,7 +945,6 @@ impl<D: SampleDecryptor> AudioStream<D> {
         let Some((media, codec)) = track.media.clone().zip(track.codec()) else {
             return Err(Error::Unavailable("expected an Apple Music stream".into()));
         };
-        let source = Source::media(&media)?;
         let adam_id = track.song.id.clone();
         let read_ahead = playback_read_ahead(track.bits_per_sec());
         let (mut segment, mut segment_start) = media.segment_for(start_secs);
@@ -822,39 +957,61 @@ impl<D: SampleDecryptor> AudioStream<D> {
                 .key_for(0)
                 .is_some_and(|k| k.eq_ignore_ascii_case(hls::PREFETCH_KEY));
         let canceller;
-        let (reader, init) = if segment == 0 {
+        let reader = if segment == 0 {
             let download = match head {
                 Some(head) => {
                     head.set_read_ahead(read_ahead);
                     head
                 }
-                None => Download::start_source(agent.clone(), source, 0, read_ahead)?,
+                None => {
+                    Download::start_source(agent.clone(), Source::media(&media)?, 0, read_ahead)?
+                }
             };
             canceller = download.canceller();
             if !defer_warmup {
                 warm_track_key(&decryptor, &media, &adam_id);
             }
-            fmp4::Reader::new(download)?
+            fmp4::Reader::new_reader(download)?
         } else {
+            let source = Source::media(&media)?;
             let (init_at, init_len) = media
                 .init_range
                 .ok_or_else(|| Error::Playlist("no init byte range to seek with".into()))?;
-            // Opens the key while the init section and the first fragment download.
             warm_track_key(&decryptor, &media, &adam_id);
+            // Unless an AAC seek lands within one access unit (<= 1024 / 8000 s) of the
+            // segment start, the target segment cannot change after init arrives: overlap
+            // segment download with init fetch to save one RTT.
+            let can_overlap = codec == Codec::Alac || start_secs - segment_start >= 1024.0 / 8000.0;
+            let overlapped = can_overlap
+                .then(|| {
+                    let at = media.ranges[segment].0;
+                    Download::start_source(agent.clone(), source.clone(), at, read_ahead)
+                        .map(|dl| (at, dl))
+                })
+                .transpose()?;
             let init = fetch_init(agent, &source, init_at, init_len)?;
-            // The overlap for the first AAC access unit of a segment lives
-            // in the preceding segment. Fetch it for seeks near the boundary.
-            if codec == Codec::Aac
-                && start_secs - segment_start < 1024.0 / f64::from(init.sample_rate)
-            {
-                segment -= 1;
-                segment_start -= media.durations[segment];
-            }
-            let at = media.ranges[segment].0;
-            let download = Download::start_source(agent.clone(), source, at, read_ahead)?;
+            let (at, download) = match overlapped {
+                Some(pair) => pair,
+                None => {
+                    // The overlap for the first AAC access unit of a segment lives
+                    // in the preceding segment. Fetch it for seeks near the boundary.
+                    if codec == Codec::Aac
+                        && start_secs - segment_start < 1024.0 / f64::from(init.sample_rate)
+                    {
+                        segment -= 1;
+                        segment_start -= media.durations[segment];
+                    }
+                    let at = media.ranges[segment].0;
+                    (
+                        at,
+                        Download::start_source(agent.clone(), source, at, read_ahead)?,
+                    )
+                }
+            };
             canceller = download.canceller();
-            (fmp4::Reader::resume(download, init.clone(), at), init)
+            fmp4::Reader::resume(download, init, at)
         };
+        let init = reader.init();
         if init.codec != codec.fourcc() {
             return Err(Error::Unavailable(format!(
                 "the media is not {}",
@@ -883,7 +1040,6 @@ impl<D: SampleDecryptor> AudioStream<D> {
         Ok(AudioStream {
             reader,
             canceller,
-            init,
             codec,
             media,
             adam_id,
@@ -892,12 +1048,14 @@ impl<D: SampleDecryptor> AudioStream<D> {
             defer_warmup,
             segment,
             pending: None,
+            batch_data: Vec::new(),
+            decrypt_buf: Vec::new(),
             cut,
         })
     }
 
     pub fn init(&self) -> &Init {
-        &self.init
+        self.reader.init()
     }
 
     /// Stops the download from another thread, e.g. while the decoder waits on a
@@ -920,42 +1078,56 @@ impl<D: SampleDecryptor> AudioStream<D> {
     /// The next ALAC frame or AAC access unit, or None at the end of the track.
     pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>> {
         loop {
-            if let Some((fragment, index)) = &mut self.pending {
+            if let Some(batch) = &mut self.pending {
                 if let Some((packet, _)) = self.cut.dropped.take() {
                     return Ok(Some(packet));
                 }
-                if let Some(sample) = fragment.samples.get(*index) {
-                    let packet = fragment.data[sample.range.clone()].to_vec();
-                    *index += 1;
-                    if *index == fragment.samples.len() {
+                if batch.index < batch.end {
+                    let idx = batch.index;
+                    let data_base = batch.data_base;
+                    batch.index += 1;
+                    let last = batch.index == batch.end;
+                    if last {
                         self.pending = None;
                     }
-                    return Ok(Some(packet));
+                    return Ok(Some(self.decrypt_sample_at(idx, data_base, last)?));
                 }
                 self.pending = None;
             }
-            let Some((mut fragment, first)) = self.reader.next_batch()? else {
+            let Some(info) = self.reader.next_batch(&mut self.batch_data)? else {
                 return Ok(None);
             };
-            if first {
-                if self.init.tenc.is_some() {
-                    self.select_key(fragment.sample_description_index)?;
+            if info.first_in_fragment {
+                if self.reader.init().tenc.is_some() {
+                    self.select_key(info.sample_description_index)?;
                 }
                 self.segment += 1;
             }
-            self.decrypt(&mut fragment)?;
             // Three seconds fit inside the four-second PCM ring. On a fast
             // connection this is decoded long before the listener reaches it.
             if self.defer_warmup
                 && self.cut.base.is_some_and(|base| {
-                    fragment.decode_time.saturating_sub(base) >= 3 * u64::from(self.init.timescale)
+                    info.decode_time.saturating_sub(base)
+                        >= 3 * u64::from(self.reader.init().timescale)
                 })
             {
                 self.defer_warmup = false;
                 warm_track_key(&self.decryptor, &self.media, &self.adam_id);
             }
-            if let Some(index) = self.cut.first_packet(&fragment) {
-                self.pending = Some((fragment, index));
+            let samples = &self.reader.current_samples()[info.samples.clone()];
+            if let Some(offset) = self.cut.first_packet(info.decode_time, samples) {
+                self.pending = Some(PendingBatch {
+                    index: info.samples.start + offset,
+                    end: info.samples.end,
+                    data_base: info.data_base,
+                });
+            } else if self.cut.preroll && !info.samples.is_empty() {
+                // Preserve only one pre-roll packet if the seek passes this whole batch,
+                // decrypting it now while this fragment's key is armed.
+                let last_idx = info.samples.end - 1;
+                let duration = self.reader.current_samples()[last_idx].duration;
+                let packet = self.decrypt_sample_at(last_idx, info.data_base, true)?;
+                self.cut.dropped = Some((packet, duration));
             }
         }
     }
@@ -973,17 +1145,56 @@ impl<D: SampleDecryptor> AudioStream<D> {
         Ok(())
     }
 
-    fn decrypt(&mut self, fragment: &mut fmp4::Fragment) -> Result<()> {
-        match cbcs::decrypt_fragment(&mut self.decryptor, &self.init, fragment) {
-            Err(Error::StaleKey) => {
-                // A lease refresh freed the context; the library opens a fresh one.
-                log::info!("FairPlay key refreshed during playback");
-                let key = self.armed.take().ok_or(Error::StaleKey)?;
-                self.open_key(&key)?;
-                cbcs::decrypt_fragment(&mut self.decryptor, &self.init, fragment)
-            }
-            other => other,
+    /// Copy one sample out of `batch_data` and decrypt it in place. Because
+    /// `batch_data` stays untouched ciphertext, a `StaleKey` retry needs no
+    /// full-fragment backup clone and skipped seek samples are never decrypted.
+    fn decrypt_sample_at(
+        &mut self,
+        sample_idx: usize,
+        data_base: usize,
+        last_in_batch: bool,
+    ) -> Result<Vec<u8>> {
+        let range = {
+            let s = &self.reader.current_samples()[sample_idx];
+            s.range.start - data_base..s.range.end - data_base
+        };
+        if range.end > self.batch_data.len() || range.start > range.end {
+            return Err(Error::Decrypt(format!(
+                "sample {sample_idx} ({}..{}) outside batch data ({} bytes)",
+                range.start,
+                range.end,
+                self.batch_data.len()
+            )));
         }
+        if self.reader.init().tenc.is_none() {
+            // Move the buffer directly when a single clear sample owns the whole batch.
+            if last_in_batch && range.start == 0 && range.end == self.batch_data.len() {
+                return Ok(std::mem::take(&mut self.batch_data));
+            }
+            return Ok(self.batch_data[range].to_vec());
+        }
+        let mut packet = self.batch_data[range.clone()].to_vec();
+        for attempt in 0..2 {
+            let sample = &self.reader.current_samples()[sample_idx];
+            let tenc = self.reader.init().tenc.as_ref().unwrap();
+            match cbcs::decrypt_sample_buf(
+                &mut self.decryptor,
+                tenc,
+                &mut packet,
+                &sample.subsamples,
+                &mut self.decrypt_buf,
+            ) {
+                Ok(()) => return Ok(packet),
+                Err(Error::StaleKey) if attempt == 0 => {
+                    log::info!("FairPlay key refreshed during playback");
+                    let key = self.armed.take().ok_or(Error::StaleKey)?;
+                    self.open_key(&key)?;
+                    packet.copy_from_slice(&self.batch_data[range.clone()]);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
 
     fn open_key(&mut self, key: &str) -> Result<()> {
@@ -1047,7 +1258,7 @@ fn fetch_init(agent: &ureq::Agent, source: &Source, at: u64, len: u64) -> Result
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
         }
-        Ok(fmp4::Reader::new(bytes.as_slice())?.1)
+        Ok(fmp4::Reader::new_reader(bytes.as_slice())?.into_init())
     })
 }
 
@@ -1096,6 +1307,20 @@ mod tests {
         );
     }
 
+    fn serve_body(body: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+        local_server(move |listener| {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+        })
+    }
+
     #[test]
     fn cdn_rejection_survives_the_download_and_mp4_reader() {
         let (url, worker) = local_server(|listener| {
@@ -1124,18 +1349,13 @@ mod tests {
     #[test]
     fn download_limits_read_ahead() {
         const BODY: usize = MAX_READ_AHEAD + (4 << 20);
-        let (url, worker) = local_server(|listener| {
-            let (mut socket, _) = listener.accept().unwrap();
-            read_request(&mut socket);
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n").unwrap();
-            socket.write_all(&vec![42; BODY]).unwrap();
-        });
+        let (url, worker) = serve_body(vec![42; BODY]);
         let mut download = Download::start(ureq::Agent::new_with_defaults(), url, 0).unwrap();
-        let (state, ready) = &*download.shared;
+        let (state, ready, _) = &*download.shared;
         let (state, _) = ready
             .wait_timeout_while(guard(state), Duration::from_secs(1), |s| s.end.is_none())
             .unwrap();
-        let read_ahead = state.buf.len();
+        let read_ahead = state.buffered;
         drop(state);
         let mut body = Vec::new();
         download.read_to_end(&mut body).unwrap();
@@ -1152,12 +1372,7 @@ mod tests {
     fn a_capped_download_waits_until_uncapped() {
         const BODY: usize = 4 << 20;
         const CAP: usize = 1 << 20;
-        let (url, worker) = local_server(|listener| {
-            let (mut socket, _) = listener.accept().unwrap();
-            read_request(&mut socket);
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n").unwrap();
-            socket.write_all(&vec![7; BODY]).unwrap();
-        });
+        let (url, worker) = serve_body(vec![7; BODY]);
         let mut download =
             Download::start_capped(ureq::Agent::new_with_defaults(), url, 0, CAP).unwrap();
         let handle = download.canceller();
@@ -1283,13 +1498,17 @@ mod tests {
     fn run(c: &mut Cut, frags: &[Fragment]) -> Vec<u8> {
         let mut out = Vec::new();
         for f in frags {
-            if let Some(index) = c.first_packet(f) {
+            if let Some(index) = c.first_packet(f.decode_time, &f.samples) {
                 if let Some((packet, _)) = c.dropped.take() {
                     out.extend(packet);
                 }
                 for sample in &f.samples[index..] {
                     out.extend_from_slice(&f.data[sample.range.clone()]);
                 }
+            } else if c.preroll
+                && let Some(last) = f.samples.last()
+            {
+                c.dropped = Some((f.data[last.range.clone()].to_vec(), last.duration));
             }
         }
         out
@@ -1359,23 +1578,115 @@ mod tests {
 
     #[test]
     fn device_hires_variant_upgrades_catalog_48k() {
-        let cat48 = Selected::Alac(AlacVariant {
-            url: "https://cat/48.m3u8".into(),
-            rate: 48_000,
-            bits: 24,
-        });
-        let dev192 = Selected::Alac(AlacVariant {
-            url: "https://dev/192.m3u8".into(),
-            rate: 192_000,
-            bits: 24,
-        });
-        let dev48 = Selected::Alac(AlacVariant {
-            url: "https://dev/48.m3u8".into(),
-            rate: 48_000,
-            bits: 24,
-        });
+        let alac = |url: &str, rate| {
+            Selected::Alac(AlacVariant {
+                url: url.into(),
+                rate,
+                bits: 24,
+            })
+        };
+        let (cat48, dev192, dev48) = (
+            alac("https://cat/48.m3u8", 48_000),
+            alac("https://dev/192.m3u8", 192_000),
+            alac("https://dev/48.m3u8", 48_000),
+        );
         assert!(is_better_variant(&dev192, Some(&cat48)));
         assert!(!is_better_variant(&dev48, Some(&cat48)));
         assert!(is_better_variant(&cat48, None));
+    }
+
+    #[test]
+    fn stale_key_retries_mid_batch_from_untouched_ciphertext() {
+        struct FlakyDecryptor {
+            opens: usize,
+            calls: usize,
+            stale_on: usize,
+        }
+        impl SampleDecryptor for FlakyDecryptor {
+            fn open_key(&mut self, _: &str, _: &str) -> Result<()> {
+                self.opens += 1;
+                Ok(())
+            }
+            fn decrypt(&mut self, data: &mut [u8]) -> Result<()> {
+                self.calls += 1;
+                if self.calls == self.stale_on {
+                    // Corrupt buffer before returning StaleKey to verify retry restores ciphertext.
+                    data.fill(0xff);
+                    return Err(Error::StaleKey);
+                }
+                data.iter_mut().for_each(|b| *b ^= 0x5a);
+                Ok(())
+            }
+        }
+        let mp4_box = |kind: &[u8; 4], body: &[u8]| {
+            [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat()
+        };
+        let plain = [[0x11u8; 16], [0x22u8; 16], [0x33u8; 16]];
+        let cipher: Vec<u8> = plain.iter().flatten().map(|b| b ^ 0x5a).collect();
+        let tfhd = mp4_box(b"tfhd", &[0, 2, 0, 0, 0, 0, 0, 1]);
+        let make_moof = |offset: u32| {
+            let trun: Vec<u8> = [0x201, 3, offset, 16, 16, 16]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            mp4_box(
+                b"moof",
+                &mp4_box(b"traf", &[tfhd.clone(), mp4_box(b"trun", &trun)].concat()),
+            )
+        };
+        let moof = make_moof(make_moof(0).len() as u32 + 8);
+        let (url, worker) = serve_body([moof, mp4_box(b"mdat", &cipher)].concat());
+        let download = Download::start(ureq::Agent::new_with_defaults(), url.clone(), 0).unwrap();
+        let init = Init {
+            track_id: 1,
+            timescale: 44_100,
+            codec: *b"alac",
+            sample_rate: 44_100,
+            channels: 2,
+            bits: 16,
+            tenc: Some(fmp4::Tenc {
+                crypt_blocks: 1,
+                skip_blocks: 0,
+                per_sample_iv_size: 0,
+                constant_iv: vec![0; 16],
+                kid: [0; 16],
+            }),
+            default_sample_description_index: 1,
+            default_sample_duration: 1024,
+            ..Init::default()
+        };
+        let canceller = download.canceller();
+        let mut stream = AudioStream {
+            reader: fmp4::Reader::resume(download, init, 0),
+            canceller,
+            codec: Codec::Alac,
+            media: CbcsMedia {
+                file_url: url,
+                key_uris: vec![hls::PREFETCH_KEY.into()],
+                durations: vec![1.0],
+                ranges: vec![(0, 128)],
+                init_range: None,
+            },
+            adam_id: "1".into(),
+            // Sample 0 is delivered in batch 1; samples 1 & 2 share batch 2, failing on sample 2.
+            decryptor: FlakyDecryptor {
+                opens: 0,
+                calls: 0,
+                stale_on: 3,
+            },
+            armed: None,
+            defer_warmup: false,
+            segment: 0,
+            pending: None,
+            batch_data: Vec::new(),
+            decrypt_buf: Vec::new(),
+            cut: cut(0, false),
+        };
+        for expected in plain {
+            assert_eq!(stream.next_packet().unwrap().unwrap(), expected);
+        }
+        assert!(stream.next_packet().unwrap().is_none());
+        assert_eq!(stream.decryptor.opens, 2);
+        worker.join().unwrap();
     }
 }

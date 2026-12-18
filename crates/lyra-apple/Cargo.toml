@@ -13,7 +13,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 ureq = { workspace = true }
-regex = { workspace = true }
 dirs = { workspace = true }
 sha2 = "0.11"
 tempfile = "3"

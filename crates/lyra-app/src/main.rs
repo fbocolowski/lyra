@@ -161,11 +161,8 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed |= s.tick(t, tx);
     changed |= s.tick_downloads(tx);
     changed |= s.tick_updates(tx);
+    s.tick_prefs(t, tx);
     s.sync_desktop(tx);
-    if s.placement_dirty {
-        s.placement_dirty = false;
-        s.save_soon();
-    }
     changed
 }
 
@@ -186,9 +183,9 @@ fn on_placement(s: &mut Lyra, p: WindowPlacement, tx: &mut Tx) -> bool {
     ));
     if s.window != frame {
         s.window = frame;
-        // Coalesce a drag's stream of moves into one write a second later.
-        s.placement_dirty = true;
-        tx.wake_after(Duration::from_secs(1));
+        // Coalesce a drag's stream of moves into one write after the drag settles.
+        s.save_soon();
+        tx.wake_after(Duration::from_millis(650));
     }
     false
 }

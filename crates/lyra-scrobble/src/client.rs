@@ -3,6 +3,7 @@
 //! The request body carries `api_sig` and `sk`. Neither is logged, and neither is the secret
 //! used to build the signature.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -31,6 +32,8 @@ pub(crate) struct NowPlaying {
     pub track_number: Option<u32>,
 }
 
+type Param<'a> = (Cow<'a, str>, Cow<'a, str>);
+
 impl Client {
     pub(crate) fn new(api_base: String, api_key: String, api_secret: String) -> Self {
         Self {
@@ -42,7 +45,7 @@ impl Client {
     }
 
     pub(crate) fn get_token(&self) -> Result<String, ScrobbleError> {
-        let value = self.post(vec![("method".into(), "auth.getToken".into())])?;
+        let value = self.post("auth.getToken", Vec::with_capacity(4))?;
         value
             .get("token")
             .and_then(Value::as_str)
@@ -52,10 +55,8 @@ impl Client {
     }
 
     pub(crate) fn get_session(&self, token: &str) -> Result<String, ScrobbleError> {
-        let value = self.post(vec![
-            ("method".into(), "auth.getSession".into()),
-            ("token".into(), token.to_string()),
-        ])?;
+        let params = vec![(Cow::Borrowed("token"), Cow::Borrowed(token))];
+        let value = self.post("auth.getSession", params)?;
         value
             .pointer("/session/key")
             .and_then(Value::as_str)
@@ -69,20 +70,23 @@ impl Client {
         session_key: &str,
         track: &NowPlaying,
     ) -> Result<(), ScrobbleError> {
-        let mut params = vec![
-            ("method".into(), "track.updateNowPlaying".into()),
-            ("sk".into(), session_key.to_string()),
-            ("artist".into(), track.artist.clone()),
-            ("track".into(), track.track.clone()),
-        ];
-        push_optional(&mut params, "album", &track.album);
+        let mut params: Vec<Param<'_>> = Vec::with_capacity(10);
+        params.push((Cow::Borrowed("sk"), Cow::Borrowed(session_key)));
+        params.push((Cow::Borrowed("artist"), Cow::Borrowed(&track.artist)));
+        params.push((Cow::Borrowed("track"), Cow::Borrowed(&track.track)));
+        if !track.album.is_empty() {
+            params.push((Cow::Borrowed("album"), Cow::Borrowed(&track.album)));
+        }
         if track.duration_secs > 0 {
-            params.push(("duration".into(), track.duration_secs.to_string()));
+            params.push((
+                Cow::Borrowed("duration"),
+                Cow::Owned(track.duration_secs.to_string()),
+            ));
         }
         if let Some(number) = track.track_number {
-            params.push(("trackNumber".into(), number.to_string()));
+            params.push((Cow::Borrowed("trackNumber"), Cow::Owned(number.to_string())));
         }
-        self.post(params).map(|_| ())
+        self.post("track.updateNowPlaying", params).map(|_| ())
     }
 
     pub(crate) fn scrobble(
@@ -90,52 +94,63 @@ impl Client {
         session_key: &str,
         batch: &[QueuedScrobble],
     ) -> Result<(), ScrobbleError> {
-        let mut params = vec![
-            ("method".into(), "track.scrobble".into()),
-            ("sk".into(), session_key.to_string()),
-        ];
-        for (index, item) in batch.iter().enumerate() {
-            params.push((format!("artist[{index}]"), item.artist.clone()));
-            params.push((format!("track[{index}]"), item.track.clone()));
-            params.push((format!("timestamp[{index}]"), item.timestamp.to_string()));
+        let mut params: Vec<Param<'_>> = Vec::with_capacity(batch.len() * 6 + 5);
+        params.push((Cow::Borrowed("sk"), Cow::Borrowed(session_key)));
+        for (i, item) in batch.iter().enumerate() {
+            params.push((
+                Cow::Owned(format!("artist[{i}]")),
+                Cow::Borrowed(&item.artist),
+            ));
+            params.push((
+                Cow::Owned(format!("track[{i}]")),
+                Cow::Borrowed(&item.track),
+            ));
+            params.push((
+                Cow::Owned(format!("timestamp[{i}]")),
+                Cow::Owned(item.timestamp.to_string()),
+            ));
             if !item.album.is_empty() {
-                params.push((format!("album[{index}]"), item.album.clone()));
+                params.push((
+                    Cow::Owned(format!("album[{i}]")),
+                    Cow::Borrowed(&item.album),
+                ));
             }
             if item.duration_secs > 0 {
-                params.push((format!("duration[{index}]"), item.duration_secs.to_string()));
+                params.push((
+                    Cow::Owned(format!("duration[{i}]")),
+                    Cow::Owned(item.duration_secs.to_string()),
+                ));
             }
             if let Some(number) = item.track_number {
-                params.push((format!("trackNumber[{index}]"), number.to_string()));
+                params.push((
+                    Cow::Owned(format!("trackNumber[{i}]")),
+                    Cow::Owned(number.to_string()),
+                ));
             }
         }
-        self.post(params).map(|_| ())
+        self.post("track.scrobble", params).map(|_| ())
     }
 
-    fn post(&self, mut params: Vec<(String, String)>) -> Result<Value, ScrobbleError> {
-        let method = params
-            .iter()
-            .find(|(key, _)| key == "method")
-            .map(|(_, value)| value.clone())
-            .unwrap_or_default();
+    fn post<'a>(
+        &'a self,
+        method: &'static str,
+        mut params: Vec<Param<'a>>,
+    ) -> Result<Value, ScrobbleError> {
         log::debug!("last.fm {method}");
-        params.push(("api_key".into(), self.api_key.clone()));
-        let sig = sign::sign(&params, &self.api_secret);
-        params.push(("api_sig".into(), sig));
-        params.push(("format".into(), "json".into()));
-        self.send(&params)
-    }
-
-    fn send(&self, params: &[(String, String)]) -> Result<Value, ScrobbleError> {
-        let pairs: Vec<(&str, &str)> = params
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
+        params.push((Cow::Borrowed("method"), Cow::Borrowed(method)));
+        params.push((Cow::Borrowed("api_key"), Cow::Borrowed(&self.api_key)));
+        let sig = sign::api_sig(
+            params.iter().map(|(k, v)| (k.as_ref(), v.as_ref())),
+            &self.api_secret,
+        );
+        params.push((Cow::Borrowed("api_sig"), Cow::Owned(sig)));
+        params.push((Cow::Borrowed("format"), Cow::Borrowed("json")));
         let mut response = self
             .agent
             .post(&self.api_base)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/json")
-            .send_form(pairs)
+            .send_form(params.iter().map(|(k, v)| (k.as_ref(), v.as_ref())))
             .map_err(map_ureq)?;
         let status = response.status().as_u16();
         let body = response
@@ -145,12 +160,6 @@ impl Client {
             .read_to_string()
             .map_err(map_ureq)?;
         error::parse_response(status, &body)
-    }
-}
-
-fn push_optional(params: &mut Vec<(String, String)>, key: &str, value: &str) {
-    if !value.is_empty() {
-        params.push((key.to_string(), value.to_string()));
     }
 }
 
@@ -180,6 +189,7 @@ pub(crate) fn auth_url(api_key: &str, token: &str) -> String {
 }
 
 fn percent_encode(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -187,7 +197,6 @@ fn percent_encode(value: &str) -> String {
                 out.push(byte as char);
             }
             _ => {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
                 out.push('%');
                 out.push(HEX[(byte >> 4) as usize] as char);
                 out.push(HEX[(byte & 0x0f) as usize] as char);

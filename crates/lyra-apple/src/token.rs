@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::{USER_AGENT, agent};
+use crate::{USER_AGENT, agent, text};
 
 const BROWSE_URL: &str = "https://music.apple.com/us/browse";
 const PAGE_LIMIT: u64 = 8 * 1024 * 1024;
@@ -19,15 +18,8 @@ const SCRIPT_LIMIT: u64 = 32 * 1024 * 1024;
 const FRESH_SLACK_SECS: u64 = 60 * 60;
 const WEB_PLAY_ISS: &str = "AMPWebPlay";
 
-static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("jwt regex")
-});
-
-static BUNDLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)/assets/index[~-][A-Za-z0-9_-]+\.js").expect("bundle regex"));
-
 static MEMORY: Mutex<Option<CachedToken>> = Mutex::new(None);
-/// Serializes web-bundle scraping so concurrent startup calls share one fetch.
+/// Serializes disk cache load + web-bundle scraping so concurrent startup calls share one fetch.
 static SCRAPE_LOCK: Mutex<()> = Mutex::new(());
 /// Shared agent for static [`fetch_developer_token`] calls so HTML + JS reuse TLS.
 static SHARED_AGENT: LazyLock<ureq::Agent> = LazyLock::new(agent);
@@ -43,20 +35,33 @@ struct TokenFile {
     exp: u64,
 }
 
+#[derive(Deserialize)]
+struct JwtClaims {
+    #[serde(default)]
+    exp: Option<u64>,
+    #[serde(default)]
+    iss: Option<String>,
+}
+
 pub(crate) fn fetch_developer_token() -> lyra_core::Result<String> {
     fetch_developer_token_with(&SHARED_AGENT)
 }
 
 pub(crate) fn fetch_developer_token_with(http: &ureq::Agent) -> lyra_core::Result<String> {
-    let now = unix_now();
-    if let Some(token) = cached(now) {
+    if let Some(token) = memory_cached(unix_now()) {
         return Ok(token);
     }
-    let _guard = SCRAPE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(token) = cached(unix_now()) {
+    let _guard = crate::lock(&SCRAPE_LOCK);
+    let now = unix_now();
+    if let Some(token) = memory_cached(now) {
         return Ok(token);
+    }
+    if let Some(file) = read_cache()
+        && token_fresh(file.exp, now)
+        && contains_jwt(&file.token)
+    {
+        remember(&file.token, file.exp);
+        return Ok(file.token);
     }
     let token = scrape(http)?;
     if let Some(exp) = jwt_exp(&token) {
@@ -73,53 +78,29 @@ pub(crate) fn token_fresh(exp: u64, now: u64) -> bool {
     exp > now.saturating_add(FRESH_SLACK_SECS)
 }
 
-/// Whether a developer token already on the client can be sent as-is.
-///
-/// A JWT inside an hour of `exp` is not reused, signed in or not. Keeping an
-/// expired token paired with the media-user token makes every catalog and
-/// playback call 401 until the process restarts. A token with no `exp` claim
-/// is still sent; the caller cannot tell that it has lapsed.
 #[cfg(test)]
 pub(crate) fn reuse_stored_developer_token(token: &str, _media_user_token: &str, now: u64) -> bool {
     if token.is_empty() {
         return false;
     }
-    match jwt_exp(token) {
-        Some(exp) => token_fresh(exp, now),
-        None => true,
-    }
+    jwt_exp(token).is_none_or(|exp| token_fresh(exp, now))
 }
 
 /// Payload `exp` (unix seconds). No signature check.
 pub(crate) fn jwt_exp(token: &str) -> Option<u64> {
-    let payload = jwt_payload(token)?;
-    payload.get("exp")?.as_u64()
+    jwt_claims(token)?.exp
 }
 
-fn cached(now: u64) -> Option<String> {
-    {
-        let guard = MEMORY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = guard.as_ref()
-            && token_fresh(hit.exp, now)
-        {
-            return Some(hit.token.clone());
-        }
-    }
-    let file = read_cache()?;
-    if token_fresh(file.exp, now) && JWT_RE.is_match(&file.token) {
-        remember(&file.token, file.exp);
-        return Some(file.token);
-    }
-    None
+fn memory_cached(now: u64) -> Option<String> {
+    let guard = crate::lock(&MEMORY);
+    guard
+        .as_ref()
+        .filter(|hit| token_fresh(hit.exp, now))
+        .map(|hit| hit.token.clone())
 }
 
 fn remember(token: &str, exp: u64) {
-    let mut guard = MEMORY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = Some(CachedToken {
+    *crate::lock(&MEMORY) = Some(CachedToken {
         token: token.to_string(),
         exp,
     });
@@ -129,47 +110,124 @@ fn scrape(http: &ureq::Agent) -> lyra_core::Result<String> {
     let html = get_text(http, BROWSE_URL, PAGE_LIMIT)?;
     let path = bundle_path(&html)
         .ok_or_else(|| lyra_core::Error::Other("web player script not found".into()))?;
-    let script_url = format!("https://music.apple.com{path}");
-    let js = get_text(http, &script_url, SCRIPT_LIMIT)?;
+    let js = get_text(
+        http,
+        &format!("https://music.apple.com{path}"),
+        SCRIPT_LIMIT,
+    )?;
     select_developer_token(&js)
         .ok_or_else(|| lyra_core::Error::Other(format!("developer token not found in {path}")))
 }
 
+#[inline]
+fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Length of a JWT matching `eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`
+/// starting at index 0 of `input`, or `0` if none matches.
+pub(crate) fn jwt_span(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    if !bytes.starts_with(b"eyJ") {
+        return 0;
+    }
+    let mut i = 3;
+    let mut seg_len = 0usize;
+    let mut dots = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_b64url(b) {
+            seg_len += 1;
+            i += 1;
+        } else if b == b'.' && dots < 2 && seg_len > 0 {
+            dots += 1;
+            seg_len = 0;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if dots == 2 && seg_len > 0 { i } else { 0 }
+}
+
+fn contains_jwt(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(pos) = rest.find("eyJ") {
+        let tail = &rest[pos..];
+        if jwt_span(tail) > 0 {
+            return true;
+        }
+        rest = &tail[3..];
+    }
+    false
+}
+
 pub(crate) fn select_developer_token(js: &str) -> Option<String> {
     let mut fallback = None;
-    for hit in JWT_RE.find_iter(js) {
-        let token = hit.as_str();
-        let Some(payload) = jwt_payload(token) else {
+    let mut rest = js;
+    while let Some(pos) = rest.find("eyJ") {
+        let tail = &rest[pos..];
+        let len = jwt_span(tail);
+        if len == 0 {
+            rest = &tail[3..];
+            continue;
+        }
+        let token = &tail[..len];
+        rest = &tail[len..];
+        let Some(claims) = jwt_claims(token) else {
             continue;
         };
-        if payload.get("exp").and_then(|v| v.as_u64()).is_none() {
+        if claims.exp.is_none() {
             continue;
         }
         if fallback.is_none() {
             fallback = Some(token.to_string());
         }
-        if payload.get("iss").and_then(|v| v.as_str()) == Some(WEB_PLAY_ISS) {
+        if claims.iss.as_deref() == Some(WEB_PLAY_ISS) {
             return Some(token.to_string());
         }
     }
     fallback
 }
 
+/// Scans HTML for `(?i)/assets/index[~-][A-Za-z0-9_-]+\.js`, preferring `index~`.
 fn bundle_path(html: &str) -> Option<String> {
+    const PREFIX: &str = "/assets/index";
     let mut fallback = None;
-    for hit in BUNDLE_RE.find_iter(html) {
-        let path = hit.as_str();
-        if path.contains("index~") {
-            return Some(path.to_string());
+    let mut rest = html;
+    while let Some(pos) = text::find_ignore_ascii_case(rest, PREFIX) {
+        let tail = &rest[pos..];
+        let bytes = tail.as_bytes();
+        if bytes.len() > PREFIX.len() + 4 && matches!(bytes[PREFIX.len()], b'~' | b'-') {
+            let mut end = PREFIX.len() + 1;
+            while end < bytes.len() && is_b64url(bytes[end]) {
+                end += 1;
+            }
+            if end > PREFIX.len() + 1
+                && bytes
+                    .get(end..end + 3)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b".js"))
+            {
+                let path = &tail[..end + 3];
+                if bytes[PREFIX.len()] == b'~' && &tail[7..13] == "/index" {
+                    return Some(path.to_string());
+                }
+                if path.contains("index~") {
+                    return Some(path.to_string());
+                }
+                if fallback.is_none() {
+                    fallback = Some(path.to_string());
+                }
+                rest = &tail[end + 3..];
+                continue;
+            }
         }
-        if fallback.is_none() {
-            fallback = Some(path.to_string());
-        }
+        rest = &tail[PREFIX.len()..];
     }
     fallback
 }
 
-fn jwt_payload(token: &str) -> Option<serde_json::Value> {
+fn jwt_claims(token: &str) -> Option<JwtClaims> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64url_decode(payload)?;
     serde_json::from_slice(&bytes).ok()
@@ -200,8 +258,7 @@ pub(crate) fn base64url_decode(input: &str) -> Option<Vec<u8>> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            let decoded = (buf >> bits) & 0xff;
-            out.push(decoded as u8);
+            out.push(((buf >> bits) & 0xff) as u8);
             buf &= (1 << bits) - 1;
         }
     }
@@ -236,8 +293,7 @@ fn cache_path() -> Option<PathBuf> {
 }
 
 fn read_cache() -> Option<TokenFile> {
-    let path = cache_path()?;
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = std::fs::read(cache_path()?).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -295,19 +351,19 @@ mod tests {
 
     #[test]
     fn fixture_jwt_exp() {
-        let raw = crate::fixture("jwt.json");
-        let file: serde_json::Value = serde_json::from_str(&raw).expect("jwt fixture");
+        let file: serde_json::Value = serde_json::from_str(&crate::fixture("jwt.json")).unwrap();
         let token = file["token"].as_str().expect("token");
         let exp = jwt_exp(token).expect("exp");
         assert_eq!(exp, file["exp"].as_u64().expect("fixture exp"));
         assert_eq!(exp, 1_893_456_000);
-        let payload = jwt_payload(token).expect("payload");
-        assert_eq!(payload["iss"].as_str(), Some("AMPWebPlay"));
+        assert_eq!(
+            jwt_claims(token).unwrap().iss.as_deref(),
+            Some("AMPWebPlay")
+        );
     }
 
     #[test]
     fn alg_first_jwt_also_decodes() {
-        // `{"alg":"ES256",…}` encodes to the `eyJh…` shape called out in the crate contract.
         let token = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJBTVBXZWJQbGF5IiwiZXhwIjoxODkzNDU2MDAwfQ.bm90LWEtcmVhbC1zaWduYXR1cmU";
         assert!(token.starts_with("eyJh"));
         assert_eq!(jwt_exp(token), Some(1_893_456_000));
@@ -316,13 +372,12 @@ mod tests {
     #[test]
     fn prefers_web_play_issuer() {
         let decoy = "eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.eyJpc3MiOiJvdGhlciIsImV4cCI6MX0.e30";
-        let web = crate::fixture("jwt.json");
-        let file: serde_json::Value = serde_json::from_str(&web).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&crate::fixture("jwt.json")).unwrap();
         let web = file["token"].as_str().unwrap();
         let js = format!(r#"const other="{decoy}";const $a="{web}";"#);
         let picked = select_developer_token(&js).expect("token");
         assert_eq!(
-            jwt_payload(&picked).unwrap()["iss"].as_str(),
+            jwt_claims(&picked).unwrap().iss.as_deref(),
             Some("AMPWebPlay")
         );
         assert_ne!(picked, decoy);

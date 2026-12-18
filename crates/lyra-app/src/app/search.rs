@@ -8,14 +8,15 @@ use super::{Load, Lyra, Page};
 const RECENT_SEARCH_LIMIT: usize = 8;
 
 /// Newest query first. Blank input is ignored. A repeat moves to the front.
-fn remember_search(recent: &mut Vec<String>, query: &str) {
+fn remember_search(recent: &mut Vec<String>, query: &str) -> bool {
     let query = query.trim();
-    if query.is_empty() {
-        return;
+    if query.is_empty() || recent.first().is_some_and(|first| first == query) {
+        return false;
     }
     recent.retain(|saved| !saved.eq_ignore_ascii_case(query));
     recent.insert(0, query.to_string());
     recent.truncate(RECENT_SEARCH_LIMIT);
+    true
 }
 
 impl Lyra {
@@ -113,9 +114,7 @@ impl Lyra {
 
     /// Remembers a submitted query. Live typing does not call this.
     fn note_search(&mut self, query: &str) {
-        let before = self.recent_searches.clone();
-        remember_search(&mut self.recent_searches, query);
-        if self.recent_searches != before {
+        if remember_search(&mut self.recent_searches, query) {
             self.save_soon();
         }
     }
@@ -159,22 +158,15 @@ impl Lyra {
         }
         match r {
             Ok(res) => {
-                for i in &res.top {
-                    self.want_art(i.artwork(), crate::art::SMALL);
-                }
-                for a in &res.albums {
-                    self.want_art(a.artwork.as_ref(), crate::art::SMALL);
-                }
-                for art in res
-                    .songs
+                let arts = res
+                    .top
                     .iter()
-                    .take(5)
-                    .map(|t| &t.artwork)
-                    .chain(res.playlists.iter().map(|p| &p.artwork))
-                    .chain(res.artists.iter().map(|a| &a.artwork))
-                {
-                    self.want_art(art.as_ref(), crate::art::SMALL);
-                }
+                    .map(Item::artwork)
+                    .chain(res.albums.iter().map(|a| a.artwork.as_ref()))
+                    .chain(res.songs.iter().take(5).map(|t| t.artwork.as_ref()))
+                    .chain(res.playlists.iter().map(|p| p.artwork.as_ref()))
+                    .chain(res.artists.iter().map(|a| a.artwork.as_ref()));
+                self.want_arts(arts, crate::art::SMALL, 20);
                 self.results = Load::Ready(res);
                 self.results_for = q;
             }

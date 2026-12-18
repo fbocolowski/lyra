@@ -276,15 +276,26 @@ mod linux {
         drop(held.logind);
     }
 
+    const GNOME: (&str, &str, &str) = (
+        "org.gnome.SessionManager",
+        "/org/gnome/SessionManager",
+        "org.gnome.SessionManager",
+    );
+    const POWER: (&str, &str, &str) = (
+        "org.freedesktop.PowerManagement",
+        "/org/freedesktop/PowerManagement/Inhibit",
+        "org.freedesktop.PowerManagement.Inhibit",
+    );
+
     fn inhibit_desktop(conn: &Connection) -> Option<Desktop> {
         let gnome = || -> zbus::Result<Desktop> {
-            let proxy = gnome_proxy(conn)?;
-            let cookie = proxy.call("Inhibit", &(APP, 0u32, super::REASON, INHIBIT_SUSPEND))?;
+            let cookie = Proxy::new(conn, GNOME.0, GNOME.1, GNOME.2)?
+                .call("Inhibit", &(APP, 0u32, super::REASON, INHIBIT_SUSPEND))?;
             Ok(Desktop::Gnome(cookie))
         };
         let power = || -> zbus::Result<Desktop> {
-            let proxy = power_proxy(conn)?;
-            let cookie = proxy.call("Inhibit", &("Lyra", super::REASON))?;
+            let cookie = Proxy::new(conn, POWER.0, POWER.1, POWER.2)?
+                .call("Inhibit", &("Lyra", super::REASON))?;
             Ok(Desktop::PowerManagement(cookie))
         };
         let portal = || -> zbus::Result<Desktop> {
@@ -295,12 +306,13 @@ mod linux {
                 "org.freedesktop.portal.Inhibit",
             )?;
             let options = HashMap::from([("reason", Value::from(super::REASON))]);
-            let handle = proxy.call("Inhibit", &("", INHIBIT_SUSPEND, options))?;
-            Ok(Desktop::Portal(handle))
+            Ok(Desktop::Portal(
+                proxy.call("Inhibit", &("", INHIBIT_SUSPEND, options))?,
+            ))
         };
         let tries: [(&str, &dyn Fn() -> zbus::Result<Desktop>); 3] = [
-            ("org.gnome.SessionManager", &gnome),
-            ("org.freedesktop.PowerManagement", &power),
+            (GNOME.0, &gnome),
+            (POWER.0, &power),
             ("org.freedesktop.portal.Inhibit", &portal),
         ];
         for (name, inhibit) in tries {
@@ -317,8 +329,12 @@ mod linux {
 
     fn release_desktop(conn: &Connection, desktop: Desktop) -> zbus::Result<()> {
         match desktop {
-            Desktop::Gnome(cookie) => gnome_proxy(conn)?.call("Uninhibit", &(cookie,)),
-            Desktop::PowerManagement(cookie) => power_proxy(conn)?.call("UnInhibit", &(cookie,)),
+            Desktop::Gnome(cookie) => {
+                Proxy::new(conn, GNOME.0, GNOME.1, GNOME.2)?.call("Uninhibit", &(cookie,))
+            }
+            Desktop::PowerManagement(cookie) => {
+                Proxy::new(conn, POWER.0, POWER.1, POWER.2)?.call("UnInhibit", &(cookie,))
+            }
             Desktop::Portal(handle) => Proxy::new(
                 conn,
                 "org.freedesktop.portal.Desktop",
@@ -329,38 +345,17 @@ mod linux {
         }
     }
 
-    fn gnome_proxy(conn: &Connection) -> zbus::Result<Proxy<'static>> {
-        Proxy::new(
-            conn,
-            "org.gnome.SessionManager",
-            "/org/gnome/SessionManager",
-            "org.gnome.SessionManager",
-        )
-    }
-
-    fn power_proxy(conn: &Connection) -> zbus::Result<Proxy<'static>> {
-        Proxy::new(
-            conn,
-            "org.freedesktop.PowerManagement",
-            "/org/freedesktop/PowerManagement/Inhibit",
-            "org.freedesktop.PowerManagement.Inhibit",
-        )
-    }
-
     /// The lock lasts while the returned descriptor is open.
     fn inhibit_logind(conn: &Connection) -> Option<OwnedFd> {
-        let lock = || -> zbus::Result<OwnedFd> {
-            let proxy = Proxy::new(
-                conn,
-                "org.freedesktop.login1",
-                "/org/freedesktop/login1",
-                "org.freedesktop.login1.Manager",
-            )?;
-            proxy.call("Inhibit", &("sleep", "Lyra", super::REASON, "block-weak"))
-        };
-        lock()
-            .map_err(|e| log::debug!("keep-awake: logind block-weak sleep lock unavailable: {e}"))
-            .ok()
+        Proxy::new(
+            conn,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .and_then(|p| p.call("Inhibit", &("sleep", "Lyra", super::REASON, "block-weak")))
+        .map_err(|e| log::debug!("keep-awake: logind block-weak sleep lock unavailable: {e}"))
+        .ok()
     }
 }
 

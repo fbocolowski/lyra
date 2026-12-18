@@ -1,64 +1,45 @@
-//! Album relationship views.
-//!
-//! Documented on
-//! [Albums.Views](https://developer.apple.com/documentation/applemusicapi/albums/views-data.dictionary):
-//! `appears-on`, `other-versions`, `related-albums`, `related-videos`.
-//! `related-albums` is the "You Might Also Like" shelf. `other-versions` is deluxe,
-//! remaster, and the other editions. "More by {Artist}" is not an album view; the
-//! client loads it from the artist's albums relationship.
-//!
-//! Song credits use `attributes.composerName` (present on
-//! [Get a Catalog Song](https://developer.apple.com/documentation/applemusicapi/get-a-catalog-song))
-//! and, when that is missing, the names on the `composers` relationship
-//! ([Songs.Relationships](https://developer.apple.com/documentation/applemusicapi/songs/relationships-data.dictionary)).
-//! Apple documents no credits view and no songwriter attribute.
+//! Album relationship views (`related-albums`, `other-versions`).
+
+use std::collections::HashSet;
 
 use lyra_core::Album;
-use serde_json::Value;
 
 use crate::map;
+use crate::wire::{RawResource, RawViews};
 
 /// `views` query for [`crate::AppleMusic`]'s album fetch.
 pub(crate) const VIEWS: &str = "related-albums,other-versions";
 
-pub(crate) fn apply(album: &mut Album, value: &Value) {
-    album.related = albums_from_view(value, "related-albums", &album.id);
-    album.other_versions = albums_from_view(value, "other-versions", &album.id);
+pub(crate) fn apply(album: &mut Album, views: RawViews) {
+    album.related = albums_from_vec(views.related_albums.data, &album.id);
+    album.other_versions = albums_from_vec(views.other_versions.data, &album.id);
 }
 
-/// Albums in one relationship view. Uses summary mapping so nested `views` and
-/// tracks are skipped directly without cloning JSON trees.
-pub(crate) fn albums_from_view(root: &Value, view: &str, skip_id: &str) -> Vec<Album> {
-    let Some(items) = pointer_data(root, view).and_then(Value::as_array) else {
-        return Vec::new();
-    };
+/// Summary-maps albums from one relationship view, skipping `skip_id` and duplicates in O(N).
+pub(crate) fn albums_from_vec(items: Vec<RawResource>, skip_id: &str) -> Vec<Album> {
+    let mut seen = HashSet::with_capacity(items.len());
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or("albums");
-        if kind != "albums" && kind != "library-albums" {
+        if !item.kind.is_empty() && item.kind != "albums" && item.kind != "library-albums" {
             continue;
         }
-        let Some(album) = map::map_album_summary(item) else {
+        let Some(album) = map::into_album(item, false) else {
             continue;
         };
         if album.id.is_empty() || album.title.is_empty() || album.id == skip_id {
             continue;
         }
-        if out.iter().any(|have: &Album| have.id == album.id) {
-            continue;
+        if seen.insert(album.id.clone()) {
+            out.push(album);
         }
-        out.push(album);
     }
     out
-}
-
-pub(crate) fn pointer_data<'a>(root: &'a Value, view: &str) -> Option<&'a Value> {
-    root.get("views")?.get(view)?.get("data")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn resource(name: &str) -> Value {
         let value: Value = serde_json::from_str(&crate::fixture(name)).unwrap();

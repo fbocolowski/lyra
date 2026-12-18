@@ -78,7 +78,12 @@ struct Record {
 }
 
 impl Record {
+    #[cfg(test)]
     fn payload(&self, creds: &Credentials, now: u64) -> Value {
+        self.payload_with_offset(creds, now, jiff::ZonedDateTime::now().offset().seconds())
+    }
+
+    fn payload_with_offset(&self, creds: &Credentials, now: u64, utc_offset: i32) -> Value {
         let s = &self.segment;
         let mut ids = json!({});
         if s.id.starts_with("i.") {
@@ -113,7 +118,7 @@ impl Record {
             "ids": ids, "container-type": kind, "type": 1, "media-type": u8::from(s.video),
             "developer-token": creds.developer_token, "user-token": creds.media_user_token,
             "store-front": creds.storefront, "source-type": 10, "feature-name": "music_kit-integration",
-            "utc-offset-in-seconds": jiff::ZonedDateTime::now().offset().seconds(),
+            "utc-offset-in-seconds": utc_offset,
             "persistent-id": self.persistent_id, "event-type": u8::from(self.end.is_none()),
             "start-position-in-milliseconds": s.start_ms,
             "media-duration-in-milliseconds": s.duration_ms,

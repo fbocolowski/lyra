@@ -2,12 +2,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use lyra_core::{Album, Artist, LibraryAdd, Lyrics, Playlist, RadioHome, Shelf, Track};
+use lyra_core::{Album, Item, LibraryAdd, Lyrics, Playlist, RadioHome, Shelf, Track};
 
 use super::{LibTab, Load, Lyra, Page, apply_track_order, startup};
 use crate::sort::{AlbumSort, ArtistSort, SongSort};
 
 const PAGE_CACHE: usize = 24;
+/// Screenful cap for eager artwork prefetch; offscreen covers load lazily via `on_visible`.
+const ART_PREFETCH_CAP: usize = 24;
 
 /// Loading and Ready are kept. Idle and Failed run again the next time the page is opened,
 /// so a dropped connection is not stuck until the process restarts.
@@ -18,39 +20,105 @@ fn load_kept<T>(load: &Load<T>) -> bool {
 /// Lyrics kept in memory. Each transcript is the full TTML document, so this is capped.
 const LYRIC_CAP: usize = 32;
 
-fn library_mark(kind: LibraryAdd, id: &str) -> String {
-    let prefix = match kind {
+fn library_prefix(kind: LibraryAdd) -> &'static str {
+    match kind {
         LibraryAdd::Song => "song",
         LibraryAdd::Album => "album",
         LibraryAdd::Playlist => "playlist",
         LibraryAdd::MusicVideo => "music-video",
-    };
-    format!("{prefix}:{}", id.trim())
+    }
 }
+
+fn library_mark(kind: LibraryAdd, id: &str) -> String {
+    format!("{}:{}", library_prefix(kind), id.trim())
+}
+
+/// Zero-allocation lookup for small session sets (the common case), O(1) fallback for large sets.
+fn has_library_mark(set: &HashSet<String>, kind: LibraryAdd, id: &str) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let id = id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    if set.len() <= 32 {
+        let prefix = library_prefix(kind);
+        let len = prefix.len() + 1 + id.len();
+        set.iter().any(|entry| {
+            entry.len() == len
+                && entry.as_bytes()[prefix.len()] == b':'
+                && entry.starts_with(prefix)
+                && entry.ends_with(id)
+        })
+    } else {
+        set.contains(&library_mark(kind, id))
+    }
+}
+
+fn track_kind(track: &Track) -> LibraryAdd {
+    if track.is_music_video {
+        LibraryAdd::MusicVideo
+    } else {
+        LibraryAdd::Song
+    }
+}
+
+fn page_has_id(page: &Page, id: &str) -> bool {
+    matches!(page, Page::Album(p) | Page::Playlist(p) | Page::Artist(p) | Page::Genre(p) if p == id)
+}
+
+type PageSlot<'a, T> = (
+    &'a mut HashMap<String, Load<T>>,
+    &'a mut VecDeque<String>,
+    &'a Page,
+    &'a [Page],
+    Option<&'a str>,
+);
 
 fn touch_lru<T>(
     map: &mut HashMap<String, Load<T>>,
     order: &mut VecDeque<String>,
+    cap: usize,
     id: &str,
-    protected: &HashSet<String>,
+    protected: impl Fn(&str) -> bool,
 ) {
     order.retain(|key| key != id);
     order.push_back(id.to_string());
     let mut spun = 0;
-    while order.len() > PAGE_CACHE && spun <= order.len() {
+    while order.len() > cap && spun <= order.len() {
         spun += 1;
         let Some(old) = order.pop_front() else {
             break;
         };
-        if protected.contains(&old) {
+        if protected(&old) {
             order.push_back(old);
-            if order.iter().all(|key| protected.contains(key)) {
+            if order.iter().all(|key| protected(key)) {
                 break;
             }
             continue;
         }
         map.remove(&old);
     }
+}
+
+fn touch_page<T>(
+    map: &mut HashMap<String, Load<T>>,
+    order: &mut VecDeque<String>,
+    id: &str,
+    page: &Page,
+    back: &[Page],
+    extra: Option<&str>,
+) {
+    touch_lru(map, order, PAGE_CACHE, id, |k| {
+        extra == Some(k) || page_has_id(page, k) || back.iter().any(|p| page_has_id(p, k))
+    });
+}
+
+macro_rules! page_slot {
+    ($map:ident, $lru:ident) => {
+        |s: &mut Self| (&mut s.$map, &mut s.lrus.$lru, &s.page, &s.back, None)
+    };
 }
 
 impl Lyra {
@@ -61,119 +129,64 @@ impl Lyra {
         Load::from(r)
     }
 
-    fn touch_album(&mut self, id: &str) {
-        let protected = self.protected_page_ids();
-        touch_lru(&mut self.albums, &mut self.album_lru, id, &protected);
+    fn album_slot(s: &mut Self) -> PageSlot<'_, Album> {
+        (&mut s.albums, &mut s.lrus.albums, &s.page, &s.back, None)
     }
 
-    fn touch_playlist(&mut self, id: &str) {
-        let protected = self.protected_page_ids();
-        touch_lru(&mut self.playlists, &mut self.playlist_lru, id, &protected);
+    fn on_library_tab(&self, tab: LibTab) -> bool {
+        self.sync || self.page == Page::Library(tab)
     }
 
-    fn touch_artist(&mut self, id: &str) {
-        let protected = self.protected_page_ids();
-        touch_lru(&mut self.artists, &mut self.artist_lru, id, &protected);
-    }
-
-    fn touch_genre(&mut self, id: &str) {
-        let protected = self.protected_page_ids();
-        touch_lru(&mut self.genre_pages, &mut self.genre_lru, id, &protected);
-    }
-
-    fn touch_lib_artist(&mut self, id: &str) {
-        let mut protected = self.protected_page_ids();
-        if let Some(selected) = &self.library_artist_id {
-            protected.insert(selected.clone());
-        }
-        touch_lru(
-            &mut self.lib_artist_detail,
-            &mut self.lib_artist_lru,
-            id,
-            &protected,
+    fn want_shelf_art(&mut self, shelves: &[Shelf]) {
+        self.want_arts(
+            shelves
+                .iter()
+                .flat_map(|sh| sh.items.iter().take(8))
+                .map(Item::artwork),
+            crate::art::SMALL,
+            ART_PREFETCH_CAP,
         );
-    }
-
-    fn protected_page_ids(&self) -> HashSet<String> {
-        let mut ids = HashSet::new();
-        for page in self.back.iter().chain(std::iter::once(&self.page)) {
-            if let Page::Album(id) | Page::Playlist(id) | Page::Artist(id) | Page::Genre(id) = page
-            {
-                ids.insert(id.clone());
-            }
-        }
-        ids
     }
 
     /// Re-runs the load for the page that failed. Failed slots are not kept, so this
     /// is also what a later visit would do.
     pub fn retry_load(&mut self) {
-        match self.page.clone() {
-            Page::Home => {
-                self.home = Load::Idle;
-                self.load_home();
-            }
+        let page = self.page.clone();
+        match &page {
+            Page::Home => self.home = Load::Idle,
             Page::Search => {
                 self.results = Load::Idle;
                 self.search_now(true);
+                return;
             }
-            Page::Library(LibTab::Recent) => {
-                self.recent = Load::Idle;
-                self.load_recent();
-            }
-            Page::Library(LibTab::Albums) => {
-                self.lib_albums = Load::Idle;
-                self.load_library_albums();
-            }
-            Page::Library(LibTab::Songs) => {
-                self.lib_songs = Load::Idle;
-                self.load_library_songs();
-            }
-            Page::Library(LibTab::Downloaded) => {
-                self.downloads.collections = Load::Idle;
-                self.load_downloads();
-            }
-            Page::Library(LibTab::Playlists) => {
-                self.lib_playlists = Load::Idle;
-                self.load_library_playlists();
-            }
-            Page::Library(LibTab::Artists) => {
-                self.lib_artists = Load::Idle;
-                self.load_library_artists();
-            }
-            Page::Library(LibTab::MadeForYou) => {
-                self.made_for_you = Load::Idle;
-                self.load_made_for_you();
-            }
+            Page::Library(LibTab::Recent) => self.recent = Load::Idle,
+            Page::Library(LibTab::Albums) => self.lib_albums = Load::Idle,
+            Page::Library(LibTab::Songs) => self.lib_songs = Load::Idle,
+            Page::Library(LibTab::Downloaded) => self.downloads.collections = Load::Idle,
+            Page::Library(LibTab::Playlists) => self.lib_playlists = Load::Idle,
+            Page::Library(LibTab::Artists) => self.lib_artists = Load::Idle,
+            Page::Library(LibTab::MadeForYou) => self.made_for_you = Load::Idle,
             Page::Album(id) => {
                 self.albums.insert(id.clone(), Load::Idle);
-                self.load_album(&id);
             }
             Page::Playlist(id) => {
                 self.playlists.insert(id.clone(), Load::Idle);
-                self.load_playlist(&id);
             }
             Page::Artist(id) => {
                 self.artists.insert(id.clone(), Load::Idle);
-                self.load_artist(&id);
             }
             Page::Settings => {
                 self.settings.lossless = Load::Idle;
                 self.refresh_lossless();
+                return;
             }
-            Page::Radio => {
-                self.radio = Load::Idle;
-                self.load_radio();
-            }
-            Page::Browse => {
-                self.browse = Load::Idle;
-                self.load_browse();
-            }
+            Page::Radio => self.radio = Load::Idle,
+            Page::Browse => self.browse = Load::Idle,
             Page::Genre(id) => {
                 self.genre_pages.insert(id.clone(), Load::Idle);
-                self.load_genre(&id);
             }
         }
+        self.ensure_page(&page);
     }
 
     pub fn can_favorite(&self, track: &Track) -> bool {
@@ -249,16 +262,7 @@ impl Lyra {
     }
 
     pub fn track_in_library(&self, track: &Track) -> bool {
-        let id = track.id.trim();
-        if id.is_empty() {
-            return false;
-        }
-        let kind = if track.is_music_video {
-            LibraryAdd::MusicVideo
-        } else {
-            LibraryAdd::Song
-        };
-        track.in_library || self.library_added.contains(&library_mark(kind, id))
+        track.in_library || has_library_mark(&self.library_added, track_kind(track), &track.id)
     }
 
     pub fn album_in_library(&self, album: &Album) -> bool {
@@ -270,8 +274,7 @@ impl Lyra {
         if id.is_empty() {
             return false;
         }
-        self.library_added
-            .contains(&library_mark(LibraryAdd::Album, id))
+        has_library_mark(&self.library_added, LibraryAdd::Album, id)
             || self
                 .albums
                 .get(id)
@@ -289,9 +292,7 @@ impl Lyra {
             return false;
         }
         id.starts_with("p.")
-            || self
-                .library_added
-                .contains(&library_mark(LibraryAdd::Playlist, id))
+            || has_library_mark(&self.library_added, LibraryAdd::Playlist, id)
             || self
                 .playlists
                 .get(id)
@@ -300,15 +301,9 @@ impl Lyra {
     }
 
     pub fn add_track_to_library(&mut self, track: &Track) {
-        if self.track_in_library(track) {
-            return;
+        if !self.track_in_library(track) {
+            self.add_library(track_kind(track), &track.id, Vec::new());
         }
-        let kind = if track.is_music_video {
-            LibraryAdd::MusicVideo
-        } else {
-            LibraryAdd::Song
-        };
-        self.add_library(kind, &track.id, Vec::new());
     }
 
     pub fn add_album_to_library(&mut self, id: &str) {
@@ -320,15 +315,8 @@ impl Lyra {
                 album
                     .tracks
                     .iter()
-                    .filter(|track| !track.id.trim().is_empty())
-                    .map(|track| {
-                        let kind = if track.is_music_video {
-                            LibraryAdd::MusicVideo
-                        } else {
-                            LibraryAdd::Song
-                        };
-                        (kind, track.id.clone())
-                    })
+                    .filter(|t| !t.id.trim().is_empty())
+                    .map(|t| (track_kind(t), t.id.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -397,15 +385,9 @@ impl Lyra {
 
     fn already_in_library(&self, kind: LibraryAdd, id: &str) -> bool {
         match kind {
-            LibraryAdd::Song => self.track_in_library(&Track {
-                id: id.into(),
-                ..Track::default()
-            }),
-            LibraryAdd::MusicVideo => self.track_in_library(&Track {
-                id: id.into(),
-                is_music_video: true,
-                ..Track::default()
-            }),
+            LibraryAdd::Song | LibraryAdd::MusicVideo => {
+                has_library_mark(&self.library_added, kind, id)
+            }
             LibraryAdd::Album => self.album_id_in_library(id),
             LibraryAdd::Playlist => self.playlist_id_in_library(id),
         }
@@ -496,10 +478,10 @@ impl Lyra {
         if epoch != self.catalog_gen || request != self.home_request {
             return false;
         }
-        if let Ok(shelves) = &r {
-            for item in shelves.iter().flat_map(|sh| sh.items.iter()) {
-                self.want_art(item.artwork(), crate::art::SMALL);
-            }
+        if let Ok(shelves) = &r
+            && (self.sync || self.page == Page::Home)
+        {
+            self.want_shelf_art(shelves);
         }
         let success = r.is_ok();
         let next = self.catalog_load(r);
@@ -509,383 +491,370 @@ impl Lyra {
         true
     }
 
-    pub fn load_radio(&mut self) {
-        if load_kept(&self.radio) {
+    fn spawn_slot<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        slot: fn(&mut Self) -> &mut Load<T>,
+        fetch: fn(&crate::backend::Backend) -> lyra_core::Result<T>,
+        on_ready: fn(&mut Self, &T),
+    ) {
+        if load_kept(slot(self)) {
             return;
         }
-        self.radio = Load::Loading;
-        self.spawn(
+        *slot(self) = Load::Loading;
+        self.spawn(name, fetch, move |s, r| {
+            if let Ok(v) = &r {
+                on_ready(s, v);
+            }
+            *slot(s) = s.catalog_load(r);
+            true
+        });
+    }
+
+    pub fn load_radio(&mut self) {
+        self.spawn_slot(
             "radio",
+            |s| &mut s.radio,
             |be| be.catalog.radio(),
-            |s, result| {
-                if let Ok(home) = &result {
-                    s.prefetch_radio_art(home);
-                }
-                s.radio = Load::from(result);
-                true
+            |s, home: &RadioHome| {
+                let stations = home
+                    .live
+                    .iter()
+                    .chain(&home.personal)
+                    .chain(&home.recent)
+                    .chain(home.genres.iter().flat_map(|g| g.stations.iter()));
+                s.want_arts(
+                    stations.map(|st| st.artwork.as_ref()),
+                    crate::art::SMALL,
+                    ART_PREFETCH_CAP,
+                );
             },
         );
     }
 
-    fn prefetch_radio_art(&mut self, home: &RadioHome) {
-        let stations = home
-            .live
-            .iter()
-            .chain(home.personal.iter())
-            .chain(home.recent.iter());
-        for station in stations {
-            self.want_art(station.artwork.as_ref(), crate::art::SMALL);
-        }
-        for genre in &home.genres {
-            for station in &genre.stations {
-                self.want_art(station.artwork.as_ref(), crate::art::SMALL);
-            }
-        }
-    }
-
     pub fn load_browse(&mut self) {
-        if load_kept(&self.browse) {
-            return;
-        }
-        self.browse = Load::Loading;
-        self.spawn(
+        self.spawn_slot(
             "browse",
+            |s| &mut s.browse,
             |be| be.catalog.browse(),
-            |s, r| {
-                if let Ok(page) = &r {
-                    for item in page.charts.iter().flat_map(|shelf| shelf.items.iter()) {
-                        s.want_art(item.artwork(), crate::art::SMALL);
-                    }
-                    if !matches!(s.genres, Load::Ready(_)) {
-                        s.genres = Load::Ready(page.genres.clone());
-                    }
+            |s, page| {
+                s.want_shelf_art(&page.charts);
+                if !matches!(s.genres, Load::Ready(_)) {
+                    s.genres = Load::Ready(page.genres.clone());
                 }
-                s.browse = s.catalog_load(r);
-                true
             },
         );
     }
 
     pub fn load_genres(&mut self) {
-        if load_kept(&self.genres) {
-            return;
-        }
-        self.genres = Load::Loading;
-        self.spawn(
+        self.spawn_slot(
             "genres",
+            |s| &mut s.genres,
             |be| be.catalog.genres(),
-            |s, r| {
-                s.genres = s.catalog_load(r);
-                true
+            |_, _| {},
+        );
+    }
+
+    fn finish_cached<T>(
+        &mut self,
+        epoch: u64,
+        id: String,
+        mut r: lyra_core::Result<T>,
+        slot: fn(&mut Self) -> PageSlot<'_, T>,
+        on_ready: impl FnOnce(&mut Self, &str, &mut T),
+    ) -> bool {
+        if epoch != self.catalog_gen {
+            return false;
+        }
+        if let Ok(v) = &mut r {
+            on_ready(self, &id, v);
+        }
+        let load = self.catalog_load(r);
+        let (map, order, page, back, extra) = slot(self);
+        map.insert(id.clone(), load);
+        touch_page(map, order, &id, page, back, extra);
+        true
+    }
+
+    fn spawn_cached_load<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        id: &str,
+        slot: fn(&mut Self) -> PageSlot<'_, T>,
+        fetch: fn(&crate::backend::Backend, &str) -> lyra_core::Result<T>,
+        on_ready: fn(&mut Self, &str, &mut T),
+        after: fn(&mut Self),
+    ) {
+        {
+            let (map, order, page, back, extra) = slot(self);
+            touch_page(map, order, id, page, back, extra);
+            if map.get(id).is_some_and(load_kept) {
+                return;
+            }
+            map.insert(id.into(), Load::Loading);
+        }
+        let key = id.to_string();
+        let epoch = self.catalog_gen;
+        self.spawn(
+            name,
+            move |be| {
+                let res = fetch(be, &key);
+                (key, res)
+            },
+            move |s, (id, r)| {
+                let ok = s.finish_cached(epoch, id, r, slot, on_ready);
+                if ok {
+                    after(s);
+                }
+                ok
             },
         );
     }
 
     pub fn load_genre(&mut self, id: &str) {
-        self.touch_genre(id);
-        if self
-            .genre_pages
-            .get(id)
-            .is_some_and(|load| !matches!(load, Load::Failed(_)))
-        {
-            return;
-        }
-        self.genre_pages.insert(id.into(), Load::Loading);
-        let key = id.to_string();
-        self.spawn(
+        self.spawn_cached_load(
             "genre",
-            move |be| (key.clone(), be.catalog.genre(&key)),
-            |s, (id, r)| {
-                if let Ok(detail) = &r {
-                    for item in detail.shelves.iter().flat_map(|shelf| shelf.items.iter()) {
-                        s.want_art(item.artwork(), crate::art::SMALL);
-                    }
-                }
-                let load = s.catalog_load(r);
-                s.genre_pages.insert(id.clone(), load);
-                s.touch_genre(&id);
-                true
-            },
+            id,
+            page_slot!(genre_pages, genres),
+            |be, k| be.catalog.genre(k),
+            |s, _, detail| s.want_shelf_art(&detail.shelves),
+            |_| {},
         );
     }
 
     pub fn load_album(&mut self, id: &str) {
-        self.touch_album(id);
-        if self.albums.get(id).is_some_and(load_kept) {
-            return;
-        }
-        self.albums.insert(id.into(), Load::Loading);
-        let key = id.to_string();
-        let epoch = self.catalog_gen;
-        self.spawn(
+        self.spawn_cached_load(
             "album",
-            move |be| (key.clone(), be.catalog.album(&key)),
-            move |s, (id, r)| s.finish_album(epoch, id, r),
+            id,
+            Self::album_slot,
+            |be, k| be.catalog.album(k),
+            Self::on_album_ready,
+            Self::resume_pending_play,
         );
     }
 
+    fn on_album_ready(&mut self, _: &str, a: &mut Album) {
+        self.want_art(a.artwork.as_ref(), crate::art::LARGE);
+        self.want_arts(
+            a.more_by
+                .iter()
+                .chain(&a.related)
+                .chain(&a.other_versions)
+                .map(|extra| extra.artwork.as_ref()),
+            crate::art::SMALL,
+            16,
+        );
+    }
+
+    #[cfg(test)]
     fn finish_album(&mut self, epoch: u64, id: String, r: lyra_core::Result<Album>) -> bool {
-        if epoch != self.catalog_gen {
-            return false;
+        let ok = self.finish_cached(epoch, id, r, Self::album_slot, Self::on_album_ready);
+        if ok {
+            self.resume_pending_play();
         }
-        if let Ok(a) = &r {
-            self.want_art(a.artwork.as_ref(), crate::art::LARGE);
-            for extra in a.more_by.iter().chain(&a.related).chain(&a.other_versions) {
-                self.want_art(extra.artwork.as_ref(), crate::art::SMALL);
-            }
-        }
-        let load = self.catalog_load(r);
-        self.albums.insert(id.clone(), load);
-        self.touch_album(&id);
-        self.resume_pending_play();
-        true
+        ok
     }
 
     pub fn load_playlist(&mut self, id: &str) {
-        self.touch_playlist(id);
-        if self.playlists.get(id).is_some_and(load_kept) {
-            return;
-        }
-        self.playlists.insert(id.into(), Load::Loading);
-        let key = id.to_string();
-        let epoch = self.catalog_gen;
-        self.spawn(
+        self.spawn_cached_load(
             "playlist",
-            move |be| (key.clone(), be.catalog.playlist(&key)),
-            move |s, (id, r)| s.finish_playlist(epoch, id, r),
+            id,
+            page_slot!(playlists, playlists),
+            |be, k| be.catalog.playlist(k),
+            |s, id, p| {
+                if let Some(order) = s.track_order.get(id) {
+                    p.tracks = apply_track_order(std::mem::take(&mut p.tracks), order);
+                }
+                s.want_art(p.artwork.as_ref(), crate::art::LARGE);
+                s.want_arts(
+                    p.tracks.iter().map(|t| t.artwork.as_ref()),
+                    crate::art::SMALL,
+                    16,
+                );
+            },
+            Self::resume_pending_play,
         );
-    }
-
-    fn finish_playlist(
-        &mut self,
-        epoch: u64,
-        id: String,
-        mut r: lyra_core::Result<Playlist>,
-    ) -> bool {
-        if epoch != self.catalog_gen {
-            return false;
-        }
-        if let (Ok(p), Some(order)) = (&mut r, self.track_order.get(&id)) {
-            p.tracks = apply_track_order(std::mem::take(&mut p.tracks), order);
-        }
-        if let Ok(p) = &r {
-            self.want_art(p.artwork.as_ref(), crate::art::LARGE);
-            for t in p.tracks.iter().take(20) {
-                self.want_art(t.artwork.as_ref(), crate::art::SMALL);
-            }
-        }
-        let load = self.catalog_load(r);
-        self.playlists.insert(id.clone(), load);
-        self.touch_playlist(&id);
-        self.resume_pending_play();
-        true
     }
 
     pub fn load_artist(&mut self, id: &str) {
-        self.touch_artist(id);
-        if self.artists.get(id).is_some_and(load_kept) {
-            return;
-        }
-        self.artists.insert(id.into(), Load::Loading);
-        let key = id.to_string();
-        let epoch = self.catalog_gen;
-        self.spawn(
+        self.spawn_cached_load(
             "artist",
-            move |be| (key.clone(), be.catalog.artist(&key)),
-            move |s, (id, r)| s.finish_artist(epoch, id, r),
+            id,
+            page_slot!(artists, artists),
+            |be, k| be.catalog.artist(k),
+            |s, _, a| {
+                s.want_art(a.banner.as_ref().or(a.artwork.as_ref()), crate::art::LARGE);
+                s.want_art(a.artwork.as_ref(), crate::art::LARGE);
+                let arts = a
+                    .top_songs
+                    .iter()
+                    .map(|t| t.artwork.as_ref())
+                    .chain(
+                        a.latest_release
+                            .as_deref()
+                            .into_iter()
+                            .chain(&a.albums)
+                            .chain(&a.singles)
+                            .chain(&a.compilations)
+                            .chain(&a.appears_on)
+                            .map(|al| al.artwork.as_ref()),
+                    )
+                    .chain(a.playlists.iter().map(|pl| pl.artwork.as_ref()))
+                    .chain(a.music_videos.iter().map(|v| v.artwork.as_ref()))
+                    .chain(a.similar_artists.iter().map(|x| x.artwork.as_ref()));
+                s.want_arts(arts, crate::art::SMALL, ART_PREFETCH_CAP);
+            },
+            |_| {},
         );
     }
 
-    fn finish_artist(&mut self, epoch: u64, id: String, r: lyra_core::Result<Artist>) -> bool {
-        if epoch != self.catalog_gen {
-            return false;
+    fn store_startup<T>(
+        &mut self,
+        result: lyra_core::Result<T>,
+        slot: impl FnOnce(&mut Self) -> &mut Load<T>,
+    ) {
+        let ok = result.is_ok();
+        let next = self.catalog_load(result);
+        let target = slot(self);
+        if ok || target.ready().is_none() {
+            *target = next;
         }
-        if let Ok(a) = &r {
-            self.want_art(a.banner.as_ref().or(a.artwork.as_ref()), crate::art::LARGE);
-            self.want_art(a.artwork.as_ref(), crate::art::LARGE);
-            for song in &a.top_songs {
-                self.want_art(song.artwork.as_ref(), crate::art::SMALL);
-            }
-            for al in a
-                .albums
-                .iter()
-                .chain(a.latest_release.as_deref())
-                .chain(&a.singles)
-                .chain(&a.compilations)
-                .chain(&a.appears_on)
-            {
-                self.want_art(al.artwork.as_ref(), crate::art::SMALL);
-            }
-            for pl in &a.playlists {
-                self.want_art(pl.artwork.as_ref(), crate::art::SMALL);
-            }
-            for video in &a.music_videos {
-                self.want_art(video.artwork.as_ref(), crate::art::SMALL);
-            }
-            for similar in &a.similar_artists {
-                self.want_art(similar.artwork.as_ref(), crate::art::SMALL);
-            }
+    }
+
+    fn spawn_startup_load<T: serde::Serialize + Send + 'static>(
+        &mut self,
+        (name, snapshot, check_lib_epoch): (&'static str, &'static str, bool),
+        slot: fn(&mut Self) -> &mut Load<T>,
+        fetch: fn(&crate::backend::Backend) -> lyra_core::Result<T>,
+        on_ready: fn(&mut Self, &T),
+        after: fn(&mut Self),
+    ) {
+        let force = self.startup.force_refresh;
+        if !startup::begin(slot(self), force) {
+            return;
         }
-        let load = self.catalog_load(r);
-        self.artists.insert(id.clone(), load);
-        self.touch_artist(&id);
-        true
+        let ticket = self.startup.ticket(snapshot);
+        let (catalog_epoch, library_epoch) = (self.catalog_gen, self.library_epoch);
+        self.spawn(
+            name,
+            move |be| startup::remember(ticket, fetch(be)),
+            move |s, r| {
+                if catalog_epoch != s.catalog_gen
+                    || (check_lib_epoch && library_epoch != s.library_epoch)
+                {
+                    return false;
+                }
+                if let Ok(v) = &r {
+                    on_ready(s, v);
+                }
+                s.store_startup(r, slot);
+                after(s);
+                true
+            },
+        );
     }
 
     pub fn load_library_albums(&mut self) {
-        if !startup::begin(&mut self.lib_albums, self.startup.force_refresh) {
-            return;
-        }
-        let ticket = self.startup.ticket("albums");
-        let catalog_epoch = self.catalog_gen;
-        let library_epoch = self.library_epoch;
-        self.spawn(
-            "library albums",
-            move |be| startup::remember(ticket, be.catalog.library_albums()),
-            move |s, r| {
-                if catalog_epoch != s.catalog_gen || library_epoch != s.library_epoch {
-                    return false;
+        self.spawn_startup_load(
+            ("library albums", "albums", true),
+            |s| &mut s.lib_albums,
+            |be| be.catalog.library_albums(),
+            |s, list| {
+                if s.on_library_tab(LibTab::Albums) {
+                    s.want_arts(
+                        list.iter().map(|a| a.artwork.as_ref()),
+                        crate::art::SMALL,
+                        ART_PREFETCH_CAP,
+                    );
                 }
-                if let Ok(list) = &r {
-                    for a in list {
-                        s.want_art(a.artwork.as_ref(), crate::art::SMALL);
-                    }
-                }
-                s.lib_view_cache.get_mut().clear();
-                let success = r.is_ok();
-                let next = s.catalog_load(r);
-                if success || s.lib_albums.ready().is_none() {
-                    s.lib_albums = next;
-                }
-                true
             },
+            |s| s.lib_view_cache.get_mut().clear(),
         );
     }
 
     pub fn load_library_songs(&mut self) {
-        if !startup::begin(&mut self.lib_songs, self.startup.force_refresh) {
-            return;
-        }
-        let ticket = self.startup.ticket("songs");
-        let catalog_epoch = self.catalog_gen;
-        let library_epoch = self.library_epoch;
-        self.spawn(
-            "library songs",
-            move |be| startup::remember(ticket, be.catalog.library_songs(0)),
-            move |s, r| {
-                if catalog_epoch != s.catalog_gen || library_epoch != s.library_epoch {
-                    return false;
+        self.spawn_startup_load(
+            ("library songs", "songs", true),
+            |s| &mut s.lib_songs,
+            |be| be.catalog.library_songs(0),
+            |s, songs| {
+                if s.on_library_tab(LibTab::Songs) {
+                    s.want_arts(
+                        songs.iter().map(|t| t.artwork.as_ref()),
+                        crate::art::SMALL,
+                        20,
+                    );
                 }
-                if let Ok(songs) = &r {
-                    for song in songs.iter().take(20) {
-                        s.want_art(song.artwork.as_ref(), crate::art::SMALL);
-                    }
-                }
-                s.lib_view_cache.get_mut().clear();
-                let success = r.is_ok();
-                let next = s.catalog_load(r);
-                if success || s.lib_songs.ready().is_none() {
-                    s.lib_songs = next;
-                }
-                true
             },
+            |s| s.lib_view_cache.get_mut().clear(),
         );
     }
 
     pub fn load_library_playlists(&mut self) {
-        if !startup::begin(&mut self.lib_playlists, self.startup.force_refresh) {
-            return;
-        }
-        let ticket = self.startup.ticket("playlists");
-        let catalog_epoch = self.catalog_gen;
-        let library_epoch = self.library_epoch;
-        self.spawn(
-            "library playlists",
-            move |be| startup::remember(ticket, be.catalog.library_playlists()),
-            move |s, r| {
-                if catalog_epoch != s.catalog_gen || library_epoch != s.library_epoch {
-                    return false;
+        self.spawn_startup_load(
+            ("library playlists", "playlists", true),
+            |s| &mut s.lib_playlists,
+            |be| be.catalog.library_playlists(),
+            |s, list| {
+                if s.on_library_tab(LibTab::Playlists) {
+                    s.want_arts(
+                        list.iter().map(|pl| pl.artwork.as_ref()),
+                        crate::art::SMALL,
+                        ART_PREFETCH_CAP,
+                    );
                 }
-                if r.is_ok() || s.lib_playlists.ready().is_none() {
-                    s.store_library_playlists(r);
-                } else if let Err(error) = &r {
-                    s.note_session_error(error);
-                }
-                true
             },
+            Self::reconcile_library_playlists,
         );
     }
 
     pub fn load_recent(&mut self) {
-        if !startup::begin(&mut self.recent, self.startup.force_refresh) {
-            return;
-        }
-        let ticket = self.startup.ticket("recent");
-        let catalog_epoch = self.catalog_gen;
-        let library_epoch = self.library_epoch;
-        self.spawn(
-            "recently added",
-            move |be| startup::remember(ticket, be.catalog.recently_added()),
-            move |s, r| {
-                if catalog_epoch != s.catalog_gen || library_epoch != s.library_epoch {
-                    return false;
+        self.spawn_startup_load(
+            ("recently added", "recent", true),
+            |s| &mut s.recent,
+            |be| be.catalog.recently_added(),
+            |s, list| {
+                if s.on_library_tab(LibTab::Recent) {
+                    s.want_arts(
+                        list.iter().map(Item::artwork),
+                        crate::art::SMALL,
+                        ART_PREFETCH_CAP,
+                    );
                 }
-                if let Ok(list) = &r {
-                    for i in list {
-                        s.want_art(i.artwork(), crate::art::SMALL);
-                    }
-                }
-                let success = r.is_ok();
-                let next = s.catalog_load(r);
-                if success || s.recent.ready().is_none() {
-                    s.recent = next;
-                }
-                true
             },
+            |_| {},
         );
     }
 
     pub fn load_library_artists(&mut self) {
-        if !startup::begin(&mut self.lib_artists, self.startup.force_refresh) {
-            return;
-        }
-        let ticket = self.startup.ticket("artists");
-        let epoch = self.catalog_gen;
-        self.spawn(
-            "library artists",
-            move |be| startup::remember(ticket, be.catalog.library_artists()),
-            move |s, r| {
-                if epoch != s.catalog_gen {
-                    return false;
+        self.spawn_startup_load(
+            ("library artists", "artists", false),
+            |s| &mut s.lib_artists,
+            |be| be.catalog.library_artists(),
+            |s, list| {
+                if s.on_library_tab(LibTab::Artists) {
+                    s.want_arts(
+                        list.iter().map(|a| a.artwork.as_ref()),
+                        crate::art::SMALL,
+                        ART_PREFETCH_CAP,
+                    );
                 }
-                if let Ok(list) = &r {
-                    for artist in list {
-                        s.want_art(artist.artwork.as_ref(), crate::art::SMALL);
-                    }
-                }
+            },
+            |s| {
                 s.lib_view_cache.get_mut().clear();
-                let success = r.is_ok();
-                let next = s.catalog_load(r);
-                if success || s.lib_artists.ready().is_none() {
-                    s.lib_artists = next;
-                }
-                let pick = if s.library_artist_id.is_none() {
+                let pick = s.library_artist_id.is_none().then(|| {
                     s.lib_artists.ready().and_then(|list| {
-                        let mut artists = list.clone();
-                        crate::sort::sort_artists(
-                            &mut artists,
+                        crate::sort::first_artist_id(
+                            list,
                             s.library_sort.artists,
                             s.library_sort.artists_desc,
-                        );
-                        artists.into_iter().next().map(|artist| artist.id)
+                        )
+                        .map(str::to_string)
                     })
-                } else {
-                    None
-                };
-                if let Some(id) = pick {
+                });
+                if let Some(Some(id)) = pick {
                     s.select_library_artist(&id);
                 }
-                true
             },
         );
     }
@@ -896,30 +865,30 @@ impl Lyra {
     }
 
     pub fn load_library_artist(&mut self, id: &str) {
-        self.touch_lib_artist(id);
-        if self
-            .lib_artist_detail
-            .get(id)
-            .is_some_and(|load| !matches!(load, Load::Failed(_)))
-        {
-            return;
-        }
-        self.lib_artist_detail.insert(id.into(), Load::Loading);
-        let key = id.to_string();
-        self.spawn(
+        self.spawn_cached_load(
             "library artist",
-            move |be| (key.clone(), be.catalog.library_artist(&key)),
-            |s, (id, r)| {
-                if let Ok(artist) = &r {
-                    s.want_art(artist.artwork.as_ref(), crate::art::LARGE);
-                    for album in &artist.albums {
-                        s.want_art(album.artwork.as_ref(), crate::art::SMALL);
-                    }
-                }
-                s.lib_artist_detail.insert(id.clone(), Load::from(r));
-                s.touch_lib_artist(&id);
-                true
+            id,
+            |s| {
+                (
+                    &mut s.lib_artist_detail,
+                    &mut s.lrus.lib_artists,
+                    &s.page,
+                    &s.back,
+                    s.library_artist_id.as_deref(),
+                )
             },
+            |be, k| be.catalog.library_artist(k),
+            |s, _, artist| {
+                if s.sync || s.page == Page::Library(LibTab::Artists) {
+                    s.want_art(artist.artwork.as_ref(), crate::art::LARGE);
+                    s.want_arts(
+                        artist.albums.iter().map(|al| al.artwork.as_ref()),
+                        crate::art::SMALL,
+                        16,
+                    );
+                }
+            },
+            |_| {},
         );
     }
 
@@ -941,76 +910,75 @@ impl Lyra {
                 if epoch != s.catalog_gen {
                     return false;
                 }
-                if let Ok(mixes) = &r {
-                    for mix in mixes {
-                        s.want_art(mix.artwork.as_ref(), crate::art::SMALL);
-                    }
+                let on_page = s.sync || s.page == Page::Library(LibTab::MadeForYou);
+                if let Ok(mixes) = &r
+                    && on_page
+                {
+                    s.want_arts(
+                        mixes.iter().map(|mix| mix.artwork.as_ref()),
+                        crate::art::SMALL,
+                        ART_PREFETCH_CAP,
+                    );
                 }
                 if let Some(heavy) = heavy {
-                    for item in &heavy {
-                        s.want_art(item.artwork(), crate::art::SMALL);
+                    if on_page {
+                        s.want_arts(heavy.iter().map(Item::artwork), crate::art::SMALL, 16);
                     }
                     s.heavy_rotation = heavy;
                 }
-                let success = r.is_ok();
-                let next = s.catalog_load(r);
-                if success || s.made_for_you.ready().is_none() {
-                    s.made_for_you = next;
-                }
+                s.store_startup(r, |s| &mut s.made_for_you);
                 true
             },
         );
     }
 
     pub fn toggle_sort_menu(&mut self, tab: LibTab) {
-        self.sort_menu = if self.sort_menu == Some(tab) {
-            None
+        self.sort_menu = (self.sort_menu != Some(tab)).then_some(tab);
+    }
+
+    fn set_sort<T: Copy + Eq>(
+        &mut self,
+        pick: fn(&mut crate::sort::LibrarySort) -> (&mut T, &mut bool),
+        next: T,
+        default_desc: bool,
+    ) {
+        let (cur, desc) = pick(&mut self.library_sort);
+        if *cur == next {
+            *desc = !*desc;
         } else {
-            Some(tab)
-        };
+            *cur = next;
+            *desc = default_desc;
+        }
+        self.sort_menu = None;
+        self.save_soon();
     }
 
     pub fn set_album_sort(&mut self, sort: AlbumSort) {
-        if self.library_sort.albums == sort {
-            self.library_sort.albums_desc = !self.library_sort.albums_desc;
-        } else {
-            self.library_sort.albums = sort;
-            self.library_sort.albums_desc = sort.starts_descending();
-        }
-        self.sort_menu = None;
-        self.save_soon();
+        self.set_sort(
+            |s| (&mut s.albums, &mut s.albums_desc),
+            sort,
+            sort.starts_descending(),
+        );
     }
 
     pub fn set_song_sort(&mut self, sort: SongSort) {
-        if self.library_sort.songs == sort {
-            self.library_sort.songs_desc = !self.library_sort.songs_desc;
-        } else {
-            self.library_sort.songs = sort;
-            self.library_sort.songs_desc = sort.starts_descending();
-        }
-        self.sort_menu = None;
-        self.save_soon();
+        self.set_sort(
+            |s| (&mut s.songs, &mut s.songs_desc),
+            sort,
+            sort.starts_descending(),
+        );
     }
 
     pub fn set_artist_sort(&mut self, sort: ArtistSort) {
-        self.library_sort.artists_desc = if self.library_sort.artists == sort {
-            !self.library_sort.artists_desc
-        } else {
-            false
-        };
-        self.library_sort.artists = sort;
-        self.sort_menu = None;
-        self.save_soon();
+        self.set_sort(|s| (&mut s.artists, &mut s.artists_desc), sort, false);
     }
 
     pub fn load_lyrics(&mut self, track_id: &str) {
         if self.lyrics.get(track_id).is_some_and(load_kept) {
-            self.note_lyric(track_id);
+            self.touch_lyrics(track_id);
             return;
         }
-        self.lyrics.insert(track_id.into(), Load::Loading);
-        self.note_lyric(track_id);
-        self.evict_lyrics();
+        self.store_lyrics(track_id.into(), Load::Loading);
         let key = track_id.to_string();
         let epoch = self.catalog_gen;
         self.spawn(
@@ -1029,34 +997,39 @@ impl Lyra {
 
     fn store_lyrics(&mut self, id: String, load: Load<Lyrics>) {
         self.lyrics.insert(id.clone(), load);
-        self.note_lyric(&id);
-        self.evict_lyrics();
+        self.touch_lyrics(&id);
     }
 
-    fn note_lyric(&mut self, id: &str) {
-        if let Some(index) = self.lyric_order.iter().position(|existing| existing == id) {
-            self.lyric_order.remove(index);
-        }
-        self.lyric_order.push_back(id.to_string());
-    }
-
-    fn evict_lyrics(&mut self) {
-        while self.lyric_order.len() > LYRIC_CAP {
-            let playing = self.now.as_ref().map(|track| track.id.as_str());
-            let Some(index) = self
-                .lyric_order
-                .iter()
-                .position(|id| Some(id.as_str()) != playing)
-            else {
-                break;
-            };
-            if let Some(old) = self.lyric_order.remove(index) {
-                self.lyrics.remove(&old);
-            }
-        }
+    fn touch_lyrics(&mut self, id: &str) {
+        let playing = self.now.as_ref().map(|t| t.id.as_str());
+        touch_lru(
+            &mut self.lyrics,
+            &mut self.lyric_order,
+            LYRIC_CAP,
+            id,
+            |k| playing == Some(k),
+        );
     }
 
     // ── Artwork ─────────────────────────────────────────────────────────────
+
+    pub(super) fn want_arts<'a>(
+        &mut self,
+        arts: impl IntoIterator<Item = Option<&'a lyra_core::Artwork>>,
+        px: u32,
+        cap: usize,
+    ) {
+        let mut n = 0;
+        for art in arts.into_iter().flatten() {
+            if n >= cap {
+                break;
+            }
+            if !art.url_template.is_empty() {
+                self.want_art(Some(art), px);
+                n += 1;
+            }
+        }
+    }
 
     pub fn want_art(&mut self, art: Option<&lyra_core::Artwork>, px: u32) {
         let Some(art) = art.filter(|a| !a.url_template.is_empty()) else {
@@ -1068,9 +1041,11 @@ impl Lyra {
         let template = art.url_template.clone();
         let url = art.url(px);
         let fetch_template = template.clone();
+        let check_downloads = !self.be.mock
+            && !matches!(&self.downloads.collections, Load::Ready(items) if items.is_empty());
         self.spawn(
             "artwork",
-            move |be| crate::art::fetch(be, &fetch_template, &url, px),
+            move |be| crate::art::fetch(be, &fetch_template, &url, px, check_downloads),
             move |s, decoded| {
                 s.art.finish(template, px, decoded);
                 true
@@ -1104,8 +1079,7 @@ mod tests {
 
     #[test]
     fn toggle_favorite_reverts_when_the_cloud_call_fails() {
-        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
-        lyra.sync = true;
+        let mut lyra = player();
         let track = Track {
             id: "907242702".into(),
             title: "Song".into(),
@@ -1155,8 +1129,7 @@ mod tests {
 
     #[test]
     fn add_to_library_reverts_when_the_call_fails() {
-        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
-        lyra.sync = true;
+        let mut lyra = player();
         lyra.add_album_to_library("fail-library");
         assert!(
             !lyra.album_id_in_library("fail-library"),
@@ -1177,8 +1150,7 @@ mod tests {
 
     #[test]
     fn add_to_library_sticks_and_refreshes_the_matching_lists() {
-        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
-        lyra.sync = true;
+        let mut lyra = player();
         lyra.load_album("album-3");
         lyra.add_album_to_library("album-3");
         assert!(lyra.album_id_in_library("album-3"));
@@ -1234,8 +1206,7 @@ mod tests {
 
     #[test]
     fn library_artists_select_the_first_name_and_made_for_you_lists_mixes() {
-        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
-        lyra.sync = true;
+        let mut lyra = player();
         lyra.load_library_artists();
         assert_eq!(lyra.library_artist_id.as_deref(), Some("artist-1"));
         let detail = lyra
@@ -1270,8 +1241,7 @@ mod tests {
 
     #[test]
     fn library_recent_loads_recently_added() {
-        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
-        lyra.sync = true;
+        let mut lyra = player();
         lyra.load_recent();
         let shown: Vec<_> = lyra
             .recent
@@ -1415,20 +1385,23 @@ mod tests {
 
     #[test]
     fn page_cache_keeps_the_visible_page_and_the_back_stack() {
-        let mut app = Lyra::new(Backend::mock(), Saved::default());
-        app.sync = true;
+        let mut app = player();
         app.page = Page::Album("visible".into());
         app.back.push(Page::Album("back".into()));
         app.albums
             .insert("visible".into(), Load::Ready(Album::default()));
         app.albums
             .insert("back".into(), Load::Ready(Album::default()));
-        app.touch_album("visible");
-        app.touch_album("back");
+        let touch = |app: &mut Lyra, id: &str| {
+            let (map, order, page, back, extra) = Lyra::album_slot(app);
+            touch_page(map, order, id, page, back, extra);
+        };
+        touch(&mut app, "visible");
+        touch(&mut app, "back");
         for i in 0..40 {
             let id = format!("old-{i}");
             app.albums.insert(id.clone(), Load::Ready(Album::default()));
-            app.touch_album(&id);
+            touch(&mut app, &id);
         }
         assert!(app.albums.contains_key("visible"), "visible page evicted");
         assert!(app.albums.contains_key("back"), "back stack evicted");

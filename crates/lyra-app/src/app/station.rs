@@ -146,9 +146,11 @@ impl Lyra {
         self.reset_recommendations();
         self.station_notice = None;
         self.want_art(station.artwork.as_ref(), crate::art::LARGE);
-        for track in &tracks {
-            self.want_art(track.artwork.as_ref(), crate::art::SMALL);
-        }
+        self.want_arts(
+            tracks.iter().map(|t| t.artwork.as_ref()),
+            crate::art::SMALL,
+            8,
+        );
         self.queue.set_station(
             StationSession {
                 station,
@@ -208,9 +210,11 @@ impl Lyra {
                 self.maybe_refill_station();
             }
         } else {
-            for track in &tracks {
-                self.want_art(track.artwork.as_ref(), crate::art::SMALL);
-            }
+            self.want_arts(
+                tracks.iter().map(|t| t.artwork.as_ref()),
+                crate::art::SMALL,
+                8,
+            );
             self.queue.play_last(tracks);
             if self.status.state == lyra_core::PlayerState::Ended && self.now.is_none() {
                 self.next();

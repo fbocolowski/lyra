@@ -119,36 +119,27 @@ impl Vault for SystemVault {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct StoredSession {
+    #[serde(flatten)]
     creds: Credentials,
+    #[serde(default)]
     generation: u64,
+    #[serde(default)]
     forgotten: bool,
 }
 
 fn encode(creds: &Credentials, generation: u64, forgotten: bool) -> Option<Vec<u8>> {
-    let mut value = serde_json::to_value(creds).ok()?;
-    let obj = value.as_object_mut()?;
-    obj.insert("generation".into(), serde_json::json!(generation));
-    obj.insert("forgotten".into(), serde_json::json!(forgotten));
-    serde_json::to_vec(&value).ok()
-}
-
-fn decode(bytes: &[u8]) -> Option<StoredSession> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let generation = value
-        .get("generation")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let forgotten = value
-        .get("forgotten")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let creds = serde_json::from_value::<Credentials>(value).ok()?;
-    Some(StoredSession {
-        creds,
+    serde_json::to_vec(&StoredSession {
+        creds: creds.clone(),
         generation,
         forgotten,
     })
+    .ok()
+}
+
+fn decode(bytes: &[u8]) -> Option<StoredSession> {
+    serde_json::from_slice(bytes).ok()
 }
 
 fn unix_millis() -> u64 {
@@ -331,6 +322,7 @@ mod tests {
         inner: std::sync::Mutex<MemState>,
     }
 
+    #[derive(Default)]
     struct MemState {
         secret: Option<Vec<u8>>,
         fail_write: bool,
@@ -343,9 +335,7 @@ mod tests {
             Self {
                 inner: std::sync::Mutex::new(MemState {
                     secret,
-                    fail_write: false,
-                    fail_read: false,
-                    fail_delete: false,
+                    ..Default::default()
                 }),
             }
         }
@@ -388,25 +378,6 @@ mod tests {
             state.secret = None;
             Ok(())
         }
-    }
-
-    fn temp_config(name: &str) -> PathBuf {
-        let base = PathBuf::from("/tmp/opencode");
-        let base = if base.is_dir() {
-            base
-        } else {
-            std::env::temp_dir()
-        };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = base.join(format!(
-            "lyra-account-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     /// A backend whose DRM account and `/v1/me/storefront` answers are scripted.
@@ -487,29 +458,28 @@ mod tests {
 
     #[test]
     fn keyring_outage_persists_the_session_in_a_private_file() {
-        let dir = temp_config("fallback");
+        let dir = tempfile::tempdir().unwrap();
         let vault = MemVault::unavailable();
-        store_in(&vault, Some(&dir), false, &creds("fresh-token"));
-        let loaded = load_in(&vault, Some(&dir), false).expect("fallback session");
+        store_in(&vault, Some(dir.path()), false, &creds("fresh-token"));
+        let loaded = load_in(&vault, Some(dir.path()), false).expect("fallback session");
         assert_eq!(loaded.media_user_token, "fresh-token");
-        assert!(!dir.join(".credentials.json.tmp").exists());
+        assert!(!dir.path().join(".credentials.json.tmp").exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join("credentials.json"))
+            let mode = std::fs::metadata(dir.path().join("credentials.json"))
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
-        assert!(load_in(&vault, Some(&dir), true).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_in(&vault, Some(dir.path()), true).is_none());
     }
 
     #[test]
     fn newer_fallback_beats_a_stale_keyring_entry() {
-        let dir = temp_config("stale");
+        let dir = tempfile::tempdir().unwrap();
         let old = encode(&creds("old-token"), 1, false).unwrap();
         let vault = MemVault {
             inner: std::sync::Mutex::new(MemState {
@@ -519,37 +489,35 @@ mod tests {
                 fail_delete: true,
             }),
         };
-        store_in(&vault, Some(&dir), false, &creds("new-token"));
-        let loaded = load_in(&vault, Some(&dir), false).expect("newer fallback");
+        store_in(&vault, Some(dir.path()), false, &creds("new-token"));
+        let loaded = load_in(&vault, Some(dir.path()), false).expect("newer fallback");
         assert_eq!(loaded.media_user_token, "new-token");
 
-        forget_in(&vault, Some(&dir), false);
+        forget_in(&vault, Some(dir.path()), false);
         assert!(
-            load_in(&vault, Some(&dir), false).is_none(),
+            load_in(&vault, Some(dir.path()), false).is_none(),
             "a failed keyring delete must not resurrect the session"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn keyring_save_drops_the_fallback_and_old_files_still_load() {
-        let dir = temp_config("migrate");
+        let dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            dir.join("credentials.json"),
+            dir.path().join("credentials.json"),
             serde_json::to_vec(&creds("file-token")).unwrap(),
         )
         .unwrap();
         let vault = MemVault::ok(None);
-        let loaded = load_in(&vault, Some(&dir), false).unwrap();
+        let loaded = load_in(&vault, Some(dir.path()), false).unwrap();
         assert_eq!(loaded.media_user_token, "file-token");
 
-        store_in(&vault, Some(&dir), false, &creds("keyring-token"));
-        assert!(!dir.join("credentials.json").exists());
-        let loaded = load_in(&vault, Some(&dir), false).unwrap();
+        store_in(&vault, Some(dir.path()), false, &creds("keyring-token"));
+        assert!(!dir.path().join("credentials.json").exists());
+        let loaded = load_in(&vault, Some(dir.path()), false).unwrap();
         assert_eq!(loaded.media_user_token, "keyring-token");
 
-        forget_in(&vault, Some(&dir), false);
-        assert!(load_in(&vault, Some(&dir), false).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+        forget_in(&vault, Some(dir.path()), false);
+        assert!(load_in(&vault, Some(dir.path()), false).is_none());
     }
 }

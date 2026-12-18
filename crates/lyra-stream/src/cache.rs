@@ -2,10 +2,14 @@
 
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 use url::Url;
@@ -14,6 +18,17 @@ pub const DEFAULT_LIMIT: u64 = 2 << 30;
 static LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_LIMIT);
 static CLEARED: AtomicU64 = AtomicU64::new(0);
 const BLOCK: usize = 1 << 20;
+/// Re-scan cache usage on disk after this many bytes written even while under the limit,
+/// keeping multi-process usage bounded without walking the entire tree on every 1 MiB block.
+const RESYNC_INTERVAL: u64 = 32 << 20;
+
+fn lock_usage() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (u64, u64)>> {
+    static USAGE: OnceLock<Mutex<HashMap<PathBuf, (u64, u64)>>> = OnceLock::new();
+    USAGE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn set_limit(bytes: u64) -> io::Result<u64> {
     LIMIT.store(bytes, Ordering::Relaxed);
@@ -40,33 +55,38 @@ fn with_cache<T: Default>(f: impl FnOnce(&Cache) -> io::Result<T>) -> io::Result
     }
 }
 
+fn is_transient_param(key: &str) -> bool {
+    const TRANSIENT: &[&str] = &[
+        "hdnea",
+        "hdnts",
+        "hdntl",
+        "token",
+        "auth",
+        "signature",
+        "sig",
+        "expires",
+        "expiration",
+        "exp",
+        "policy",
+        "key-pair-id",
+        "x-apple-token",
+        "access_token",
+        "media-user-token",
+        "authorization",
+    ];
+    TRANSIENT.iter().any(|t| key.eq_ignore_ascii_case(t))
+        || key
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("x-amz-"))
+}
+
 /// CDN signatures and expiration are transient. Preserve rendition selectors and other
 /// unknown parameters that may identify different bytes.
 pub(crate) fn asset_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     let kept: Vec<_> = url
         .query_pairs()
-        .filter(|(key, _)| {
-            !matches!(
-                key.to_ascii_lowercase().as_str(),
-                "hdnea"
-                    | "hdnts"
-                    | "hdntl"
-                    | "token"
-                    | "auth"
-                    | "signature"
-                    | "sig"
-                    | "expires"
-                    | "expiration"
-                    | "exp"
-                    | "policy"
-                    | "key-pair-id"
-                    | "x-apple-token"
-                    | "access_token"
-                    | "media-user-token"
-                    | "authorization"
-            ) && !key.to_ascii_lowercase().starts_with("x-amz-")
-        })
+        .filter(|(key, _)| !is_transient_param(key))
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     url.set_fragment(None);
@@ -98,12 +118,35 @@ pub(crate) fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    atomic_write_inner(path, true, write)
+}
+
+fn atomic_write_inner(
+    path: &Path,
+    sync: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path.parent().expect("path has a parent");
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     write(temp.as_file_mut())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    File::open(parent)?.sync_all()
+    if sync {
+        temp.as_file().sync_all()?;
+    }
+    temp.persist(path).map_err(|e| e.error)?;
+    if sync {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn read_verified_block(path: &Path, expected: u64, hash: &str) -> io::Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() != expected {
+        return Ok(None);
+    }
+    let mut bytes = vec![0u8; expected as usize];
+    file.read_exact(&mut bytes)?;
+    Ok((digest(&bytes) == hash).then_some(bytes))
 }
 
 #[derive(Clone)]
@@ -171,19 +214,27 @@ impl Cache {
             fs::remove_dir_all(path)?;
             used = used.saturating_sub(size);
         }
+        let mut table = lock_usage();
+        if table.len() >= 16 && !table.contains_key(&self.root) {
+            table.clear();
+        }
+        table.insert(self.root.clone(), (used, 0));
         Ok(used)
     }
 
-    fn span(&self, key: &str, at: u64, minimum: u64) -> io::Result<Lookup> {
-        let _lock = self.locked()?;
+    fn span(&self, key: &str, at: u64, minimum: u64, load: bool) -> io::Result<Lookup> {
         let dir = self.root.join(key);
+        if !dir.is_dir() {
+            return Ok(Lookup::default());
+        }
+        let _lock = self.locked()?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Lookup::default()),
             Err(e) => return Err(e),
         };
         let mut lookup = Lookup::default();
-        let mut latest: Option<(u64, u64, u64, PathBuf, String)> = None;
+        let mut latest: Option<(u64, u64, PathBuf, String)> = None;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -191,33 +242,33 @@ impl Cache {
                 continue;
             };
             if total < minimum || lookup.total.is_some_and(|previous| previous != total) {
-                fs::remove_dir_all(dir)?;
+                if load {
+                    fs::remove_dir_all(dir)?;
+                }
                 return Ok(Lookup::default());
             }
             lookup.total = Some(total);
             if start > at {
                 lookup.next = Some(lookup.next.map_or(start, |n| n.min(start)));
             } else if at < end && latest.as_ref().is_none_or(|(_, prior, ..)| end > *prior) {
-                latest = Some((start, end, total, entry.path(), hash.to_owned()));
+                latest = Some((start, end, entry.path(), hash.to_owned()));
             }
         }
-        if let Some((start, end, _, path, hash)) = latest {
-            let mut bytes = Vec::new();
-            File::open(path)?
-                .take(BLOCK as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != end - start || digest(&bytes) != hash {
+        if let Some((start, end, path, hash)) = latest {
+            if !load {
+                if fs::metadata(path).is_ok_and(|m| m.len() == end - start) {
+                    lookup.bytes = Some((Vec::new(), 0));
+                }
+                return Ok(lookup);
+            }
+            let Some(bytes) = read_verified_block(&path, end - start, &hash)? else {
                 fs::remove_dir_all(dir)?;
                 return Ok(Lookup::default());
-            }
+            };
             File::open(&dir)?.set_modified(SystemTime::now())?;
             lookup.bytes = Some((bytes, (at - start) as usize));
-        } else if lookup.total == Some(at) {
-            // Verify the tail before using the advertised length as EOF.
-            let tail = self.span_at_tail(at, &dir)?;
-            if !tail {
-                return Ok(Lookup::default());
-            }
+        } else if load && lookup.total == Some(at) && !self.span_at_tail(at, &dir)? {
+            return Ok(Lookup::default());
         }
         Ok(lookup)
     }
@@ -229,11 +280,7 @@ impl Cache {
             if let Some((start, end, _, hash)) = name.to_str().and_then(parse_name)
                 && end == at
             {
-                let mut bytes = Vec::new();
-                File::open(entry.path())?
-                    .take(BLOCK as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() as u64 == end - start && digest(&bytes) == hash {
+                if read_verified_block(&entry.path(), end - start, hash)?.is_some() {
                     return Ok(true);
                 }
                 break;
@@ -246,15 +293,35 @@ impl Cache {
     fn write(&self, key: &str, at: u64, total: u64, bytes: &[u8], epoch: u64) -> io::Result<()> {
         let _lock = self.locked()?;
         let limit = LIMIT.load(Ordering::Relaxed);
-        if limit == 0 || bytes.len() as u64 > limit || epoch != CLEARED.load(Ordering::Relaxed) {
+        let len = bytes.len() as u64;
+        if limit == 0 || len > limit || epoch != CLEARED.load(Ordering::Relaxed) {
             return Ok(());
         }
         let dir = self.root.join(key);
         fs::create_dir_all(&dir)?;
-        let end = at + bytes.len() as u64;
-        let name = format!("{at}-{end}-{total}-{}", digest(bytes));
-        atomic_write(&dir.join(name), |file| file.write_all(bytes))?;
-        self.trim_locked(limit)?;
+        let end = at + len;
+        let path = dir.join(format!("{at}-{end}-{total}-{}", digest(bytes)));
+        if path.is_file() {
+            return Ok(());
+        }
+        atomic_write_inner(&path, false, |file| file.write_all(bytes))?;
+        let needs_trim = {
+            let mut table = lock_usage();
+            match table.get_mut(&self.root) {
+                Some((bytes, since_scan))
+                    if bytes.saturating_add(len) <= limit
+                        && since_scan.saturating_add(len) < RESYNC_INTERVAL =>
+                {
+                    *bytes += len;
+                    *since_scan += len;
+                    false
+                }
+                _ => true,
+            }
+        };
+        if needs_trim {
+            self.trim_locked(limit)?;
+        }
         Ok(())
     }
 }
@@ -320,13 +387,22 @@ impl Asset {
             return Lookup::default();
         }
         self.cache
-            .span(&self.key, at, self.minimum)
+            .span(&self.key, at, self.minimum, true)
             .unwrap_or_default()
+    }
+
+    pub fn has_span(&self, at: u64) -> bool {
+        LIMIT.load(Ordering::Relaxed) != 0
+            && self
+                .cache
+                .span(&self.key, at, self.minimum, false)
+                .is_ok_and(|l| l.bytes.is_some())
     }
 
     pub fn discard(&self) {
         if let Ok(_lock) = self.cache.locked() {
             let _ = fs::remove_dir_all(self.cache.root.join(&self.key));
+            lock_usage().remove(&self.cache.root);
         }
     }
 
@@ -357,6 +433,13 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub fn save(&mut self, mut bytes: &[u8]) {
+        if !bytes.is_empty() && !self.failed && self.buf.capacity() == 0 {
+            let cap = self
+                .total
+                .saturating_sub(self.at)
+                .clamp(bytes.len() as u64, BLOCK as u64) as usize;
+            self.buf.reserve(cap);
+        }
         while !bytes.is_empty() && !self.failed {
             let head = bytes.len().min(BLOCK - self.buf.len());
             self.buf.extend_from_slice(&bytes[..head]);
@@ -432,6 +515,7 @@ mod tests {
             12,
         )
         .unwrap();
+        assert!(reopened.has_span(0) && reopened.has_span(2) && !reopened.has_span(4));
         assert_eq!(reopened.lookup(2).bytes, Some((b"abcd".to_vec(), 2)));
         let hole = reopened.lookup(4);
         assert!(hole.bytes.is_none());
@@ -450,39 +534,20 @@ mod tests {
         };
         let (_root, original) = setup();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/media", listener.local_addr().unwrap());
         let asset = Asset::new(original.cache, &url, 12).unwrap();
         asset.writer(0, 12).save(b"abcd");
         asset.writer(8, 12).save(b"ijkl");
         let server = thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            && std::time::Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(e) => panic!("accept: {e}"),
-                }
-            };
+            let (mut socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            let mut request = BufReader::new(&socket);
-            let mut range = None;
-            loop {
-                let mut line = String::new();
-                if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: ") {
-                    range = Some(value.trim().to_owned());
-                }
-            }
+            let range = BufReader::new(&socket)
+                .lines()
+                .map(|l| l.unwrap().to_ascii_lowercase())
+                .take_while(|l| !l.is_empty())
+                .find_map(|l| l.strip_prefix("range: ").map(|v| v.trim().to_owned()));
             assert_eq!(range.as_deref(), Some("bytes=4-7"));
             socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\nConnection: close\r\n\r\nefgh").unwrap();
         });

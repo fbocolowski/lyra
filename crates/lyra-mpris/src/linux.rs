@@ -19,40 +19,38 @@ const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 type CommandHandler = Arc<dyn Fn(Command) + Send + Sync>;
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|err| err.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn insert_val<'a>(map: &mut HashMap<String, OwnedValue>, key: &str, value: impl Into<Value<'a>>) {
+    if let Ok(owned) = OwnedValue::try_from(value.into()) {
+        map.insert(key.to_string(), owned);
+    }
 }
 
 fn metadata_to_dbus_map(meta: &MetadataSnapshot) -> HashMap<String, OwnedValue> {
     let mut map: HashMap<String, OwnedValue> = HashMap::with_capacity(9);
-
     if let Some(track_id) = &meta.track_id
         && let Ok(path) = ObjectPath::try_from(track_id.as_str())
-        && let Ok(val) = OwnedValue::try_from(Value::from(path))
     {
-        map.insert("mpris:trackid".to_string(), val);
+        insert_val(&mut map, "mpris:trackid", path);
     }
     if let Some(length_us) = meta.length_us {
         map.insert("mpris:length".to_string(), OwnedValue::from(length_us));
     }
-    if let Some(art_url) = &meta.art_url
-        && let Ok(val) = OwnedValue::try_from(Value::from(art_url.as_str()))
-    {
-        map.insert("mpris:artUrl".to_string(), val);
+    if let Some(art_url) = &meta.art_url {
+        insert_val(&mut map, "mpris:artUrl", art_url.as_str());
     }
-    if let Some(title) = &meta.title
-        && let Ok(val) = OwnedValue::try_from(Value::from(title.as_str()))
-    {
-        map.insert("xesam:title".to_string(), val);
+    if let Some(title) = &meta.title {
+        insert_val(&mut map, "xesam:title", title.as_str());
     }
-    if let Some(artist) = &meta.artist
-        && let Ok(val) = OwnedValue::try_from(Value::from(vec![artist.as_str()]))
-    {
-        map.insert("xesam:artist".to_string(), val);
+    if let Some(artist) = &meta.artist {
+        insert_val(&mut map, "xesam:artist", [artist.as_str()].as_slice());
     }
-    if let Some(album) = &meta.album
-        && let Ok(val) = OwnedValue::try_from(Value::from(album.as_str()))
-    {
-        map.insert("xesam:album".to_string(), val);
+    if let Some(album) = &meta.album {
+        insert_val(&mut map, "xesam:album", album.as_str());
     }
     if let Some(track_number) = meta.track_number {
         map.insert(
@@ -66,12 +64,13 @@ fn metadata_to_dbus_map(meta: &MetadataSnapshot) -> HashMap<String, OwnedValue> 
             OwnedValue::from(disc_number),
         );
     }
-    if let Some(lossless_label) = &meta.lossless_label
-        && let Ok(val) = OwnedValue::try_from(Value::from(vec![lossless_label.as_str()]))
-    {
-        map.insert("xesam:comment".to_string(), val);
+    if let Some(lossless_label) = &meta.lossless_label {
+        insert_val(
+            &mut map,
+            "xesam:comment",
+            [lossless_label.as_str()].as_slice(),
+        );
     }
-
     map
 }
 
@@ -86,7 +85,6 @@ impl MediaPlayer2 {
     fn raise(&self) {
         (self.on_command)(Command::Raise);
     }
-
     fn quit(&self) {
         (self.on_command)(Command::Quit);
     }
@@ -140,37 +138,33 @@ impl MediaPlayer2Player {
     fn next(&self) {
         (self.on_command)(Command::Next);
     }
-
     fn previous(&self) {
         (self.on_command)(Command::Previous);
     }
-
     fn pause(&self) {
         (self.on_command)(Command::Pause);
     }
-
     fn play_pause(&self) {
         (self.on_command)(Command::PlayPause);
     }
-
     fn stop(&self) {
         (self.on_command)(Command::Stop);
     }
-
     fn play(&self) {
         (self.on_command)(Command::Play);
     }
 
     fn seek(&self, offset: i64) {
         {
-            // Hold the extrapolated target so a status tick still at the old
-            // playhead cannot emit Seeked backwards. Drop the lock before the
-            // callback: it may call update(), which takes the same lock.
+            // Hold the extrapolated target so a stale status tick cannot emit Seeked backwards.
             let _emit = lock_unpoisoned(&self.emit_lock);
             let mut state = lock_unpoisoned(&self.state);
             let now = Instant::now();
-            let live = state.live_position_us(now).max(0);
-            let target = live.saturating_add(offset).max(0) as u64;
+            let target = state
+                .live_position_us(now)
+                .max(0)
+                .saturating_add(offset)
+                .max(0) as u64;
             state.hold_position(Duration::from_micros(target), now);
         }
         (self.on_command)(Command::Seek(offset));
@@ -221,8 +215,8 @@ impl MediaPlayer2Player {
 
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedValue> {
-        let state = lock_unpoisoned(&self.state);
-        metadata_to_dbus_map(&state.metadata)
+        let meta = Arc::clone(&lock_unpoisoned(&self.state).metadata);
+        metadata_to_dbus_map(&meta)
     }
 
     #[zbus(property)]
@@ -234,14 +228,13 @@ impl MediaPlayer2Player {
     fn set_volume(&self, value: f64) -> zbus::fdo::Result<()> {
         if !value.is_finite() {
             return Err(zbus::fdo::Error::InvalidArgs(
-                "volume must be finite".to_string(),
+                "volume must be finite".into(),
             ));
         }
         let clamped = value.clamp(0.0, 1.0);
         {
             let _emit = lock_unpoisoned(&self.emit_lock);
-            let mut state = lock_unpoisoned(&self.state);
-            state.hold_volume(clamped, Instant::now());
+            lock_unpoisoned(&self.state).hold_volume(clamped, Instant::now());
         }
         (self.on_command)(Command::SetVolume(clamped));
         Ok(())
@@ -305,6 +298,10 @@ pub(crate) struct PlatformMpris {
     inner: Arc<Inner>,
 }
 
+fn bus_err(e: zbus::Error) -> MprisError {
+    MprisError::Bus(e.to_string())
+}
+
 impl PlatformMpris {
     pub(crate) fn start(
         on_command: impl Fn(Command) + Send + Sync + 'static,
@@ -323,18 +320,17 @@ impl PlatformMpris {
         };
 
         let conn = zbus::blocking::connection::Builder::session()
-            .map_err(|e| MprisError::Bus(e.to_string()))?
+            .map_err(bus_err)?
             .name(BUS_NAME)
-            .map_err(|e| MprisError::Bus(e.to_string()))?
+            .map_err(bus_err)?
             .serve_at(OBJECT_PATH, root_iface)
-            .map_err(|e| MprisError::Bus(e.to_string()))?
+            .map_err(bus_err)?
             .serve_at(OBJECT_PATH, player_iface)
-            .map_err(|e| MprisError::Bus(e.to_string()))?
+            .map_err(bus_err)?
             .build()
-            .map_err(|e| MprisError::Bus(e.to_string()))?;
+            .map_err(bus_err)?;
 
         log::debug!("MPRIS2 service registered on session bus as {BUS_NAME}");
-
         Ok(Self {
             inner: Arc::new(Inner {
                 conn,
@@ -354,49 +350,42 @@ impl PlatformMpris {
         can_prev: bool,
     ) {
         let _emit_guard = lock_unpoisoned(&self.inner.emit_lock);
-
         let diff = {
             let mut state = lock_unpoisoned(&self.inner.state);
             state.apply_update(track, status, volume, can_next, can_prev, Instant::now())
         };
-
-        self.emit_diff(&diff);
+        if diff.has_property_changes() || diff.seeked_us.is_some() {
+            self.emit_diff(&diff);
+        }
     }
 
     fn emit_diff(&self, diff: &UpdateDiff) {
         if diff.has_property_changes() {
             let mut changed: HashMap<&'static str, OwnedValue> = HashMap::with_capacity(8);
-
             if let Some(status) = diff.playback_status
                 && let Ok(val) = OwnedValue::try_from(Value::from(status.as_str()))
             {
                 changed.insert("PlaybackStatus", val);
             }
-            if let Some(meta) = &diff.metadata {
-                let map = metadata_to_dbus_map(meta);
-                if let Ok(val) = OwnedValue::try_from(Value::from(map)) {
-                    changed.insert("Metadata", val);
-                }
+            if let Some(meta) = &diff.metadata
+                && let Ok(val) = OwnedValue::try_from(Value::from(metadata_to_dbus_map(meta)))
+            {
+                changed.insert("Metadata", val);
             }
             if let Some(volume) = diff.volume {
                 changed.insert("Volume", OwnedValue::from(volume));
             }
-            if let Some(v) = diff.can_go_next {
-                changed.insert("CanGoNext", OwnedValue::from(v));
+            for (name, val) in [
+                ("CanGoNext", diff.can_go_next),
+                ("CanGoPrevious", diff.can_go_previous),
+                ("CanPlay", diff.can_play),
+                ("CanPause", diff.can_pause),
+                ("CanSeek", diff.can_seek),
+            ] {
+                if let Some(v) = val {
+                    changed.insert(name, OwnedValue::from(v));
+                }
             }
-            if let Some(v) = diff.can_go_previous {
-                changed.insert("CanGoPrevious", OwnedValue::from(v));
-            }
-            if let Some(v) = diff.can_play {
-                changed.insert("CanPlay", OwnedValue::from(v));
-            }
-            if let Some(v) = diff.can_pause {
-                changed.insert("CanPause", OwnedValue::from(v));
-            }
-            if let Some(v) = diff.can_seek {
-                changed.insert("CanSeek", OwnedValue::from(v));
-            }
-
             if !changed.is_empty() {
                 let invalidated: &[&str] = &[];
                 if let Err(err) = self.inner.conn.emit_signal(

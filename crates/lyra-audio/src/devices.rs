@@ -1,6 +1,6 @@
 //! Read-only discovery of PipeWire sinks, shared by listing and playback.
 
-use crate::{Error, Result};
+use crate::{Error, Result, lock};
 use pipewire as pw;
 use pw::{
     device::{Device, DeviceListener},
@@ -19,10 +19,29 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+
+static DEVICE_CACHE: Mutex<Option<(Instant, Vec<OutputDevice>)>> = Mutex::new(None);
+
+pub(crate) fn invalidate_cache() {
+    *lock(&DEVICE_CACHE) = None;
+}
+
+/// Returns the most recent [`output_devices`] snapshot when younger than `max_age`,
+/// otherwise queries PipeWire freshly and refreshes the snapshot.
+pub fn output_devices_cached(max_age: Duration) -> Result<Vec<OutputDevice>> {
+    if !max_age.is_zero()
+        && let Some((at, devices)) = lock(&DEVICE_CACHE).as_ref()
+        && at.elapsed() <= max_age
+    {
+        return Ok(devices.clone());
+    }
+    output_devices()
+}
 
 /// What a sink plays through, for its icon.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -143,20 +162,22 @@ pub fn output_devices() -> Result<Vec<OutputDevice>> {
         .borrow()
         .clone()
         .or_else(|| found.configured_sink.borrow().clone());
-    let cards = found.cards.borrow();
-    let unplugged = found.ports.borrow().unplugged();
-    let sinks: Vec<SinkProps> = found
-        .sinks
-        .borrow()
-        .iter()
-        .map(|(_, s)| s.clone())
-        .collect();
-    let devices = describe(&sinks, &cards, &unplugged, default.as_deref());
-    drop(cards);
+    let devices = {
+        let cards = found.cards.borrow();
+        let sinks = found.sinks.borrow();
+        let unplugged = found.ports.borrow().unplugged();
+        describe(
+            sinks.iter().map(|(_, s)| s),
+            &cards,
+            &unplugged,
+            default.as_deref(),
+        )
+    };
     // Drop proxies before the core they were created on.
     found.nodes.borrow_mut().clear();
     found.devices.borrow_mut().clear();
     found.metadata.borrow_mut().clear();
+    *lock(&DEVICE_CACHE) = Some((Instant::now(), devices.clone()));
     Ok(devices)
 }
 
@@ -178,7 +199,7 @@ impl Found {
             let card = sink.device_id.and_then(|id| cards.get(&id));
             report(
                 port.map(str::to_owned)
-                    .unwrap_or_else(|| friendly_name(&with_card(sink, card), card)),
+                    .unwrap_or_else(|| friendly_name(sink, card)),
             );
         }
     }
@@ -232,40 +253,45 @@ impl Found {
     }
 }
 
+fn prop(props: &pw::spa::utils::dict::DictRef, key: &str) -> Option<String> {
+    props
+        .get(key)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn bind_global<T: pw::proxy::ProxyT>(
+    global: &GlobalObject<&pw::spa::utils::dict::DictRef>,
+    registry: &pw::registry::RegistryWeak,
+) -> Option<T> {
+    registry.upgrade()?.bind::<T, _>(global).ok()
+}
+
 pub(super) fn on_global(
     global: &GlobalObject<&pw::spa::utils::dict::DictRef>,
     found: &Rc<Found>,
     registry: &pw::registry::RegistryWeak,
 ) {
     let Some(props) = global.props else { return };
-    let get = |key: &str| {
-        props
-            .get(key)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-    };
+    let state = Rc::downgrade(found);
     match global.type_ {
         ObjectType::Node if props.get("media.class") == Some("Audio/Sink") => {
-            let Some(node_name) = get("node.name") else {
+            let Some(node_name) = prop(props, "node.name") else {
                 return;
             };
             let mut sink = SinkProps {
-                serial: get("object.serial"),
+                serial: prop(props, "object.serial"),
                 description: node_name.clone(),
                 node_name,
                 ..SinkProps::default()
             };
             fill_sink(&mut sink, props);
             found.sinks.borrow_mut().push((global.id, sink));
-            let Some(registry) = registry.upgrade() else {
-                return;
-            };
-            let Ok(node) = registry.bind::<Node, _>(global) else {
+            let Some(node) = bind_global::<Node>(global, registry) else {
                 return;
             };
             let id = global.id;
-            let state = Rc::downgrade(found);
             let listener = node
                 .add_listener_local()
                 .info(move |info| {
@@ -285,20 +311,16 @@ pub(super) fn on_global(
             found.cards.borrow_mut().insert(
                 global.id,
                 CardProps {
-                    description: get("device.description"),
-                    bus: get("device.bus"),
-                    api: get("device.api"),
-                    form_factor: get("device.form-factor"),
+                    description: prop(props, "device.description"),
+                    bus: prop(props, "device.bus"),
+                    api: prop(props, "device.api"),
+                    form_factor: prop(props, "device.form-factor"),
                 },
             );
-            let Some(registry) = registry.upgrade() else {
-                return;
-            };
-            let Ok(device) = registry.bind::<Device, _>(global) else {
+            let Some(device) = bind_global::<Device>(global, registry) else {
                 return;
             };
             let card = global.id;
-            let state = Rc::downgrade(found);
             let listener = device
                 .add_listener_local()
                 .param(move |_, kind, _, _, param| {
@@ -320,30 +342,28 @@ pub(super) fn on_global(
                 .insert(global.id, (device, listener));
         }
         ObjectType::Metadata if props.get("metadata.name") == Some("default") => {
-            let Some(registry) = registry.upgrade() else {
+            let Some(metadata) = bind_global::<Metadata>(global, registry) else {
                 return;
             };
-            let Ok(metadata) = registry.bind::<Metadata, _>(global) else {
-                return;
-            };
-            let state = Rc::downgrade(found);
             let listener = metadata
                 .add_listener_local()
                 .property(move |subject, key, _type, value| {
                     if let Some(state) = state.upgrade()
                         && subject == pw::core::PW_ID_CORE
                     {
-                        let slot = match key {
+                        match key {
                             None => {
                                 state.default_sink.take();
                                 state.configured_sink.take();
-                                return 0;
                             }
-                            Some("default.audio.sink") => &state.default_sink,
-                            Some("default.configured.audio.sink") => &state.configured_sink,
-                            _ => return 0,
-                        };
-                        *slot.borrow_mut() = value.and_then(metadata_name);
+                            Some("default.audio.sink") => {
+                                *state.default_sink.borrow_mut() = value.and_then(metadata_name);
+                            }
+                            Some("default.configured.audio.sink") => {
+                                *state.configured_sink.borrow_mut() = value.and_then(metadata_name);
+                            }
+                            _ => {}
+                        }
                     }
                     0
                 })
@@ -360,30 +380,25 @@ pub(super) fn on_global(
 /// Overwrites `sink`'s fields with those `props` has (registry props first, full node info
 /// later).
 fn fill_sink(sink: &mut SinkProps, props: &pw::spa::utils::dict::DictRef) {
-    let get = |key: &str| {
-        props
-            .get(key)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-    };
-    if let Some(description) = get("node.description").or_else(|| get("node.nick")) {
+    if let Some(description) = prop(props, "node.description").or_else(|| prop(props, "node.nick"))
+    {
         sink.description = description;
     }
-    let set = |slot: &mut Option<String>, key: &str| {
-        if let Some(v) = get(key) {
+    for (slot, key) in [
+        (&mut sink.nick, "node.nick"),
+        (&mut sink.profile_description, "device.profile.description"),
+        (&mut sink.bus, "device.bus"),
+        (&mut sink.api, "device.api"),
+        (&mut sink.form_factor, "device.form-factor"),
+    ] {
+        if let Some(v) = prop(props, key) {
             *slot = Some(v);
         }
-    };
-    set(&mut sink.nick, "node.nick");
-    set(&mut sink.profile_description, "device.profile.description");
-    set(&mut sink.bus, "device.bus");
-    set(&mut sink.api, "device.api");
-    set(&mut sink.form_factor, "device.form-factor");
-    if let Some(id) = get("device.id").and_then(|v| v.parse().ok()) {
+    }
+    if let Some(id) = prop(props, "device.id").and_then(|v| v.parse().ok()) {
         sink.device_id = Some(id);
     }
-    if let Some(d) = get("card.profile.device").and_then(|v| v.parse().ok()) {
+    if let Some(d) = prop(props, "card.profile.device").and_then(|v| v.parse().ok()) {
         sink.profile_device = Some(d);
     }
 }
@@ -521,28 +536,32 @@ impl Ports {
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    n.is_empty() || (h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+}
+
 fn is_headphone_port(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.contains("headphone") || name.contains("headset")
+    contains_ascii_ci(name, "headphone") || contains_ascii_ci(name, "headset")
 }
 
 /// Names, kinds and availability for every sink, sorted by name.
-fn describe(
-    sinks: &[SinkProps],
+fn describe<'a>(
+    sinks: impl Iterator<Item = &'a SinkProps> + Clone,
     cards: &HashMap<u32, CardProps>,
     unplugged: &HashSet<(u32, i32)>,
     default: Option<&str>,
 ) -> Vec<OutputDevice> {
     let mut devices: Vec<OutputDevice> = sinks
-        .iter()
+        .clone()
         .map(|sink| {
             let card = sink.device_id.and_then(|id| cards.get(&id));
-            let sink = with_card(sink, card);
             OutputDevice {
                 node_name: sink.node_name.clone(),
-                description: friendly_name(&sink, card),
+                description: friendly_name(sink, card),
                 is_default: default == Some(sink.node_name.as_str()),
-                kind: kind(&sink),
+                kind: kind(sink, card),
                 available: match (sink.device_id, sink.profile_device) {
                     (Some(card), Some(device)) => !unplugged.contains(&(card, device)),
                     _ => true,
@@ -551,55 +570,55 @@ fn describe(
         })
         .collect();
     // Two sinks that shorten to one name keep their full descriptions.
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
     for d in &devices {
-        *seen.entry(d.description.clone()).or_default() += 1;
+        *seen.entry(d.description.as_str()).or_default() += 1;
     }
-    for (d, sink) in devices.iter_mut().zip(sinks) {
-        if seen[&d.description] > 1 {
-            d.description = sink.description.clone();
+    let dups: Vec<bool> = devices
+        .iter()
+        .map(|d| seen[d.description.as_str()] > 1)
+        .collect();
+    for ((d, is_dup), sink) in devices.iter_mut().zip(dups).zip(sinks) {
+        if is_dup {
+            d.description.clone_from(&sink.description);
         }
     }
-    devices.sort_by(|a, b| {
-        (a.description.to_lowercase(), &a.node_name)
-            .cmp(&(b.description.to_lowercase(), &b.node_name))
-    });
+    devices.sort_by_cached_key(|d| (d.description.to_lowercase(), d.node_name.clone()));
     devices
 }
 
-/// The sink's properties, with the card's filling in what the node leaves out.
-fn with_card(sink: &SinkProps, card: Option<&CardProps>) -> SinkProps {
-    let mut sink = sink.clone();
-    if let Some(card) = card {
-        sink.bus = sink.bus.or_else(|| card.bus.clone());
-        sink.api = sink.api.or_else(|| card.api.clone());
-        sink.form_factor = sink.form_factor.or_else(|| card.form_factor.clone());
-    }
-    sink
+fn effective<'a>(own: &'a Option<String>, inherited: Option<&'a str>) -> &'a str {
+    own.as_deref().or(inherited).unwrap_or_default()
 }
 
-fn lower(v: &Option<String>) -> String {
-    v.as_deref().unwrap_or_default().to_ascii_lowercase()
-}
-
-fn kind(sink: &SinkProps) -> DeviceKind {
-    let port = format!(
-        "{} {} {}",
-        lower(&sink.profile_description),
-        lower(&sink.nick),
-        sink.node_name.to_ascii_lowercase()
+fn kind(sink: &SinkProps, card: Option<&CardProps>) -> DeviceKind {
+    let bus = effective(&sink.bus, card.and_then(|c| c.bus.as_deref()));
+    let api = effective(&sink.api, card.and_then(|c| c.api.as_deref()));
+    let form = effective(
+        &sink.form_factor,
+        card.and_then(|c| c.form_factor.as_deref()),
     );
-    let form = lower(&sink.form_factor);
-    if lower(&sink.api) == "bluez5"
-        || lower(&sink.bus) == "bluetooth"
+    let port_fields = [
+        sink.profile_description.as_deref().unwrap_or_default(),
+        sink.nick.as_deref().unwrap_or_default(),
+        sink.node_name.as_str(),
+    ];
+    if api.eq_ignore_ascii_case("bluez5")
+        || bus.eq_ignore_ascii_case("bluetooth")
         || sink.node_name.starts_with("bluez_")
     {
         DeviceKind::Bluetooth
-    } else if port.contains("hdmi") || port.contains("displayport") {
+    } else if port_fields
+        .iter()
+        .any(|s| contains_ascii_ci(s, "hdmi") || contains_ascii_ci(s, "displayport"))
+    {
         DeviceKind::Display
-    } else if matches!(form.as_str(), "headphone" | "headset") || is_headphone_port(&port) {
+    } else if form.eq_ignore_ascii_case("headphone")
+        || form.eq_ignore_ascii_case("headset")
+        || port_fields.iter().any(|s| is_headphone_port(s))
+    {
         DeviceKind::Headphones
-    } else if lower(&sink.bus) == "usb" {
+    } else if bus.eq_ignore_ascii_case("usb") {
         DeviceKind::Usb
     } else {
         DeviceKind::Speaker
@@ -610,23 +629,28 @@ fn kind(sink: &SinkProps) -> DeviceKind {
 /// named after the product, without the profile ("CrinEar Protocol Micro", not
 /// "… Analog Stereo").
 fn friendly_name(sink: &SinkProps, card: Option<&CardProps>) -> String {
+    let bus = effective(&sink.bus, card.and_then(|c| c.bus.as_deref()));
+    let is_pci = bus.eq_ignore_ascii_case("pci");
     let profile = sink
         .profile_description
         .as_deref()
         .map(|p| p.strip_suffix(" Output").unwrap_or(p).trim())
         .filter(|p| !p.is_empty());
-    if lower(&sink.bus) == "pci"
-        && let Some(port) = profile
-    {
-        return match port.to_ascii_lowercase().as_str() {
-            "speaker" | "speakers" => "Built-in Speaker".into(),
-            p if p.starts_with("analog") => "Built-in Output".into(),
-            _ => port.to_owned(),
+    if is_pci && let Some(port) = profile {
+        return if port.eq_ignore_ascii_case("speaker") || port.eq_ignore_ascii_case("speakers") {
+            "Built-in Speaker".into()
+        } else if port
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("analog"))
+        {
+            "Built-in Output".into()
+        } else {
+            port.to_owned()
         };
     }
     if let Some(name) = card.and_then(|c| c.description.as_deref())
         && !name.trim().is_empty()
-        && lower(&sink.bus) != "pci"
+        && !is_pci
     {
         return name.trim().to_owned();
     }
@@ -676,17 +700,20 @@ mod tests {
         assert_eq!(metadata_name(r#"{ "name": 3 }"#), None);
     }
 
-    fn route(direction: u32, available: u32, devices: Vec<i32>) -> Value {
-        let prop = |key, value| Property {
+    fn prop(key: u32, value: Value) -> Property {
+        Property {
             key,
             flags: PropertyFlags::empty(),
             value,
-        };
+        }
+    }
+
+    fn route(direction: u32, available: u32, devices: Vec<i32>) -> Value {
         Value::Object(Object {
             type_: 0,
             id: 0,
             properties: vec![
-                prop(1, Value::Int(0)),
+                prop(ROUTE_INDEX, Value::Int(0)),
                 prop(ROUTE_DIRECTION, Value::Id(Id(direction))),
                 prop(ROUTE_AVAILABLE, Value::Id(Id(available))),
                 prop(ROUTE_DEVICES, Value::ValueArray(ValueArray::Int(devices))),
@@ -704,32 +731,30 @@ mod tests {
     #[test]
     fn only_unplugged_output_routes_count() {
         assert_eq!(unplugged_outputs(&route(1, 1, vec![0, 2])), [0, 2]);
-        // Plugged in, or unknown (built-in speakers report unknown).
-        assert!(unplugged_outputs(&route(1, 2, vec![3])).is_empty());
-        assert!(unplugged_outputs(&route(1, 0, vec![3])).is_empty());
-        // An unplugged microphone is not an output.
-        assert!(unplugged_outputs(&route(0, 1, vec![4])).is_empty());
-        assert!(unplugged_outputs(&Value::Int(3)).is_empty());
+        // Plugged in, unknown (built-in speakers), unplugged microphone, or non-object.
+        for v in [
+            route(1, 2, vec![3]),
+            route(1, 0, vec![3]),
+            route(0, 1, vec![4]),
+            Value::Int(3),
+        ] {
+            assert!(unplugged_outputs(&v).is_empty());
+        }
     }
 
     fn active(index: i32, device: i32, name: &str, description: &str) -> Port {
-        let mut value = route(DIRECTION_OUTPUT, 0, vec![]);
-        let Value::Object(obj) = &mut value else {
-            unreachable!()
-        };
-        obj.properties[0].value = Value::Int(index);
-        obj.properties.pop();
-        for (key, value) in [
-            (ROUTE_DEVICE, Value::Int(device)),
-            (ROUTE_NAME, Value::String(name.into())),
-            (ROUTE_DESCRIPTION, Value::String(description.into())),
-        ] {
-            obj.properties.push(Property {
-                key,
-                flags: PropertyFlags::empty(),
-                value,
-            });
-        }
+        let value = Value::Object(Object {
+            type_: 0,
+            id: 0,
+            properties: vec![
+                prop(ROUTE_INDEX, Value::Int(index)),
+                prop(ROUTE_DIRECTION, Value::Id(Id(DIRECTION_OUTPUT))),
+                prop(ROUTE_AVAILABLE, Value::Id(Id(0))),
+                prop(ROUTE_DEVICE, Value::Int(device)),
+                prop(ROUTE_NAME, Value::String(name.into())),
+                prop(ROUTE_DESCRIPTION, Value::String(description.into())),
+            ],
+        });
         Port::parse(&value).unwrap()
     }
 
@@ -739,13 +764,16 @@ mod tests {
         let jack = active(1, 6, "analog-output-headphones", "Headphones");
         let speaker = active(2, 6, "analog-output-speaker", "Speaker");
         let mut set = |port| ports.update(58, ParamType::Route, port, Some(6));
-        assert!(set(speaker.clone()).is_none());
-        assert!(set(jack.clone()).is_none());
-        assert!(set(jack).is_none());
-        assert!(set(active(3, 7, "headset", "Jack")).is_none());
-        assert!(set(active(4, 7, "other", "Speaker")).is_none());
-        let lost = set(speaker).unwrap();
-        assert_eq!(lost.label.as_deref(), Some("Headphones"));
+        for port in [
+            speaker.clone(),
+            jack.clone(),
+            jack,
+            active(3, 7, "headset", "Jack"),
+            active(4, 7, "other", "Speaker"),
+        ] {
+            assert!(set(port).is_none());
+        }
+        assert_eq!(set(speaker).unwrap().label.as_deref(), Some("Headphones"));
         assert!(active(5, 6, "analog-output-headset", "Jack").headphones);
         assert!(active(6, 6, "port", "Headphones").headphones);
     }
@@ -755,38 +783,30 @@ mod tests {
         let mut ports = Ports::default();
         let mut jack = active(1, 6, "analog-output-headphones", "Headphones");
         let speaker = active(2, 6, "analog-output-speaker", "Speaker");
-        let mut set = |port| ports.update(58, ParamType::EnumRoute, port, Some(6));
+        let enum_route = |p: &mut Ports, port| p.update(58, ParamType::EnumRoute, port, Some(6));
         jack.unplugged = true;
-        assert!(set(jack.clone()).is_none());
+        assert!(enum_route(&mut ports, jack.clone()).is_none());
         jack.unplugged = false;
-        assert!(set(jack.clone()).is_none());
+        assert!(enum_route(&mut ports, jack.clone()).is_none());
         jack.unplugged = true;
-        assert!(set(jack.clone()).is_some());
-        assert!(set(jack.clone()).is_none());
-        assert!(set(speaker.clone()).is_none());
+        assert!(enum_route(&mut ports, jack.clone()).is_some());
+        assert!(enum_route(&mut ports, jack.clone()).is_none());
+        assert!(enum_route(&mut ports, speaker.clone()).is_none());
         jack.unplugged = false;
-        assert!(set(jack.clone()).is_none());
+        assert!(enum_route(&mut ports, jack.clone()).is_none());
         assert!(
             ports
                 .update(58, ParamType::Route, speaker, Some(6))
                 .is_none()
         );
         jack.unplugged = true;
-        assert!(
-            ports
-                .update(58, ParamType::EnumRoute, jack.clone(), Some(6))
-                .is_none()
-        );
+        assert!(enum_route(&mut ports, jack.clone()).is_none());
         assert!(!ports.unplugged().contains(&(58, 6)));
         jack.unplugged = false;
         ports.update(58, ParamType::Route, jack.clone(), Some(6));
-        ports.update(58, ParamType::EnumRoute, jack.clone(), Some(6));
+        enum_route(&mut ports, jack.clone());
         jack.unplugged = true;
-        assert!(
-            ports
-                .update(58, ParamType::EnumRoute, jack, Some(6))
-                .is_some()
-        );
+        assert!(enum_route(&mut ports, jack).is_some());
     }
 
     #[test]
@@ -859,7 +879,7 @@ mod tests {
             },
         )]);
         let unplugged = HashSet::from([(58, 2), (58, 6)]);
-        let devices = describe(&sinks, &cards, &unplugged, Some(&*sinks[1].node_name));
+        let devices = describe(sinks.iter(), &cards, &unplugged, Some(&*sinks[1].node_name));
         let summary: Vec<_> = devices
             .iter()
             .map(|d| (d.description.as_str(), d.kind, d.available, d.is_default))
@@ -876,7 +896,12 @@ mod tests {
         );
 
         // Without the card's description, the profile is cut from the node's.
-        let devices = describe(&[usb], &HashMap::new(), &HashSet::new(), None);
+        let devices = describe(
+            std::iter::once(&usb),
+            &HashMap::new(),
+            &HashSet::new(),
+            None,
+        );
         assert_eq!(devices[0].description, "CrinEar Protocol Micro");
     }
 
@@ -894,10 +919,28 @@ mod tests {
             description: "Card B Speaker".into(),
             ..a.clone()
         };
-        let names: Vec<_> = describe(&[a, b], &HashMap::new(), &HashSet::new(), None)
+        let names: Vec<_> = describe([&a, &b].into_iter(), &HashMap::new(), &HashSet::new(), None)
             .into_iter()
             .map(|d| d.description)
             .collect();
         assert_eq!(names, ["Card A Speaker", "Card B Speaker"]);
+    }
+
+    #[test]
+    fn device_cache_serves_fresh_snapshots_until_invalidated() {
+        let sample = vec![OutputDevice {
+            node_name: "sink.test".into(),
+            description: "Test Sink".into(),
+            is_default: true,
+            kind: DeviceKind::Speaker,
+            available: true,
+        }];
+        *lock(&DEVICE_CACHE) = Some((Instant::now(), sample.clone()));
+        assert_eq!(
+            output_devices_cached(Duration::from_secs(60)).unwrap(),
+            sample
+        );
+        invalidate_cache();
+        assert!(lock(&DEVICE_CACHE).is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! Prepare the next queue entry while the current player has audio to spare.
 
 use crate::{
-    Cancel, Cancels, Prefetched, Resolver,
+    Cancel, Cancels, Prefetched, Resolver, actual_want,
     adapt::{Live, Renditions, bitrate},
     lock,
 };
@@ -13,11 +13,9 @@ use lyra_stream::{
 };
 use std::{
     sync::{Arc, Mutex},
-    thread,
     time::Duration,
 };
 
-const POLL: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_secs(3);
 const STREAM_MARGIN: Duration = Duration::from_secs(30);
 const STREAM_LEAD: Duration = Duration::from_secs(5);
@@ -31,7 +29,29 @@ pub(crate) struct Head {
     pub track: Track,
     pub renditions: Renditions,
     pub download: Download,
-    _warmup: Option<Cancel>,
+    pub warmup: Option<Cancel>,
+}
+
+impl Head {
+    /// True when the init section is already buffered in memory (or the file finished),
+    /// so `AudioStream::open_with` can parse `moov` synchronously without spawning a thread.
+    pub(crate) fn init_ready(&self) -> bool {
+        let dl = self.download.canceller();
+        if dl.is_complete() {
+            return true;
+        }
+        let init_end = self
+            .track
+            .media
+            .as_ref()
+            .and_then(|m| {
+                m.init_range
+                    .map(|(at, len)| at.saturating_add(len))
+                    .or_else(|| m.ranges.first().map(|r| r.0))
+            })
+            .unwrap_or(0);
+        init_end > 0 && (dl.buffered() as u64) >= init_end
+    }
 }
 
 /// Takes the head for the same entry and quality setting. A mismatched head is
@@ -53,24 +73,19 @@ pub(crate) struct Prebuffer {
 }
 
 impl Prebuffer {
-    pub fn spawn(self) {
-        if let Err(e) = thread::Builder::new()
-            .name("lyra-prebuffer".into())
-            .spawn(move || self.run())
-        {
-            log::warn!("could not start prebuffering: {e}");
+    /// Attempts to prebuffer the next track. Returns `true` if the monitor should keep
+    /// polling (current track still settling or filling `STREAM_MARGIN`), or `false` once
+    /// idle until `Prefetched` changes or playback stops.
+    pub(crate) fn prepare_next(&self, attempted: &mut Option<u64>) -> bool {
+        if self.cancels.is_stopped() {
+            return false;
         }
-    }
-
-    fn run(self) {
-        let mut attempted = None;
-        while !self.cancels.is_stopped() {
-            self.prepare_next(&mut attempted);
-            thread::sleep(POLL);
-        }
-    }
-
-    pub(super) fn prepare_next(&self, attempted: &mut Option<u64>) {
+        // Check first if there is even a next track pending for this generation.
+        let desired = lock(&self.live).renditions.desired;
+        let next = next_to_buffer(&lock(&self.resolver.resolved), desired, *attempted);
+        let Some((generation, id, track)) = next else {
+            return false;
+        };
         // Files decode directly from their seekable reader. Their PCM must have
         // a head start before the next entry uses the network.
         let settle = if self.remaining.is_zero() {
@@ -78,31 +93,27 @@ impl Prebuffer {
         } else {
             SETTLE.min(self.remaining / 2)
         };
-        if self.cancels.is_stopped() || self.decoded.decoded() < settle {
-            return;
+        if self.decoded.decoded() < settle {
+            return true;
         }
-        let desired = {
-            let live = lock(&self.live);
-            if live.download.as_ref().is_some_and(|download| {
-                !download.is_complete()
-                    && (download.buffered() as f64 * 8.0)
-                        < bitrate(&live.track) * STREAM_MARGIN.as_secs_f64()
-            }) {
-                return;
-            }
-            live.renditions.desired
-        };
+        let live = lock(&self.live);
+        let filling = live.download.as_ref().is_some_and(|dl| {
+            !dl.is_complete()
+                && (dl.buffered() as f64 * 8.0)
+                    < bitrate(live.track()) * STREAM_MARGIN.as_secs_f64()
+        });
+        drop(live);
+        if filling {
+            return true;
+        }
 
-        let next = next_to_buffer(&lock(&self.resolver.resolved), desired, *attempted);
-        let Some((generation, id, track)) = next else {
-            return;
-        };
         *attempted = Some(generation);
         if track.is_library_file() {
             self.warm_file(generation, desired, track);
         } else {
             self.prepare_stream(generation, id, desired, track);
         }
+        false
     }
 
     fn warm_file(&self, generation: u64, desired: Want, track: Track) {
@@ -128,7 +139,8 @@ impl Prebuffer {
     }
 
     fn prepare_stream(&self, generation: u64, id: String, desired: Want, track: Track) {
-        let mut renditions = Renditions::new(desired, desired, track);
+        let actual = actual_want(&track, desired);
+        let mut renditions = Renditions::new(desired, actual, track);
         let (want, track) = renditions.pick_start(&self.resolver.agent, Meter::global().estimate());
         let Some(media) = track.media.as_ref() else {
             return;
@@ -155,10 +167,7 @@ impl Prebuffer {
         });
         let warmup = fairplay.map(|fairplay| {
             let decryptor = fairplay.decryptor();
-            let cancel = Cancel {
-                keys: decryptor.canceller(),
-                download: None,
-            };
+            let cancel = Cancel::keys(decryptor.canceller());
             track.warm_key(&decryptor);
             cancel
         });
@@ -166,7 +175,7 @@ impl Prebuffer {
         if cache.generation == generation && !self.cancels.is_stopped() && cache.head.is_none() {
             log::debug!("downloading the opening of {id} ahead");
             cache.head = Some(Head {
-                _warmup: warmup,
+                warmup,
                 id,
                 desired,
                 want,

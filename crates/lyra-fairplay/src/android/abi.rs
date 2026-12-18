@@ -94,20 +94,9 @@ impl<'a> StdString<'a> {
     pub fn borrowed(s: &'a CStr) -> StdString<'a> {
         let bytes = s.to_bytes();
         if bytes.len() <= SHORT_MAX {
-            return Self::short(bytes);
-        }
-        let mut rep = [0u8; 24];
-        let words = [
-            long_word0(bytes.len()),
-            bytes.len(),
-            bytes.as_ptr() as usize,
-        ];
-        for (i, w) in words.iter().enumerate() {
-            rep[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
-        }
-        StdString {
-            rep,
-            _borrows: PhantomData,
+            Self::short(bytes)
+        } else {
+            Self::long(bytes.len(), bytes.as_ptr() as usize)
         }
     }
 
@@ -127,9 +116,12 @@ impl<'a> StdString<'a> {
             ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
             *buf.add(bytes.len()) = 0;
         }
+        StdString::long(bytes.len(), buf as usize)
+    }
+
+    fn long<'b>(len: usize, ptr: usize) -> StdString<'b> {
         let mut rep = [0u8; 24];
-        let words = [long_word0(bytes.len()), bytes.len(), buf as usize];
-        for (i, w) in words.iter().enumerate() {
+        for (i, w) in [long_word0(len), len, ptr].into_iter().enumerate() {
             rep[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
         }
         StdString {
@@ -170,8 +162,8 @@ impl<'a> StdString<'a> {
         String::from_utf8_lossy(self.bytes()).into_owned()
     }
 
-    pub fn as_ptr(&self) -> *const StdString<'a> {
-        self
+    pub fn as_raw(&self) -> *const StdString<'static> {
+        (self as *const Self).cast()
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut StdString<'a> {

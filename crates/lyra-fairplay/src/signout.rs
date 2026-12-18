@@ -46,13 +46,12 @@ fn is_backstop(name: &str, tmp: bool) -> bool {
     let Some(rest) = name.strip_prefix(BACKSTOP_PREFIX) else {
         return false;
     };
-    let hex = if tmp {
-        match rest.strip_suffix(".tmp") {
-            Some(hex) => hex,
-            None => return false,
-        }
+    let Some(hex) = (if tmp {
+        rest.strip_suffix(".tmp")
     } else {
-        rest
+        Some(rest)
+    }) else {
+        return false;
     };
     hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -76,8 +75,8 @@ pub(crate) fn pending(dir: &Path) -> io::Result<Pending> {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if entry.file_type().is_ok_and(|t| t.is_dir())
-            || (name != MARKER && !is_backstop(name, false))
+        if (name != MARKER && !is_backstop(name, false))
+            || entry.file_type().is_ok_and(|t| t.is_dir())
         {
             continue;
         }
@@ -265,7 +264,7 @@ mod tests {
         assert!(has_pending(&t.0));
         assert_eq!(fs::read_to_string(t.0.join(MARKER)).unwrap(), "account");
         assert_eq!(complete(&t.0).unwrap(), Some(Scope::Account));
-        for gone in [
+        let gone = [
             "mpl_db",
             "STOREFRONT_ID",
             "MUSIC_TOKEN",
@@ -275,21 +274,22 @@ mod tests {
             "signin-pause",
             "33F633BF6AC7D676168B84C3594A7941AF2BEC09",
             MARKER,
-        ] {
-            assert!(!exists(&t.0, gone), "{gone} survived");
+        ];
+        for f in gone {
+            assert!(!exists(&t.0, f), "{f} survived");
         }
-        for kept in [
+        let kept = [
             "device-id",
             "adi.pb",
             "IC-Info.sids",
             "fsi.pdat",
             "unrelated.txt",
             "33f633bf6ac7d676168b84c3594a7941af2bec09",
-        ] {
-            assert!(exists(&t.0, kept), "{kept} removed");
+        ];
+        for f in kept {
+            assert!(exists(&t.0, f), "{f} removed");
         }
-        assert!(!has_pending(&t.0));
-        assert_eq!(complete(&t.0).unwrap(), None);
+        assert!(!has_pending(&t.0) && complete(&t.0).unwrap().is_none());
     }
 
     #[test]

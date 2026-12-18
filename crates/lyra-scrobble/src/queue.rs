@@ -149,10 +149,27 @@ pub(crate) fn load(path: &Path) -> QueueFile {
 
 fn dedupe_in_place(queue: &mut QueueFile) {
     let mut seen = HashSet::with_capacity(queue.scrobbles.len());
-    queue.scrobbles.retain(|item| seen.insert(item.key.clone()));
+    let keep: Vec<bool> = queue
+        .scrobbles
+        .iter()
+        .map(|item| seen.insert(item.key.as_str()))
+        .collect();
+    let mut idx = 0;
+    queue.scrobbles.retain(|_| {
+        let kept = keep[idx];
+        idx += 1;
+        kept
+    });
 }
 
 pub(crate) fn save(path: &Path, queue: &QueueFile) -> Result<(), ScrobbleError> {
+    if queue.scrobbles.is_empty() && queue.attempt == 0 && queue.next_attempt_unix == 0 {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ScrobbleError::Io(err.to_string())),
+        };
+    }
     let json = serde_json::to_vec(queue)
         .map_err(|err| ScrobbleError::Other(format!("queue encode: {err}")))?;
     let tmp = path.with_extension("json.tmp");

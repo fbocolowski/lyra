@@ -16,12 +16,13 @@
 //! The lists use Bionic's `struct addrinfo`, whose `ai_canonname` comes before `ai_addr`
 //! (glibc's is the other way round), and Bionic's flag and error values.
 
+use crate::lock;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int};
 use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::ptr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Bionic's `struct addrinfo` (LP64).
@@ -37,12 +38,16 @@ pub struct AddrInfo {
     ai_next: *mut AddrInfo,
 }
 
-/// How long a probe waits for connects, and for the stragglers once one answered.
+/// How long a probe waits for connects, and for stragglers once one answered.
 const PROBE_WAIT: Duration = Duration::from_millis(1500);
-const PROBE_GRACE: Duration = Duration::from_millis(150);
+const PROBE_GRACE: Duration = Duration::from_millis(50);
+/// Tighter grace when re-checking playback candidates that already have cached good edges.
+const RECHECK_GRACE: Duration = Duration::from_millis(25);
 /// How long a host's probe verdict is reused.
 const VERDICT_TTL: Duration = Duration::from_secs(300);
 const PUBLIC_RESOLVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+const PUBLIC_WAIT: Duration = Duration::from_millis(800);
+const PUBLIC_GRACE: Duration = Duration::from_millis(50);
 
 /// Bionic `AI_*` flags and their glibc values.
 const FLAGS: [(c_int, c_int); 7] = [
@@ -97,7 +102,7 @@ static VERDICTS: Mutex<Option<HashMap<String, Verdict>>> = Mutex::new(None);
 /// A failed key request can mean a previously reachable edge stopped answering.
 /// Probe again on the next lookup, even if the five-minute verdict is fresh.
 pub(super) fn invalidate_reachability() {
-    *VERDICTS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *lock(&VERDICTS) = None;
 }
 
 /// `getaddrinfo` for Apple's libraries.
@@ -183,15 +188,9 @@ unsafe fn resolve(
         want.ai_protocol = h.ai_protocol;
     }
     let mut list: *mut libc::addrinfo = ptr::null_mut();
+    let hint_ptr = if hints.is_null() { ptr::null() } else { &want };
     // SAFETY: NULL or NUL-terminated strings from the caller, valid hints, an out pointer.
-    let rc = unsafe {
-        libc::getaddrinfo(
-            node,
-            service,
-            if hints.is_null() { ptr::null() } else { &want },
-            &mut list,
-        )
-    };
+    let rc = unsafe { libc::getaddrinfo(node, service, hint_ptr, &mut list) };
     if rc != 0 {
         return Err(bionic_error(rc));
     }
@@ -245,7 +244,7 @@ unsafe fn socket_addr(sa: *const libc::sockaddr, len: libc::socklen_t) -> Option
 
 /// Reachable addresses first, unreachable ones last. Only host names of stream lookups are
 /// probed; numeric hosts and datagram lookups pass through.
-fn reorder(host: &str, entries: Vec<Entry>) -> Vec<Entry> {
+fn reorder(host: &str, mut entries: Vec<Entry>) -> Vec<Entry> {
     let streams = entries
         .iter()
         .any(|e| e.socktype == libc::SOCK_STREAM || e.socktype == 0);
@@ -260,25 +259,17 @@ fn reorder(host: &str, entries: Vec<Entry>) -> Vec<Entry> {
     let playback = host
         .trim_end_matches('.')
         .eq_ignore_ascii_case("play.itunes.apple.com");
-    let verdict = verdict(host, port, &entries, playback);
-    let rank = |ip: &IpAddr| {
-        if let Some(i) = verdict.0.iter().position(|g| g == ip) {
-            i
-        } else if verdict.1.contains(ip) {
-            usize::MAX
-        } else {
-            usize::MAX - 1
-        }
-    };
-    let mut out = entries.clone();
+    let (good, dead) = verdict(host, port, &entries, playback);
     // Cached or public alternatives must match the caller's address family
     // and service, even when we probed a default port for a host-only lookup.
-    for ip in &verdict.0 {
-        if !entries.iter().any(|e| e.addr.ip() == *ip)
-            && let Some(t) = entries.iter().find(|e| e.addr.is_ipv4() == ip.is_ipv4())
+    let orig_len = entries.len();
+    for &ip in &good {
+        let orig = &entries[..orig_len];
+        if !orig.iter().any(|e| e.addr.ip() == ip)
+            && let Some(t) = orig.iter().find(|e| e.addr.is_ipv4() == ip.is_ipv4())
         {
-            out.push(Entry {
-                addr: SocketAddr::new(*ip, t.addr.port()),
+            entries.push(Entry {
+                addr: SocketAddr::new(ip, t.addr.port()),
                 ..t.clone()
             });
         }
@@ -286,17 +277,23 @@ fn reorder(host: &str, entries: Vec<Entry>) -> Vec<Entry> {
     // Returning a dead address (even last) lets the native client stall for
     // ten seconds. A temporary lookup error lets the key retry start sooner.
     if playback {
-        out.retain(|e| verdict.0.contains(&e.addr.ip()));
+        entries.retain(|e| good.contains(&e.addr.ip()));
     }
-    out.sort_by_key(|e| rank(&e.addr.ip()));
-    out
+    entries.sort_by_key(|e| {
+        let ip = e.addr.ip();
+        good.iter()
+            .position(|&g| g == ip)
+            .unwrap_or_else(|| usize::MAX - usize::from(!dead.contains(&ip)))
+    });
+    entries
 }
 
 /// (good, dead) for `host`, probed now or reused from the cache.
 fn verdict(host: &str, port: u16, entries: &[Entry], playback: bool) -> (Vec<IpAddr>, Vec<IpAddr>) {
-    let mut ips = Vec::new();
+    let mut ips = Vec::with_capacity(entries.len() + 2);
+    let mut had_cached = false;
     {
-        let cache = VERDICTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache = lock(&VERDICTS);
         if let Some(v) = cache.as_ref().and_then(|c| c.get(host))
             && v.at.elapsed() < VERDICT_TTL
         {
@@ -304,12 +301,12 @@ fn verdict(host: &str, port: u16, entries: &[Entry], playback: bool) -> (Vec<IpA
                 return (v.good.clone(), v.dead.clone());
             }
             // Race known alternatives alongside the current system addresses.
-            ips.extend(
-                v.good
-                    .iter()
-                    .copied()
-                    .filter(|ip| entries.iter().any(|e| e.addr.is_ipv4() == ip.is_ipv4())),
-            );
+            for &ip in &v.good {
+                if entries.iter().any(|e| e.addr.is_ipv4() == ip.is_ipv4()) {
+                    ips.push(ip);
+                    had_cached = true;
+                }
+            }
         }
     }
 
@@ -318,7 +315,12 @@ fn verdict(host: &str, port: u16, entries: &[Entry], playback: bool) -> (Vec<IpA
             ips.push(e.addr.ip());
         }
     }
-    let (mut good, mut dead) = probe(&ips, port);
+    let (grace, stop_after) = if playback && had_cached {
+        (RECHECK_GRACE, Some(2))
+    } else {
+        (PROBE_GRACE, None)
+    };
+    let (mut good, mut dead) = probe(&ips, port, grace, stop_after);
     if good.is_empty() && entries.iter().any(|e| e.family == libc::AF_INET) {
         let more: Vec<IpAddr> = public_lookup(host)
             .into_iter()
@@ -326,7 +328,7 @@ fn verdict(host: &str, port: u16, entries: &[Entry], playback: bool) -> (Vec<IpA
             .filter(|ip| !ips.contains(ip))
             .collect();
         if !more.is_empty() {
-            let (g, d) = probe(&more, port);
+            let (g, d) = probe(&more, port, PROBE_GRACE, None);
             good = g;
             dead.extend(d);
         }
@@ -341,7 +343,7 @@ fn verdict(host: &str, port: u16, entries: &[Entry], playback: bool) -> (Vec<IpA
     } else if !dead.is_empty() && !good.is_empty() {
         log::info!("{host}: {dead:?} unreachable; using {}", good[0]);
     }
-    let mut cache = VERDICTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = lock(&VERDICTS);
     cache.get_or_insert_with(HashMap::new).insert(
         host.to_owned(),
         Verdict {
@@ -353,44 +355,53 @@ fn verdict(host: &str, port: u16, entries: &[Entry], playback: bool) -> (Vec<IpA
     (good, dead)
 }
 
+fn remaining(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+}
+
 /// Connects to every address at once. Returns those that connected, fastest first, and
-/// those that refused or timed out. Waits [`PROBE_WAIT`] at most, and [`PROBE_GRACE`] for
-/// the rest once one connected.
-fn probe(ips: &[IpAddr], port: u16) -> (Vec<IpAddr>, Vec<IpAddr>) {
-    let mut pending: Vec<(IpAddr, c_int)> = Vec::new();
-    let mut good = Vec::new();
-    let mut dead = Vec::new();
+/// those that refused or timed out. Waits [`PROBE_WAIT`] at most, and `grace` for
+/// stragglers once one connected (stopping early if `stop_after` reachable IPs are found).
+fn probe(
+    ips: &[IpAddr],
+    port: u16,
+    grace: Duration,
+    stop_after: Option<usize>,
+) -> (Vec<IpAddr>, Vec<IpAddr>) {
+    let mut pending: Vec<(IpAddr, c_int)> = Vec::with_capacity(ips.len());
+    let (mut good, mut dead) = (Vec::new(), Vec::new());
     for &ip in ips {
         match start_connect(SocketAddr::new(ip, port)) {
             Some(fd) => pending.push((ip, fd)),
             None => dead.push(ip),
         }
     }
-    let started = Instant::now();
-    let mut deadline = started + PROBE_WAIT;
+    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(pending.len());
+    let mut deadline = Instant::now() + PROBE_WAIT;
     while !pending.is_empty() {
-        let now = Instant::now();
-        if now >= deadline {
+        let Some(left) = remaining(deadline) else {
             break;
-        }
-        let mut fds: Vec<libc::pollfd> = pending
-            .iter()
-            .map(|&(_, fd)| libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            })
-            .collect();
-        let wait = (deadline - now).as_millis().min(c_int::MAX as u128) as c_int;
-        // SAFETY: a valid array of pollfds for the call.
+        };
+        fds.clear();
+        fds.extend(pending.iter().map(|&(_, fd)| libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        }));
+        let wait = left.as_millis().min(c_int::MAX as u128) as c_int;
+        // SAFETY: `fds` is a valid contiguous array of `fds.len()` pollfds for the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
-        if n < 0 {
+        if n <= 0 {
             break;
         }
-        let mut still = Vec::new();
-        for (p, &(ip, fd)) in fds.iter().zip(&pending) {
-            if p.revents == 0 {
-                still.push((ip, fd));
+        let mut keep = 0;
+        for i in 0..pending.len() {
+            let (ip, fd) = pending[i];
+            if fds[i].revents == 0 {
+                pending[keep] = (ip, fd);
+                keep += 1;
                 continue;
             }
             let mut err: c_int = 0;
@@ -408,14 +419,17 @@ fn probe(ips: &[IpAddr], port: u16) -> (Vec<IpAddr>, Vec<IpAddr>) {
             }
             if err == 0 {
                 if good.is_empty() {
-                    deadline = deadline.min(Instant::now() + PROBE_GRACE);
+                    deadline = deadline.min(Instant::now() + grace);
                 }
                 good.push(ip);
             } else {
                 dead.push(ip);
             }
         }
-        pending = still;
+        pending.truncate(keep);
+        if stop_after.is_some_and(|n| good.len() >= n) {
+            break;
+        }
     }
     for (ip, fd) in pending {
         // SAFETY: a socket of ours, closed once.
@@ -425,6 +439,34 @@ fn probe(ips: &[IpAddr], port: u16) -> (Vec<IpAddr>, Vec<IpAddr>) {
     (good, dead)
 }
 
+/// Writes `addr` as a `sockaddr_in` or `sockaddr_in6` into zeroed storage at `dst` and
+/// returns its byte length.
+///
+/// # Safety
+/// `dst` points to at least `size_of::<libc::sockaddr_in>()` (IPv4) or
+/// `size_of::<libc::sockaddr_in6>()` (IPv6) properly aligned zeroed writable bytes.
+unsafe fn write_sockaddr(addr: SocketAddr, dst: *mut u8) -> usize {
+    match addr {
+        SocketAddr::V4(a) => {
+            // SAFETY: caller guarantees `dst` is aligned and sized for sockaddr_in.
+            let sin = unsafe { &mut *dst.cast::<libc::sockaddr_in>() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = a.port().to_be();
+            sin.sin_addr.s_addr = u32::from(*a.ip()).to_be();
+            size_of::<libc::sockaddr_in>()
+        }
+        SocketAddr::V6(a) => {
+            // SAFETY: caller guarantees `dst` is aligned and sized for sockaddr_in6.
+            let sin6 = unsafe { &mut *dst.cast::<libc::sockaddr_in6>() };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = a.port().to_be();
+            sin6.sin6_addr.s6_addr = a.ip().octets();
+            sin6.sin6_scope_id = a.scope_id();
+            size_of::<libc::sockaddr_in6>()
+        }
+    }
+}
+
 /// A non-blocking socket with a connect to `addr` in progress, or None.
 fn start_connect(addr: SocketAddr) -> Option<c_int> {
     let family = if addr.is_ipv4() {
@@ -432,37 +474,16 @@ fn start_connect(addr: SocketAddr) -> Option<c_int> {
     } else {
         libc::AF_INET6
     };
+    let flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
     // SAFETY: plain socket creation.
-    let fd = unsafe {
-        libc::socket(
-            family,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
+    let fd = unsafe { libc::socket(family, flags, 0) };
     if fd < 0 {
         return None;
     }
-    // SAFETY: zeroed sockaddr_storage, filled for the family below.
+    // SAFETY: zeroed sockaddr_storage, aligned and large enough for both v4 and v6.
     let mut storage: libc::sockaddr_storage = unsafe { zeroed() };
-    let len = match addr {
-        SocketAddr::V4(a) => {
-            // SAFETY: sockaddr_storage is large and aligned enough for sockaddr_in.
-            let sin = unsafe { &mut *(&raw mut storage).cast::<libc::sockaddr_in>() };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = a.port().to_be();
-            sin.sin_addr.s_addr = u32::from(*a.ip()).to_be();
-            size_of::<libc::sockaddr_in>()
-        }
-        SocketAddr::V6(a) => {
-            // SAFETY: as above, for sockaddr_in6.
-            let sin6 = unsafe { &mut *(&raw mut storage).cast::<libc::sockaddr_in6>() };
-            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin6.sin6_port = a.port().to_be();
-            sin6.sin6_addr.s6_addr = a.ip().octets();
-            size_of::<libc::sockaddr_in6>()
-        }
-    };
+    // SAFETY: sockaddr_storage is zeroed, aligned, and >= sockaddr_in6.
+    let len = unsafe { write_sockaddr(addr, (&raw mut storage).cast()) };
     // SAFETY: our socket and a sockaddr of `len` bytes.
     let rc = unsafe { libc::connect(fd, (&raw const storage).cast(), len as libc::socklen_t) };
     let in_progress =
@@ -476,7 +497,7 @@ fn start_connect(addr: SocketAddr) -> Option<c_int> {
     }
 }
 
-/// IPv4 addresses for `host` from public resolvers, over plain DNS.
+/// IPv4 addresses for `host` from public resolvers in parallel, over plain DNS.
 fn public_lookup(host: &str) -> Vec<Ipv4Addr> {
     let Some(query) = dns_query(host) else {
         return Vec::new();
@@ -484,19 +505,33 @@ fn public_lookup(host: &str) -> Vec<Ipv4Addr> {
     let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
         return Vec::new();
     };
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(800)));
-    let mut out = Vec::new();
+    let mut sent = 0usize;
     for server in PUBLIC_RESOLVERS {
-        if socket.send_to(&query, (server, 53)).is_err() {
-            continue;
+        if socket.send_to(&query, (server, 53)).is_ok() {
+            sent += 1;
         }
-        let mut buf = [0u8; 1500];
-        if let Ok((n, _)) = socket.recv_from(&mut buf) {
-            for ip in dns_answers(&buf[..n], &query[..2]) {
-                if !out.contains(&ip) {
-                    out.push(ip);
-                }
+    }
+    if sent == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1500];
+    let mut deadline = Instant::now() + PUBLIC_WAIT;
+    for _ in 0..sent {
+        let Some(left) = remaining(deadline) else {
+            break;
+        };
+        let _ = socket.set_read_timeout(Some(left));
+        let Ok((n, _)) = socket.recv_from(&mut buf) else {
+            break;
+        };
+        for ip in dns_answers(&buf[..n], &query[..2]) {
+            if !out.contains(&ip) {
+                out.push(ip);
             }
+        }
+        if !out.is_empty() {
+            deadline = deadline.min(Instant::now() + PUBLIC_GRACE);
         }
     }
     out
@@ -598,24 +633,10 @@ unsafe fn build(entries: &[Entry], canon: Option<*const c_char>, res: *mut *mut 
             return BIONIC_EAI_MEMORY;
         }
         let node = block.cast::<AddrInfo>();
-        // SAFETY: the block holds the node, then addr_len bytes, then the name.
+        // SAFETY: the block holds the node, then addr_len aligned zeroed bytes, then the name.
         unsafe {
             let sa = block.add(node_len);
-            match e.addr {
-                SocketAddr::V4(a) => {
-                    let sin = &mut *sa.cast::<libc::sockaddr_in>();
-                    sin.sin_family = libc::AF_INET as libc::sa_family_t;
-                    sin.sin_port = a.port().to_be();
-                    sin.sin_addr.s_addr = u32::from(*a.ip()).to_be();
-                }
-                SocketAddr::V6(a) => {
-                    let sin6 = &mut *sa.cast::<libc::sockaddr_in6>();
-                    sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-                    sin6.sin6_port = a.port().to_be();
-                    sin6.sin6_addr.s6_addr = a.ip().octets();
-                    sin6.sin6_scope_id = a.scope_id();
-                }
-            }
+            write_sockaddr(e.addr, sa);
             let canonname = if name.is_empty() {
                 ptr::null_mut()
             } else {
@@ -650,22 +671,28 @@ unsafe fn build(entries: &[Entry], canon: Option<*const c_char>, res: *mut *mut 
 mod tests {
     use super::*;
     use std::mem::offset_of;
+    use std::net::TcpListener;
+
+    fn tcp_entry(addr: SocketAddr) -> Entry {
+        Entry {
+            family: if addr.is_ipv4() {
+                libc::AF_INET
+            } else {
+                libc::AF_INET6
+            },
+            socktype: libc::SOCK_STREAM,
+            protocol: libc::IPPROTO_TCP,
+            addr,
+        }
+    }
 
     #[test]
     fn playback_drops_dead_edges_even_with_a_fresh_verdict() {
-        use std::net::TcpListener;
-
         let first = TcpListener::bind("127.0.0.1:0").unwrap();
         let a = first.local_addr().unwrap();
         let b = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 2).into(), a.port());
         let lookup = || {
-            let entries = [a, b].map(|addr| Entry {
-                family: libc::AF_INET,
-                socktype: libc::SOCK_STREAM,
-                protocol: libc::IPPROTO_TCP,
-                addr,
-            });
-            reorder("play.itunes.apple.com", entries.to_vec())
+            reorder("play.itunes.apple.com", [a, b].map(tcp_entry).to_vec())
                 .into_iter()
                 .map(|e| e.addr)
                 .collect::<Vec<_>>()
@@ -678,34 +705,20 @@ mod tests {
 
     #[test]
     fn playback_never_returns_a_dead_only_list() {
-        // IPv6-only lookups do not use the public A-record fallback.
-        let Ok(socket) = std::net::TcpListener::bind("[::1]:0") else {
+        let Ok(socket) = TcpListener::bind("[::1]:0") else {
             return;
         };
         let addr = socket.local_addr().unwrap();
         drop(socket);
-        let entry = Entry {
-            family: libc::AF_INET6,
-            socktype: libc::SOCK_STREAM,
-            protocol: libc::IPPROTO_TCP,
-            addr,
-        };
-        assert!(reorder("PLAY.ITUNES.APPLE.COM.", vec![entry]).is_empty());
+        assert!(reorder("PLAY.ITUNES.APPLE.COM.", vec![tcp_entry(addr)]).is_empty());
     }
 
     #[test]
     fn retry_reprobes_when_the_working_address_changes() {
-        use std::net::TcpListener;
-
         let first = TcpListener::bind("127.0.0.1:0").unwrap();
         let a = first.local_addr().unwrap();
         let b = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 2).into(), a.port());
-        let entries = [a, b].map(|addr| Entry {
-            family: libc::AF_INET,
-            socktype: libc::SOCK_STREAM,
-            protocol: libc::IPPROTO_TCP,
-            addr,
-        });
+        let entries = [a, b].map(tcp_entry);
         let preferred = || reorder("edge.test", entries.to_vec())[0].addr;
         assert_eq!(preferred(), a);
         let _second = TcpListener::bind(b).unwrap();
@@ -730,8 +743,7 @@ mod tests {
         let mut msg = query.clone();
         msg[2] = 0x81;
         msg[3] = 0x80;
-        msg[7] = 2; // two answers
-        // CNAME pointing at the question name, then an A record.
+        msg[7] = 2;
         msg.extend_from_slice(&[0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 12]);
         msg.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 23, 212, 5, 153]);
         assert_eq!(
@@ -743,16 +755,11 @@ mod tests {
     #[test]
     fn numeric_lookups_round_trip_through_the_bionic_list() {
         let mut list: *mut AddrInfo = ptr::null_mut();
-        let hints = AddrInfo {
-            ai_flags: 0x4, // AI_NUMERICHOST
-            ai_family: libc::AF_INET,
-            ai_socktype: libc::SOCK_STREAM,
-            ai_protocol: 0,
-            ai_addrlen: 0,
-            ai_canonname: ptr::null_mut(),
-            ai_addr: ptr::null_mut(),
-            ai_next: ptr::null_mut(),
-        };
+        // SAFETY: zeroed AddrInfo is valid hints storage.
+        let mut hints: AddrInfo = unsafe { zeroed() };
+        hints.ai_flags = 0x4; // AI_NUMERICHOST
+        hints.ai_family = libc::AF_INET;
+        hints.ai_socktype = libc::SOCK_STREAM;
         // SAFETY: valid strings, hints and out pointer.
         let rc = unsafe { getaddrinfo(c"127.0.0.1".as_ptr(), c"443".as_ptr(), &hints, &mut list) };
         assert_eq!(rc, 0);

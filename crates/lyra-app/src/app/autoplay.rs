@@ -98,9 +98,13 @@ impl Lyra {
         // for the next track change, but never spin on an empty response.
         feed.exhausted = !page.has_more || (added == 0 && self.queue.suggestion_count() == 0);
         if added > 0 {
-            for tr in self.queue.upcoming(12) {
-                self.want_art(tr.artwork.as_ref(), crate::art::SMALL);
-            }
+            let upcoming: Vec<_> = self
+                .queue
+                .upcoming_refs(8)
+                .into_iter()
+                .filter_map(|tr| tr.artwork.clone())
+                .collect();
+            self.want_arts(upcoming.iter().map(Some), crate::art::SMALL, 8);
             self.sync_mpris();
             if advance && self.status.state == PlayerState::Ended {
                 self.next();

@@ -272,20 +272,28 @@ impl Queue {
     }
 
     pub fn suggest(&mut self, tracks: Vec<Track>) -> usize {
-        let mut known: HashSet<_> = self
+        let known: HashSet<&str> = self
             .tracks
             .iter()
             .chain(&self.suggested)
-            .map(|t| t.id.clone())
+            .map(|t| t.id.as_str())
             .collect();
-        let before = self.suggested.len();
-        self.suggested.extend(tracks.into_iter().filter(|t| {
-            t.playable()
+        let mut fresh = Vec::with_capacity(tracks.len());
+        let mut seen = HashSet::with_capacity(tracks.len());
+        for t in tracks {
+            if t.playable()
                 && !t.id.trim().is_empty()
                 && !t.is_music_video
-                && known.insert(t.id.clone())
-        }));
-        self.suggested.len() - before
+                && !known.contains(t.id.as_str())
+                && seen.insert(t.id.clone())
+            {
+                fresh.push(t);
+            }
+        }
+        drop(known);
+        let n = fresh.len();
+        self.suggested.extend(fresh);
+        n
     }
 
     pub fn can_next(&self) -> bool {
@@ -366,18 +374,18 @@ impl Queue {
         self.next()
     }
 
-    /// Tracks after the current one, in play order (for prefetch and Up Next).
-    pub fn upcoming(&self, n: usize) -> Vec<Track> {
+    /// Borrowed tracks after the current one, in play order (for Up Next without cloning).
+    pub fn upcoming_refs(&self, n: usize) -> Vec<&Track> {
         let Some(p) = self.pos else { return Vec::new() };
-        let mut out: Vec<Track> = self
+        let mut out: Vec<&Track> = self
             .order
             .iter()
             .skip(p + 1)
             .take(n)
-            .map(|&i| self.tracks[i].clone())
+            .map(|&i| &self.tracks[i])
             .collect();
         if self.repeat() == Repeat::Off {
-            out.extend(self.suggested.iter().take(n - out.len()).cloned());
+            out.extend(self.suggested.iter().take(n - out.len()));
             return out;
         }
         if out.len() >= n {
@@ -389,7 +397,7 @@ impl Queue {
             if out.is_empty()
                 && let Some(cur) = self.current()
             {
-                out.push(cur.clone());
+                out.push(cur);
             }
             return out;
         }
@@ -399,13 +407,7 @@ impl Queue {
             if out.is_empty()
                 && let Some((order, pos, _)) = self.planned_shuffle()
             {
-                out.extend(
-                    order
-                        .iter()
-                        .skip(pos)
-                        .take(n)
-                        .map(|&i| self.tracks[i].clone()),
-                );
+                out.extend(order.iter().skip(pos).take(n).map(|&i| &self.tracks[i]));
             }
             return out;
         }
@@ -413,9 +415,14 @@ impl Queue {
             self.order
                 .iter()
                 .take(n - out.len())
-                .map(|&i| self.tracks[i].clone()),
+                .map(|&i| &self.tracks[i]),
         );
         out
+    }
+
+    /// Tracks after the current one, in play order (for prefetch and Up Next).
+    pub fn upcoming(&self, n: usize) -> Vec<Track> {
+        self.upcoming_refs(n).into_iter().cloned().collect()
     }
 
     /// Jumps to the `k`th upcoming track (0 = the next one). `None` when `k` is not in
@@ -593,6 +600,9 @@ mod tests {
     fn id(q: &Queue) -> &str {
         &q.current().unwrap().id
     }
+    fn up_ids(q: &Queue, n: usize) -> Vec<String> {
+        q.upcoming(n).into_iter().map(|t| t.id).collect()
+    }
 
     #[test]
     fn edits_target_one_entry_and_keep_the_current_song() {
@@ -618,13 +628,7 @@ mod tests {
         assert!(!q.edit_upcoming(1, "t1", QueueEdit::Down));
         assert!(q.edit_upcoming(3, "t4", QueueEdit::Up));
         assert!(!q.edit_upcoming(2, "t4", QueueEdit::Up));
-        assert_eq!(
-            q.upcoming(4)
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            ["t2", "t1", "t4", "t3"]
-        );
+        assert_eq!(up_ids(&q, 4), ["t2", "t1", "t4", "t3"]);
     }
 
     #[test]
@@ -837,8 +841,13 @@ mod tests {
     fn upcoming_lists_what_follows() {
         let mut q = Queue::default();
         q.set(tracks(4), Start::Track(1));
-        let up: Vec<_> = q.upcoming(2).into_iter().map(|t| t.id).collect();
-        assert_eq!(up, ["t2", "t3"]);
+        let refs: Vec<&str> = q
+            .upcoming_refs(2)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(refs, ["t2", "t3"]);
+        assert_eq!(up_ids(&q, 2), ["t2", "t3"]);
     }
 
     #[test]
@@ -849,8 +858,7 @@ mod tests {
         q.play_next(extra.clone());
         q.play_last(extra.clone());
         q.play_next(tracks(2)[1..].to_vec());
-        let ids: Vec<String> = q.upcoming(10).into_iter().map(|t| t.id).collect();
-        assert_eq!(ids, ["t1", "t0", "t2", "t0"]);
+        assert_eq!(up_ids(&q, 10), ["t1", "t0", "t2", "t0"]);
         assert_eq!(id(&q), "t1");
         assert_eq!(q.next().map(|t| t.id.clone()).as_deref(), Some("t1"));
     }
@@ -899,8 +907,7 @@ mod tests {
         let mut q = Queue::default();
         q.set(tracks(3), Start::Track(2));
         q.repeat = Repeat::All;
-        let up: Vec<_> = q.upcoming(2).into_iter().map(|t| t.id).collect();
-        assert_eq!(up, ["t0", "t1"]);
+        assert_eq!(up_ids(&q, 2), ["t0", "t1"]);
         assert_eq!(q.jump_upcoming(0).unwrap().id, "t0");
 
         q.set(tracks(3), Start::Track(2));
@@ -918,8 +925,7 @@ mod tests {
         let mut q = Queue::default();
         q.set(tracks(2), Start::Track(1));
         q.repeat = Repeat::One;
-        let up: Vec<_> = q.upcoming(2).into_iter().map(|t| t.id).collect();
-        assert_eq!(up, ["t1"]);
+        assert_eq!(up_ids(&q, 2), ["t1"]);
         assert_eq!(q.jump_upcoming(0).unwrap().id, "t1");
         assert_eq!(q.on_ended().unwrap().id, "t1");
     }
@@ -933,7 +939,7 @@ mod tests {
             q.next().unwrap();
         }
         let ended = id(&q).to_string();
-        let predicted: Vec<_> = q.upcoming(5).into_iter().map(|t| t.id).collect();
+        let predicted = up_ids(&q, 5);
         assert_eq!(predicted.len(), 5, "Up Next dropped songs: {predicted:?}");
         assert_ne!(
             predicted[0], ended,

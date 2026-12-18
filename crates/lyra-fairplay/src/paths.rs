@@ -18,6 +18,7 @@ pub struct Paths {
 }
 
 /// Directories discovery looks in. Separate from the environment for tests.
+#[derive(Default)]
 pub(crate) struct Roots {
     /// Directory of the running executable (installed: ~/.local/lib/lyra).
     pub exe_dir: Option<PathBuf>,
@@ -189,10 +190,9 @@ mod tests {
         fs::create_dir_all(config.join("lyra/fairplay/rootfs/system/lib64")).unwrap();
 
         let roots = Roots {
-            exe_dir: None,
-            install_dir: None,
             config_dir: Some(config.clone()),
             cwd: Some(t.0.join("repo")),
+            ..Roots::default()
         };
         assert_eq!(
             Paths::discover_in(&roots).unwrap(),
@@ -213,10 +213,8 @@ mod tests {
         touch(&dist.join(LIBRARY));
         fs::create_dir_all(dist.join("files")).unwrap();
         let roots = Roots {
-            exe_dir: None,
-            install_dir: None,
-            config_dir: None,
             cwd: Some(t.0.join("repo")),
+            ..Roots::default()
         };
         let paths = Paths::discover_in(&roots).unwrap();
         assert_eq!(paths.linker_dir, dist.join("hybris-linker"));
@@ -251,7 +249,7 @@ mod tests {
             exe_dir: Some(install.clone()),
             install_dir: Some(install),
             config_dir: Some(config.clone()),
-            cwd: None,
+            ..Roots::default()
         };
         let paths = Paths::discover_in(&roots).unwrap();
         assert_eq!(paths.base_dir, config.join("lyra/fairplay/files"));

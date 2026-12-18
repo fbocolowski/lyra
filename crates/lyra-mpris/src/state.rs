@@ -1,6 +1,7 @@
 //! Platform-independent MPRIS2 playback state tracking, metadata formatting,
 //! property diffing, and extrapolated-clock seek detection.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lyra_core::{PlayerState, PlayerStatus, StreamQuality, Track};
@@ -20,9 +21,6 @@ const VOLUME_HOLD: Duration = Duration::from_secs(2);
 const POSITION_HOLD: Duration = Duration::from_secs(3);
 
 /// Sanitizes a track id into a valid D-Bus object path `/app/lyra/track/<id>`.
-///
-/// D-Bus object path segments may only contain ASCII alphanumerics and underscores
-/// and must be non-empty.
 pub(crate) fn track_object_path(track_id: &str) -> String {
     let mut path = String::with_capacity("/app/lyra/track/".len() + track_id.len().max(7));
     path.push_str("/app/lyra/track/");
@@ -30,11 +28,11 @@ pub(crate) fn track_object_path(track_id: &str) -> String {
         path.push_str("unknown");
     } else {
         for ch in track_id.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                path.push(ch);
+            path.push(if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
             } else {
-                path.push('_');
-            }
+                '_'
+            });
         }
     }
     path
@@ -96,61 +94,57 @@ fn computed_length_us(track: &Track, status: &PlayerStatus) -> Option<i64> {
     }
 }
 
+fn positive_i32(value: Option<u32>) -> Option<i32> {
+    value.filter(|&n| n > 0).and_then(|n| i32::try_from(n).ok())
+}
+
+fn non_empty(s: &str) -> Option<&str> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn lossless_quality(status: &PlayerStatus) -> Option<&StreamQuality> {
+    status.quality.as_ref().filter(|q| q.is_lossless())
+}
+
+fn art_template(track: &Track) -> Option<&str> {
+    track
+        .artwork
+        .as_ref()
+        .and_then(|a| non_empty(&a.url_template))
+}
+
 impl MetadataSnapshot {
     pub(crate) fn from_track(track: Option<&Track>, status: &PlayerStatus) -> Self {
         let Some(track) = track else {
             return Self::default();
         };
-
-        let length_us = computed_length_us(track, status);
-
-        let art_url = track
-            .artwork
-            .as_ref()
-            .filter(|a| !a.url_template.is_empty())
-            .map(|a| a.url(ARTWORK_SIZE_PX));
-
-        let title = (!track.title.is_empty()).then(|| track.title.clone());
-        let artist = (!track.artist.is_empty()).then(|| track.artist.clone());
-        let album = (!track.album.is_empty()).then(|| track.album.clone());
-
-        let track_number = track
-            .track_number
-            .filter(|&n| n > 0)
-            .and_then(|n| i32::try_from(n).ok());
-        let disc_number = track
-            .disc_number
-            .filter(|&n| n > 0)
-            .and_then(|n| i32::try_from(n).ok());
-
-        let lossless_label = status
-            .quality
-            .as_ref()
-            .filter(|q| q.is_lossless())
-            .map(StreamQuality::label)
-            .filter(|s| !s.is_empty());
-
         Self {
             track_id: Some(track_object_path(&track.id)),
-            length_us,
-            art_url,
-            title,
-            artist,
-            album,
-            track_number,
-            disc_number,
-            lossless_label,
+            length_us: computed_length_us(track, status),
+            art_url: track
+                .artwork
+                .as_ref()
+                .filter(|a| !a.url_template.is_empty())
+                .map(|a| a.url(ARTWORK_SIZE_PX)),
+            title: non_empty(&track.title).map(str::to_string),
+            artist: non_empty(&track.artist).map(str::to_string),
+            album: non_empty(&track.album).map(str::to_string),
+            track_number: positive_i32(track.track_number),
+            disc_number: positive_i32(track.disc_number),
+            lossless_label: lossless_quality(status)
+                .map(StreamQuality::label)
+                .filter(|s| !s.is_empty()),
         }
     }
 }
 
-/// Raw inputs for the current [`MetadataSnapshot`], allowing steady-state status ticks
-/// to confirm nothing changed without allocating sanitized paths, artwork URLs, or labels.
+/// Raw inputs for the current [`MetadataSnapshot`], allowing steady-state ticks (including
+/// transitions between non-lossless states) to confirm nothing changed with zero allocations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MetadataInputs {
     raw_track_id: Option<String>,
     raw_art_template: Option<String>,
-    raw_quality: Option<StreamQuality>,
+    raw_lossless_quality: Option<StreamQuality>,
 }
 
 impl MetadataInputs {
@@ -160,12 +154,8 @@ impl MetadataInputs {
         };
         Self {
             raw_track_id: Some(track.id.clone()),
-            raw_art_template: track
-                .artwork
-                .as_ref()
-                .filter(|a| !a.url_template.is_empty())
-                .map(|a| a.url_template.clone()),
-            raw_quality: status.quality.clone(),
+            raw_art_template: art_template(track).map(str::to_string),
+            raw_lossless_quality: lossless_quality(status).cloned(),
         }
     }
 }
@@ -173,7 +163,7 @@ impl MetadataInputs {
 #[derive(Clone, Debug)]
 pub(crate) struct PlayerSnapshot {
     pub playback_status: PlaybackStatus,
-    pub metadata: MetadataSnapshot,
+    pub metadata: Arc<MetadataSnapshot>,
     meta_inputs: MetadataInputs,
     pub volume: f64,
     pub can_go_next: bool,
@@ -191,7 +181,6 @@ pub(crate) struct PlayerSnapshot {
 #[derive(Clone, Copy, Debug)]
 struct PositionHold {
     target: Duration,
-    /// Position before the command. A poll still sitting here has not applied it.
     before: Duration,
     at: Instant,
 }
@@ -200,7 +189,7 @@ impl Default for PlayerSnapshot {
     fn default() -> Self {
         Self {
             playback_status: PlaybackStatus::Stopped,
-            metadata: MetadataSnapshot::default(),
+            metadata: Arc::new(MetadataSnapshot::default()),
             meta_inputs: MetadataInputs::default(),
             volume: 1.0,
             can_go_next: false,
@@ -220,7 +209,7 @@ impl Default for PlayerSnapshot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UpdateDiff {
     pub playback_status: Option<PlaybackStatus>,
-    pub metadata: Option<MetadataSnapshot>,
+    pub metadata: Option<Arc<MetadataSnapshot>>,
     pub volume: Option<f64>,
     pub can_go_next: Option<bool>,
     pub can_go_previous: Option<bool>,
@@ -244,8 +233,7 @@ impl UpdateDiff {
 }
 
 impl PlayerSnapshot {
-    /// Remembers a volume set from D-Bus so a status tick that still carries the
-    /// old slider value cannot emit `PropertiesChanged` and snap the shell back.
+    /// Remembers a volume set from D-Bus so a stale status tick cannot snap it back.
     pub(crate) fn hold_volume(&mut self, volume: f64, now: Instant) {
         if !volume.is_finite() {
             return;
@@ -255,8 +243,7 @@ impl PlayerSnapshot {
         self.volume_hold = Some((volume, now));
     }
 
-    /// Remembers an absolute seek so `Position` and `Seeked` follow the command
-    /// instead of the pre-seek playhead.
+    /// Remembers an absolute seek so `Position` and `Seeked` follow the command.
     pub(crate) fn hold_position(&mut self, target: Duration, now: Instant) {
         let before = Duration::from_micros(self.live_position_us(now).max(0) as u64);
         let target = self.clamp_duration(target);
@@ -290,73 +277,35 @@ impl PlayerSnapshot {
         held
     }
 
-    /// Returns the position to publish, and whether a seek signal from this poll
-    /// would rewind over a command the playback backend has not applied yet.
     fn reconcile_position(&mut self, incoming: Duration, now: Instant) -> (Duration, bool) {
         let Some(hold) = self.position_hold else {
             return (incoming, false);
         };
         let expired = now.saturating_duration_since(hold.at) > POSITION_HOLD;
         let arrived = incoming.abs_diff(hold.target) <= SEEK_THRESHOLD;
-        let stale = !expired && !arrived && incoming.abs_diff(hold.before) <= SEEK_THRESHOLD;
-        if stale {
+        if !expired && !arrived && incoming.abs_diff(hold.before) <= SEEK_THRESHOLD {
             return (hold.target, true);
         }
         self.position_hold = None;
         if !arrived {
-            // A newer position replaced the command; don't also emit the old target.
             self.seeked_pending = None;
         }
         (incoming, false)
     }
 
-    /// Zero-allocation fast-path check for whether `track` and `status` produce the
-    /// exact same [`MetadataSnapshot`] already stored in `self.metadata`.
     fn metadata_unchanged(&self, track: Option<&Track>, status: &PlayerStatus) -> bool {
         let Some(track) = track else {
             return self.metadata.track_id.is_none();
         };
-        if self.meta_inputs.raw_track_id.as_deref() != Some(track.id.as_str()) {
-            return false;
-        }
-        if computed_length_us(track, status) != self.metadata.length_us {
-            return false;
-        }
-        let art_tpl = track
-            .artwork
-            .as_ref()
-            .filter(|a| !a.url_template.is_empty())
-            .map(|a| a.url_template.as_str());
-        if self.meta_inputs.raw_art_template.as_deref() != art_tpl {
-            return false;
-        }
-        let title = (!track.title.is_empty()).then_some(track.title.as_str());
-        if self.metadata.title.as_deref() != title {
-            return false;
-        }
-        let artist = (!track.artist.is_empty()).then_some(track.artist.as_str());
-        if self.metadata.artist.as_deref() != artist {
-            return false;
-        }
-        let album = (!track.album.is_empty()).then_some(track.album.as_str());
-        if self.metadata.album.as_deref() != album {
-            return false;
-        }
-        let track_number = track
-            .track_number
-            .filter(|&n| n > 0)
-            .and_then(|n| i32::try_from(n).ok());
-        if self.metadata.track_number != track_number {
-            return false;
-        }
-        let disc_number = track
-            .disc_number
-            .filter(|&n| n > 0)
-            .and_then(|n| i32::try_from(n).ok());
-        if self.metadata.disc_number != disc_number {
-            return false;
-        }
-        self.meta_inputs.raw_quality == status.quality
+        self.meta_inputs.raw_track_id.as_deref() == Some(track.id.as_str())
+            && computed_length_us(track, status) == self.metadata.length_us
+            && self.meta_inputs.raw_art_template.as_deref() == art_template(track)
+            && self.metadata.title.as_deref() == non_empty(&track.title)
+            && self.metadata.artist.as_deref() == non_empty(&track.artist)
+            && self.metadata.album.as_deref() == non_empty(&track.album)
+            && self.metadata.track_number == positive_i32(track.track_number)
+            && self.metadata.disc_number == positive_i32(track.disc_number)
+            && self.meta_inputs.raw_lossless_quality.as_ref() == lossless_quality(status)
     }
 
     /// Applies a new player snapshot at `now`, returning only the properties that
@@ -372,8 +321,7 @@ impl PlayerSnapshot {
     ) -> UpdateDiff {
         let has_track = track.is_some();
         let new_status = PlaybackStatus::from_player(has_track, status.state);
-        let unchanged = self.metadata_unchanged(track, status);
-        let (new_metadata, same_track, new_length_us) = if unchanged {
+        let (new_metadata, same_track, new_length_us) = if self.metadata_unchanged(track, status) {
             (
                 None,
                 self.metadata.track_id.is_some(),
@@ -385,49 +333,41 @@ impl PlayerSnapshot {
             let len = built.length_us;
             (Some(built), same, len)
         };
-        let mut new_volume = if volume.is_finite() {
+        let raw_volume = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
         } else {
             self.volume
         };
-        new_volume = self.reconcile_volume(new_volume, now);
-        let new_can_play = has_track;
-        let new_can_pause = has_track;
+        let new_volume = self.reconcile_volume(raw_volume, now);
         let new_can_seek = has_track && new_length_us.unwrap_or(0) > 0;
         if !same_track || new_status == PlaybackStatus::Stopped {
             self.position_hold = None;
             self.seeked_pending = None;
         }
-        let incoming_position = if new_status == PlaybackStatus::Stopped {
+        let incoming_pos = if new_status == PlaybackStatus::Stopped {
             Duration::ZERO
         } else {
             status.position
         };
-        let (new_position, suppress_seek) = self.reconcile_position(incoming_position, now);
+        let (new_position, suppress_seek) = self.reconcile_position(incoming_pos, now);
 
-        let computed_seek = if suppress_seek {
-            None
-        } else if same_track
+        let computed_seek = if !suppress_seek
+            && same_track
             && self.playback_status != PlaybackStatus::Stopped
             && new_status != PlaybackStatus::Stopped
         {
             self.position_at.and_then(|prev_at| {
-                let elapsed = now.saturating_duration_since(prev_at);
                 let extrapolated = match self.playback_status {
-                    PlaybackStatus::Playing => self.position_anchor.saturating_add(elapsed),
-                    // Paused (and stopped) do not advance. A late pause poll must not
-                    // look like a seek just because wall clock moved.
+                    PlaybackStatus::Playing => self
+                        .position_anchor
+                        .saturating_add(now.saturating_duration_since(prev_at)),
                     PlaybackStatus::Paused | PlaybackStatus::Stopped => self.position_anchor,
                 };
                 let jumped = if self.playback_status == PlaybackStatus::Playing
                     && new_status == PlaybackStatus::Paused
                 {
-                    // The frozen position should sit between the last anchor and the
-                    // playing clock. Outside that window (past the threshold) is a seek
-                    // that arrived in the same update as the pause.
-                    let ahead = new_position.saturating_sub(extrapolated);
-                    let behind = self.position_anchor.saturating_sub(new_position);
-                    ahead > SEEK_THRESHOLD || behind > SEEK_THRESHOLD
+                    new_position.saturating_sub(extrapolated) > SEEK_THRESHOLD
+                        || self.position_anchor.saturating_sub(new_position) > SEEK_THRESHOLD
                 } else {
                     new_position.abs_diff(extrapolated) > SEEK_THRESHOLD
                 };
@@ -442,19 +382,17 @@ impl PlayerSnapshot {
             self.seeked_pending.take().or(computed_seek)
         };
 
-        let metadata_diff = match new_metadata {
-            Some(built) => {
-                let changed = self.metadata != built;
-                self.meta_inputs = MetadataInputs::from_track(track, status);
-                if changed {
-                    self.metadata = built.clone();
-                    Some(built)
-                } else {
-                    None
-                }
+        let metadata_diff = new_metadata.and_then(|built| {
+            let changed = *self.metadata != built;
+            self.meta_inputs = MetadataInputs::from_track(track, status);
+            if changed {
+                let shared = Arc::new(built);
+                self.metadata = Arc::clone(&shared);
+                Some(shared)
+            } else {
+                None
             }
-            None => None,
-        };
+        });
 
         let diff = UpdateDiff {
             playback_status: (self.playback_status != new_status).then_some(new_status),
@@ -462,8 +400,8 @@ impl PlayerSnapshot {
             volume: ((self.volume - new_volume).abs() > VOLUME_EPSILON).then_some(new_volume),
             can_go_next: (self.can_go_next != can_next).then_some(can_next),
             can_go_previous: (self.can_go_previous != can_prev).then_some(can_prev),
-            can_play: (self.can_play != new_can_play).then_some(new_can_play),
-            can_pause: (self.can_pause != new_can_pause).then_some(new_can_pause),
+            can_play: (self.can_play != has_track).then_some(has_track),
+            can_pause: (self.can_pause != has_track).then_some(has_track),
             can_seek: (self.can_seek != new_can_seek).then_some(new_can_seek),
             seeked_us,
         };
@@ -472,8 +410,8 @@ impl PlayerSnapshot {
         self.volume = new_volume;
         self.can_go_next = can_next;
         self.can_go_previous = can_prev;
-        self.can_play = new_can_play;
-        self.can_pause = new_can_pause;
+        self.can_play = has_track;
+        self.can_pause = has_track;
         self.can_seek = new_can_seek;
         self.position_anchor = new_position;
         self.position_at = Some(now);
@@ -491,12 +429,7 @@ impl PlayerSnapshot {
                     .position_at
                     .map(|at| now.saturating_duration_since(at))
                     .unwrap_or(Duration::ZERO);
-                let raw = self.position_anchor.saturating_add(elapsed);
-                if let Some(len_us) = self.metadata.length_us.filter(|&l| l > 0) {
-                    raw.min(Duration::from_micros(len_us as u64))
-                } else {
-                    raw
-                }
+                self.clamp_duration(self.position_anchor.saturating_add(elapsed))
             }
         };
         duration_to_us(pos)
@@ -508,10 +441,7 @@ impl PlayerSnapshot {
         track_id: &str,
         position_us: i64,
     ) -> Option<Duration> {
-        if position_us < 0 {
-            return None;
-        }
-        if self.metadata.track_id.as_deref() != Some(track_id) {
+        if position_us < 0 || self.metadata.track_id.as_deref() != Some(track_id) {
             return None;
         }
         if let Some(len_us) = self.metadata.length_us

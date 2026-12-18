@@ -8,16 +8,14 @@
 //! (88.2–192 kHz) and AAC (44.1 kHz) differ, so those switches reopen the output: a
 //! short gap.
 
-use crate::{Cancel, Cancels, lock, stream_quality};
-use lyra_audio::{Decoder, Handoff};
+use crate::{Cancel, lock, prebuffer::Prebuffer, stream_quality};
+use lyra_audio::Decoder;
 use lyra_core::StreamQuality;
-use lyra_fairplay::FairPlay;
 use lyra_stream::{
     meter::{Estimate, Meter},
     stream::{AudioStream, Canceller, Codec, Track as StreamTrack, Want},
 };
 use std::{
-    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -230,110 +228,149 @@ pub(crate) fn step(on_lossless: bool, h: &Health, lossless_bps: f64, probe_due: 
 /// The rendition playing now, which the supervisor changes.
 pub(crate) struct Live {
     pub want: Want,
-    pub track: StreamTrack,
     pub quality: StreamQuality,
     pub renditions: Renditions,
     pub download: Option<Canceller>,
 }
 
-/// Watches one player's stream on its own thread (see the module docs).
+impl Live {
+    pub fn track(&self) -> &StreamTrack {
+        if self.want == Want::Aac && self.renditions.want != Want::Aac {
+            self.renditions
+                .aac
+                .as_ref()
+                .unwrap_or(&self.renditions.track)
+        } else {
+            &self.renditions.track
+        }
+    }
+}
+
+/// Adaptive-quality state driven inside the track's single monitor thread.
 pub(crate) struct Supervisor {
-    pub agent: lyra_stream::Agent,
-    pub fairplay: Arc<FairPlay>,
-    pub live: Arc<Mutex<Live>>,
-    pub handoff: Handoff,
-    pub cancels: Arc<Cancels>,
     /// Where the player's first frame sits in the track.
-    pub offset: Duration,
-    pub duration: Duration,
+    offset: Duration,
+    duration: Duration,
     /// The download of the stream playing now.
-    pub download: Canceller,
+    download: Canceller,
+    last_switch: Instant,
+    retry_at: Instant,
+    backoff: Duration,
+    next_probe: Instant,
+    cooldown: Duration,
+}
+
+/// Runs both adaptive quality supervision and next-track prebuffering on one event-driven
+/// monitor thread. Parks with zero periodic wakeups once both are idle, waking at once on
+/// queue/prefetch updates or cancellation.
+pub(crate) fn spawn_monitor(prebuffer: Prebuffer, mut supervisor: Option<Supervisor>) {
+    let cancels = prebuffer.cancels.clone();
+    if let Err(e) = thread::Builder::new()
+        .name("lyra-monitor".into())
+        .spawn(move || {
+            let mut attempted = None;
+            while !cancels.is_stopped() {
+                let seen = cancels.wake.stamp();
+                let prebuf_poll = prebuffer.prepare_next(&mut attempted);
+                let adapt_poll = supervisor.as_mut().is_some_and(|s| s.tick(&prebuffer));
+                if cancels.is_stopped() {
+                    break;
+                }
+                let timeout = (prebuf_poll || adapt_poll).then_some(POLL);
+                cancels.wake.wait_since(seen, timeout);
+            }
+        })
+    {
+        log::warn!("could not start the playback monitor: {e}");
+    }
 }
 
 impl Supervisor {
-    pub fn spawn(self) {
-        if let Err(e) = thread::Builder::new()
-            .name("lyra-adapt".into())
-            .spawn(move || self.run())
-        {
-            log::warn!("could not start the stream supervisor: {e}");
+    pub fn new(offset: Duration, duration: Duration, download: Canceller) -> Self {
+        let started = Instant::now();
+        Self {
+            offset,
+            duration,
+            download,
+            last_switch: started,
+            retry_at: started,
+            backoff: PROBE_BACKOFF,
+            next_probe: started + PROBE_BACKOFF,
+            // A play that started on AAC goes up as soon as the link allows.
+            cooldown: FIRST_UP,
         }
     }
 
-    fn run(mut self) {
-        let started = Instant::now();
-        let mut last_switch = started;
-        let mut retry_at = started;
-        let mut backoff = PROBE_BACKOFF;
-        let mut next_probe = started + backoff;
-        // A play that started on AAC goes up as soon as the link allows.
-        let mut cooldown = FIRST_UP;
-        while !self.cancels.is_stopped() {
-            thread::sleep(POLL);
-            if self.cancels.is_stopped() {
-                break;
-            }
-            let (on_lossless, bps_now, lossless_bps, adaptive) = {
-                let live = lock(&self.live);
-                (
-                    matches!(live.want, Want::Alac { .. }),
-                    bitrate(&live.track),
-                    live.renditions.lossless_bps(),
-                    live.renditions.adaptive(),
-                )
-            };
-            let decoded = self.handoff.decoded();
-            let ahead = (!self.download.is_complete())
-                .then(|| secs(self.download.buffered() as f64 * 8.0 / bps_now));
-            let now = Instant::now();
-            if !adaptive || now < retry_at {
-                continue;
-            }
-            let health = Health {
-                ahead,
-                running: last_switch.elapsed(),
-                left: self.duration.saturating_sub(self.offset + decoded),
-                since_switch: last_switch.elapsed(),
-                cooldown,
-                estimate: Meter::global().estimate(),
-            };
-            match step(on_lossless, &health, lossless_bps, now >= next_probe) {
-                Step::Stay => {}
-                Step::Down => {
-                    if self.switch(false) {
-                        last_switch = Instant::now();
-                        cooldown = COOLDOWN;
-                        // Lossless waits for a fresh estimate or a full backoff.
-                        next_probe = last_switch + backoff;
-                    } else {
-                        retry_at = Instant::now() + RETRY;
-                    }
+    /// Evaluates one adaptive step. Returns `false` once no future switch is possible
+    /// (non-adaptive track, or lossless track whose whole file finished downloading).
+    fn tick(&mut self, ctx: &Prebuffer) -> bool {
+        let (on_lossless, bps_now, lossless_bps, adaptive) = {
+            let live = lock(&ctx.live);
+            (
+                matches!(live.want, Want::Alac { .. }),
+                bitrate(live.track()),
+                live.renditions.lossless_bps(),
+                live.renditions.adaptive(),
+            )
+        };
+        let complete = self.download.is_complete();
+        if !adaptive || (on_lossless && complete) {
+            return false;
+        }
+        let now = Instant::now();
+        if now < self.retry_at {
+            return true;
+        }
+        let decoded = ctx.decoded.decoded();
+        let ahead = (!complete).then(|| secs(self.download.buffered() as f64 * 8.0 / bps_now));
+        let health = Health {
+            ahead,
+            running: self.last_switch.elapsed(),
+            left: self.duration.saturating_sub(self.offset + decoded),
+            since_switch: self.last_switch.elapsed(),
+            cooldown: self.cooldown,
+            estimate: Meter::global().estimate(),
+        };
+        match step(on_lossless, &health, lossless_bps, now >= self.next_probe) {
+            Step::Stay => {}
+            Step::Down => {
+                if self.switch(ctx, false) {
+                    self.last_switch = Instant::now();
+                    self.cooldown = COOLDOWN;
+                    // Lossless waits for a fresh estimate or a full backoff.
+                    self.next_probe = self.last_switch + self.backoff;
+                } else {
+                    self.retry_at = Instant::now() + RETRY;
                 }
-                Step::Up => {
-                    if self.switch(true) {
-                        last_switch = Instant::now();
-                        cooldown = COOLDOWN;
-                        backoff = PROBE_BACKOFF;
-                    } else {
-                        backoff = (backoff * 2).min(PROBE_BACKOFF_MAX);
-                    }
-                    next_probe = Instant::now() + backoff;
+            }
+            Step::Up => {
+                if self.switch(ctx, true) {
+                    self.last_switch = Instant::now();
+                    self.cooldown = COOLDOWN;
+                    self.backoff = PROBE_BACKOFF;
+                } else {
+                    self.backoff = (self.backoff * 2).min(PROBE_BACKOFF_MAX);
                 }
+                self.next_probe = Instant::now() + self.backoff;
             }
         }
+        true
     }
 
     /// Opens the other rendition at the decoder's position and hands over to it once it
     /// is far enough ahead. `up`: AAC to lossless, a try that gives up on a slow network.
-    fn switch(&mut self, up: bool) -> bool {
+    fn switch(&mut self, ctx: &Prebuffer, up: bool) -> bool {
+        let Some(fairplay) = &ctx.fairplay else {
+            return false;
+        };
         let (want, track) = if up {
-            let live = lock(&self.live);
+            let live = lock(&ctx.live);
             (live.renditions.want, live.renditions.track.clone())
         } else {
-            let mut renditions = lock(&self.live).renditions.clone();
-            match renditions.aac_track(&self.agent) {
+            let mut renditions = lock(&ctx.live).renditions.clone();
+            match renditions.aac_track(&ctx.resolver.agent) {
                 Ok(track) => {
-                    lock(&self.live).renditions.aac = Some(track.clone());
+                    lock(&ctx.live).renditions.aac = Some(track.clone());
                     (Want::Aac, track)
                 }
                 Err(e) => {
@@ -342,30 +379,28 @@ impl Supervisor {
                 }
             }
         };
-        let starts_at = self.handoff.decoded() + if up { UP_LEAD } else { Duration::ZERO };
+        let starts_at = ctx.decoded.decoded() + if up { UP_LEAD } else { Duration::ZERO };
         let at = self.offset + starts_at;
         if at + TAIL >= self.duration {
             return false;
         }
-        let decryptor = self.fairplay.decryptor();
-        self.cancels.add(Cancel {
-            keys: decryptor.canceller(),
-            download: None,
-        });
-        let stream = match AudioStream::open(&self.agent, &track, decryptor, at.as_secs_f64()) {
-            Ok(stream) => stream,
-            Err(e) => {
-                log::warn!("cannot open the {} stream: {e}", codec_name(want));
-                return false;
-            }
-        };
+        let decryptor = fairplay.decryptor();
+        ctx.cancels.add(Cancel::keys(decryptor.canceller()));
+        let stream =
+            match AudioStream::open(&ctx.resolver.agent, &track, decryptor, at.as_secs_f64()) {
+                Ok(stream) => stream,
+                Err(e) => {
+                    log::warn!("cannot open the {} stream: {e}", codec_name(want));
+                    return false;
+                }
+            };
         let download = stream.canceller();
-        self.cancels.add(Cancel {
+        ctx.cancels.add(Cancel {
             keys: lyra_fairplay::Canceller::default(),
             download: Some(download.downgrade()),
         });
         let quality = stream_quality(&track, &stream);
-        if !self.wait_ahead(&download, &track, starts_at, up) {
+        if !self.wait_ahead(ctx, &download, &track, starts_at, up) {
             return false;
         }
         let decoder = match Decoder::apple(stream) {
@@ -375,12 +410,12 @@ impl Supervisor {
                 return false;
             }
         };
-        let before = self.handoff.switches();
-        self.handoff.offer(decoder, starts_at);
+        let before = ctx.decoded.switches();
+        ctx.decoded.offer(decoder, starts_at);
         let offered = Instant::now();
-        while self.handoff.switches() == before {
-            if self.cancels.is_stopped() || offered.elapsed() > TAKE_WAIT {
-                self.handoff.withdraw();
+        while ctx.decoded.switches() == before {
+            if ctx.cancels.is_stopped() || offered.elapsed() > TAKE_WAIT {
+                ctx.decoded.withdraw();
                 return false;
             }
             // A download that ran dry holds the decoder in its read: end it, and the
@@ -392,7 +427,7 @@ impl Supervisor {
             {
                 self.download.cancel();
             }
-            thread::sleep(Duration::from_millis(20));
+            ctx.cancels.wait(Duration::from_millis(20));
         }
         log::info!(
             "switched {} to {} at {:.0} s",
@@ -400,9 +435,8 @@ impl Supervisor {
             codec_name(want),
             at.as_secs_f64()
         );
-        let mut live = lock(&self.live);
+        let mut live = lock(&ctx.live);
         live.want = want;
-        live.track = track;
         live.quality = quality;
         live.download = Some(download.clone());
         drop(live);
@@ -415,6 +449,7 @@ impl Supervisor {
     /// over after its longest wait anyway, as the old stream is running dry.
     fn wait_ahead(
         &self,
+        ctx: &Prebuffer,
         download: &Canceller,
         track: &StreamTrack,
         starts_at: Duration,
@@ -428,12 +463,12 @@ impl Supervisor {
             (DOWN_AHEAD, DOWN_WAIT)
         };
         loop {
-            if self.cancels.is_stopped() {
+            if ctx.cancels.is_stopped() {
                 return false;
             }
             let bytes = download.buffered() as f64;
             let got = secs(bytes * 8.0 / bps);
-            let behind = self.handoff.decoded().saturating_sub(starts_at);
+            let behind = ctx.decoded.decoded().saturating_sub(starts_at);
             if download.is_complete() || got >= behind + margin {
                 let rate = bytes * 8.0 / began.elapsed().as_secs_f64().max(0.001);
                 if up && !download.is_complete() && rate < bps * PROBE_RATIO {
@@ -452,7 +487,7 @@ impl Supervisor {
                 }
                 return !up;
             }
-            thread::sleep(Duration::from_millis(100));
+            ctx.cancels.wait(Duration::from_millis(100));
         }
     }
 }
@@ -492,25 +527,28 @@ mod tests {
         }
     }
 
+    fn check(
+        on_lossless: bool,
+        ahead: Option<u64>,
+        decoded: u64,
+        est: Option<Estimate>,
+        due: bool,
+    ) -> Step {
+        step(on_lossless, &health(ahead, decoded, est), LOSSLESS, due)
+    }
+
     #[test]
     fn lossless_starts_on_aac_only_on_a_measured_slow_network() {
-        assert!(
-            !start_on_aac(None, LOSSLESS),
-            "unmeasured networks get lossless"
-        );
+        assert!(!start_on_aac(None, LOSSLESS));
         assert!(start_on_aac(estimate(900.0, 1), LOSSLESS));
-        assert!(
-            start_on_aac(estimate(1200.0, 1), LOSSLESS),
-            "too little headroom"
-        );
+        assert!(start_on_aac(estimate(1200.0, 1), LOSSLESS));
         assert!(!start_on_aac(estimate(1300.0, 1), LOSSLESS));
-        assert!(!start_on_aac(estimate(100.0, 600), LOSSLESS), "stale");
+        assert!(!start_on_aac(estimate(100.0, 600), LOSSLESS));
     }
 
     #[test]
     fn an_aac_start_goes_up_after_the_first_cooldown() {
-        let fast = estimate(2000.0, 1);
-        let mut h = health(None, 5, fast);
+        let mut h = health(None, 5, estimate(2000.0, 1));
         assert_eq!(step(false, &h, LOSSLESS, false), Step::Stay);
         h.cooldown = FIRST_UP;
         assert_eq!(step(false, &h, LOSSLESS, false), Step::Up);
@@ -518,40 +556,17 @@ mod tests {
 
     #[test]
     fn a_falling_behind_download_switches_down() {
-        let slow = estimate(800.0, 1);
-        assert_eq!(
-            step(true, &health(Some(10), 8, slow), LOSSLESS, false),
-            Step::Down
-        );
-        // Plenty buffered: ride it out.
-        assert_eq!(
-            step(true, &health(Some(40), 8, slow), LOSSLESS, false),
-            Step::Stay
-        );
-        // Fast network: stay even while the buffer is still filling.
-        let fast = estimate(5000.0, 1);
-        assert_eq!(
-            step(true, &health(Some(1), 2, fast), LOSSLESS, false),
-            Step::Stay
-        );
-        // The whole file is here.
-        assert_eq!(
-            step(true, &health(None, 8, slow), LOSSLESS, false),
-            Step::Stay
-        );
+        let (slow, fast) = (estimate(800.0, 1), estimate(5000.0, 1));
+        assert_eq!(check(true, Some(10), 8, slow, false), Step::Down);
+        assert_eq!(check(true, Some(40), 8, slow, false), Step::Stay);
+        assert_eq!(check(true, Some(1), 2, fast, false), Step::Stay);
+        assert_eq!(check(true, None, 8, slow, false), Step::Stay);
     }
 
     #[test]
     fn a_starving_download_switches_down_without_an_estimate() {
-        assert_eq!(
-            step(true, &health(Some(1), 10, None), LOSSLESS, false),
-            Step::Down
-        );
-        // Its first seconds may still be filling the buffer.
-        assert_eq!(
-            step(true, &health(Some(1), 2, None), LOSSLESS, false),
-            Step::Stay
-        );
+        assert_eq!(check(true, Some(1), 10, None, false), Step::Down);
+        assert_eq!(check(true, Some(1), 2, None, false), Step::Stay);
     }
 
     #[test]
@@ -560,7 +575,6 @@ mod tests {
         h.left = Duration::from_secs(5);
         assert_eq!(step(true, &h, LOSSLESS, false), Step::Stay);
         assert_eq!(step(false, &h, LOSSLESS, true), Step::Stay);
-        // Everything left is already downloaded.
         let mut h = health(Some(30), 100, estimate(100.0, 1));
         h.left = Duration::from_secs(25);
         assert_eq!(step(true, &h, LOSSLESS, false), Step::Stay);
@@ -568,35 +582,18 @@ mod tests {
 
     #[test]
     fn aac_goes_back_up_on_a_fast_network_or_a_due_try() {
-        let fast = estimate(2000.0, 1);
-        assert_eq!(
-            step(false, &health(None, 60, fast), LOSSLESS, false),
-            Step::Up
+        let (fast, weak, stale) = (
+            estimate(2000.0, 1),
+            estimate(1200.0, 1),
+            estimate(1200.0, 60),
         );
-        // Too soon after the last switch.
+        assert_eq!(check(false, None, 60, fast, false), Step::Up);
         let mut h = health(None, 60, fast);
         h.since_switch = Duration::from_secs(5);
         assert_eq!(step(false, &h, LOSSLESS, false), Step::Stay);
-        // AAC itself is not far enough ahead.
-        assert_eq!(
-            step(false, &health(Some(4), 60, fast), LOSSLESS, false),
-            Step::Stay
-        );
-        // A fresh estimate that lossless would not keep up with.
-        let weak = estimate(1200.0, 1);
-        assert_eq!(
-            step(false, &health(None, 60, weak), LOSSLESS, true),
-            Step::Stay
-        );
-        // Nothing measured lately: try when the backoff says so.
-        let stale = estimate(1200.0, 60);
-        assert_eq!(
-            step(false, &health(None, 60, stale), LOSSLESS, true),
-            Step::Up
-        );
-        assert_eq!(
-            step(false, &health(None, 60, stale), LOSSLESS, false),
-            Step::Stay
-        );
+        assert_eq!(check(false, Some(4), 60, fast, false), Step::Stay);
+        assert_eq!(check(false, None, 60, weak, true), Step::Stay);
+        assert_eq!(check(false, None, 60, stale, true), Step::Up);
+        assert_eq!(check(false, None, 60, stale, false), Step::Stay);
     }
 }

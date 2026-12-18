@@ -1,16 +1,17 @@
 //! Audio output device picker (playbar popover + Settings), Settings → Playback card,
 //! and the compact Tahoe-style 10-band Equalizer sheet.
 
+use std::borrow::Cow;
+
 use lyra_core::{AudioOutputDevice, EQ_BAND_LABELS, EqualizerPreset, OutputKind};
-use rune::{Align, Color, Drag, El, Phase, Side, Tx, col, el, row, text};
+use rune::{Align, Color, Drag, El, Phase, Side, Tx, col, el, row};
 
 use crate::app::{Load, Lyra};
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::ui::kit::{self, Tint, glass, ic, icon_btn, secondary_btn, toggle_btn};
+use crate::ui::kit::{self, ChildOpt, flex_col, ic, icon_btn, secondary_btn, toggle_btn};
 use crate::ui::settings::{card_head, switch};
 
-/// Playbar button next to volume (Music's AirPlay / Audio Output equivalent).
 pub fn output_button(s: &Lyra, t: Theme) -> El {
     toggle_btn(
         "output-toggle",
@@ -23,7 +24,6 @@ pub fn output_button(s: &Lyra, t: Theme) -> El {
     .on_press(|s: &mut Lyra| s.toggle_output_picker())
 }
 
-/// Icon for an output device's kind.
 fn kind_icon(kind: OutputKind) -> &'static rune::Icon {
     match kind {
         OutputKind::Speaker => &icons::SPEAKER,
@@ -34,9 +34,6 @@ fn kind_icon(kind: OutputKind) -> &'static rune::Icon {
     }
 }
 
-/// One selectable output: a round kind icon (filled with the accent while audio goes there,
-/// as in Control Center), the name, and "System default" under the system's own output.
-/// Choosing that one follows the system default. `on_glass` picks the popover's fills.
 fn device_row(key: String, dev: &AudioOutputDevice, on_glass: bool, t: Theme) -> El {
     let id = if dev.system_default {
         String::new()
@@ -44,42 +41,32 @@ fn device_row(key: String, dev: &AudioOutputDevice, on_glass: bool, t: Theme) ->
         dev.id.clone()
     };
     let active = dev.active;
-    let subtitle = if dev.system_default {
-        "System default"
-    } else {
-        ""
-    };
     let (badge, glyph) = if active {
         (t.accent, Color::WHITE)
     } else {
         (t.control, t.text2)
     };
-    let mut names = col().gap(1.0).grow(1.0).shrink().min_w(0.0).child(
-        text(dev.name.as_str())
-            .font(if active {
+    let names = flex_col()
+        .gap(1.0)
+        .child(kit::label_trunc(
+            dev.name.as_str(),
+            if active {
                 theme::BODY_STRONG
             } else {
                 theme::BODY
-            })
-            .color(t.text)
-            .w_full()
-            .truncate(),
-    );
-    if !subtitle.is_empty() {
-        names = names.child(
-            text(subtitle)
-                .font(theme::SMALL)
-                .color(t.text3)
-                .w_full()
-                .truncate(),
+            },
+            t.text,
+        ))
+        .child_opt(
+            dev.system_default
+                .then(|| kit::label_trunc("System default", theme::SMALL, t.text3)),
         );
-    }
-    let label = if subtitle.is_empty() {
-        dev.name.clone()
+    let label: Cow<'_, str> = if dev.system_default {
+        Cow::Owned(format!("{}, System default", dev.name))
     } else {
-        format!("{}, {subtitle}", dev.name)
+        Cow::Borrowed(dev.name.as_str())
     };
-    let mut item = row()
+    let item = row()
         .key(key)
         .w_full()
         .min_h(42.0)
@@ -89,7 +76,7 @@ fn device_row(key: String, dev: &AudioOutputDevice, on_glass: bool, t: Theme) ->
         .center_y()
         .radius(8.0)
         .role(if on_glass { "menuitemradio" } else { "radio" })
-        .label(label)
+        .label(label.as_ref())
         .checked(active)
         .focusable(true)
         .hover(if on_glass { t.glass.hover } else { t.hover })
@@ -104,58 +91,24 @@ fn device_row(key: String, dev: &AudioOutputDevice, on_glass: bool, t: Theme) ->
         )
         .child(names);
     if active {
-        item = item.fill(if on_glass { t.glass.sel } else { t.hover });
+        item.fill(if on_glass { t.glass.sel } else { t.hover })
+    } else {
+        item
     }
-    item
 }
 
-/// A footer action in the popover: icon, label and a quiet value on the right.
-fn popover_action(
-    key: &str,
-    icon: &'static rune::Icon,
-    label: &str,
-    (value, color): (&str, Color),
-    t: Theme,
-) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(32.0)
-        .px(10.0)
-        .gap(10.0)
-        .center_y()
-        .radius(7.0)
-        .role("menuitem")
-        .label(label.trim_end_matches('…'))
-        .focusable(true)
-        .hover(t.glass.hover)
-        .press(t.press)
-        .child(
-            el().size(28.0, 16.0)
-                .center()
-                .child(ic(icon, 14.0, t.text2)),
-        )
-        .child(text(label).font(theme::BODY).color(t.text).grow(1.0))
-        .child(text(value).font(theme::SMALL).color(color))
-}
-
-/// Liquid Glass popover anchored above the playbar's Audio Output button.
 pub fn output_popover(s: &Lyra, t: Theme) -> El {
     let mut body = col()
         .key("output-popover-body")
         .w(300.0)
         .px(6.0)
         .py(8.0)
-        .gap(2.0);
-
-    body = body.child(
-        el().w_full().px(10.0).pb(4.0).child(
-            text("Audio Output")
-                .font(theme::SMALL_STRONG)
-                .color(t.text2),
-        ),
-    );
-
+        .gap(2.0)
+        .child(el().w_full().px(10.0).pb(4.0).child(kit::label(
+            "Audio Output",
+            theme::SMALL_STRONG,
+            t.text2,
+        )));
     match &s.output_devices {
         Load::Ready(devices) if !devices.is_empty() => {
             for (idx, dev) in devices.iter().enumerate() {
@@ -163,98 +116,90 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
             }
         }
         Load::Ready(_) => {
-            body = body.child(
-                el().px(10.0).py(10.0).child(
-                    text("No audio outputs found.")
-                        .font(theme::SMALL)
-                        .color(t.text3),
-                ),
-            );
+            body = body.child(el().px(10.0).py(10.0).child(kit::label(
+                "No audio outputs found.",
+                theme::SMALL,
+                t.text3,
+            )))
         }
         Load::Failed(msg) => {
-            body = body.child(
-                el().px(10.0).py(8.0).child(
-                    text(msg.as_str())
-                        .font(theme::SMALL)
-                        .color(t.red)
-                        .w_full()
-                        .wrap(),
-                ),
-            );
+            body = body.child(el().px(10.0).py(8.0).child(kit::label_wrap(
+                msg.as_str(),
+                theme::SMALL,
+                t.red,
+            )))
         }
         Load::Idle | Load::Loading => {
-            body = body.child(
-                el().px(10.0).py(10.0).child(
-                    text("Looking for audio outputs…")
-                        .font(theme::SMALL)
-                        .color(t.text3),
-                ),
-            );
+            body = body.child(el().px(10.0).py(10.0).child(kit::label(
+                "Looking for audio outputs…",
+                theme::SMALL,
+                t.text3,
+            )))
         }
     }
-
-    if let Some(err) = &s.output_error {
-        body = body.child(
-            el().px(10.0).pt(4.0).child(
-                text(err.as_str())
-                    .font(theme::SMALL)
-                    .color(t.red)
-                    .w_full()
-                    .wrap(),
-            ),
-        );
-    }
-
-    let eq = if s.equalizer.enabled {
+    let (eq_val, eq_color) = if s.equalizer.enabled {
         (s.equalizer.preset.label(), t.accent_text)
     } else {
         ("Off", t.text3)
     };
-    body = body.child(sep(t)).child(
-        popover_action("out-open-eq", &icons::SLIDERS, "Equalizer…", eq, t)
-            .on_press(|s: &mut Lyra| s.open_equalizer()),
-    );
-
-    let panel = glass(
-        body.key("output-popover").role("menu"),
+    body = body
+        .child_opt(s.output_error.as_deref().map(|err| {
+            el().px(10.0)
+                .pt(4.0)
+                .child(kit::label_wrap(err, theme::SMALL, t.red))
+        }))
+        .child(kit::padded_divider(8.0, 4.0, t.sep_subtle, t))
+        .child(
+            row()
+                .key("out-open-eq")
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(10.0)
+                .center_y()
+                .radius(7.0)
+                .role("menuitem")
+                .label("Equalizer")
+                .focusable(true)
+                .hover(t.glass.hover)
+                .press(t.press)
+                .on_press(|s: &mut Lyra| s.open_equalizer())
+                .child(
+                    el().size(28.0, 16.0)
+                        .center()
+                        .child(ic(&icons::SLIDERS, 14.0, t.text2)),
+                )
+                .child(kit::label("Equalizer…", theme::BODY, t.text).grow(1.0))
+                .child(kit::label(eq_val, theme::SMALL, eq_color)),
+        );
+    kit::anchored_popover(
+        body,
+        "output-popover",
+        None,
         14.0,
-        Tint::Panel,
+        "output-toggle".to_string(),
+        Side::Top,
+        Align::End,
+        10.0,
+        Some((0.06, 0.95)),
         t,
-    );
-    let panel = if t.glass.solid {
-        panel
-    } else {
-        panel.fill(t.glass.bar.alpha((t.glass.bar.a + 0.06).min(0.95)))
-    };
-    panel
-        .anchored("output-toggle".to_string(), Side::Top, Align::End, 10.0)
-        .modal(true, |s: &mut Lyra| s.close_output_picker())
-        .on_escape(|s: &mut Lyra, _| s.close_output_picker())
+        Lyra::close_output_picker,
+    )
 }
 
-/// Settings → Playback card: live Audio Output selector + Equalizer controls.
+fn toggle_eq(s: &mut Lyra) {
+    s.set_equalizer_enabled(!s.equalizer.enabled);
+}
+
 pub fn playback_card(s: &Lyra, t: Theme) -> El {
-    let mut c = kit::surface_card("playback", t).child(card_head(
-        "Playback",
-        "Choose where Lyra plays, and shape the sound with the equalizer.",
-        t,
-    ));
-
-    // Audio Output section
-    let mut out_col = col()
-        .w_full()
-        .gap(6.0)
-        .child(text("Audio output").font(theme::BODY).color(t.text));
+    let mut out_col =
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(kit::label("Audio output", theme::BODY, t.text));
     if let Load::Failed(msg) = &s.output_devices {
-        out_col = out_col.child(
-            text(msg.as_str())
-                .font(theme::SMALL)
-                .color(t.red)
-                .w_full()
-                .wrap(),
-        );
+        out_col = out_col.child(kit::label_wrap(msg.as_str(), theme::SMALL, t.red));
     }
-
     if let Some(devices) = s.output_devices.ready()
         && !devices.is_empty()
     {
@@ -272,97 +217,82 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
         }
         out_col = out_col.child(list);
     }
-
-    c = c
-        .child(out_col)
-        .child(el().w_full().h(t.hair).fill(t.sep_subtle));
-
-    // Equalizer row
-    let eq_sub = if s.equalizer.enabled {
-        format!("On · {}", s.equalizer.preset.label())
+    let eq_sub: Cow<'_, str> = if s.equalizer.enabled {
+        Cow::Owned(format!("On · {}", s.equalizer.preset.label()))
     } else {
-        "Off · 10-band graphic equalizer".into()
+        Cow::Borrowed("Off · 10-band graphic equalizer")
     };
-    let card = c.child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(12.0)
-            .child(
-                col()
-                    .gap(2.0)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .child(text("Equalizer").font(theme::BODY).color(t.text))
-                    .child(
-                        text(eq_sub)
-                            .font(theme::SMALL)
-                            .color(if s.equalizer.enabled {
+    let card = kit::surface_card("playback", t)
+        .child(card_head(
+            "Playback",
+            "Choose where Lyra plays, and shape the sound with the equalizer.",
+            t,
+        ))
+        .child(out_col)
+        .child(kit::divider_subtle(t))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    flex_col()
+                        .gap(2.0)
+                        .child(kit::label("Equalizer", theme::BODY, t.text))
+                        .child(kit::label(
+                            eq_sub.as_ref(),
+                            theme::SMALL,
+                            if s.equalizer.enabled {
                                 t.accent_text
                             } else {
                                 t.text3
-                            }),
-                    ),
-            )
-            .child(
-                secondary_btn("settings-eq-open", Some(&icons::SLIDERS), "Equalizer…", t)
-                    .h(30.0)
-                    .px(12.0)
-                    .on_press(|s: &mut Lyra| s.open_equalizer()),
-            )
-            .child(
-                switch("settings-eq-switch", "Equalizer", s.equalizer.enabled, t).on_press(
-                    |s: &mut Lyra| {
-                        let next = !s.equalizer.enabled;
-                        s.set_equalizer_enabled(next);
-                    },
+                            },
+                        )),
+                )
+                .child(
+                    secondary_btn("settings-eq-open", Some(&icons::SLIDERS), "Equalizer…", t)
+                        .h(30.0)
+                        .px(12.0)
+                        .on_press(|s: &mut Lyra| s.open_equalizer()),
+                )
+                .child(
+                    switch("settings-eq-switch", "Equalizer", s.equalizer.enabled, t)
+                        .on_press(toggle_eq),
                 ),
-            ),
-    );
+        );
     if s.be.mock {
         card
     } else {
-        card.child(el().w_full().h(t.hair).fill(t.sep_subtle))
+        card.child(kit::divider_subtle(t))
             .child(super::downloads::cache_settings(s, t))
     }
 }
 
-/// Compact macOS 26 Tahoe Equalizer sheet: preset picker + Preamp + 10 vertical band sliders.
 pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
     let sheet_w = (win_w - 48.0).clamp(440.0, 620.0);
     let eq = &s.equalizer;
-
     let header = row()
         .key("eq-header")
         .w_full()
         .center_y()
         .gap(10.0)
         .child(ic(&icons::SLIDERS, 16.0, t.accent_text))
-        .child(text("Equalizer").font(theme::H3).color(t.text).grow(1.0))
+        .child(kit::label("Equalizer", theme::H3, t.text).grow(1.0))
         .child(
             row()
                 .gap(8.0)
                 .center_y()
-                .child(
-                    text(if eq.enabled { "On" } else { "Off" })
-                        .font(theme::SMALL_STRONG)
-                        .color(if eq.enabled { t.text } else { t.text3 }),
-                )
-                .child(
-                    switch("eq-switch", "Enable Equalizer", eq.enabled, t).on_press(
-                        |s: &mut Lyra| {
-                            let next = !s.equalizer.enabled;
-                            s.set_equalizer_enabled(next);
-                        },
-                    ),
-                ),
+                .child(kit::label(
+                    if eq.enabled { "On" } else { "Off" },
+                    theme::SMALL_STRONG,
+                    if eq.enabled { t.text } else { t.text3 },
+                ))
+                .child(switch("eq-switch", "Enable Equalizer", eq.enabled, t).on_press(toggle_eq)),
         )
         .child(
             icon_btn("eq-close", &icons::CLOSE, 13.5, t.text2, "Close", t)
                 .on_press(|s: &mut Lyra| s.close_equalizer()),
         );
-
     let preset_btn = row()
         .key("eq-preset-btn")
         .h(30.0)
@@ -378,24 +308,19 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
         .focusable(true)
         .hover(t.hover)
         .press(t.press)
-        .on_press(|s: &mut Lyra| {
-            s.eq_preset_menu_open = !s.eq_preset_menu_open;
-        })
+        .on_press(|s: &mut Lyra| s.eq_preset_menu_open = !s.eq_preset_menu_open)
         .child(
-            text(eq.preset.label())
-                .font(theme::BODY_STRONG)
-                .color(t.text)
+            kit::label(eq.preset.label(), theme::BODY_STRONG, t.text)
                 .grow(1.0)
                 .truncate(),
         )
         .child(ic(&icons::CHEVRON_DOWN, 12.0, t.text2));
-
     let preset_row = row()
         .key("eq-preset-row")
         .w_full()
         .center_y()
         .gap(10.0)
-        .child(text("Preset").font(theme::SMALL_STRONG).color(t.text2))
+        .child(kit::label("Preset", theme::SMALL_STRONG, t.text2))
         .child(preset_btn)
         .child(el().grow(1.0))
         .child(
@@ -404,20 +329,17 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
                 .px(12.0)
                 .on_press(|s: &mut Lyra| s.reset_equalizer()),
         );
-
-    // 10-band + Preamp vertical slider deck
     let track_h = 152.0;
     let scale_col = col()
         .key("eq-scale")
         .w(40.0)
         .h(track_h)
         .items_end()
-        .child(text("+12 dB").font(theme::NUM_TINY).color(t.text3))
+        .child(kit::label("+12 dB", theme::NUM_TINY, t.text3))
         .child(el().grow(1.0))
-        .child(text("0 dB").font(theme::NUM_TINY).color(t.text2))
+        .child(kit::label("0 dB", theme::NUM_TINY, t.text2))
         .child(el().grow(1.0))
-        .child(text("-12 dB").font(theme::NUM_TINY).color(t.text3));
-
+        .child(kit::label("-12 dB", theme::NUM_TINY, t.text3));
     let mut sliders = row()
         .key("eq-sliders")
         .w_full()
@@ -443,13 +365,12 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
             el().w(10.0)
                 .h(track_h)
                 .center()
-                .child(el().w(t.hair).h(track_h - 12.0).fill(t.sep)),
+                .child(kit::v_sep(track_h - 12.0, t.sep, t)),
         );
-
-    for (i, label) in EQ_BAND_LABELS.iter().enumerate() {
+    for (i, lbl) in EQ_BAND_LABELS.iter().enumerate() {
         sliders = sliders.child(eq_fader(
             &format!("eq-band-{i}"),
-            label,
+            lbl,
             eq.bands[i],
             eq.enabled,
             track_h,
@@ -463,30 +384,26 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
             },
         ));
     }
-
-    let deck = el()
-        .key("eq-deck")
-        .w_full()
-        .px(12.0)
-        .py(14.0)
-        .radius(10.0)
-        .fill(t.surface_alt)
-        .border(t.hair, t.sep_subtle)
-        .opacity(if eq.enabled { 1.0 } else { 0.62 })
-        .child(sliders);
-
-    // Quick preset strip (compact Tahoe pills for the most used presets, full list in dropdown)
     let inner = col()
         .key("eq-sheet-inner")
         .w(sheet_w)
         .padding(20.0)
         .gap(14.0)
         .child(header)
-        .child(el().w_full().h(t.hair).fill(t.sep_subtle))
+        .child(kit::divider_subtle(t))
         .child(preset_row)
-        .child(deck);
-
-    let mut overlay = kit::modal_sheet(
+        .child(
+            el().key("eq-deck")
+                .w_full()
+                .px(12.0)
+                .py(14.0)
+                .radius(10.0)
+                .fill(t.surface_alt)
+                .border(t.hair, t.sep_subtle)
+                .opacity(if eq.enabled { 1.0 } else { 0.62 })
+                .child(sliders),
+        );
+    kit::modal_sheet(
         inner,
         "eq-overlay",
         "eq-scrim",
@@ -495,30 +412,20 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
         t,
         |s| {
             if s.eq_preset_menu_open {
-                s.eq_preset_menu_open = false;
+                s.eq_preset_menu_open = false
             } else {
-                s.close_equalizer();
+                s.close_equalizer()
             }
         },
-    );
-
-    if s.eq_preset_menu_open {
-        overlay = overlay.child(eq_preset_popover(s, t));
-    }
-
-    overlay
+    )
+    .child_opt(s.eq_preset_menu_open.then(|| eq_preset_popover(s, t)))
 }
 
 fn eq_preset_popover(s: &Lyra, t: Theme) -> El {
-    let mut list = col()
-        .key("eq-preset-list")
-        .w(204.0)
-        .px(5.0)
-        .py(5.0)
-        .gap(1.0);
+    let mut list = col().key("eq-preset-list").w(204.0).padding(5.0).gap(1.0);
     for preset in EqualizerPreset::ALL {
-        let active = s.equalizer.preset == preset;
-        let mut r = row()
+        let on = s.equalizer.preset == preset;
+        let r = row()
             .key(format!("eq-p-{preset:?}"))
             .w_full()
             .h(26.0)
@@ -528,50 +435,45 @@ fn eq_preset_popover(s: &Lyra, t: Theme) -> El {
             .radius(6.0)
             .role("menuitemradio")
             .label(preset.label())
-            .checked(active)
+            .checked(on)
             .focusable(true)
             .hover(t.glass.hover)
             .press(t.press)
-            .on_press(move |s: &mut Lyra| s.select_equalizer_preset(preset));
-        if active {
-            r = r.fill(t.glass.sel);
-        }
-        r = r
-            .child(el().size(13.0, 13.0).center().child(if active {
+            .on_press(move |s: &mut Lyra| s.select_equalizer_preset(preset))
+            .child(el().size(13.0, 13.0).center().child(if on {
                 ic(&icons::CHECK, 12.0, t.accent_text)
             } else {
                 el().size(12.0, 12.0)
             }))
-            .child(
-                text(preset.label())
-                    .font(if active {
-                        theme::SMALL_STRONG
-                    } else {
-                        theme::SMALL
-                    })
-                    .color(if active { t.text } else { t.text2 }),
-            );
-        list = list.child(r);
+            .child(kit::label(
+                preset.label(),
+                if on {
+                    theme::SMALL_STRONG
+                } else {
+                    theme::SMALL
+                },
+                if on { t.text } else { t.text2 },
+            ));
+        list = list.child(if on { r.fill(t.glass.sel) } else { r });
     }
-    let pop = glass(
-        list.key("eq-preset-menu").role("menu"),
+    kit::anchored_popover(
+        list,
+        "eq-preset-menu",
+        None,
         10.0,
-        Tint::Panel,
+        "eq-preset-btn".to_string(),
+        Side::Bottom,
+        Align::Start,
+        4.0,
+        Some((0.08, 0.97)),
         t,
-    );
-    let pop = if t.glass.solid {
-        pop
-    } else {
-        pop.fill(t.glass.bar.alpha((t.glass.bar.a + 0.08).min(0.97)))
-    };
-    pop.anchored("eq-preset-btn".to_string(), Side::Bottom, Align::Start, 4.0)
-        .modal(true, |s: &mut Lyra| s.eq_preset_menu_open = false)
-        .on_escape(|s: &mut Lyra, _| s.eq_preset_menu_open = false)
+        |s| s.eq_preset_menu_open = false,
+    )
 }
 
 fn eq_fader(
     key: &str,
-    label: &str,
+    lbl: &str,
     db: f32,
     enabled: bool,
     track_h: f32,
@@ -579,39 +481,31 @@ fn eq_fader(
     on_change: impl Fn(&mut Lyra, f32, bool) + 'static,
 ) -> El {
     let clamped = db.clamp(-12.0, 12.0);
-    // 0.0 at top (+12 dB), 1.0 at bottom (-12 dB)
-    let frac = (12.0 - clamped) / 24.0;
-    let thumb = 13.0;
-    let travel = track_h - thumb;
-    let thumb_y = (frac * travel).clamp(0.0, travel);
+    let (thumb, col_w) = (13.0, 40.0);
+    let thumb_y = (((12.0 - clamped) / 24.0) * (track_h - thumb)).clamp(0.0, track_h - thumb);
     let mid_y = track_h / 2.0;
-    let knob_center = thumb_y + thumb / 2.0;
-    let fill_top = knob_center.min(mid_y);
-    let fill_h = (knob_center - mid_y).abs();
-    let col_w = 40.0;
+    let knob_c = thumb_y + thumb / 2.0;
     let track_x = (col_w - 4.0) / 2.0;
-    let fill_color = if enabled { t.accent } else { t.text3 };
-
     let slider = el()
         .key(key)
         .size(col_w, track_h)
         .role("slider")
-        .label(format!("{label} Hz"))
+        .label(format!("{lbl} Hz"))
         .range_value(f64::from(clamped), -12.0, 12.0)
         .focusable(true)
         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
-            let f = (d.y / d.h.max(1.0)).clamp(0.0, 1.0);
-            let next_db = 12.0 - f * 24.0;
-            on_change(s, next_db, d.phase == Phase::Up);
+            on_change(
+                s,
+                12.0 - (d.y / d.h.max(1.0)).clamp(0.0, 1.0) * 24.0,
+                d.phase == Phase::Up,
+            );
         })
-        // Zero-line center tick
         .child(
             el().absolute((col_w - 12.0) / 2.0, mid_y - 0.5)
                 .size(12.0, 1.0)
                 .fill(t.sep)
                 .a11y_hidden(),
         )
-        // Track rail
         .child(
             el().absolute(track_x, 0.0)
                 .size(4.0, track_h)
@@ -619,15 +513,13 @@ fn eq_fader(
                 .fill(t.track)
                 .a11y_hidden(),
         )
-        // Active fill from 0 dB center to knob
         .child(
-            el().absolute(track_x, fill_top)
-                .size(4.0, fill_h)
+            el().absolute(track_x, knob_c.min(mid_y))
+                .size(4.0, (knob_c - mid_y).abs())
                 .radius(2.0)
-                .fill(fill_color)
+                .fill(if enabled { t.accent } else { t.text3 })
                 .a11y_hidden(),
         )
-        // Knob
         .child(
             el().absolute((col_w - thumb) / 2.0, thumb_y)
                 .size(thumb, thumb)
@@ -641,27 +533,18 @@ fn eq_fader(
                 .shadow(1.0, 2.5, Color::BLACK.alpha(0.24))
                 .a11y_hidden(),
         );
-
-    let db_str = if clamped.abs() < 0.05 {
-        "0".into()
+    let db_str: Cow<'static, str> = if clamped.abs() < 0.05 {
+        Cow::Borrowed("0")
     } else if clamped > 0.0 {
-        format!("+{clamped:.1}")
+        Cow::Owned(format!("+{clamped:.1}"))
     } else {
-        format!("{clamped:.1}")
+        Cow::Owned(format!("{clamped:.1}"))
     };
-
     col()
         .grow(1.0)
         .items_center()
         .gap(4.0)
         .child(slider)
-        .child(text(label).font(theme::NUM_TINY).color(t.text2))
-        .child(text(db_str).font(theme::NUM_TINY).color(t.text3))
-}
-
-fn sep(t: Theme) -> El {
-    el().w_full()
-        .py(4.0)
-        .px(8.0)
-        .child(el().w_full().h(t.hair).fill(t.sep_subtle))
+        .child(kit::label(lbl, theme::NUM_TINY, t.text2))
+        .child(kit::label(db_str.as_ref(), theme::NUM_TINY, t.text3))
 }

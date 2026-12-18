@@ -163,12 +163,11 @@ impl Lyra {
         } else {
             panel
         };
-        if self.mini.panel == next {
-            return;
-        }
-        self.mini.panel = next;
-        if self.mini.active {
-            tx.resize_window(self.mini.target_size());
+        if self.mini.panel != next {
+            self.mini.panel = next;
+            if self.mini.active {
+                tx.resize_window(self.mini.target_size());
+            }
         }
     }
 
@@ -230,18 +229,23 @@ impl Lyra {
     }
 
     pub(super) fn sync_tray(&mut self) {
-        if self.tray.is_none() {
+        let Some(tray) = self.tray.as_mut() else {
             return;
-        }
-        let playing = self.is_playing();
-        let has_track = self.now.is_some();
-        let can_next = self.queue.can_next();
-        let miniplayer = self.mini.active;
+        };
+        let playing = matches!(
+            self.status.state,
+            lyra_core::PlayerState::Playing | lyra_core::PlayerState::Loading
+        );
         let title = self.now.as_ref().map_or("", |t| t.title.as_str());
         let artist = self.now.as_ref().map_or("", |t| t.artist.as_str());
-        if let Some(tray) = self.tray.as_mut() {
-            tray.sync_parts(title, artist, playing, has_track, can_next, miniplayer);
-        }
+        tray.sync_parts(
+            title,
+            artist,
+            playing,
+            self.now.is_some(),
+            self.queue.can_next(),
+            self.mini.active,
+        );
     }
 
     pub(super) fn maybe_notify_track(&mut self, track: &Track) {

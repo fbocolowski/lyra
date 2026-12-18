@@ -6,15 +6,14 @@ use super::abi::{
 };
 use super::apple::Apple;
 use super::{guarded, recovery};
+use crate::{PREFETCH_KEY, lock};
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type P = *mut c_void;
@@ -28,8 +27,6 @@ const SUBMIT: c_int = 2;
 const SAMPLE_SELECTOR: u32 = 5;
 /// The 9-field device string used when none was saved.
 const DEFAULT_DEVICE: &str = "Music/4.9/Android/10/Samsung S9/7663313/en-US/en-US/dc28071e981c439e";
-/// Every ALAC init segment names this key; its context is shared by all tracks (adam "0").
-pub const PREFETCH_KEY: &CStr = c"skd://itunes.apple.com/P000000000/s1/e1";
 const KEY_SERVER: &CStr = c"https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps";
 const BUNDLE_VERSION: &CStr = c"Music/4.9 Android/10 model/Samsung S9 build/7663313 (dt:66)";
 
@@ -67,10 +64,6 @@ impl Drop for Account {
     fn drop(&mut self) {
         crate::signin::zero(&mut self.password);
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn set_auth_callback(cb: Option<AuthCallback>, user_data: *mut c_void) {
@@ -138,6 +131,14 @@ fn cstring(s: &str, what: &str) -> Result<CString, String> {
     CString::new(s).map_err(|_| format!("{what} contains a NUL byte"))
 }
 
+fn s(c: &CStr) -> StdString<'_> {
+    StdString::borrowed(c)
+}
+
+fn save_err<T>(r: Result<T, String>) -> Result<T, String> {
+    r.inspect_err(|e| set_last_error(e.clone()))
+}
+
 impl Client {
     /// Builds the request context and lease, signs in when `account` is given, and fetches
     /// the account's tokens. Blocks for Apple's network round trips.
@@ -149,17 +150,14 @@ impl Client {
         let _ = APPLE.set(apple);
         set_last_error("");
         let fields = device_fields(cfg.device_info)?;
-        let android_id = StdString::borrowed(&fields[8]);
-        let empty = StdString::borrowed(c"");
+        let (android_id, empty) = (s(&fields[8]), s(c""));
 
         call("FootHill setup", || {
             // SAFETY: a valid string for the call.
-            unsafe { (apple.foothill_config)(android_id.as_ptr().cast()) }
+            unsafe { (apple.foothill_config)(android_id.as_raw()) }
         })?;
         let mut guid = SharedPtr::NULL;
-        let api_level: u32 = 29;
-        let flag: u8 = 1;
-        let out = leaked_slot();
+        let (api_level, flag, out) = (29u32, 1u8, leaked_slot());
         call("device setup", || {
             // SAFETY: out slots and argument pointers live through the calls.
             unsafe {
@@ -167,8 +165,8 @@ impl Client {
                 (apple.device_guid_configure)(
                     out,
                     guid.obj,
-                    android_id.as_ptr().cast(),
-                    empty.as_ptr().cast(),
+                    android_id.as_raw(),
+                    empty.as_raw(),
                     &api_level,
                     &flag,
                 );
@@ -196,12 +194,7 @@ impl Client {
 
         let signing_in = account.is_some();
         if let Some((user, password)) = account {
-            begin_sign_in(user, password);
-            let ok = client.login();
-            end_sign_in();
-            if !ok {
-                return Err(last_error_string());
-            }
+            client.run_login(user, password)?;
         }
 
         client.lease = client.start_lease()?;
@@ -232,19 +225,19 @@ impl Client {
                     set_last_error("Your Apple session has expired. Sign in again.");
                     return Err(last_error_string());
                 }
-                client
-                    .fetch_tokens(true)
-                    .inspect_err(|e| set_last_error(e.clone()))?
+                save_err(client.fetch_tokens(true))?
             }
-            Err(e) => {
-                set_last_error(e.clone());
-                return Err(e);
-            }
+            Err(e) => return save_err(Err(e)),
         };
-        client
-            .save_tokens(&tokens)
-            .inspect_err(|e| set_last_error(e.clone()))?;
+        save_err(client.save_tokens(&tokens))?;
         Ok(client)
+    }
+
+    fn run_login(&self, user: &CStr, password: &CStr) -> Result<(), String> {
+        begin_sign_in(user, password);
+        let ok = self.login();
+        end_sign_in();
+        if ok { Ok(()) } else { Err(last_error_string()) }
     }
 
     /// Signs the running session in again (another account, or one that expired) and
@@ -257,19 +250,11 @@ impl Client {
         let _calls = lock(&self.calls);
         let _tokens = lock(&self.tokens);
         self.tokens_saved.store(false, Ordering::Relaxed);
-        begin_sign_in(user, password);
-        let ok = self.login();
-        end_sign_in();
-        if !ok {
-            return Err(last_error_string());
-        }
-        let tokens = self
-            .fetch_tokens(false)
-            .inspect_err(|e| set_last_error(e.clone()))?;
-        self.save_tokens(&tokens)
-            .inspect_err(|e| set_last_error(e.clone()))?;
-        let download = self.subscription_downloads();
-        self.download_method.store(download, Ordering::Relaxed);
+        self.run_login(user, password)?;
+        let tokens = save_err(self.fetch_tokens(false))?;
+        save_err(self.save_tokens(&tokens))?;
+        self.download_method
+            .store(self.subscription_downloads(), Ordering::Relaxed);
         recovery::reset();
         if !self.reset_session() {
             log::warn!("FairPlay: the new account's lease or prefetch key is not ready yet");
@@ -283,9 +268,9 @@ impl Client {
         let a = self.apple;
         set_last_error("");
         {
-            let mut s = lock(&SIGN_IN);
-            s.cancelled = false;
-            s.dialog.clear();
+            let mut st = lock(&SIGN_IN);
+            st.cancelled = false;
+            st.dialog.clear();
         }
         let mut flow = SharedPtr::NULL;
         let response = call("sign-in", || {
@@ -293,12 +278,12 @@ impl Client {
             unsafe {
                 (a.auth_flow_make_shared)(&mut flow, &self.req_ctx);
                 (a.auth_flow_run)(flow.obj);
-                (a.auth_flow_response)(flow.obj)
+                deref_obj((a.auth_flow_response)(flow.obj))
             }
         });
         let response = match response {
-            Ok(r) if !r.is_null() && !unsafe_obj(r).is_null() => unsafe_obj(r),
-            Ok(_) => {
+            Ok(Some(obj)) => obj,
+            Ok(None) => {
                 set_last_error("Apple did not answer the sign-in request");
                 return false;
             }
@@ -319,7 +304,6 @@ impl Client {
             let _ = fs::remove_file(self.base_dir.join("MUSIC_TOKEN"));
             return true;
         }
-
         let mut why = call("sign-in message", || {
             // SAFETY: a live AuthenticateResponse; the message is a string it owns.
             unsafe { read_string((a.auth_response_message)(response)) }
@@ -329,20 +313,18 @@ impl Client {
             log::warn!("Apple's sign-in message: {why}");
         }
         let (dialog, cancelled) = {
-            let s = lock(&SIGN_IN);
-            (s.dialog.clone(), s.cancelled)
+            let st = lock(&SIGN_IN);
+            (st.dialog.clone(), st.cancelled)
         };
         if !dialog.is_empty() {
             why = dialog;
         }
         let error = call("sign-in error", || {
             // SAFETY: a live AuthenticateResponse; error() returns a reference to its member.
-            unsafe { (a.auth_response_error)(response) }
+            unsafe { deref_obj((a.auth_response_error)(response)) }
         })
         .ok()
-        .filter(|e| !e.is_null())
-        .map(unsafe_obj)
-        .filter(|e| !e.is_null());
+        .flatten();
         match error {
             Some(err) => {
                 let (code, what) = self.error_details(err);
@@ -350,13 +332,13 @@ impl Client {
             }
             None => log::warn!("Apple's sign-in failed: response type {kind}"),
         }
-        if why.is_empty() {
-            why = "Apple rejected the sign-in".to_owned();
-        }
-        if cancelled {
-            why = crate::SIGN_IN_CANCELLED.to_owned();
-        }
-        set_last_error(why);
+        set_last_error(if cancelled {
+            crate::SIGN_IN_CANCELLED.to_owned()
+        } else if why.is_empty() {
+            "Apple rejected the sign-in".to_owned()
+        } else {
+            why
+        });
         false
     }
 
@@ -443,74 +425,51 @@ impl Client {
         }
     }
 
-    fn fetch_tokens(&self, may_use_saved: bool) -> Result<Tokens, String> {
+    fn fetch_tokens(&self, may_use_saved: bool) -> Result<(String, String), String> {
         let storefront = self
             .storefront()
             .ok_or("Signed in, but Apple returned no storefront ID")?;
-        let saved = || {
-            may_use_saved
-                .then(|| crate::session::read_trimmed(&self.base_dir.join("MUSIC_TOKEN")))
-                .flatten()
-        };
         // A transient edge timeout on the token service should not end a valid session.
         let dev_token = self.dev_token().or_else(|| self.dev_token());
-        let music_token = match &dev_token {
-            Some(dev) => self.music_token(dev).or_else(|| {
-                let t = saved();
-                if t.is_some() {
-                    log::info!("using the saved music token");
+        let music_token = dev_token
+            .as_deref()
+            .and_then(|dev| self.music_token(dev))
+            .or_else(|| {
+                let saved = may_use_saved
+                    .then(|| crate::session::read_trimmed(&self.base_dir.join("MUSIC_TOKEN")))
+                    .flatten()?;
+                let why = if dev_token.is_none() {
+                    "no developer token; "
+                } else {
+                    ""
+                };
+                log::info!("{why}using the saved music token");
+                Some(saved)
+            })
+            .ok_or_else(|| {
+                if dev_token.is_none() {
+                    "Signed in, but Apple returned no dev token"
+                } else {
+                    "Signed in, but Apple returned no music token"
                 }
-                t
-            }),
-            None => {
-                let t = saved();
-                if t.is_some() {
-                    log::warn!("no developer token; using the saved music token");
-                }
-                t
-            }
-        };
-        let Some(music_token) = music_token else {
-            return Err(if dev_token.is_none() {
-                "Signed in, but Apple returned no dev token".to_owned()
-            } else {
-                "Signed in, but Apple returned no music token".to_owned()
-            });
-        };
-        Ok(Tokens {
-            storefront,
-            music_token,
-        })
+                .to_owned()
+            })?;
+        Ok((storefront, music_token))
     }
 
     /// Writes each token to a temporary file and renames it into place. An empty music
     /// token is an error: the account would look signed in with nothing to sign requests.
-    fn save_tokens(&self, t: &Tokens) -> Result<(), String> {
-        if t.music_token.is_empty() {
+    fn save_tokens(&self, (storefront, music_token): &(String, String)) -> Result<(), String> {
+        if music_token.is_empty() {
             return Err("Apple returned no music token".into());
         }
-        for (name, value) in [
-            ("STOREFRONT_ID", &t.storefront),
-            ("MUSIC_TOKEN", &t.music_token),
-        ] {
+        for (name, value) in [("STOREFRONT_ID", storefront), ("MUSIC_TOKEN", music_token)] {
             if value.is_empty() {
                 continue;
             }
-            let path = self.base_dir.join(name);
-            let tmp = self.base_dir.join(format!(".{name}.tmp"));
-            let written = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .and_then(|mut f| {
-                    f.write_all(value.as_bytes())?;
-                    f.sync_all()
-                })
-                .and_then(|()| fs::rename(&tmp, &path));
-            if let Err(e) = written {
-                let _ = fs::remove_file(&tmp);
+            if let Err(e) =
+                crate::session::write_private(&self.base_dir.join(name), value.as_bytes())
+            {
                 log::warn!("could not save {name}: {e}");
                 return Err(format!("Could not save the Apple session ({e})"));
             }
@@ -544,19 +503,14 @@ impl Client {
     }
 
     fn dev_token(&self) -> Option<String> {
+        let url = "https://sf-api-token-service.itunes.apple.com/apiToken";
+        let params = [(c"clientId", c"musicAndroid"), (c"version", c"1")];
         let body = self
-            .http(
-                "https://sf-api-token-service.itunes.apple.com/apiToken",
-                "GET",
-                &[],
-                &[(c"clientId", c"musicAndroid"), (c"version", c"1")],
-                None,
-            )
+            .http(url, "GET", &[], &params, None)
             .inspect_err(|e| log::warn!("developer token: {e}"))
             .ok()?;
         let json: serde_json::Value = serde_json::from_slice(&body).ok()?;
-        let token = json.get("token")?.as_str()?.to_owned();
-        Some(token)
+        Some(json.get("token")?.as_str()?.to_owned())
     }
 
     fn music_token(&self, dev_token: &str) -> Option<String> {
@@ -570,31 +524,22 @@ impl Client {
             "tcc-acceptance-date": now.to_string(),
         })
         .to_string();
+        let headers = [
+            (c"Content-Type", c"application/json; charset=UTF-8"),
+            (c"Expect", c""),
+            (c"X-Apple-Requesting-Bundle-Id", c"com.apple.android.music"),
+            (c"X-Apple-Requesting-Bundle-Version", BUNDLE_VERSION),
+        ];
+        let url = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken";
         let response = self
-            .http(
-                "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken",
-                "POST",
-                &[
-                    (c"Content-Type", c"application/json; charset=UTF-8"),
-                    (c"Expect", c""),
-                    (c"X-Apple-Requesting-Bundle-Id", c"com.apple.android.music"),
-                    (c"X-Apple-Requesting-Bundle-Version", BUNDLE_VERSION),
-                ],
-                &[],
-                Some(body),
-            )
+            .http(url, "POST", &headers, &[], Some(body))
             .inspect_err(|e| log::warn!("music token: {e}"))
             .ok()?;
         let json: serde_json::Value = serde_json::from_slice(&response).ok()?;
         if let Some(token) = json.get("music_token").and_then(|t| t.as_str()) {
             return Some(token.to_owned());
         }
-        let field = |k: &str| {
-            json.get(k)
-                .and_then(|v| v.as_str())
-                .unwrap_or("?")
-                .to_owned()
-        };
+        let field = |k: &str| json.get(k).and_then(|v| v.as_str()).unwrap_or("?");
         log::warn!(
             "createMusicToken failed: {} ({})",
             field("error_description"),
@@ -615,23 +560,14 @@ impl Client {
         let a = self.apple;
         let mut url = StdString::owned(url);
         let mut method = StdString::owned(method);
-        let headers: Vec<_> = headers
-            .iter()
-            .map(|(k, v)| (StdString::borrowed(k), StdString::borrowed(v)))
-            .collect();
-        let params: Vec<_> = params
-            .iter()
-            .map(|(k, v)| (StdString::borrowed(k), StdString::borrowed(v)))
-            .collect();
         // Apple keeps the pointer, not a copy, until the request has run: leaked.
-        let body = match body {
-            Some(b) => Some(cstring(&b, "request body")?),
-            None => None,
-        }
-        .map(|b| {
-            let len = b.as_bytes().len() as c_ulong;
-            (b.into_raw(), len)
-        });
+        let body = body
+            .map(|b| cstring(&b, "request body"))
+            .transpose()?
+            .map(|b| {
+                let len = b.as_bytes().len() as c_ulong;
+                (b.into_raw(), len)
+            });
 
         // SAFETY: the HTTPMessage emplace vtable; libc++ puts the object 32 bytes in.
         let message = unsafe { emplace(a.http_message_block, 2048, 32) };
@@ -648,42 +584,37 @@ impl Client {
                     url.as_mut_ptr().cast(),
                     method.as_mut_ptr().cast(),
                 );
-                for (k, v) in &headers {
-                    (a.http_message_header)(message.obj, k.as_ptr().cast(), v.as_ptr().cast());
+                for &(k, v) in headers {
+                    let (ks, vs) = (s(k), s(v));
+                    (a.http_message_header)(message.obj, ks.as_raw(), vs.as_raw());
                 }
                 if let Some((ptr, len)) = body {
                     (a.http_message_body)(message.obj, ptr, len);
                 }
                 (a.url_request_new)(request, &message, &self.req_ctx);
-                for (k, v) in &params {
-                    (a.url_request_parameter)(request, k.as_ptr().cast(), v.as_ptr().cast());
+                for &(k, v) in params {
+                    let (ks, vs) = (s(k), s(v));
+                    (a.url_request_parameter)(request, ks.as_raw(), vs.as_raw());
                 }
                 (a.url_request_run)(request);
-                let err = (a.url_request_error)(request);
-                if err.is_null() {
-                    ptr::null_mut()
-                } else {
-                    (*err).obj
-                }
+                deref_obj((a.url_request_error)(request))
             }
         })?;
-        if !error.is_null() {
-            let (code, what) = self.error_details(error);
+        if let Some(err) = error {
+            let (code, what) = self.error_details(err);
             return Err(format!("code {code}, {what}"));
         }
         call("HTTP response", || {
             // SAFETY: a request that has run; each accessor returns a reference to a member.
             unsafe {
-                let response = (a.url_request_response)(request);
-                if response.is_null() || (*response).obj.is_null() {
+                let Some(resp) = deref_obj((a.url_request_response)(request)) else {
                     return Vec::new();
-                }
-                let message = (a.url_response_message)((*response).obj);
-                if message.is_null() || (*message).obj.is_null() {
+                };
+                let Some(msg) = deref_obj((a.url_response_message)(resp)) else {
                     return Vec::new();
-                }
+                };
                 // The HTTPMessage keeps its body Data 48 bytes in.
-                let data = *(*message).obj.cast::<u8>().add(48).cast::<P>();
+                let data = *msg.cast::<u8>().add(48).cast::<P>();
                 data_bytes(a, data)
             }
         })
@@ -697,13 +628,15 @@ impl Client {
             return Some(ctx);
         }
         let a = self.apple;
-        let id = StdString::borrowed(adam);
-        let key_uri = StdString::borrowed(uri);
-        let format = StdString::borrowed(c"com.apple.streamingkeydelivery");
-        let version = StdString::borrowed(c"1");
-        let server = StdString::borrowed(KEY_SERVER);
-        let protocol = StdString::borrowed(c"simplified");
-        let cert = StdString::borrowed(super::FAIRPLAY_CERT);
+        let (id, key_uri, format, version, server, protocol, cert) = (
+            s(adam),
+            s(uri),
+            s(c"com.apple.streamingkeydelivery"),
+            s(c"1"),
+            s(KEY_SERVER),
+            s(c"simplified"),
+            s(super::FAIRPLAY_CERT),
+        );
         let ctx = call("key request", || {
             let mut key = SharedPtr::NULL;
             // SAFETY: the FootHill session lives for the process; strings live through the call.
@@ -711,21 +644,19 @@ impl Client {
                 (a.foothill_persistent_key)(
                     &mut key,
                     self.foothill,
-                    id.as_ptr().cast(),
-                    id.as_ptr().cast(),
-                    key_uri.as_ptr().cast(),
-                    format.as_ptr().cast(),
-                    version.as_ptr().cast(),
-                    server.as_ptr().cast(),
-                    protocol.as_ptr().cast(),
-                    cert.as_ptr().cast(),
-                )
-            };
+                    id.as_raw(),
+                    id.as_raw(),
+                    key_uri.as_raw(),
+                    format.as_raw(),
+                    version.as_raw(),
+                    server.as_raw(),
+                    protocol.as_raw(),
+                    cert.as_raw(),
+                );
+            }
             if key.is_null() {
                 return ptr::null_mut();
             }
-            // The persistent key's first member is the CKC string decryptContext reads.
-            // The type and flag arguments are not read by this build.
             let mut context = SharedPtr::NULL;
             // SAFETY: a live persistent key; both shared pointers are kept (never released),
             // so the key context stays valid until a lease refresh resets it.
@@ -736,13 +667,13 @@ impl Client {
                     key.obj,
                     ptr::null(),
                     ptr::null(),
-                )
-            };
-            if context.is_null() {
-                return ptr::null_mut();
+                );
+                if context.is_null() {
+                    ptr::null_mut()
+                } else {
+                    *(a.context_kd)(context.obj)
+                }
             }
-            // SAFETY: kdContext() returns a pointer to the context's key-context member.
-            unsafe { *(a.context_kd)(context.obj) }
         })
         .ok()
         .filter(|c| !c.is_null())? as usize;
@@ -816,16 +747,16 @@ impl Client {
 
     fn lease_playlist(&self, adam: c_ulong) -> Option<String> {
         let a = self.apple;
-        let hls = StdString::borrowed(c"HLS");
+        let hls = s(c"HLS");
         // The flavor list exactly as Apple's own callers have always built it: begin at the
         // string, end one byte past it. Apple reads it as a vector of zero strings.
-        let begin = hls.as_ptr().cast_mut().cast::<c_void>();
+        let begin = hls.as_raw().cast_mut().cast::<c_void>();
+        // SAFETY: one byte into the 24-byte string.
+        let end = unsafe { begin.cast::<u8>().add(1) }.cast();
         let flavors = StdVector {
             begin,
-            // SAFETY: one byte into the 24-byte string.
-            end: unsafe { begin.cast::<u8>().add(1) }.cast(),
-            // SAFETY: as above.
-            cap: unsafe { begin.cast::<u8>().add(1) }.cast(),
+            end,
+            cap: end,
         };
         let offline: u8 = 0;
         call("playlist request", || {
@@ -836,12 +767,9 @@ impl Client {
                 if response.is_null() || (a.asset_response_valid)(response.obj) == 0 {
                     return None;
                 }
-                let asset = (a.asset_response_asset)(response.obj);
-                if asset.is_null() || (*asset).obj.is_null() {
-                    return None;
-                }
+                let asset = deref_obj((a.asset_response_asset)(response.obj))?;
                 let mut url = StdString::new();
-                (a.playback_asset_url)(&mut url, (*asset).obj);
+                (a.playback_asset_url)(&mut url, asset);
                 Some(url.to_string_lossy())
             }
         })
@@ -851,12 +779,12 @@ impl Client {
 
     fn purchase_playlist(&self, adam: c_ulong) -> Option<String> {
         let a = self.apple;
-        let bag_key = StdString::borrowed(c"subDownload");
+        let bag_key = s(c"subDownload");
         let params = CString::new(format!(
             "salableAdamId={adam}&price=0&pricingParameters=SUBS&productType=S"
         ))
         .ok()?;
-        let params = StdString::borrowed(&params);
+        let params = s(&params);
         // SAFETY: zeroed storage for a PurchaseRequest, which needs well under 1 KiB.
         let request = unsafe { libc::calloc(1, 1024) };
         if request.is_null() {
@@ -868,18 +796,14 @@ impl Client {
             unsafe {
                 (a.purchase_new)(request, &self.req_ctx);
                 (a.purchase_dialog_actions)(request, 1);
-                (a.purchase_bag_key)(request, bag_key.as_ptr().cast());
-                (a.purchase_buy_parameters)(request, params.as_ptr().cast());
+                (a.purchase_bag_key)(request, bag_key.as_raw());
+                (a.purchase_buy_parameters)(request, params.as_raw());
                 (a.purchase_run)(request);
-                let response = (a.purchase_response)(request);
-                if response.is_null() || (*response).obj.is_null() {
+                let resp = deref_obj((a.purchase_response)(request))?;
+                if deref_obj((a.purchase_response_error)(resp)).is_some() {
                     return None;
                 }
-                let error = (a.purchase_response_error)((*response).obj);
-                if !error.is_null() && !(*error).obj.is_null() {
-                    return None;
-                }
-                let items = (a.purchase_response_items)((*response).obj);
+                let items = (a.purchase_response_items)(resp);
                 let item = items.items::<SharedPtr>().first()?;
                 let assets = (a.purchase_item_assets)(item.obj);
                 let asset = assets.items::<SharedPtr>().last()?;
@@ -938,15 +862,10 @@ impl Client {
     }
 }
 
-struct Tokens {
-    storefront: String,
-    music_token: String,
-}
-
 /// The 9 slash-separated device fields, as C strings.
 fn device_fields(device_info: &str) -> Result<Vec<CString>, String> {
     let fields: Vec<&str> = device_info.split('/').collect();
-    let fields = if fields.len() >= 9 && fields.iter().take(9).all(|f| !f.is_empty()) {
+    let fields = if fields.len() >= 9 && fields[..9].iter().all(|f| !f.is_empty()) {
         fields
     } else {
         DEFAULT_DEVICE.split('/').collect()
@@ -963,10 +882,17 @@ fn leaked_slot() -> P {
     Box::into_raw(Box::new([0u64; 32])).cast()
 }
 
-/// Reads a `shared_ptr` reference's object.
-fn unsafe_obj(sp: *const SharedPtr) -> P {
-    // SAFETY: callers pass a non-NULL reference Apple's code returned.
-    unsafe { (*sp).obj }
+/// Dereferences a `shared_ptr` reference Apple returned, returning `None` for NULL or empty.
+///
+/// # Safety
+/// `sp` is NULL or points at a live `SharedPtr`.
+unsafe fn deref_obj(sp: *const SharedPtr) -> Option<P> {
+    if sp.is_null() {
+        return None;
+    }
+    // SAFETY: per the caller.
+    let obj = unsafe { (*sp).obj };
+    (!obj.is_null()).then_some(obj)
 }
 
 /// A `mediaplatform::Data`'s bytes. Empty for NULL.
@@ -1005,41 +931,41 @@ fn downloads_allowed(status: &StdVector) -> bool {
     matches!(state, 2 | 3)
 }
 
-fn request_context(
-    apple: &Apple,
-    base_dir: &Path,
-    fields: &[CString],
-) -> Result<SharedPtr, String> {
-    let a = apple;
-    let mpl_db = CString::new(base_dir.join("mpl_db").as_os_str().as_bytes())
-        .map_err(|_| "the session directory contains a NUL byte".to_owned())?;
-    let base = CString::new(base_dir.as_os_str().as_bytes())
-        .map_err(|_| "the session directory contains a NUL byte".to_owned())?;
-    let mpl_db = StdString::borrowed(&mpl_db);
-    let base = StdString::borrowed(&base);
-    let f: Vec<StdString<'_>> = fields.iter().map(|f| StdString::borrowed(f)).collect();
+fn request_context(a: &Apple, base_dir: &Path, fields: &[CString]) -> Result<SharedPtr, String> {
+    let dir_cstr = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| "the session directory contains a NUL byte".to_owned())
+    };
+    let (mpl_db_c, base_c) = (dir_cstr(&base_dir.join("mpl_db"))?, dir_cstr(base_dir)?);
+    let (mpl_db, base) = (s(&mpl_db_c), s(&base_c));
+    let f: Vec<StdString<'_>> = fields.iter().map(|f| s(f)).collect();
     // SAFETY: the RequestContextConfig emplace vtable; libc++ puts the object 32 bytes in.
     let config = unsafe { emplace(a.config_block, 480, 32) };
     let mut ctx = SharedPtr::NULL;
     let out = leaked_slot();
+    let setters = [
+        a.config_client_identifier,
+        a.config_version_identifier,
+        a.config_platform_identifier,
+        a.config_product_version,
+        a.config_device_model,
+        a.config_build_version,
+        a.config_locale_identifier,
+        a.config_language_identifier,
+    ];
     call("request context", || {
         // SAFETY: every string lives through the calls; the context and config live for the
         // process.
         unsafe {
-            (a.request_context_make_shared)(&mut ctx, mpl_db.as_ptr().cast());
+            (a.request_context_make_shared)(&mut ctx, mpl_db.as_raw());
             (a.config_new)(config.obj);
-            (a.config_base_directory)(config.obj, mpl_db.as_ptr().cast());
-            (a.config_client_identifier)(config.obj, f[0].as_ptr().cast());
-            (a.config_version_identifier)(config.obj, f[1].as_ptr().cast());
-            (a.config_platform_identifier)(config.obj, f[2].as_ptr().cast());
-            (a.config_product_version)(config.obj, f[3].as_ptr().cast());
-            (a.config_device_model)(config.obj, f[4].as_ptr().cast());
-            (a.config_build_version)(config.obj, f[5].as_ptr().cast());
-            (a.config_locale_identifier)(config.obj, f[6].as_ptr().cast());
-            (a.config_language_identifier)(config.obj, f[7].as_ptr().cast());
+            (a.config_base_directory)(config.obj, mpl_db.as_raw());
+            for (set, val) in setters.into_iter().zip(&f) {
+                set(config.obj, val.as_raw());
+            }
             (a.request_context_manager_configure)(&ctx);
             (a.request_context_init)(out, ctx.obj, &config);
-            (a.request_context_fairplay_directory)(ctx.obj, base.as_ptr().cast());
+            (a.request_context_fairplay_directory)(ctx.obj, base.as_raw());
         }
     })?;
     if ctx.is_null() {
@@ -1098,7 +1024,7 @@ fn ask_code() -> Vec<u8> {
             user_data as P,
         )
     };
-    let code: Vec<u8> = buf
+    let code = buf
         .iter()
         .copied()
         .take_while(|&b| b != 0)
@@ -1157,9 +1083,8 @@ unsafe extern "C" fn on_credentials(request: *mut SharedPtr, _handler: *mut Shar
         .unwrap_or_default()
         .into_bytes_with_nul();
     let reply = (|| {
-        let user_s = StdString::borrowed(&user);
-        let pass = CStr::from_bytes_with_nul(&password).ok()?;
-        let pass_s = StdString::borrowed(pass);
+        let user_s = s(&user);
+        let pass_s = s(CStr::from_bytes_with_nul(&password).ok()?);
         // SAFETY: the CredentialsResponse emplace vtable; libc++ puts it 24 bytes in. Apple
         // keeps the response after this returns, so it is never freed here.
         let response = unsafe { emplace(a.credentials_response_block, 80, 24) };
@@ -1168,8 +1093,8 @@ unsafe extern "C" fn on_credentials(request: *mut SharedPtr, _handler: *mut Shar
             // SAFETY: live objects and strings for the calls.
             unsafe {
                 (a.credentials_response_new)(response.obj);
-                (a.credentials_response_user)(response.obj, user_s.as_ptr().cast());
-                (a.credentials_response_password)(response.obj, pass_s.as_ptr().cast());
+                (a.credentials_response_user)(response.obj, user_s.as_raw());
+                (a.credentials_response_password)(response.obj, pass_s.as_raw());
                 (a.credentials_response_type)(
                     response.obj,
                     if cancelled { CANCEL } else { SUBMIT },
@@ -1284,14 +1209,11 @@ mod tests {
             cap: ptr::null_mut(),
         };
         assert!(!downloads_allowed(&status(&mut records)));
-        records[24] = 3;
-        assert!(downloads_allowed(&status(&mut records)));
-        records[24] = 2;
-        assert!(downloads_allowed(&status(&mut records)));
-        assert!(
-            !downloads_allowed(&status(&mut records[..16])),
-            "one record is not enough"
-        );
+        for ok in [3, 2] {
+            records[24] = ok;
+            assert!(downloads_allowed(&status(&mut records)));
+        }
+        assert!(!downloads_allowed(&status(&mut records[..16])));
         assert!(!downloads_allowed(&StdVector::EMPTY));
     }
 }

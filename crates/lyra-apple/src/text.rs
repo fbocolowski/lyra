@@ -1,4 +1,4 @@
-//! Small HTML/entity helpers shared by the JSON mapper and the TTML parser.
+//! Small HTML/entity and case-insensitive helpers shared across `lyra-apple`.
 
 use std::borrow::Cow;
 
@@ -36,21 +36,16 @@ fn decode_entity(entity: &str) -> Option<char> {
         "quot" => Some('"'),
         "apos" => Some('\''),
         "nbsp" => Some(' '),
-        _ if entity.starts_with('#') => decode_numeric_entity(entity),
-        _ => None,
+        _ => {
+            let rest = entity.strip_prefix('#')?;
+            let code = if let Some(hex) = rest.strip_prefix(['x', 'X']) {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                rest.parse().ok()?
+            };
+            char::from_u32(code)
+        }
     }
-}
-
-fn decode_numeric_entity(entity: &str) -> Option<char> {
-    let code = if let Some(hex) = entity
-        .strip_prefix("#x")
-        .or_else(|| entity.strip_prefix("#X"))
-    {
-        u32::from_str_radix(hex, 16).ok()?
-    } else {
-        entity[1..].parse().ok()?
-    };
-    char::from_u32(code)
 }
 
 pub(crate) fn collapse_ws(input: &str) -> String {
@@ -59,13 +54,17 @@ pub(crate) fn collapse_ws(input: &str) -> String {
 
 /// Collapse Unicode spaces, including NBSP, into a single ASCII space.
 ///
-/// Apple puts U+00A0 in names (`Wolfgang Amadeus\u{a0}Mozart`). `str::trim` does not
-/// treat that as whitespace, so equality and display both break.
+/// Fast-paths clean ASCII strings (no leading/trailing space, no consecutive spaces,
+/// no control characters) with a single copy.
 pub(crate) fn normalize_display(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if is_clean_ascii_display(bytes) {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
     let mut pending_space = false;
     for ch in input.chars() {
-        if ch.is_whitespace() || is_extra_space(ch) {
+        if is_display_space(ch) {
             if !out.is_empty() {
                 pending_space = true;
             }
@@ -80,14 +79,44 @@ pub(crate) fn normalize_display(input: &str) -> String {
     out
 }
 
-fn is_extra_space(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00A0}' | '\u{1680}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
-    ) || ('\u{2000}'..='\u{200A}').contains(&ch)
+#[inline]
+pub(crate) fn is_clean_ascii_display_str(input: &str) -> bool {
+    is_clean_ascii_display(input.as_bytes())
 }
 
-/// Drop tags, decode entities, and collapse whitespace. Used for editorial notes.
+#[inline]
+fn is_clean_ascii_display(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes[0] == b' ' || bytes[bytes.len() - 1] == b' ' {
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if !(0x20..=0x7E).contains(&b) {
+            return false;
+        }
+        let space = b == b' ';
+        if space && prev_space {
+            return false;
+        }
+        prev_space = space;
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn is_display_space(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{00A0}' | '\u{1680}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
+        )
+        || ('\u{2000}'..='\u{200A}').contains(&ch)
+}
+
+/// Drop tags, decode entities, collapse whitespace, and drop spaces before punctuation.
 pub(crate) fn strip_html(input: &str) -> String {
     let raw: Cow<'_, str> = if input.contains('<') {
         let mut buf = String::with_capacity(input.len());
@@ -98,34 +127,33 @@ pub(crate) fn strip_html(input: &str) -> String {
                 if !buf.is_empty() && !buf.ends_with(' ') {
                     buf.push(' ');
                 }
-                continue;
-            }
-            if in_tag {
+            } else if in_tag {
                 if ch == '>' {
                     in_tag = false;
                 }
-                continue;
+            } else {
+                buf.push(ch);
             }
-            buf.push(ch);
         }
         Cow::Owned(buf)
     } else {
         Cow::Borrowed(input)
     };
     let decoded = decode_entities(&raw);
-    tidy_punctuation(&collapse_ws(&decoded))
-}
-
-fn tidy_punctuation(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == ' '
-            && chars
-                .peek()
-                .is_some_and(|next| matches!(next, ',' | '.' | ';' | ':' | '!' | '?'))
-        {
+    let mut out = String::with_capacity(decoded.len());
+    let mut pending_space = false;
+    for ch in decoded.chars() {
+        if is_display_space(ch) {
+            if !out.is_empty() {
+                pending_space = true;
+            }
             continue;
+        }
+        if pending_space {
+            if !matches!(ch, ',' | '.' | ';' | ':' | '!' | '?') {
+                out.push(' ');
+            }
+            pending_space = false;
         }
         out.push(ch);
     }
@@ -152,6 +180,25 @@ pub(crate) fn strip_comments(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+pub(crate) fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    find_ignore_ascii_case(haystack, needle).is_some()
+}
+
+pub(crate) fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +211,6 @@ mod tests {
         );
         assert_eq!(normalize_display("  daft\u{2003}punk  "), "daft punk");
         assert_eq!(normalize_display("\u{a0}"), "");
+        assert_eq!(normalize_display("One More Time"), "One More Time");
     }
 }

@@ -90,16 +90,11 @@ pub fn should_notify(
     last_track_id: Option<&str>,
     track: &Track,
 ) -> bool {
-    if !enabled || window_focused || headless_sync {
-        return false;
-    }
-    if track.title.trim().is_empty() {
-        return false;
-    }
-    if !track.id.is_empty() && last_track_id == Some(track.id.as_str()) {
-        return false;
-    }
-    true
+    enabled
+        && !window_focused
+        && !headless_sync
+        && !track.title.trim().is_empty()
+        && (track.id.is_empty() || last_track_id != Some(track.id.as_str()))
 }
 
 /// Manages track-change desktop notifications, replacing the previous popup on subsequent tracks.
@@ -117,6 +112,7 @@ impl Notifier {
             let last_id = Arc::clone(&self.last_id);
             if let Err(e) = rune::task::spawn("notify", move || {
                 if let Err(err) = send_freedesktop(&be, &last_id, &notice) {
+                    *SESSION_BUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     log::debug!("desktop notification unavailable: {err}");
                 }
             }) {
@@ -131,12 +127,27 @@ impl Notifier {
 }
 
 #[cfg(target_os = "linux")]
+static SESSION_BUS: std::sync::Mutex<Option<zbus::blocking::Connection>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn session_bus() -> Result<zbus::blocking::Connection, String> {
+    let mut guard = SESSION_BUS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(conn) = guard.as_ref() {
+        return Ok(conn.clone());
+    }
+    let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+    *guard = Some(conn.clone());
+    Ok(conn)
+}
+
+#[cfg(target_os = "linux")]
 fn send_freedesktop(be: &Backend, last_id: &AtomicU32, notice: &TrackNotice) -> Result<(), String> {
     use std::collections::HashMap;
-    use zbus::blocking::{Connection, Proxy};
+    use zbus::blocking::Proxy;
     use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
 
-    let conn = Connection::session().map_err(|e| e.to_string())?;
+    let conn = session_bus()?;
     let proxy = Proxy::new(
         &conn,
         "org.freedesktop.Notifications",

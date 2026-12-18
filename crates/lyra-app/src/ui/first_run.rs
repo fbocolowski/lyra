@@ -1,11 +1,13 @@
 //! The first-launch screen: Apple's FairPlay libraries download once, with progress,
 //! before anything can play.
 
-use rune::{El, col, el, row, text};
+use std::borrow::Cow;
+
+use rune::{El, col, el, row};
 
 use crate::app::{DrmUi, Lyra};
 use crate::theme::{self, Theme};
-use crate::ui::kit::{accent_btn, secondary_btn};
+use crate::ui::kit::{self, accent_btn, secondary_btn};
 
 const BAR_W: f32 = 360.0;
 
@@ -21,19 +23,22 @@ pub fn view(s: &Lyra, t: Theme) -> El {
         DrmUi::Failed(msg) if !s.settings.installing => Some(msg.as_str()),
         _ => None,
     };
-    let status = if let Some(msg) = failed {
-        msg.to_owned()
+    let status: Cow<'_, str> = if let Some(msg) = failed {
+        Cow::Borrowed(msg)
     } else if let Some(p) = progress.filter(|_| s.settings.installing) {
-        let mb = |b: u64| b as f64 / 1_000_000.0;
         let total = p.total.load(std::sync::atomic::Ordering::Acquire);
         let done = p.done.load(std::sync::atomic::Ordering::Acquire);
         if total == 0 {
-            "Connecting…".to_owned()
+            Cow::Borrowed("Connecting…")
         } else {
-            format!("{:.1} of {:.1} MB", mb(done), mb(total))
+            Cow::Owned(format!(
+                "{:.1} of {:.1} MB",
+                done as f64 / 1_000_000.0,
+                total as f64 / 1_000_000.0
+            ))
         }
     } else {
-        "Verifying…".to_owned()
+        Cow::Borrowed("Verifying…")
     };
     let bar = el()
         .key("setup-bar")
@@ -64,39 +69,33 @@ pub fn view(s: &Lyra, t: Theme) -> El {
     } else {
         row()
     };
-    col()
-        .key("first-run")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    kit::pin_fill(col().key("first-run"))
         .fill(t.bg)
         .items_center()
         .justify_center()
         .gap(14.0)
-        .child(
-            text("Setting up Lyra")
-                .font(theme::PAGE_TITLE)
-                .color(t.text),
-        )
+        .child(kit::label("Setting up Lyra", theme::PAGE_TITLE, t.text))
         .child(
             col()
                 .items_center()
                 .gap(2.0)
-                .child(
-                    text("Lyra needs Apple’s FairPlay libraries to play music.")
-                        .font(theme::BODY)
-                        .color(t.text2),
-                )
-                .child(
-                    text("They download once, about 65 MB, and each file is verified.")
-                        .font(theme::BODY)
-                        .color(t.text2),
-                ),
+                .child(kit::label(
+                    "Lyra needs Apple’s FairPlay libraries to play music.",
+                    theme::BODY,
+                    t.text2,
+                ))
+                .child(kit::label(
+                    "They download once, about 65 MB, and each file is verified.",
+                    theme::BODY,
+                    t.text2,
+                )),
         )
         .child(el().h(6.0))
         .child(bar)
-        .child(
-            text(status)
-                .font(theme::NUM)
-                .color(if failed.is_some() { t.red } else { t.text2 }),
-        )
+        .child(kit::label(
+            status.as_ref(),
+            theme::NUM,
+            if failed.is_some() { t.red } else { t.text2 },
+        ))
         .child(actions)
 }

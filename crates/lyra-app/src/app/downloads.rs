@@ -78,10 +78,14 @@ impl Lyra {
     }
 
     fn receive_downloads(&mut self, result: lyra_core::Result<Vec<Collection>>) {
-        if let Ok(items) = &result {
-            for entry in items.iter().take(16) {
-                self.want_art(entry.artwork.as_ref(), crate::art::SMALL);
-            }
+        if let Ok(items) = &result
+            && (self.sync || self.page == Page::Library(super::LibTab::Downloaded))
+        {
+            self.want_arts(
+                items.iter().map(|entry| entry.artwork.as_ref()),
+                crate::art::SMALL,
+                16,
+            );
         }
         self.downloads.collections = Load::from(result);
     }
@@ -100,12 +104,7 @@ impl Lyra {
                 vec![(**track).clone()],
             ),
             MenuTarget::Album(id) => {
-                let Some(album) = self
-                    .albums
-                    .values()
-                    .filter_map(Load::ready)
-                    .find(|album| &album.id == id)
-                else {
+                let Some(album) = self.albums.get(id).and_then(Load::ready) else {
                     return;
                 };
                 (
@@ -115,12 +114,7 @@ impl Lyra {
                 )
             }
             MenuTarget::Playlist(id) => {
-                let Some(playlist) = self
-                    .playlists
-                    .values()
-                    .filter_map(Load::ready)
-                    .find(|playlist| &playlist.id == id)
-                else {
+                let Some(playlist) = self.playlists.get(id).and_then(Load::ready) else {
                     return;
                 };
                 (
@@ -263,7 +257,7 @@ impl Lyra {
             return;
         }
         self.downloads.cache_busy = true;
-        self.downloads.next_cache_check = self.clock + 3.0;
+        self.downloads.next_cache_check = self.clock + 5.0;
         self.spawn(
             "media cache size",
             move |_| cache(action),
@@ -276,11 +270,17 @@ impl Lyra {
     }
 
     pub fn tick_downloads(&mut self, tx: &mut Tx) -> bool {
-        if !self.be.mock && self.page == Page::Settings {
+        // Only re-scan the media cache periodically on Settings while audio or a download
+        // is actually writing to disk; idle Settings stays completely asleep.
+        if !self.be.mock
+            && self.page == Page::Settings
+            && (self.is_playing() || self.downloads.active.is_some())
+        {
             if self.clock >= self.downloads.next_cache_check {
                 self.refresh_media_cache();
             }
-            tx.wake_after(Duration::from_secs(1));
+            let wait = (self.downloads.next_cache_check - self.clock).clamp(0.5, 5.0);
+            tx.wake_after(Duration::from_secs_f64(wait));
         }
         let Some(job) = &mut self.downloads.active else {
             return false;

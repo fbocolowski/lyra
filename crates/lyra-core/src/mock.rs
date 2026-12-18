@@ -19,6 +19,29 @@ fn art(i: usize) -> Option<Artwork> {
     })
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    if h.is_ascii() && n.is_ascii() {
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn starts_with_ci(haystack: &str, prefix: &str) -> bool {
+    let (h, p) = (haystack.as_bytes(), prefix.as_bytes());
+    if h.is_ascii() && p.is_ascii() {
+        return h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p);
+    }
+    haystack.to_lowercase().starts_with(&prefix.to_lowercase())
+}
+
 const ALBUMS: &[(&str, &str, u32)] = &[
     ("Midnight Arcade", "Neon Tides", 2026),
     ("Glass Gardens", "Aurelie Vance", 2025),
@@ -86,7 +109,6 @@ const SONG_WORDS: &[&str] = &[
 ];
 
 const MOCK_GENRE_NAMES: [&str; 4] = ["Electronic", "Alternative", "Pop", "R&B/Soul"];
-
 const MOCK_COMPOSERS: [&str; 5] = [
     "Soren Lindqvist & Mara Kovacs",
     "Aurelie Vance",
@@ -94,6 +116,30 @@ const MOCK_COMPOSERS: [&str; 5] = [
     "Kairo Mensah",
     "Lune Alverez",
 ];
+
+const CITIES: [&str; 10] = [
+    "Reykjavík, Iceland",
+    "Montreal, Canada",
+    "Glasgow, Scotland",
+    "London, England",
+    "Lisbon, Portugal",
+    "Los Angeles, United States",
+    "Seoul, South Korea",
+    "Oslo, Norway",
+    "Joshua Tree, United States",
+    "Berlin, Germany",
+];
+const FORMED: [&str; 10] = [
+    "1998", "1986", "2014", "2003", "1991", "2011", "2008", "1979", "2016", "2001",
+];
+
+fn traits_for(i: usize) -> AudioTraits {
+    AudioTraits {
+        lossless: true,
+        hi_res_lossless: i.is_multiple_of(2),
+        atmos: i.is_multiple_of(3),
+    }
+}
 
 fn album_track(i: usize, n: usize) -> Track {
     let (title, artist, year) = ALBUMS[i % ALBUMS.len()];
@@ -120,18 +166,13 @@ fn album_track(i: usize, n: usize) -> Track {
         disc_number: Some(1),
         explicit: n % 4 == 3,
         artwork: art(i),
-        traits: AudioTraits {
-            lossless: true,
-            hi_res_lossless: i.is_multiple_of(2),
-            atmos: i.is_multiple_of(3),
-        },
+        traits: traits_for(i),
         availability,
-        is_music_video: false,
-        composer: if i == 0 {
-            Some(["Juniper Hale", "Juniper Hale & N. Okonkwo", "Mara Voss"][n % 3].to_string())
+        composer: Some(if i == 0 {
+            ["Juniper Hale", "Juniper Hale & N. Okonkwo", "Mara Voss"][n % 3].into()
         } else {
-            Some(MOCK_COMPOSERS[(i + n) % MOCK_COMPOSERS.len()].into())
-        },
+            MOCK_COMPOSERS[(i + n) % MOCK_COMPOSERS.len()].into()
+        }),
         genre: Some(genre.into()),
         release_date: Some(if availability == Availability::Unreleased {
             "2027-01-22".into()
@@ -139,15 +180,12 @@ fn album_track(i: usize, n: usize) -> Track {
             format!("{year}-06-15")
         }),
         isrc: Some(format!("USLYR{:02}{:02}{:03}", year % 100, i % 99, n + 1)),
-        cloud_id: None,
-        source: None,
-        in_library: false,
+        ..Track::default()
     }
 }
 
 fn album_summary(i: usize) -> Album {
     let (title, artist, year) = ALBUMS[i % ALBUMS.len()];
-    let genre = MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()];
     Album {
         id: format!("album-{i}"),
         title: title.into(),
@@ -156,21 +194,13 @@ fn album_summary(i: usize) -> Album {
         release_year: Some(year),
         release_date: Some(format!("{year}-06-15")),
         date_added: Some(format!("2024-{:02}-15T12:00:00Z", (i % 12) + 1)),
-        genre: Some(genre.into()),
+        genre: Some(MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()].into()),
         editorial_notes: Some(EDITORIAL_NOTES[i % EDITORIAL_NOTES.len()].into()),
         copyright: Some(format!("℗ {year} Lyra Demo Records")),
         artwork: art(i),
-        traits: AudioTraits {
-            lossless: true,
-            hi_res_lossless: i.is_multiple_of(2),
-            atmos: i.is_multiple_of(3),
-        },
-        tracks: Vec::new(),
+        traits: traits_for(i),
         explicit: i.is_multiple_of(4),
-        in_library: false,
-        more_by: Vec::new(),
-        related: Vec::new(),
-        other_versions: Vec::new(),
+        ..Album::default()
     }
 }
 
@@ -219,7 +249,6 @@ fn shelf_album(
 }
 
 fn made_for_you_list() -> Vec<Playlist> {
-    // Artwork index matches `PLAYLIST_TITLES`, so the mock cover reads the mix name.
     const MIXES: &[(&str, &str, usize)] = &[
         ("mfy-fav", "Favourites Mix", 4),
         ("mfy-new", "New Music Mix", 3),
@@ -229,18 +258,35 @@ fn made_for_you_list() -> Vec<Playlist> {
     ];
     MIXES
         .iter()
-        .map(|(id, title, art_i)| {
-            let mut mix = playlist(*art_i);
-            mix.id = (*id).into();
-            mix.title = (*title).into();
-            mix.curator = "Apple Music".into();
-            mix.description = Some("Made for You".into());
-            mix.is_library = true;
-            mix.in_library = true;
-            mix.artwork = art(ALBUMS.len() + *art_i);
-            mix
+        .map(|&(id, title, art_i)| Playlist {
+            id: id.into(),
+            title: title.into(),
+            curator: "Apple Music".into(),
+            description: Some("Made for You".into()),
+            is_library: true,
+            in_library: true,
+            artwork: art(ALBUMS.len() + art_i),
+            ..playlist(art_i)
         })
         .collect()
+}
+
+fn simple_artist(j: usize) -> Artist {
+    Artist {
+        id: format!("artist-{j}"),
+        name: ALBUMS[j].1.into(),
+        genre: Some(MOCK_GENRE_NAMES[j % MOCK_GENRE_NAMES.len()].into()),
+        artwork: art(j),
+        ..Artist::default()
+    }
+}
+
+fn shelf(id: impl Into<String>, title: &str, items: Vec<Item>) -> Shelf {
+    Shelf {
+        id: id.into(),
+        title: title.into(),
+        items,
+    }
 }
 
 fn mock_artist(i: usize) -> Artist {
@@ -248,122 +294,98 @@ fn mock_artist(i: usize) -> Artist {
     let name = primary.artist.clone();
     let id = format!("artist-{i}");
     let genre = primary.genre.clone();
-    let cities = [
-        "Reykjavík, Iceland",
-        "Montreal, Canada",
-        "Glasgow, Scotland",
-        "London, England",
-        "Lisbon, Portugal",
-        "Los Angeles, United States",
-        "Seoul, South Korea",
-        "Oslo, Norway",
-        "Joshua Tree, United States",
-        "Berlin, Germany",
-    ];
-    let formed = [
-        "1998", "1986", "2014", "2003", "1991", "2011", "2008", "1979", "2016", "2001",
-    ];
-    let group = i % 3 != 1;
+    let city = CITIES[i % CITIES.len()];
     let primary_title = primary.title.clone();
+    let word = |k: usize| SONG_WORDS[(i + k) % SONG_WORDS.len()];
+    let other_artist = |k: usize| {
+        let j = (i + k) % ALBUMS.len();
+        (ALBUMS[j].1, format!("artist-{j}"))
+    };
+    let (a3, id3) = other_artist(3);
+    let (a5, id5) = other_artist(5);
+    let own = |suffix: &str, title: String, art_off: usize, year: u32| {
+        shelf_album(suffix, &title, &name, &id, i + art_off, year)
+    };
     Artist {
         id: id.clone(),
         name: name.clone(),
         genre: genre.clone(),
         genres: genre.into_iter().collect(),
         bio: Some(format!(
-            "{name} works between the studio and the road, pairing live instruments with carefully edited electronics. The catalog notes were written in {}.",
-            cities[i % cities.len()]
+            "{name} works between the studio and the road, pairing live instruments with carefully edited electronics. The catalog notes were written in {city}."
         )),
         artwork: art(i),
         banner: art(i),
-        origin: Some(cities[i % cities.len()].into()),
-        born_or_formed: Some(formed[i % formed.len()].into()),
-        is_group: group,
+        origin: Some(city.into()),
+        born_or_formed: Some(FORMED[i % FORMED.len()].into()),
+        is_group: i % 3 != 1,
         top_songs: (0..6).map(|n| album_track(i, n)).collect(),
         latest_release: Some(Box::new(primary.clone())),
         albums: vec![
             primary,
-            shelf_album(
+            own(
                 &format!("album-{i}-lp2"),
-                &format!("{name} — Northwater"),
-                &name,
-                &id,
-                i + 1,
+                format!("{name} — Northwater"),
+                1,
                 2019,
             ),
-            shelf_album(
-                &format!("album-{i}-lp3"),
-                "Open Channel",
-                &name,
-                &id,
-                i + 2,
-                2016,
-            ),
+            own(&format!("album-{i}-lp3"), "Open Channel".into(), 2, 2016),
         ],
         singles: vec![
-            shelf_album(
+            own(
                 &format!("single-{i}-0"),
-                &format!("{} - Single", SONG_WORDS[i % SONG_WORDS.len()]),
-                &name,
-                &id,
-                i + 3,
+                format!("{} - Single", word(0)),
+                3,
                 2024,
             ),
-            shelf_album(
+            own(
                 &format!("single-{i}-1"),
-                &format!("{} - EP", SONG_WORDS[(i + 2) % SONG_WORDS.len()]),
-                &name,
-                &id,
-                i + 4,
+                format!("{} - EP", word(2)),
+                4,
                 2021,
             ),
         ],
-        compilations: vec![shelf_album(
+        compilations: vec![own(
             &format!("comp-{i}"),
-            &format!("{name}: Collected"),
-            &name,
-            &id,
-            i + 5,
+            format!("{name}: Collected"),
+            5,
             2018,
         )],
         appears_on: vec![
             shelf_album(
                 &format!("appear-{i}-0"),
                 "Night Market",
-                ALBUMS[(i + 3) % ALBUMS.len()].1,
-                &format!("artist-{}", (i + 3) % ALBUMS.len()),
+                a3,
+                &id3,
                 i + 6,
                 2020,
             ),
             shelf_album(
                 &format!("appear-{i}-1"),
                 "Guest Room",
-                ALBUMS[(i + 5) % ALBUMS.len()].1,
-                &format!("artist-{}", (i + 5) % ALBUMS.len()),
+                a5,
+                &id5,
                 i + 7,
                 2017,
             ),
         ],
-        playlists: vec![
-            Playlist {
-                id: format!("pl-artist-{i}-0"),
-                title: format!("{name} Essentials"),
-                curator: "Apple Music".into(),
-                artwork: art((i + 2) % ALBUMS.len()),
-                ..Playlist::default()
-            },
-            Playlist {
-                id: format!("pl-artist-{i}-1"),
-                title: format!("{name}: Influences"),
-                curator: "Apple Music".into(),
-                artwork: art((i + 4) % ALBUMS.len()),
-                ..Playlist::default()
-            },
-        ],
+        playlists: [
+            (0, format!("{name} Essentials"), 2),
+            (1, format!("{name}: Influences"), 4),
+        ]
+        .into_iter()
+        .map(|(k, title, art_off)| Playlist {
+            id: format!("pl-artist-{i}-{k}"),
+            title,
+            curator: "Apple Music".into(),
+            artwork: art((i + art_off) % ALBUMS.len()),
+            ..Playlist::default()
+        })
+        .collect(),
         music_videos: (0..3)
             .map(|n| Track {
                 id: format!("mv-{i}-{n}"),
-                title: format!("{} (Video)", SONG_WORDS[(i + n) % SONG_WORDS.len()]),
+                title: format!("{} (Video)", word(n)),
                 artist: name.clone(),
                 album: primary_title.clone(),
                 artist_id: Some(id.clone()),
@@ -374,16 +396,7 @@ fn mock_artist(i: usize) -> Artist {
             })
             .collect(),
         similar_artists: (1..5)
-            .map(|k| {
-                let j = (i + k) % ALBUMS.len();
-                Artist {
-                    id: format!("artist-{j}"),
-                    name: ALBUMS[j].1.into(),
-                    genre: Some(MOCK_GENRE_NAMES[j % MOCK_GENRE_NAMES.len()].into()),
-                    artwork: art(j),
-                    ..Artist::default()
-                }
-            })
+            .map(|k| simple_artist((i + k) % ALBUMS.len()))
             .collect(),
     }
 }
@@ -395,50 +408,40 @@ pub fn playlist(i: usize) -> Playlist {
         curator: "Lyra Mixes".into(),
         description: Some("Updated weekly based on your listening.".into()),
         artwork: art(ALBUMS.len() + (i % PLAYLIST_TITLES.len())),
-        is_library: false,
-        in_library: false,
-        can_edit: false,
-        date_added: None,
         tracks: (0..3)
             .flat_map(|k| (0..5).map(move |n| album_track(i + k, n)))
             .collect(),
+        ..Playlist::default()
     }
 }
 
-/// A name the mock refuses, so the UI can test reverting an optimistic create.
 const FAIL_CREATE: &str = "fail-create";
-/// A track id the mock refuses, so the UI can test reverting an optimistic add.
 const FAIL_TRACK: &str = "fail-track";
 
 fn library_playlist(i: usize) -> Playlist {
-    let mut playlist = playlist(i);
-    playlist.is_library = true;
-    playlist.in_library = true;
-    // "New Music Mix" and "Favourites Mix" stand in for Apple-curated library
-    // playlists, which report `canEdit: false`.
-    let curated = matches!(playlist.title.as_str(), "New Music Mix" | "Favourites Mix");
-    playlist.can_edit = !curated;
-    playlist.date_added = Some(if curated {
+    let mut pl = playlist(i);
+    let curated = matches!(pl.title.as_str(), "New Music Mix" | "Favourites Mix");
+    pl.is_library = true;
+    pl.in_library = true;
+    pl.can_edit = !curated;
+    pl.date_added = Some(if curated {
         format!("2020-01-0{}T00:00:00Z", (i % 8) + 1)
     } else {
         format!("2026-06-{:02}T00:00:00Z", 10 + i)
     });
-    playlist
+    pl
 }
 
-/// Apple's Favorite Songs playlist: library, not editable, drawn with a star.
 fn favorite_songs() -> Playlist {
     Playlist {
         id: "pl-fav".into(),
         title: "Favorite Songs".into(),
         curator: "Apple Music".into(),
         description: Some("Songs you love.".into()),
-        artwork: None,
         is_library: true,
         in_library: true,
-        can_edit: false,
         date_added: Some("2019-01-01T00:00:00Z".into()),
-        tracks: Vec::new(),
+        ..Playlist::default()
     }
 }
 
@@ -450,10 +453,116 @@ struct LibraryEdits {
 }
 
 const STATION_PAGE: usize = 8;
-/// Finite so a test can drain the queue. A real track station would keep going.
 const STATION_CAP: usize = 24;
 
-fn station(id: &str, name: &str, tagline: &str, art_i: usize, live: bool) -> Station {
+type StationRow = (&'static str, &'static str, &'static str, usize, bool);
+
+const LIVE_STATIONS: &[StationRow] = &[
+    (
+        "ra.am1",
+        "Apple Music 1",
+        "The new music that matters.",
+        0,
+        true,
+    ),
+    (
+        "ra.hits",
+        "Apple Music Hits",
+        "Songs you know and love.",
+        1,
+        true,
+    ),
+    (
+        "ra.country",
+        "Apple Music Country",
+        "Where it sounds like home.",
+        2,
+        true,
+    ),
+];
+const PERSONAL_STATION: StationRow = (
+    "ra.personal",
+    "My Station",
+    "Made from what you play.",
+    3,
+    false,
+);
+const RECENT_STATIONS: &[StationRow] = &[
+    ("ra.pop", "Pop Station", "If it's hot, it's here.", 4, false),
+    (
+        "ra.alt",
+        "Alternative Station",
+        "Left of the dial.",
+        5,
+        false,
+    ),
+];
+const STATION_GENRES: &[(&str, &str, &[StationRow])] = &[
+    (
+        "sg.pop",
+        "Pop",
+        &[
+            ("ra.pop", "Pop Station", "If it's hot, it's here.", 4, false),
+            (
+                "ra.pure-pop",
+                "Pure Pop",
+                "Hooks and nothing else.",
+                6,
+                false,
+            ),
+            (
+                "ra.indie-pop",
+                "Indie Pop",
+                "Small rooms, big choruses.",
+                7,
+                false,
+            ),
+            (
+                "ra.alt",
+                "Alternative Station",
+                "Left of the dial.",
+                5,
+                false,
+            ),
+        ],
+    ),
+    (
+        "sg.focus",
+        "Focus",
+        &[
+            (
+                "ra.focus",
+                "Focus Station",
+                "Low voices, steady pulse.",
+                8,
+                false,
+            ),
+            (
+                "ra.ambient",
+                "Ambient Station",
+                "Room tone and soft pads.",
+                9,
+                false,
+            ),
+            (
+                "ra.piano",
+                "Piano Station",
+                "Solo piano, no rush.",
+                2,
+                false,
+            ),
+            (
+                "ra.jazz",
+                "Jazz Station",
+                "Late sets and brushed drums.",
+                1,
+                false,
+            ),
+        ],
+    ),
+];
+
+fn station(&(id, name, tagline, art_i, live): &StationRow) -> Station {
     Station {
         id: id.into(),
         name: name.into(),
@@ -472,139 +581,38 @@ fn station(id: &str, name: &str, tagline: &str, art_i: usize, live: bool) -> Sta
 
 fn radio_home() -> RadioHome {
     RadioHome {
-        live: vec![
-            station(
-                "ra.am1",
-                "Apple Music 1",
-                "The new music that matters.",
-                0,
-                true,
-            ),
-            station(
-                "ra.hits",
-                "Apple Music Hits",
-                "Songs you know and love.",
-                1,
-                true,
-            ),
-            station(
-                "ra.country",
-                "Apple Music Country",
-                "Where it sounds like home.",
-                2,
-                true,
-            ),
-        ],
-        personal: Some(station(
-            "ra.personal",
-            "My Station",
-            "Made from what you play.",
-            3,
-            false,
-        )),
-        recent: vec![
-            station("ra.pop", "Pop Station", "If it's hot, it's here.", 4, false),
-            station(
-                "ra.alt",
-                "Alternative Station",
-                "Left of the dial.",
-                5,
-                false,
-            ),
-        ],
-        genres: vec![
-            StationGenre {
-                id: "sg.pop".into(),
-                name: "Pop".into(),
-                stations: vec![
-                    station("ra.pop", "Pop Station", "If it's hot, it's here.", 4, false),
-                    station(
-                        "ra.pure-pop",
-                        "Pure Pop",
-                        "Hooks and nothing else.",
-                        6,
-                        false,
-                    ),
-                    station(
-                        "ra.indie-pop",
-                        "Indie Pop",
-                        "Small rooms, big choruses.",
-                        7,
-                        false,
-                    ),
-                    station(
-                        "ra.alt",
-                        "Alternative Station",
-                        "Left of the dial.",
-                        5,
-                        false,
-                    ),
-                ],
-            },
-            StationGenre {
-                id: "sg.focus".into(),
-                name: "Focus".into(),
-                stations: vec![
-                    station(
-                        "ra.focus",
-                        "Focus Station",
-                        "Low voices, steady pulse.",
-                        8,
-                        false,
-                    ),
-                    station(
-                        "ra.ambient",
-                        "Ambient Station",
-                        "Room tone and soft pads.",
-                        9,
-                        false,
-                    ),
-                    station(
-                        "ra.piano",
-                        "Piano Station",
-                        "Solo piano, no rush.",
-                        2,
-                        false,
-                    ),
-                    station(
-                        "ra.jazz",
-                        "Jazz Station",
-                        "Late sets and brushed drums.",
-                        1,
-                        false,
-                    ),
-                ],
-            },
-        ],
+        live: LIVE_STATIONS.iter().map(station).collect(),
+        personal: Some(station(&PERSONAL_STATION)),
+        recent: RECENT_STATIONS.iter().map(station).collect(),
+        genres: STATION_GENRES
+            .iter()
+            .map(|&(id, name, rows)| StationGenre {
+                id: id.into(),
+                name: name.into(),
+                stations: rows.iter().map(station).collect(),
+            })
+            .collect(),
     }
 }
 
-fn stations_in(home: &RadioHome) -> Vec<Station> {
-    let mut out = home.live.clone();
-    if let Some(personal) = &home.personal {
-        out.push(personal.clone());
-    }
-    out.extend(home.recent.clone());
-    for genre in &home.genres {
-        out.extend(genre.stations.clone());
-    }
-    out
+fn find_static_station(id: &str) -> Option<Station> {
+    LIVE_STATIONS
+        .iter()
+        .chain(std::iter::once(&PERSONAL_STATION))
+        .chain(RECENT_STATIONS.iter())
+        .chain(STATION_GENRES.iter().flat_map(|g| g.2.iter()))
+        .find(|row| row.0 == id)
+        .map(station)
 }
 
 fn mock_track(id: &str) -> Option<Track> {
-    let raw: u64 = id.parse().ok()?;
-    let delta = raw.checked_sub(170_000_000_000)?;
-    let n = (delta % 100) as usize;
-    let rest = delta / 100;
+    let delta = id.parse::<u64>().ok()?.checked_sub(170_000_000_000)?;
+    let (rest, n) = (delta / 100, (delta % 100) as usize);
     if !rest.is_multiple_of(100) {
         return None;
     }
     let i = (rest / 100) as usize;
-    if i < ALBUMS.len() && n < 10 {
-        Some(album_track(i, n))
-    } else {
-        None
-    }
+    (i < ALBUMS.len() && n < 10).then(|| album_track(i, n))
 }
 
 fn song_station(track: &Track) -> Station {
@@ -612,17 +620,14 @@ fn song_station(track: &Track) -> Station {
         id: format!("station-song-{}", track.id),
         name: format!("{} Radio", track.artist),
         tagline: Some(format!("Started from {}", track.title)),
-        editorial_notes: None,
         artwork: track.artwork.clone(),
-        is_live: false,
         format: StationFormat::Tracks,
-        url: None,
+        ..Station::default()
     }
 }
 
 fn station_song(station_id: &str, index: usize) -> Track {
-    let album_i = index % ALBUMS.len();
-    let mut track = album_track(album_i, index % 10);
+    let mut track = album_track(index % ALBUMS.len(), index % 10);
     track.id = format!("{station_id}-{index}");
     track.title = format!("{} {}", track.title, index + 1);
     track
@@ -644,13 +649,11 @@ pub struct MockCatalog {
 
 impl MockCatalog {
     fn edits(&self) -> MutexGuard<'_, LibraryEdits> {
-        self.library.lock().unwrap_or_else(|err| err.into_inner())
+        lock(&self.library)
     }
 
     fn ids(&self, kind: LibraryAdd) -> Vec<String> {
-        self.added
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
+        lock(&self.added)
             .iter()
             .filter(|row| row.kind == kind)
             .map(|row| row.id.clone())
@@ -658,9 +661,7 @@ impl MockCatalog {
     }
 
     fn added_items(&self) -> Vec<Item> {
-        self.added
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
+        lock(&self.added)
             .iter()
             .rev()
             .map(|row| match row.kind {
@@ -675,9 +676,10 @@ impl MockCatalog {
 
 fn added_album(id: &str) -> Album {
     if let Some(i) = id.strip_prefix("album-").and_then(|n| n.parse().ok()) {
-        let mut album = album_summary(i);
-        album.in_library = true;
-        return album;
+        return Album {
+            in_library: true,
+            ..album_summary(i)
+        };
     }
     Album {
         id: id.into(),
@@ -714,11 +716,7 @@ fn added_track(id: &str, video: bool) -> Track {
     }
     Track {
         id: id.into(),
-        title: if video {
-            "Added Video".into()
-        } else {
-            "Added Song".into()
-        },
+        title: if video { "Added Video" } else { "Added Song" }.into(),
         artist: "Apple Music".into(),
         is_music_video: video,
         in_library: true,
@@ -729,76 +727,68 @@ fn added_track(id: &str, video: bool) -> Track {
 impl Catalog for MockCatalog {
     fn home(&self) -> Result<Vec<Shelf>> {
         Ok(vec![
-            Shelf {
-                id: "recent".into(),
-                title: "Recently played".into(),
-                items: (0..10).map(|i| Item::Album(album_summary(i))).collect(),
-            },
-            Shelf {
-                id: "made-for-you".into(),
-                title: "Made for you".into(),
-                items: (0..5).map(|i| Item::Playlist(playlist(i))).collect(),
-            },
-            Shelf {
-                id: "new".into(),
-                title: "New releases".into(),
-                items: (3..10)
+            shelf(
+                "recent",
+                "Recently played",
+                (0..10).map(|i| Item::Album(album_summary(i))).collect(),
+            ),
+            shelf(
+                "made-for-you",
+                "Made for you",
+                (0..5).map(|i| Item::Playlist(playlist(i))).collect(),
+            ),
+            shelf(
+                "new",
+                "New releases",
+                (3..10)
                     .rev()
                     .map(|i| Item::Album(album_summary(i)))
                     .collect(),
-            },
+            ),
         ])
     }
+
     fn search(&self, q: &str) -> Result<SearchResults> {
-        let q = q.to_lowercase();
         let matched: Vec<usize> = (0..ALBUMS.len())
-            .filter(|&i| {
-                let (title, artist, _) = ALBUMS[i];
-                title.to_lowercase().contains(&q) || artist.to_lowercase().contains(&q)
-            })
+            .filter(|&i| contains_ci(ALBUMS[i].0, q) || contains_ci(ALBUMS[i].1, q))
             .collect();
-        let albums: Vec<Album> = matched.iter().copied().map(album_summary).collect();
-        let songs = matched
-            .iter()
-            .copied()
-            .flat_map(|i| (0..3).map(move |n| album_track(i, n)))
-            .collect();
-        let artists: Vec<Artist> = (0..ALBUMS.len())
-            .filter(|&i| ALBUMS[i].1.to_lowercase().contains(&q))
-            .map(mock_artist)
-            .collect();
-        let playlists: Vec<Playlist> = (0..PLAYLIST_TITLES.len())
-            .filter(|&i| PLAYLIST_TITLES[i].to_lowercase().contains(&q))
-            .map(playlist)
-            .collect();
-        let top = matched
-            .first()
-            .map(|&i| vec![Item::Album(album(i))])
-            .unwrap_or_default();
         Ok(SearchResults {
-            top,
-            songs,
-            albums,
-            artists,
-            playlists,
+            top: matched
+                .first()
+                .map(|&i| vec![Item::Album(album(i))])
+                .unwrap_or_default(),
+            songs: matched
+                .iter()
+                .copied()
+                .flat_map(|i| (0..3).map(move |n| album_track(i, n)))
+                .collect(),
+            albums: matched.iter().copied().map(album_summary).collect(),
+            artists: (0..ALBUMS.len())
+                .filter(|&i| contains_ci(ALBUMS[i].1, q))
+                .map(mock_artist)
+                .collect(),
+            playlists: (0..PLAYLIST_TITLES.len())
+                .filter(|&i| contains_ci(PLAYLIST_TITLES[i], q))
+                .map(playlist)
+                .collect(),
         })
     }
+
     fn suggestions(&self, q: &str) -> Result<Vec<String>> {
-        let q = q.to_lowercase();
         Ok(ALBUMS
             .iter()
-            .map(|a| a.1.to_string())
-            .filter(|a| a.to_lowercase().starts_with(&q))
+            .map(|a| a.1)
+            .filter(|a| starts_with_ci(a, q))
+            .map(str::to_string)
             .collect())
     }
+
     fn suggest(&self, q: &str) -> Result<SearchSuggestions> {
         let terms = Catalog::suggestions(self, q)?;
-        let q = q.to_lowercase();
         let mut top = Vec::new();
         for (i, &(title, artist, _)) in ALBUMS.iter().enumerate() {
-            let artist_hit = artist.to_lowercase().starts_with(&q);
-            let title_hit = title.to_lowercase().starts_with(&q);
-            if !artist_hit && !title_hit {
+            let artist_hit = starts_with_ci(artist, q);
+            if !artist_hit && !starts_with_ci(title, q) {
                 continue;
             }
             if artist_hit {
@@ -812,125 +802,118 @@ impl Catalog for MockCatalog {
         }
         Ok(SearchSuggestions { terms, top })
     }
+
     fn genres(&self) -> Result<Vec<Genre>> {
         Ok(MOCK_GENRES
             .iter()
-            .map(|(id, name)| Genre {
-                id: (*id).to_string(),
-                name: (*name).to_string(),
+            .map(|&(id, name)| Genre {
+                id: id.into(),
+                name: name.into(),
                 parent_id: Some("34".into()),
                 parent_name: Some("Music".into()),
             })
             .collect())
     }
+
     fn genre(&self, id: &str) -> Result<GenreDetail> {
         let genre = self
             .genres()?
             .into_iter()
-            .find(|genre| genre.id == id)
+            .find(|g| g.id == id)
             .ok_or(Error::NotFound)?;
         let n: usize = id.parse().unwrap_or(0);
-        let mut songs = Vec::with_capacity(6);
-        let mut albums = Vec::with_capacity(6);
-        for k in 0..6 {
-            let idx = (n + k) % ALBUMS.len();
-            songs.push(Item::Track(album_track(idx, 0)));
-            albums.push(Item::Album(album_summary(idx)));
-        }
-        let playlists = (0..4)
-            .map(|k| Item::Playlist(playlist((n + k) % PLAYLIST_TITLES.len())))
-            .collect();
+        let idxs = (0..6).map(|k| (n + k) % ALBUMS.len());
         Ok(GenreDetail {
             genre,
             shelves: vec![
-                Shelf {
-                    id: format!("songs-{id}"),
-                    title: "Top Songs".into(),
-                    items: songs,
-                },
-                Shelf {
-                    id: format!("albums-{id}"),
-                    title: "Top Albums".into(),
-                    items: albums,
-                },
-                Shelf {
-                    id: format!("playlists-{id}"),
-                    title: "Top Playlists".into(),
-                    items: playlists,
-                },
+                shelf(
+                    format!("songs-{id}"),
+                    "Top Songs",
+                    idxs.clone()
+                        .map(|i| Item::Track(album_track(i, 0)))
+                        .collect(),
+                ),
+                shelf(
+                    format!("albums-{id}"),
+                    "Top Albums",
+                    idxs.map(|i| Item::Album(album_summary(i))).collect(),
+                ),
+                shelf(
+                    format!("playlists-{id}"),
+                    "Top Playlists",
+                    (0..4)
+                        .map(|k| Item::Playlist(playlist((n + k) % PLAYLIST_TITLES.len())))
+                        .collect(),
+                ),
             ],
         })
     }
+
     fn browse(&self) -> Result<BrowseHome> {
-        let mut songs = Vec::with_capacity(8);
-        let mut albums = Vec::with_capacity(8);
-        for i in 0..8 {
-            songs.push(Item::Track(album_track(i, 0)));
-            albums.push(Item::Album(album_summary(i)));
-        }
         Ok(BrowseHome {
             charts: vec![
-                Shelf {
-                    id: "songs-most-played".into(),
-                    title: "Top Songs".into(),
-                    items: songs,
-                },
-                Shelf {
-                    id: "albums-most-played".into(),
-                    title: "Top Albums".into(),
-                    items: albums,
-                },
-                Shelf {
-                    id: "playlists-most-played".into(),
-                    title: "Top Playlists".into(),
-                    items: (0..PLAYLIST_TITLES.len())
+                shelf(
+                    "songs-most-played",
+                    "Top Songs",
+                    (0..8).map(|i| Item::Track(album_track(i, 0))).collect(),
+                ),
+                shelf(
+                    "albums-most-played",
+                    "Top Albums",
+                    (0..8).map(|i| Item::Album(album_summary(i))).collect(),
+                ),
+                shelf(
+                    "playlists-most-played",
+                    "Top Playlists",
+                    (0..PLAYLIST_TITLES.len())
                         .map(|i| Item::Playlist(playlist(i)))
                         .collect(),
-                },
+                ),
             ],
             genres: self.genres()?,
         })
     }
+
     fn album(&self, id: &str) -> Result<Album> {
-        let i = id
-            .trim_start_matches("album-")
-            .parse()
-            .map_err(|_| Error::NotFound)?;
-        Ok(album(i))
+        Ok(album(
+            id.trim_start_matches("album-")
+                .parse()
+                .map_err(|_| Error::NotFound)?,
+        ))
     }
+
     fn playlist(&self, id: &str) -> Result<Playlist> {
-        if let Some(playlist) = made_for_you_list().into_iter().find(|p| p.id == id) {
-            return Ok(playlist);
+        if let Some(pl) = made_for_you_list().into_iter().find(|p| p.id == id) {
+            return Ok(pl);
         }
-        {
-            let edits = self.edits();
-            if let Some(playlist) = edits.created.iter().find(|playlist| playlist.id == id) {
-                return Ok(playlist.clone());
-            }
+        if let Some(pl) = self.edits().created.iter().find(|p| p.id == id) {
+            return Ok(pl.clone());
         }
-        let mut playlist = if id == "pl-fav" {
+        let mut pl = if id == "pl-fav" {
             favorite_songs()
         } else {
-            let i = id
-                .trim_start_matches("pl-")
-                .parse()
-                .map_err(|_| Error::NotFound)?;
-            playlist(i)
+            playlist(
+                id.trim_start_matches("pl-")
+                    .parse()
+                    .map_err(|_| Error::NotFound)?,
+            )
         };
         if let Some(extra) = self.edits().appended.get(id) {
-            playlist.tracks.extend(extra.iter().cloned());
+            pl.tracks.extend(extra.iter().cloned());
         }
-        Ok(playlist)
+        Ok(pl)
     }
+
     fn artist(&self, id: &str) -> Result<Artist> {
-        let i: usize = id
-            .trim_start_matches("artist-")
-            .parse()
-            .map_err(|_| Error::NotFound)?;
-        Ok(mock_artist(i))
+        Ok(mock_artist(
+            id.trim_start_matches("artist-")
+                .parse()
+                .map_err(|_| Error::NotFound)?,
+        ))
     }
+
     fn lyrics(&self, _: &str) -> Result<Lyrics> {
-        let lines = [
+        const LINES: &[&str] = &[
             "City lights in the rearview",
             "We were electric, we were new",
             "",
@@ -945,51 +928,52 @@ impl Catalog for MockCatalog {
         ];
         Ok(Lyrics {
             synced: true,
-            lines: lines
+            lines: LINES
                 .iter()
                 .enumerate()
-                .map(|(i, t)| LyricLine {
-                    start_ms: i as u64 * 4000,
-                    end_ms: i as u64 * 4000 + 3800,
-                    text: t.to_string(),
-                    agent: None,
-                    words: {
-                        let parts: Vec<&str> = t.split_inclusive(' ').collect();
-                        let n = parts.len().max(1) as u64;
-                        let base = i as u64 * 4000;
-                        parts
+                .map(|(i, t)| {
+                    let base = i as u64 * 4000;
+                    let parts: Vec<&str> = t.split_inclusive(' ').collect();
+                    let n = parts.len().max(1) as u64;
+                    LyricLine {
+                        start_ms: base,
+                        end_ms: base + 3800,
+                        text: (*t).into(),
+                        agent: None,
+                        words: parts
                             .into_iter()
                             .enumerate()
-                            .map(|(k, w)| crate::LyricWord {
+                            .map(|(k, w)| LyricWord {
                                 start_ms: base + k as u64 * 3400 / n,
                                 end_ms: base + (k as u64 + 1) * 3400 / n,
-                                text: w.to_string(),
+                                text: w.into(),
                                 background: false,
                             })
-                            .collect()
-                    },
+                            .collect(),
+                    }
                 })
                 .collect(),
         })
     }
+
     fn library_playlists(&self) -> Result<Vec<Playlist>> {
         let mut list = self.edits().created.clone();
         for id in self.ids(LibraryAdd::Playlist) {
-            if list.iter().any(|p| p.id == id) {
-                continue;
+            if !list.iter().any(|p| p.id == id) {
+                list.push(added_playlist(&id));
             }
-            list.push(added_playlist(&id));
         }
         list.extend((0..5).map(library_playlist));
         list.push(favorite_songs());
         let edits = self.edits();
-        for playlist in &mut list {
-            if let Some(extra) = edits.appended.get(&playlist.id) {
-                playlist.tracks.extend(extra.iter().cloned());
+        for pl in &mut list {
+            if let Some(extra) = edits.appended.get(&pl.id) {
+                pl.tracks.extend(extra.iter().cloned());
             }
         }
         Ok(list)
     }
+
     fn create_library_playlist(
         &self,
         name: &str,
@@ -1003,47 +987,47 @@ impl Catalog for MockCatalog {
         if name == FAIL_CREATE {
             return Err(Error::Other("playlist was not created".into()));
         }
-        let description = description
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string);
         let mut edits = self.edits();
         edits.next += 1;
         let seq = edits.next;
-        let playlist = Playlist {
+        let pl = Playlist {
             id: format!("p.mock-{seq}"),
-            title: name.to_string(),
+            title: name.into(),
             curator: "You".into(),
-            description,
-            artwork: tracks.iter().find_map(|track| track.artwork.clone()),
+            description: description
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+            artwork: tracks.iter().find_map(|t| t.artwork.clone()),
             is_library: true,
             in_library: true,
             can_edit: true,
             date_added: Some(format!("2026-12-14T18:{:02}:00Z", seq.min(59))),
             tracks: tracks.to_vec(),
         };
-        edits.created.insert(0, playlist.clone());
-        Ok(playlist)
+        edits.created.insert(0, pl.clone());
+        Ok(pl)
     }
+
     fn add_playlist_tracks(&self, id: &str, tracks: &[Track]) -> Result<()> {
         let tracks: Vec<Track> = tracks
             .iter()
-            .filter(|track| !track.id.trim().is_empty())
+            .filter(|t| !t.id.trim().is_empty())
             .cloned()
             .collect();
         if id.trim().is_empty() || tracks.is_empty() {
             return Ok(());
         }
-        if tracks.iter().any(|track| track.id == FAIL_TRACK) {
+        if tracks.iter().any(|t| t.id == FAIL_TRACK) {
             return Err(Error::Other("playlist tracks were not added".into()));
         }
         {
             let mut edits = self.edits();
-            if let Some(playlist) = edits.created.iter_mut().find(|playlist| playlist.id == id) {
-                if !playlist.can_edit {
+            if let Some(pl) = edits.created.iter_mut().find(|p| p.id == id) {
+                if !pl.can_edit {
                     return Err(Error::Other("this playlist cannot be edited".into()));
                 }
-                playlist.tracks.extend(tracks);
+                pl.tracks.extend(tracks);
                 return Ok(());
             }
         }
@@ -1053,7 +1037,7 @@ impl Catalog for MockCatalog {
             let i = id
                 .strip_prefix("pl-")
                 .and_then(|rest| rest.parse::<usize>().ok())
-                .filter(|i| *i < 5)
+                .filter(|&i| i < 5)
                 .ok_or(Error::NotFound)?;
             library_playlist(i)
         };
@@ -1062,58 +1046,59 @@ impl Catalog for MockCatalog {
         }
         self.edits()
             .appended
-            .entry(id.to_string())
+            .entry(id.into())
             .or_default()
             .extend(tracks);
         Ok(())
     }
+
     fn library_albums(&self) -> Result<Vec<Album>> {
         let mut albums: Vec<Album> = (0..ALBUMS.len())
-            .map(|i| {
-                let mut album = album_summary(i);
-                album.in_library = true;
-                album
+            .map(|i| Album {
+                in_library: true,
+                ..album_summary(i)
             })
             .collect();
         for id in self.ids(LibraryAdd::Album) {
-            if albums.iter().any(|a| a.id == id) {
-                continue;
+            if !albums.iter().any(|a| a.id == id) {
+                albums.insert(0, added_album(&id));
             }
-            albums.insert(0, added_album(&id));
         }
         Ok(albums)
     }
+
     fn library_songs(&self, offset: usize) -> Result<Vec<Track>> {
         if offset > 0 {
             return Ok(vec![]);
         }
         let mut songs: Vec<Track> = (0..ALBUMS.len())
-            .flat_map(|i| (0..10).map(move |n| album_track(i, n)))
-            .map(|mut track| {
-                track.in_library = true;
-                track
+            .flat_map(|i| {
+                (0..10).map(move |n| Track {
+                    in_library: true,
+                    ..album_track(i, n)
+                })
             })
             .collect();
-        for id in self.ids(LibraryAdd::Song) {
-            if songs.iter().any(|t| t.id == id && !t.is_music_video) {
-                continue;
+        for (kind, video) in [(LibraryAdd::Song, false), (LibraryAdd::MusicVideo, true)] {
+            for id in self.ids(kind) {
+                if !songs
+                    .iter()
+                    .any(|t| t.id == id && t.is_music_video == video)
+                {
+                    songs.insert(0, added_track(&id, video));
+                }
             }
-            songs.insert(0, added_track(&id, false));
-        }
-        for id in self.ids(LibraryAdd::MusicVideo) {
-            if songs.iter().any(|t| t.id == id && t.is_music_video) {
-                continue;
-            }
-            songs.insert(0, added_track(&id, true));
         }
         Ok(songs)
     }
+
     fn recently_played(&self) -> Result<Vec<Item>> {
         Ok((0..6).map(|i| Item::Album(album_summary(i))).collect())
     }
+
     fn recently_added(&self) -> Result<Vec<Item>> {
         let mut items = self.added_items();
-        let known: HashSet<String> = items.iter().map(|item| item.id().to_string()).collect();
+        let known: HashSet<String> = items.iter().map(|i| i.id().into()).collect();
         items.extend(
             (6..ALBUMS.len())
                 .rev()
@@ -1122,6 +1107,7 @@ impl Catalog for MockCatalog {
         );
         Ok(items)
     }
+
     fn add_to_library(&self, kind: LibraryAdd, id: &str) -> Result<()> {
         let id = id.trim();
         if id.is_empty() {
@@ -1130,36 +1116,26 @@ impl Catalog for MockCatalog {
         if id == "fail-library" {
             return Err(Error::Other("mock library add failed".into()));
         }
-        let mut added = self.added.lock().unwrap_or_else(|err| err.into_inner());
-        if added.iter().any(|row| row.kind == kind && row.id == id) {
-            return Ok(());
-        }
-        added.push(AddedRecord {
-            kind,
-            id: id.to_string(),
-        });
-        Ok(())
-    }
-    fn library_artists(&self) -> Result<Vec<Artist>> {
-        let mut seen = HashSet::with_capacity(ALBUMS.len());
-        let mut out = Vec::with_capacity(ALBUMS.len());
-        for (i, &(_, artist, _)) in ALBUMS.iter().enumerate() {
-            if !seen.insert(artist) {
-                continue;
-            }
-            out.push(Artist {
-                id: format!("artist-{i}"),
-                name: artist.into(),
-                genre: Some(MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()].into()),
-                bio: None,
-                artwork: art(i),
-                top_songs: Vec::new(),
-                albums: Vec::new(),
-                ..Artist::default()
+        let mut added = lock(&self.added);
+        if !added.iter().any(|row| row.kind == kind && row.id == id) {
+            added.push(AddedRecord {
+                kind,
+                id: id.into(),
             });
         }
-        Ok(out)
+        Ok(())
     }
+
+    fn library_artists(&self) -> Result<Vec<Artist>> {
+        let mut seen = HashSet::with_capacity(ALBUMS.len());
+        Ok(ALBUMS
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, artist, _))| seen.insert(*artist))
+            .map(|(i, _)| simple_artist(i))
+            .collect())
+    }
+
     fn library_artist(&self, id: &str) -> Result<Artist> {
         let i: usize = id
             .trim_start_matches("artist-")
@@ -1170,26 +1146,32 @@ impl Catalog for MockCatalog {
         let mut extra = album_summary(i + 3);
         extra.id = format!("album-{i}-extra");
         extra.artist.clone_from(&primary.artist);
-        extra.artist_id = Some(id.to_string());
+        extra.artist_id = Some(id.into());
         extra.title = format!("{} Sessions", extra.title);
-        let mut songs: Vec<Track> = (0..10).map(|n| album_track(i, n)).collect();
-        songs.extend((0..4).map(|n| album_track(i + 3, n)));
-        artist.top_songs = songs;
+        artist.top_songs = (0..10)
+            .map(|n| album_track(i, n))
+            .chain((0..4).map(|n| album_track(i + 3, n)))
+            .collect();
         artist.albums = vec![primary, extra];
         Ok(artist)
     }
+
     fn made_for_you(&self) -> Result<Vec<Playlist>> {
         Ok(made_for_you_list())
     }
+
     fn heavy_rotation(&self) -> Result<Vec<Item>> {
         Ok([2, 7, 4, 9, 0, 5]
             .into_iter()
             .map(|i| Item::Album(album_summary(i)))
             .collect())
     }
+
     fn image(&self, url: &str) -> Result<Vec<u8>> {
-        let rest = url.strip_prefix("mock://art/").ok_or(Error::NotFound)?;
-        let mut parts = rest.split('/');
+        let mut parts = url
+            .strip_prefix("mock://art/")
+            .ok_or(Error::NotFound)?
+            .split('/');
         let idx: usize = parts
             .next()
             .and_then(|s| s.parse().ok())
@@ -1200,27 +1182,22 @@ impl Catalog for MockCatalog {
             .and_then(|w| w.parse().ok())
             .unwrap_or(320)
             .clamp(64, 360);
-        if let Some(hit) = self
-            .art_cache
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(&(idx, side))
-        {
+        if let Some(hit) = lock(&self.art_cache).get(&(idx, side)) {
             return Ok(hit.clone());
         }
         let (title, artist) = if idx < ALBUMS.len() {
             (ALBUMS[idx].0, ALBUMS[idx].1)
         } else {
-            let p = (idx - ALBUMS.len()) % PLAYLIST_TITLES.len();
-            (PLAYLIST_TITLES[p], "Playlist")
+            (
+                PLAYLIST_TITLES[(idx - ALBUMS.len()) % PLAYLIST_TITLES.len()],
+                "Playlist",
+            )
         };
         let bytes = mock_art::render_cover_png(idx, title, artist, side);
-        self.art_cache
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert((idx, side), bytes.clone());
+        lock(&self.art_cache).insert((idx, side), bytes.clone());
         Ok(bytes)
     }
+
     fn song(&self, id: &str) -> Result<Track> {
         mock_track(id).ok_or(Error::NotFound)
     }
@@ -1230,12 +1207,12 @@ impl Catalog for MockCatalog {
     }
 
     fn station(&self, id: &str) -> Result<Station> {
-        if let Some(found) = stations_in(&radio_home()).into_iter().find(|s| s.id == id) {
+        if let Some(found) = find_static_station(id) {
             return Ok(found);
         }
         if let Some(song_id) = id.strip_prefix("station-song-") {
             return mock_track(song_id)
-                .map(|track| song_station(&track))
+                .map(|t| song_station(&t))
                 .ok_or(Error::NotFound);
         }
         if let Some(artist_id) = id.strip_prefix("station-artist-") {
@@ -1246,9 +1223,8 @@ impl Catalog for MockCatalog {
                 tagline: Some("From this artist".into()),
                 editorial_notes: artist.bio,
                 artwork: artist.artwork,
-                is_live: false,
                 format: StationFormat::Tracks,
-                url: None,
+                ..Station::default()
             });
         }
         Err(Error::NotFound)
@@ -1256,7 +1232,7 @@ impl Catalog for MockCatalog {
 
     fn station_for_song(&self, id: &str) -> Result<Station> {
         mock_track(id)
-            .map(|track| song_station(&track))
+            .map(|t| song_station(&t))
             .ok_or(Error::NotFound)
     }
 
@@ -1270,15 +1246,11 @@ impl Catalog for MockCatalog {
     }
 
     fn station_tracks(&self, id: &str, offset: usize) -> Result<StationTracks> {
-        let station = self.station(id)?;
-        if station.is_stream() {
+        if self.station(id)?.is_stream() {
             return Err(Error::Other("live stations are not a list of songs".into()));
         }
         if offset >= STATION_CAP {
-            return Ok(StationTracks {
-                tracks: Vec::new(),
-                has_more: false,
-            });
+            return Ok(StationTracks::default());
         }
         let end = (offset + STATION_PAGE).min(STATION_CAP);
         Ok(StationTracks {
@@ -1288,40 +1260,27 @@ impl Catalog for MockCatalog {
     }
 }
 
+#[derive(Default)]
 struct MockTransport {
     track: Option<Track>,
     started: Option<Instant>,
     offset: Duration,
-    paused: bool,
+    playing: bool,
     output_device: String,
     equalizer: EqualizerSettings,
 }
 
 /// A clock that pretends to play.
+#[derive(Default)]
 pub struct MockPlayback {
     t: Mutex<MockTransport>,
-}
-
-impl Default for MockPlayback {
-    fn default() -> Self {
-        Self {
-            t: Mutex::new(MockTransport {
-                track: None,
-                started: None,
-                offset: Duration::ZERO,
-                paused: true,
-                output_device: String::new(),
-                equalizer: EqualizerSettings::default(),
-            }),
-        }
-    }
 }
 
 impl MockPlayback {
     fn pos(t: &MockTransport) -> Duration {
         t.offset
             + t.started
-                .filter(|_| !t.paused)
+                .filter(|_| t.playing)
                 .map(|s| s.elapsed())
                 .unwrap_or_default()
     }
@@ -1329,8 +1288,8 @@ impl MockPlayback {
     /// Moves the transport clock without sleeping. Paused time does not advance the playhead.
     #[cfg(test)]
     pub fn advance(&self, by: Duration) {
-        let mut t = self.t.lock().unwrap();
-        if let Some(earlier) = t.started.and_then(|started| started.checked_sub(by)) {
+        let mut t = lock(&self.t);
+        if let Some(earlier) = t.started.and_then(|s| s.checked_sub(by)) {
             t.started = Some(earlier);
         }
     }
@@ -1338,7 +1297,7 @@ impl MockPlayback {
 
 impl Playback for MockPlayback {
     fn play(&self, track: &Track, q: QualityPref, start_ms: u64) -> Result<StreamQuality> {
-        let mut t = self.t.lock().unwrap();
+        let mut t = lock(&self.t);
         let start_ms = if track.duration_ms > 0 {
             start_ms.min(track.duration_ms)
         } else {
@@ -1347,7 +1306,7 @@ impl Playback for MockPlayback {
         t.track = Some(track.clone());
         t.offset = Duration::from_millis(start_ms);
         t.started = Some(Instant::now());
-        t.paused = false;
+        t.playing = true;
         Ok(match q {
             QualityPref::High => StreamQuality {
                 codec: "aac".into(),
@@ -1368,64 +1327,65 @@ impl Playback for MockPlayback {
             },
         })
     }
+
     fn pause(&self) -> Result<()> {
-        let mut t = self.t.lock().unwrap();
-        if t.track.is_none() {
-            return Ok(());
+        let mut t = lock(&self.t);
+        if t.track.is_some() {
+            t.offset = Self::pos(&t);
+            t.started = None;
+            t.playing = false;
         }
-        t.offset = Self::pos(&t);
-        t.started = None;
-        t.paused = true;
         Ok(())
     }
+
     fn resume(&self) -> Result<()> {
-        let mut t = self.t.lock().unwrap();
-        // Already playing: resetting `started` would rewind to the last pause or seek.
-        if t.track.is_none() || !t.paused {
-            return Ok(());
+        let mut t = lock(&self.t);
+        if t.track.is_some() && !t.playing {
+            t.started = Some(Instant::now());
+            t.playing = true;
         }
-        t.started = Some(Instant::now());
-        t.paused = false;
         Ok(())
     }
+
     fn stop(&self) -> Result<()> {
-        let mut t = self.t.lock().unwrap();
+        let mut t = lock(&self.t);
         t.track = None;
         t.started = None;
         t.offset = Duration::ZERO;
-        t.paused = true;
+        t.playing = false;
         Ok(())
     }
+
     fn seek(&self, ms: u64) -> Result<()> {
-        let mut t = self.t.lock().unwrap();
+        let mut t = lock(&self.t);
         let ms = match t.track.as_ref() {
             Some(tr) if tr.duration_ms > 0 => ms.min(tr.duration_ms),
             _ => ms,
         };
         t.offset = Duration::from_millis(ms);
-        // Seeking while paused must not start the clock or clear the pause.
-        if !t.paused {
+        if t.playing {
             t.started = Some(Instant::now());
         }
         Ok(())
     }
+
     fn set_volume(&self, _: u8) -> Result<()> {
         Ok(())
     }
+
     fn status(&self) -> Result<PlayerStatus> {
-        let t = self.t.lock().unwrap();
+        let t = lock(&self.t);
         let Some(track) = &t.track else {
             return Ok(PlayerStatus::default());
         };
         let duration = Duration::from_millis(track.duration_ms);
         let raw = Self::pos(&t);
-        // A missing duration is not the end of the song. Ending on `0 >= 0` skips the track.
         let position = if duration.is_zero() {
             raw
         } else {
             raw.min(duration)
         };
-        let state = if t.paused {
+        let state = if !t.playing {
             PlayerState::Paused
         } else if !duration.is_zero() && position >= duration {
             PlayerState::Ended
@@ -1440,9 +1400,11 @@ impl Playback for MockPlayback {
             quality: None,
         })
     }
+
     fn prefetch(&self, _: &[Track], _: QualityPref) -> Result<()> {
         Ok(())
     }
+
     fn lossless_status(&self) -> Result<LosslessStatus> {
         Ok(LosslessStatus {
             available: true,
@@ -1451,6 +1413,7 @@ impl Playback for MockPlayback {
             detail: "mock".into(),
         })
     }
+
     fn drm_sign_in(&self, _: &str, _: &str) -> Result<DrmAuthStep> {
         Ok(DrmAuthStep::NeedsCode)
     }
@@ -1475,9 +1438,9 @@ impl Playback for MockPlayback {
     fn set_credentials(&self, _: &Credentials) -> Result<()> {
         Ok(())
     }
+
     fn output_devices(&self) -> Result<Vec<AudioOutputDevice>> {
-        let current = self.t.lock().unwrap().output_device.clone();
-        let sinks = [
+        const SINKS: &[(&str, &str, OutputKind, bool)] = &[
             (
                 "alsa_output.pci-0000_00_1f.3.analog-stereo",
                 "Built-in Speaker",
@@ -1503,9 +1466,10 @@ impl Playback for MockPlayback {
                 false,
             ),
         ];
-        Ok(sinks
-            .into_iter()
-            .map(|(id, name, kind, system_default)| AudioOutputDevice {
+        let current = lock(&self.t).output_device.clone();
+        Ok(SINKS
+            .iter()
+            .map(|&(id, name, kind, system_default)| AudioOutputDevice {
                 id: id.into(),
                 name: name.into(),
                 detail: String::new(),
@@ -1519,12 +1483,14 @@ impl Playback for MockPlayback {
             })
             .collect())
     }
+
     fn set_output_device(&self, device_id: &str) -> Result<()> {
-        self.t.lock().unwrap().output_device = device_id.to_string();
+        lock(&self.t).output_device = device_id.into();
         Ok(())
     }
+
     fn set_equalizer(&self, eq: &EqualizerSettings) -> Result<()> {
-        self.t.lock().unwrap().equalizer = eq.clone();
+        lock(&self.t).equalizer = eq.clone();
         Ok(())
     }
 }
@@ -1540,13 +1506,13 @@ mod tests {
             .recently_added()
             .unwrap()
             .iter()
-            .map(|item| item.id().to_string())
+            .map(|i| i.id().to_string())
             .collect();
         let played: Vec<_> = cat
             .recently_played()
             .unwrap()
             .iter()
-            .map(|item| item.id().to_string())
+            .map(|i| i.id().to_string())
             .collect();
         assert_eq!(added, ["album-9", "album-8", "album-7", "album-6"]);
         assert!(added.iter().all(|id| !played.contains(id)));
@@ -1573,7 +1539,6 @@ mod tests {
         let bytes = cat.image("mock://art/0/400x400").expect("cover png");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(bytes.len() > 1000);
-        // Repeat request hits the in-memory cover cache and returns identical bytes.
         let cached = cat.image("mock://art/0/360x360").expect("cached cover png");
         assert_eq!(bytes, cached);
         assert!(cat.image("https://example.com/nope.jpg").is_err());
@@ -1606,8 +1571,10 @@ mod tests {
         let song = cat.station_for_song("170000000000").unwrap();
         assert_eq!(song.name, "Neon Tides Radio");
         assert!(!song.is_stream());
-        let artist = cat.station_for_artist("artist-0").unwrap();
-        assert_eq!(artist.name, "Neon Tides Radio");
+        assert_eq!(
+            cat.station_for_artist("artist-0").unwrap().name,
+            "Neon Tides Radio"
+        );
     }
 
     #[test]
@@ -1776,19 +1743,16 @@ mod tests {
         let list = cat.library_playlists().unwrap();
         let editable: Vec<_> = list
             .iter()
-            .filter(|playlist| playlist.can_edit)
-            .map(|playlist| playlist.title.as_str())
+            .filter(|p| p.can_edit)
+            .map(|p| p.title.as_str())
             .collect();
         assert_eq!(editable, ["Midnight Sessions", "Focus Flow", "Chill Mix"]);
-        let fav = list
-            .iter()
-            .find(|playlist| playlist.id == "pl-fav")
-            .unwrap();
+        let fav = list.iter().find(|p| p.id == "pl-fav").unwrap();
         assert_eq!(fav.title, "Favorite Songs");
         assert!(!fav.can_edit);
         assert!(
             list.iter()
-                .any(|playlist| { playlist.title == "New Music Mix" && !playlist.can_edit })
+                .any(|p| p.title == "New Music Mix" && !p.can_edit)
         );
     }
 
@@ -1808,7 +1772,7 @@ mod tests {
             !cat.library_playlists()
                 .unwrap()
                 .iter()
-                .any(|playlist| playlist.title == FAIL_CREATE)
+                .any(|p| p.title == FAIL_CREATE)
         );
 
         let made = cat
@@ -1823,11 +1787,7 @@ mod tests {
         assert_eq!(made.description.as_deref(), Some("Night"));
         assert!(made.can_edit);
         assert_eq!(cat.playlist(&made.id).unwrap().tracks.len(), 1);
-        assert_eq!(
-            cat.library_playlists().unwrap()[0].id,
-            made.id,
-            "a playlist created just now leads the library list"
-        );
+        assert_eq!(cat.library_playlists().unwrap()[0].id, made.id);
 
         cat.add_playlist_tracks(
             &made.id,
@@ -1856,7 +1816,7 @@ mod tests {
             cat.library_playlists()
                 .unwrap()
                 .iter()
-                .find(|playlist| playlist.id == "pl-0")
+                .find(|p| p.id == "pl-0")
                 .unwrap()
                 .tracks
                 .len(),

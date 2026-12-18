@@ -6,9 +6,11 @@
 //! between polls nothing but two `LiveText` labels are touched. Paused or scrubbing, the bar is a
 //! plain `Live<f32>`.
 
+use std::time::Duration;
+
 use rune::{Live, LiveText, Tween};
 
-use crate::theme::fmt_time;
+use crate::theme::{fmt_time, push_time};
 
 pub struct Progress {
     still: Live<f32>,
@@ -139,6 +141,21 @@ impl Progress {
         false
     }
 
+    /// Time until the displayed second rolls over while playing, or `None` when still/scrubbing.
+    pub fn next_second_delay(&self, t: f64) -> Option<Duration> {
+        if !self.playing || self.scrub.is_some() {
+            return None;
+        }
+        let pos = self.position_ms(t);
+        if self.dur_ms > 0.0 && pos >= self.dur_ms {
+            return None;
+        }
+        let rem_ms = 1000.0 - (pos % 1000.0);
+        Some(Duration::from_millis(
+            (rem_ms.ceil() as u64 + 10).clamp(50, 1010),
+        ))
+    }
+
     /// Updates the elapsed/remaining labels when the second changes (no view commit).
     pub fn tick_text(&mut self, t: f64) {
         let p = match self.scrub {
@@ -152,8 +169,10 @@ impl Progress {
         self.shown_sec = sec;
         self.elapsed.set(fmt_time(p as u64));
         if self.dur_ms > 0.0 {
-            self.remaining
-                .set(format!("-{}", fmt_time((self.dur_ms - p).max(0.0) as u64)));
+            let mut rem = String::with_capacity(9);
+            rem.push('-');
+            push_time(&mut rem, (self.dur_ms - p).max(0.0) as u64);
+            self.remaining.set(rem);
         } else {
             self.remaining.set("-:--");
         }
@@ -218,10 +237,13 @@ mod tests {
     fn seek_pin_ignores_a_position_that_has_not_caught_up() {
         let mut p = Progress::default();
         p.sync(12_000.0, 180_000.0, true, 1.0);
+        assert_eq!(p.next_second_delay(1.25), Some(Duration::from_millis(760)));
         p.pin_seek(12_000.0);
         assert!(p.seek_pending_mismatch(180_000.0));
         assert!(!p.seek_pending_mismatch(12_400.0));
         p.clear_seek_pin();
         assert!(!p.seek_pending_mismatch(180_000.0));
+        p.sync(12_000.0, 180_000.0, false, 1.0);
+        assert_eq!(p.next_second_delay(1.25), None);
     }
 }

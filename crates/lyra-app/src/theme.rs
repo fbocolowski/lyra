@@ -127,96 +127,56 @@ impl Theme {
     pub fn resolve(dark: bool, scale: f32, color: Accent) -> Self {
         let (accent, accent_text) = color.colors(dark);
         let hair = (1.0 / scale.max(1.0)).min(1.0);
-        if dark {
-            Self {
-                dark: true,
-                hair,
-                bg: Color::srgb(0x1E1E1E),
-                surface: Color::srgb(0x272729),
-                surface_alt: Color::srgb(0x1C1C1E),
-                sidebar_sel: Color::WHITE.alpha(0.11),
-                row_alt: Color::WHITE.alpha(0.028),
-                hover: Color::WHITE.alpha(0.06),
-                press: Color::WHITE.alpha(0.10),
-                sep: Color::WHITE.alpha(0.095),
-                sep_subtle: Color::WHITE.alpha(0.065),
-                art_border: Color::WHITE.alpha(0.10),
-                badge_border: Color::WHITE.alpha(0.24),
-                text: Color::srgb(0xF5F5F7),
-                // Secondary stays a step above tertiary. Tertiary is the quietest
-                // label that still clears 4.5:1 on the lightest dark surface.
-                text2: Color::WHITE.alpha(0.64),
-                text3: Color::WHITE.alpha(0.52),
-                control: Color::WHITE.alpha(0.11),
-                track: Color::WHITE.alpha(0.16),
-                accent,
-                accent_text,
-                shadow: Color::BLACK.alpha(0.42),
-                shadow_soft: Color::BLACK.alpha(0.22),
-                green: Color::srgb(0x30D158),
-                amber: Color::srgb(0xFFD60A),
-                red: Color::srgb(0xFF453A),
-                glass: Glass {
-                    solid: false,
-                    panel: Color::srgba(0x2A2A_2CA8),
-                    bar: Color::srgba(0x2626_28D0),
-                    button: Color::srgba(0x3030_32B8),
-                    opaque: Color::srgb(0x29292B),
-                    rim_top: Color::WHITE.alpha(0.17),
-                    rim_bottom: Color::WHITE.alpha(0.035),
-                    sheen: Color::WHITE.alpha(0.08),
-                    contact: Color::BLACK.alpha(0.32),
-                    ambient: Color::BLACK.alpha(0.34),
-                    saturate: 1.7,
-                    brighten: 1.06,
-                    sel: Color::WHITE.alpha(0.12),
-                    hover: Color::WHITE.alpha(0.07),
-                },
-            }
-        } else {
-            Self {
-                dark: false,
-                hair,
-                bg: Color::srgb(0xFFFFFF),
-                surface: Color::srgb(0xF5F5F7),
-                surface_alt: Color::srgb(0xEBEBF0),
-                sidebar_sel: Color::BLACK.alpha(0.085),
-                row_alt: Color::BLACK.alpha(0.024),
-                hover: Color::BLACK.alpha(0.045),
-                press: Color::BLACK.alpha(0.08),
-                sep: Color::BLACK.alpha(0.095),
-                sep_subtle: Color::BLACK.alpha(0.065),
-                art_border: Color::BLACK.alpha(0.09),
-                badge_border: Color::BLACK.alpha(0.24),
-                text: Color::srgb(0x1D1D1F),
-                text2: Color::BLACK.alpha(0.68),
-                text3: Color::BLACK.alpha(0.55),
-                control: Color::BLACK.alpha(0.075),
-                track: Color::BLACK.alpha(0.12),
-                accent,
-                accent_text,
-                shadow: Color::BLACK.alpha(0.16),
-                shadow_soft: Color::BLACK.alpha(0.08),
-                green: Color::srgb(0x248A3D),
-                amber: Color::srgb(0xB25000),
-                red: Color::srgb(0xD70015),
-                glass: Glass {
-                    solid: false,
-                    panel: Color::srgba(0xF7F7_F9A6),
-                    bar: Color::srgba(0xFBFB_FCD2),
-                    button: Color::srgba(0xFFFF_FFC0),
-                    opaque: Color::srgb(0xF4F4F6),
-                    rim_top: Color::WHITE.alpha(0.95),
-                    rim_bottom: Color::BLACK.alpha(0.07),
-                    sheen: Color::WHITE.alpha(0.70),
-                    contact: Color::BLACK.alpha(0.10),
-                    ambient: Color::BLACK.alpha(0.13),
-                    saturate: 1.8,
-                    brighten: 1.04,
-                    sel: Color::BLACK.alpha(0.075),
-                    hover: Color::BLACK.alpha(0.045),
-                },
-            }
+        let ink = if dark { Color::WHITE } else { Color::BLACK };
+        macro_rules! pick {
+            ($d:expr, $l:expr) => {
+                if dark { $d } else { $l }
+            };
+        }
+        Self {
+            dark,
+            hair,
+            bg: Color::srgb(pick!(0x1E1E1E, 0xFFFFFF)),
+            surface: Color::srgb(pick!(0x272729, 0xF5F5F7)),
+            surface_alt: Color::srgb(pick!(0x1C1C1E, 0xEBEBF0)),
+            sidebar_sel: ink.alpha(pick!(0.11, 0.085)),
+            row_alt: ink.alpha(pick!(0.028, 0.024)),
+            hover: ink.alpha(pick!(0.06, 0.045)),
+            press: ink.alpha(pick!(0.10, 0.08)),
+            sep: ink.alpha(0.095),
+            sep_subtle: ink.alpha(0.065),
+            art_border: ink.alpha(pick!(0.10, 0.09)),
+            badge_border: ink.alpha(0.24),
+            text: Color::srgb(pick!(0xF5F5F7, 0x1D1D1F)),
+            // Secondary stays a step above tertiary. Tertiary is the quietest
+            // label that still clears 4.5:1 on the lightest dark surface.
+            text2: ink.alpha(pick!(0.64, 0.68)),
+            text3: ink.alpha(pick!(0.52, 0.55)),
+            control: ink.alpha(pick!(0.11, 0.075)),
+            track: ink.alpha(pick!(0.16, 0.12)),
+            accent,
+            accent_text,
+            shadow: Color::BLACK.alpha(pick!(0.42, 0.16)),
+            shadow_soft: Color::BLACK.alpha(pick!(0.22, 0.08)),
+            green: Color::srgb(pick!(0x30D158, 0x248A3D)),
+            amber: Color::srgb(pick!(0xFFD60A, 0xB25000)),
+            red: Color::srgb(pick!(0xFF453A, 0xD70015)),
+            glass: Glass {
+                solid: false,
+                panel: Color::srgba(pick!(0x2A2A_2CA8, 0xF7F7_F9A6)),
+                bar: Color::srgba(pick!(0x2626_28D0, 0xFBFB_FCD2)),
+                button: Color::srgba(pick!(0x3030_32B8, 0xFFFF_FFC0)),
+                opaque: Color::srgb(pick!(0x29292B, 0xF4F4F6)),
+                rim_top: Color::WHITE.alpha(pick!(0.17, 0.95)),
+                rim_bottom: ink.alpha(pick!(0.035, 0.07)),
+                sheen: Color::WHITE.alpha(pick!(0.08, 0.70)),
+                contact: Color::BLACK.alpha(pick!(0.32, 0.10)),
+                ambient: Color::BLACK.alpha(pick!(0.34, 0.13)),
+                saturate: pick!(1.7, 1.8),
+                brighten: pick!(1.06, 1.04),
+                sel: ink.alpha(pick!(0.12, 0.075)),
+                hover: ink.alpha(pick!(0.07, 0.045)),
+            },
         }
     }
 }
@@ -335,13 +295,20 @@ pub fn parse_hex(s: &str) -> Option<Color> {
     u32::from_str_radix(s, 16).ok().map(Color::srgb)
 }
 
-pub fn fmt_time(ms: u64) -> String {
+pub fn push_time(out: &mut String, ms: u64) {
+    use std::fmt::Write;
     let s = ms / 1000;
     if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+        let _ = write!(out, "{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
     } else {
-        format!("{}:{:02}", s / 60, s % 60)
+        let _ = write!(out, "{}:{:02}", s / 60, s % 60);
     }
+}
+
+pub fn fmt_time(ms: u64) -> String {
+    let mut out = String::with_capacity(8);
+    push_time(&mut out, ms);
+    out
 }
 
 pub fn fmt_total(ms: u64) -> String {

@@ -8,10 +8,13 @@
 //! [`DrmAuthStep`].
 
 use crate::signin::{self, Failure, FailureKind, Login, Secret};
-use crate::{Ask, Error, FairPlay, Paths, SIGN_IN_CANCELLED, session, signout};
+use crate::{
+    Ask, Error, FairPlay, Paths, SIGN_IN_CANCELLED, lock, session, signout, wait_timeout,
+    wait_timeout_while,
+};
 use lyra_core::{DrmAccount, DrmAuthStep, LosslessStatus};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,13 +26,22 @@ pub(crate) trait Native: Send + Sync {
     /// Session reuse without `login`, a sign-in with it ([`crate::start_session`]). Blocks;
     /// `Ask` is called on the native thread when Apple wants a verification code.
     fn start(&self, paths: &Paths, login: Option<(&Login, Ask)>) -> Started;
+
+    /// Whether threads running [`Self::start`] need [`crate::FFI_STACK_SIZE`].
+    fn needs_ffi_stack(&self) -> bool {
+        false
+    }
 }
 
 struct Library;
 
 impl Native for Library {
     fn start(&self, paths: &Paths, login: Option<(&Login, Ask)>) -> Started {
-        crate::start_session(paths, login).map(Some)
+        crate::start_session(paths, login, false).map(Some)
+    }
+
+    fn needs_ffi_stack(&self) -> bool {
+        true
     }
 }
 
@@ -71,8 +83,9 @@ const CODE_WRONG: &str = "That code didn't work";
 const CODE_EXPIRED: &str = "The code expired";
 
 /// Where the Apple ID sign-in stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Auth {
+    #[default]
     LoggedOut,
     LoggingIn,
     Challenging,
@@ -81,15 +94,16 @@ enum Auth {
 }
 
 /// Whether FairPlay is running for the account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Fp {
+    #[default]
     Unknown,
     Ready,
     Failed,
 }
 
 /// The account state the app's [`LosslessStatus`] is computed from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Snapshot {
     auth: Auth,
     fairplay: Fp,
@@ -101,16 +115,6 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn signed_out() -> Snapshot {
-        Snapshot {
-            auth: Auth::LoggedOut,
-            fairplay: Fp::Unknown,
-            broken: false,
-            failure: None,
-            message: String::new(),
-        }
-    }
-
     /// An authentication change: a new failure replaces the old one, and leaving the failed
     /// state clears it.
     fn set_auth(&mut self, auth: Auth, failure: Option<Failure>, message: &str) {
@@ -138,31 +142,30 @@ impl Snapshot {
 
     /// What the app shows: active, restoring, or why not, most specific reason first.
     fn lossless_status(&self) -> LosslessStatus {
-        let active = self.active();
-        let restoring = self.restoring();
+        let (active, restoring) = (self.active(), self.restoring());
         let detail = if active {
-            "FairPlay ready (ALAC / Hi-Res Lossless)".to_owned()
+            "FairPlay ready (ALAC / Hi-Res Lossless)"
         } else if let Some(f) = &self.failure {
             match f.message.trim() {
-                "" => "FairPlay sign-in failed".to_owned(),
-                m => m.to_owned(),
+                "" => "FairPlay sign-in failed",
+                m => m,
             }
         } else if restoring {
-            "Restoring your Apple ID session".to_owned()
+            "Restoring your Apple ID session"
         } else if self.auth == Auth::Challenging {
-            "Waiting for two-factor verification code".to_owned()
+            "Waiting for two-factor verification code"
         } else if self.auth == Auth::LoggingIn {
-            "Signing in to Apple Account".to_owned()
+            "Signing in to Apple Account"
         } else if !self.message.trim().is_empty() {
-            self.message.trim().to_owned()
+            self.message.trim()
         } else {
-            "Not signed in to FairPlay DRM".to_owned()
+            "Not signed in to FairPlay DRM"
         };
         LosslessStatus {
             available: true,
             active,
             restoring,
-            detail,
+            detail: detail.to_owned(),
         }
     }
 }
@@ -175,8 +178,9 @@ enum Job {
 }
 
 /// Whether sessions may be started or reused, given the sign-outs in progress or on disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Gate {
+    #[default]
     Open,
     /// A sign-out owns the session.
     SigningOut,
@@ -190,6 +194,7 @@ struct Challenge {
     reply: Option<Secret>,
 }
 
+#[derive(Default)]
 struct State {
     snap: Snapshot,
     fairplay: Option<Arc<FairPlay>>,
@@ -278,10 +283,6 @@ fn reason(e: &Error) -> String {
     }
 }
 
-fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Account {
     /// The account for one process (create one: FairPlay and its session lock are per
     /// process). Cheap: reads only whether a session is saved.
@@ -290,7 +291,7 @@ impl Account {
     }
 
     pub(crate) fn with(paths: Paths, native: Box<dyn Native>, timing: Timing) -> Arc<Account> {
-        let mut snap = Snapshot::signed_out();
+        let mut snap = Snapshot::default();
         if has_session(&paths.base_dir) {
             // A saved session reads as signed in before it starts.
             snap.auth = Auth::LoggedIn;
@@ -302,21 +303,7 @@ impl Account {
                 timing,
                 state: Mutex::new(State {
                     snap,
-                    fairplay: None,
-                    job: None,
-                    attempt: 0,
-                    signing_in: false,
-                    timed_out: None,
-                    superseded: None,
-                    outcome: None,
-                    held: None,
-                    retain_gen: 0,
-                    aborted: false,
-                    saw_code: false,
-                    code_expired: false,
-                    seq: 0,
-                    challenge: None,
-                    gate: Gate::Open,
+                    ..State::default()
                 }),
                 changed: Condvar::new(),
                 sign_out: Mutex::new(()),
@@ -340,10 +327,34 @@ impl Account {
     /// The FairPlay session, only while it is active (signed in and started).
     pub fn fairplay(&self) -> Option<Arc<FairPlay>> {
         let st = lock(&self.inner.state);
-        if st.snap.active() {
-            st.fairplay.clone()
-        } else {
-            None
+        st.snap.active().then(|| st.fairplay.clone()).flatten()
+    }
+
+    /// The FairPlay session, waiting on the state condvar while a saved session is still
+    /// restoring (wakes immediately on completion or failure). Returns `Ok(None)` if
+    /// `cancelled()` becomes true, or `Err(Unauthorized)` if not restoring or timed out.
+    pub fn wait_fairplay(
+        &self,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> lyra_core::Result<Option<Arc<FairPlay>>> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.inner.lock();
+        loop {
+            if st.snap.active()
+                && let Some(fp) = &st.fairplay
+            {
+                return Ok(Some(fp.clone()));
+            }
+            if cancelled() {
+                return Ok(None);
+            }
+            let left = deadline.checked_duration_since(Instant::now());
+            if !st.snap.restoring() || left.is_none() {
+                return Err(lyra_core::Error::Unauthorized);
+            }
+            let step = left.unwrap().min(Duration::from_millis(20));
+            st = wait_timeout(&self.inner.changed, st, step);
         }
     }
 
@@ -418,8 +429,17 @@ impl Inner {
         &self.paths.base_dir
     }
 
-    fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-        thread::Builder::new().name(name.into()).spawn(f).map(drop)
+    fn spawn(name: &str, ffi: bool, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        if ffi {
+            crate::spawn_ffi(name, f).map(drop)
+        } else {
+            thread::Builder::new().name(name.into()).spawn(f).map(drop)
+        }
+    }
+
+    fn notify(&self, st: MutexGuard<'_, State>) {
+        drop(st);
+        self.changed.notify_all();
     }
 
     /// Completes a sign-out request on disk. Called with no native call running.
@@ -430,7 +450,7 @@ impl Inner {
                 if done.is_some() {
                     log::info!("completed a pending sign-out");
                     st.fairplay = None;
-                    st.snap = Snapshot::signed_out();
+                    st.snap = Snapshot::default();
                 }
                 Ok(())
             }
@@ -454,24 +474,23 @@ impl Inner {
         }
         if !has_session(self.base()) {
             if st.snap.auth == Auth::LoggedIn {
-                st.snap = Snapshot::signed_out();
+                st.snap = Snapshot::default();
             }
             return;
         }
         st.job = Some(Job::Restore);
         st.snap = Snapshot {
             auth: Auth::LoggedIn,
-            ..Snapshot::signed_out()
+            ..Snapshot::default()
         };
-        drop(st);
-        self.changed.notify_all();
+        self.notify(st);
 
         let inner = self.clone();
         let run = move || {
             let result = inner.native.start(&inner.paths, None);
             inner.finish_restore(result);
         };
-        if let Err(e) = Inner::spawn("lyra-fairplay-restore", run) {
+        if let Err(e) = Inner::spawn("lyra-fairplay-restore", self.native.needs_ffi_stack(), run) {
             self.finish_restore(Err(Error::Io(e)));
         }
     }
@@ -487,7 +506,7 @@ impl Inner {
                 st.snap = Snapshot {
                     auth: Auth::LoggedIn,
                     fairplay: Fp::Ready,
-                    ..Snapshot::signed_out()
+                    ..Snapshot::default()
                 };
             }
             Err(e) => {
@@ -503,8 +522,7 @@ impl Inner {
             }
         }
         self.after_job(&mut st);
-        drop(st);
-        self.changed.notify_all();
+        self.notify(st);
     }
 
     /// A sign-out that could not wait for the native call finishes now.
@@ -512,7 +530,7 @@ impl Inner {
         if st.gate == Gate::Pending && st.job.is_none() {
             let _ = self.complete_sign_out(st);
             st.fairplay = None;
-            st.snap = Snapshot::signed_out();
+            st.snap = Snapshot::default();
         }
     }
 
@@ -527,13 +545,9 @@ impl Inner {
             return self.refuse_for_sign_out(&mut st);
         }
         // A restore still loading FairPlay finishes first: one native start at a time.
-        st = self
-            .changed
-            .wait_timeout_while(st, self.timing.auth_timeout, |s| {
-                s.job == Some(Job::Restore)
-            })
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
+        st = wait_timeout_while(&self.changed, st, self.timing.auth_timeout, |s| {
+            s.job == Some(Job::Restore)
+        });
         if st.job.is_some() || st.signing_in {
             return DrmAuthStep::Failed(RUNNING.into());
         }
@@ -558,8 +572,7 @@ impl Inner {
         st.snap.set_auth(Auth::LoggingIn, None, "signing in");
         st.job = Some(Job::SignIn(attempt));
         let after = st.seq;
-        drop(st);
-        self.changed.notify_all();
+        self.notify(st);
 
         let inner = self.clone();
         let run = move || {
@@ -573,12 +586,13 @@ impl Inner {
             drop(login);
             inner.finish_sign_in(attempt, result);
         };
-        if let Err(e) = Inner::spawn("lyra-fairplay-signin", run) {
+        if let Err(e) = Inner::spawn("lyra-fairplay-signin", self.native.needs_ffi_stack(), run) {
             self.finish_sign_in(attempt, Err(Error::Io(e)));
         }
         let inner = self.clone();
-        let watchdog = move || inner.watch_sign_in(attempt);
-        if let Err(e) = Inner::spawn("lyra-fairplay-signin-timeout", watchdog) {
+        if let Err(e) = Inner::spawn("lyra-fairplay-signin-timeout", false, move || {
+            inner.watch_sign_in(attempt)
+        }) {
             log::warn!("sign-in runs without a timeout: {e}");
         }
 
@@ -623,8 +637,7 @@ impl Inner {
                 st.challenge = None;
                 // Drop the challenge while Apple checks the code.
                 st.snap.set_auth(Auth::LoggingIn, None, "");
-                drop(st);
-                self.changed.notify_all();
+                self.notify(st);
                 return signin::verification_digits(reply.expose());
             }
             if ended(&st) {
@@ -639,11 +652,7 @@ impl Inner {
                 st.challenge = None;
                 return String::new();
             }
-            st = self
-                .changed
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            st = wait_timeout(&self.changed, st, deadline - now);
         }
     }
 
@@ -669,11 +678,7 @@ impl Inner {
             if now >= deadline {
                 return DrmAuthStep::Failed(STEP_TIMEOUT.into());
             }
-            st = self
-                .changed
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            st = wait_timeout(&self.changed, st, deadline - now);
         }
     }
 
@@ -681,13 +686,10 @@ impl Inner {
     /// cannot be interrupted: it finishes in the background, and a late success still
     /// activates the session.
     fn watch_sign_in(self: &Arc<Self>, attempt: u64) {
-        let st = self.lock();
-        let (mut st, _) = self
-            .changed
-            .wait_timeout_while(st, self.timing.auth_timeout, |s| {
+        let mut st =
+            wait_timeout_while(&self.changed, self.lock(), self.timing.auth_timeout, |s| {
                 s.job == Some(Job::SignIn(attempt))
-            })
-            .unwrap_or_else(PoisonError::into_inner);
+            });
         if st.job != Some(Job::SignIn(attempt))
             || st.outcome.as_ref().is_some_and(|o| o.0 == attempt)
         {
@@ -698,8 +700,7 @@ impl Inner {
         st.signing_in = false;
         let step = self.fail_step(&mut st, AUTH_TIMEOUT);
         st.outcome = Some((attempt, step));
-        drop(st);
-        self.changed.notify_all();
+        self.notify(st);
     }
 
     /// The native sign-in returned: publish its outcome.
@@ -742,8 +743,7 @@ impl Inner {
             }
         }
         self.after_job(&mut st);
-        drop(st);
-        self.changed.notify_all();
+        self.notify(st);
     }
 
     /// The step a failed attempt reports.
@@ -791,16 +791,14 @@ impl Inner {
         let window = self.timing.resend_window;
         let forget = move || {
             let Some(inner) = inner.upgrade() else { return };
-            let st = inner.lock();
-            let (mut st, _) = inner
-                .changed
-                .wait_timeout_while(st, window, |s| s.retain_gen == generation)
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut st = wait_timeout_while(&inner.changed, inner.lock(), window, |s| {
+                s.retain_gen == generation
+            });
             if st.retain_gen == generation {
                 st.forget();
             }
         };
-        if let Err(e) = Inner::spawn("lyra-fairplay-resend-window", forget) {
+        if let Err(e) = Inner::spawn("lyra-fairplay-resend-window", false, forget) {
             log::warn!("cannot keep the password for a new code: {e}");
             return false;
         }
@@ -841,11 +839,9 @@ impl Inner {
             self.changed.notify_all();
         }
         if st.superseded == Some(st.attempt) || (!st.signing_in && st.sign_in_running()) {
-            st = self
-                .changed
-                .wait_timeout_while(st, self.timing.step_wait, |s| s.sign_in_running())
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            st = wait_timeout_while(&self.changed, st, self.timing.step_wait, |s| {
+                s.sign_in_running()
+            });
         }
         if st.signing_in || st.sign_in_running() {
             return DrmAuthStep::Failed(RUNNING.into());
@@ -877,7 +873,7 @@ impl Inner {
     /// Account sign-out: record the request durably, end a sign-in and wait for
     /// native calls to return, drop the session, delete the account files.
     fn sign_out(&self) -> lyra_core::Result<()> {
-        let _one = self.sign_out.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = lock(&self.sign_out);
         let mut st = self.lock();
         let prev = st.gate;
         st.gate = Gate::SigningOut;
@@ -887,13 +883,11 @@ impl Inner {
         }
         st.abort();
         self.changed.notify_all();
-        st = self
-            .changed
-            .wait_timeout_while(st, self.timing.sign_out_wait, |s| s.job.is_some())
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
+        st = wait_timeout_while(&self.changed, st, self.timing.sign_out_wait, |s| {
+            s.job.is_some()
+        });
         st.fairplay = None;
-        st.snap = Snapshot::signed_out();
+        st.snap = Snapshot::default();
         st.gate = Gate::Pending;
         self.changed.notify_all();
         if st.job.is_some() {
@@ -917,6 +911,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
+    const EMAIL: &str = "me@example.com";
     const CODE: &str = "123456";
     const PASSWORD: &str = "s3cret-pw";
     type Script = dyn Fn(Option<(&Login, Ask)>, &Path) -> Started + Send + Sync;
@@ -966,6 +961,30 @@ mod tests {
         (Account::with(paths(&t.0), Box::new(mock), timing), calls)
     }
 
+    /// A native script that blocks until `release` fires, then runs `done`.
+    fn gated_account(
+        t: &TempDir,
+        timing: Timing,
+        done: impl Fn(Option<(&Login, Ask)>, &Path) -> Started + Send + Sync + 'static,
+    ) -> (Arc<Account>, Arc<AtomicUsize>, mpsc::Sender<()>) {
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (a, calls) = account(t, timing, move |login, base| {
+            wait.lock().unwrap().recv().unwrap();
+            done(login, base)
+        });
+        (a, calls, release)
+    }
+
+    fn status(active: bool, restoring: bool, detail: &str) -> LosslessStatus {
+        LosslessStatus {
+            available: true,
+            active,
+            restoring,
+            detail: detail.into(),
+        }
+    }
+
     /// What the native library writes on a successful sign-in.
     fn write_tokens(base: &Path) {
         fs::create_dir_all(base).unwrap();
@@ -975,10 +994,17 @@ mod tests {
         fs::write(base.join("mpl_db/accounts.sqlitedb"), "db").unwrap();
     }
 
-    fn saved_session(base: &Path) {
-        write_tokens(base);
+    fn saved_dir(name: &str) -> (TempDir, std::path::PathBuf) {
+        let t = TempDir::new(name);
+        let base = t.0.join("files");
+        write_tokens(&base);
         fs::write(base.join("session-ready"), "1").unwrap();
         fs::write(base.join("device-id"), "0123456789abcdef\n").unwrap();
+        (t, base)
+    }
+
+    fn assert_unauth(a: &Account) {
+        assert!(matches!(a.account(), Err(lyra_core::Error::Unauthorized)));
     }
 
     /// Apple's 2FA flow: asks for a code, accepts CODE, rejects anything else with Apple's
@@ -1025,29 +1051,33 @@ mod tests {
         DrmAuthStep::Failed(msg.into())
     }
 
+    type TwoFactor = (
+        TempDir,
+        Arc<Account>,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<String>>>,
+    );
+
+    fn two_factor_account(name: &str, timing: Timing, reprompt: bool) -> TwoFactor {
+        let t = TempDir::new(name);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (a, calls) = account(&t, timing, two_factor(reprompt, seen.clone()));
+        (t, a, calls, seen)
+    }
+
     #[test]
     fn code_wrong_retry_resend_done() {
-        let t = TempDir::new("acct-flow");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (a, calls) = account(&t, fast(), two_factor(false, seen.clone()));
+        let (t, a, calls, seen) = two_factor_account("acct-flow", fast(), false);
         let base = t.0.join("files");
         assert_eq!(
             a.status(),
-            LosslessStatus {
-                available: true,
-                active: false,
-                restoring: false,
-                detail: "Not signed in to FairPlay DRM".into(),
-            }
+            status(false, false, "Not signed in to FairPlay DRM")
         );
-        assert!(matches!(a.account(), Err(lyra_core::Error::Unauthorized)));
+        assert_unauth(&a);
 
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
         assert_eq!(detail(&a), "Waiting for two-factor verification code");
-        assert_eq!(a.sign_in("me@example.com", PASSWORD), failed(RUNNING));
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), failed(RUNNING));
 
         assert_eq!(
             a.submit_code("000 000"),
@@ -1055,11 +1085,7 @@ mod tests {
         );
         let st = a.status();
         assert_eq!(st.detail, CODE_WRONG);
-        assert!(!st.active && !st.restoring);
-        assert!(
-            !base.join("signin-pause").exists(),
-            "a code is not a password"
-        );
+        assert!(!st.active && !st.restoring && !base.join("signin-pause").exists());
 
         assert_eq!(a.resend_code(), DrmAuthStep::NeedsCode);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1074,35 +1100,26 @@ mod tests {
         assert_eq!(st.detail, "FairPlay ready (ALAC / Hi-Res Lossless)");
         assert_eq!(fs::read_to_string(base.join("session-ready")).unwrap(), "1");
         let acct = a.account().unwrap();
-        assert_eq!(acct.media_user_token, "mut-token");
-        assert_eq!(acct.storefront_id, "143441");
-        // The password is forgotten after a success.
+        assert_eq!(
+            (acct.media_user_token.as_str(), acct.storefront_id.as_str()),
+            ("mut-token", "143441")
+        );
         assert_eq!(a.resend_code(), failed(NO_STORED_SIGN_IN));
         assert_eq!(a.submit_code(CODE), failed(NO_CHALLENGE));
     }
 
     #[test]
     fn apple_asking_again_is_a_new_code_request() {
-        let t = TempDir::new("acct-reprompt");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (a, _) = account(&t, fast(), two_factor(true, seen));
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
+        let (_t, a, _, _) = two_factor_account("acct-reprompt", fast(), true);
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
         assert_eq!(a.submit_code("111111"), DrmAuthStep::NeedsCode);
         assert_eq!(a.submit_code(CODE), DrmAuthStep::Done);
     }
 
     #[test]
     fn cancel_ends_the_code_wait_and_forgets_the_password() {
-        let t = TempDir::new("acct-cancel");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (a, _) = account(&t, fast(), two_factor(false, seen.clone()));
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
+        let (t, a, _, seen) = two_factor_account("acct-cancel", fast(), false);
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
         a.cancel_sign_in();
         until("the cancelled status", || detail(&a) == "sign-in cancelled");
         let st = a.status();
@@ -1110,7 +1127,6 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![String::new()]);
         assert_eq!(a.submit_code(CODE), failed(NO_CHALLENGE));
         assert_eq!(a.resend_code(), failed(NO_STORED_SIGN_IN));
-        // A cancel is not a failure of the account.
         assert!(!t.0.join("files/signin-pause").exists());
     }
 
@@ -1119,43 +1135,30 @@ mod tests {
         let t = TempDir::new("acct-cancel-blocked");
         let (a, _) = account(&t, fast(), |login, _| {
             let (_, ask) = login.unwrap();
-            if ask("2fa").is_empty() {
-                return Err(Error::Native(SIGN_IN_CANCELLED.into()));
+            if !ask("2fa").is_empty() {
+                thread::sleep(Duration::from_millis(300));
             }
-            // Apple is slow to check the code; the user cancels meanwhile.
-            thread::sleep(Duration::from_millis(300));
             Err(Error::Native(SIGN_IN_CANCELLED.into()))
         });
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
-        let canceller = {
-            let a = a.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                a.cancel_sign_in();
-            })
-        };
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
+        let a2 = a.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            a2.cancel_sign_in();
+        });
         assert_eq!(a.submit_code(CODE), failed(SIGN_IN_CANCELLED));
         canceller.join().unwrap();
     }
 
     #[test]
     fn code_wait_timeout_keeps_the_password_for_a_new_code() {
-        let t = TempDir::new("acct-expired");
-        let seen = Arc::new(Mutex::new(Vec::new()));
         let timing = Timing {
             code_wait: Duration::from_millis(300),
             ..fast()
         };
-        let (a, calls) = account(&t, timing, two_factor(false, seen));
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
+        let (_t, a, calls, _) = two_factor_account("acct-expired", timing, false);
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
         until("the expired code", || detail(&a) == CODE_EXPIRED);
-        // A code typed for the wait that ended.
         assert_eq!(
             a.submit_code(CODE),
             DrmAuthStep::CodeRetry { expired: true }
@@ -1167,33 +1170,22 @@ mod tests {
 
     #[test]
     fn resend_during_the_code_wait_starts_over() {
-        let t = TempDir::new("acct-resend-wait");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (a, calls) = account(&t, fast(), two_factor(false, seen.clone()));
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
+        let (_t, a, calls, seen) = two_factor_account("acct-resend-wait", fast(), false);
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
         assert_eq!(a.resend_code(), DrmAuthStep::NeedsCode);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(a.submit_code(CODE), DrmAuthStep::Done);
-        // The first attempt got no code: Apple counted nothing.
         assert_eq!(*seen.lock().unwrap(), vec![String::new(), CODE.to_owned()]);
     }
 
     #[test]
     fn resend_window_forgets_the_password() {
-        let t = TempDir::new("acct-window");
-        let seen = Arc::new(Mutex::new(Vec::new()));
         let timing = Timing {
             resend_window: Duration::from_millis(100),
             ..fast()
         };
-        let (a, _) = account(&t, timing, two_factor(false, seen));
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
+        let (_t, a, _, _) = two_factor_account("acct-window", timing, false);
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
         assert_eq!(
             a.submit_code("000000"),
             DrmAuthStep::CodeRetry { expired: false }
@@ -1213,16 +1205,14 @@ mod tests {
             ))
         });
         let wrong = "Apple did not accept that email and password. Check them and try again.";
-        assert_eq!(a.sign_in("me@example.com", PASSWORD), failed(wrong));
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), failed(wrong));
         assert_eq!(detail(&a), wrong);
-        assert_eq!(a.sign_in("me@example.com", PASSWORD), failed(wrong));
-        match a.sign_in("me@example.com", PASSWORD) {
-            DrmAuthStep::Failed(m) => {
-                assert!(
-                    m.starts_with("Sign-in is paused for 15 more minutes"),
-                    "{m}"
-                )
-            }
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), failed(wrong));
+        match a.sign_in(EMAIL, PASSWORD) {
+            DrmAuthStep::Failed(m) => assert!(
+                m.starts_with("Sign-in is paused for 15 more minutes"),
+                "{m}"
+            ),
             other => panic!("{other:?}"),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2, "no attempt while paused");
@@ -1237,14 +1227,10 @@ mod tests {
     fn apples_wording_passes_through_and_locked_stops_the_code_step() {
         let t = TempDir::new("acct-locked");
         let (a, _) = account(&t, fast(), |login, _| {
-            let (_, ask) = login.unwrap();
-            ask("2fa");
+            login.unwrap().1("2fa");
             Err(Error::Native("This Apple ID has been locked".into()))
         });
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
         match a.submit_code(CODE) {
             DrmAuthStep::Failed(m) => assert!(m.starts_with("Apple has blocked sign-ins"), "{m}"),
             other => panic!("{other:?}"),
@@ -1256,7 +1242,7 @@ mod tests {
             Err(Error::Native("Apple rejected the sign-in".into()))
         });
         assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
+            a.sign_in(EMAIL, PASSWORD),
             failed("Apple rejected the sign-in")
         );
     }
@@ -1264,23 +1250,17 @@ mod tests {
     #[test]
     fn whole_sign_in_timeout_and_late_success() {
         let t = TempDir::new("acct-timeout");
-        let (release, wait) = mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
         let timing = Timing {
             auth_timeout: Duration::from_millis(100),
             ..fast()
         };
-        let (a, _) = account(&t, timing, move |_, base| {
-            wait.lock().unwrap().recv().unwrap();
+        let (a, _, release) = gated_account(&t, timing, |_, base| {
             write_tokens(base);
             Ok(None)
         });
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            failed("Apple did not answer in time. Check your connection and try again.")
-        );
-        // The native call still runs: no second sign-in into it.
-        assert_eq!(a.sign_in("me@example.com", PASSWORD), failed(RUNNING));
+        let msg = "Apple did not answer in time. Check your connection and try again.";
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), failed(msg));
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), failed(RUNNING));
         release.send(()).unwrap();
         until("the late sign-in", || a.status().active);
         assert!(a.account().is_ok());
@@ -1289,18 +1269,15 @@ mod tests {
     #[test]
     fn step_wait_timeout_leaves_the_sign_in_running() {
         let t = TempDir::new("acct-step");
-        let (release, wait) = mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
         let timing = Timing {
             step_wait: Duration::from_millis(100),
             ..fast()
         };
-        let (a, _) = account(&t, timing, move |_, base| {
-            wait.lock().unwrap().recv().unwrap();
+        let (a, _, release) = gated_account(&t, timing, |_, base| {
             write_tokens(base);
             Ok(None)
         });
-        assert_eq!(a.sign_in("me@example.com", PASSWORD), failed(STEP_TIMEOUT));
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), failed(STEP_TIMEOUT));
         assert_eq!(detail(&a), "Signing in to Apple Account");
         release.send(()).unwrap();
         until("the sign-in", || a.status().active);
@@ -1308,28 +1285,17 @@ mod tests {
 
     #[test]
     fn restore_reports_restoring_then_ready() {
-        let t = TempDir::new("acct-restore");
-        saved_session(&t.0.join("files"));
-        let (release, wait) = mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
-        let (a, calls) = account(&t, fast(), move |login, _| {
+        let (t, _) = saved_dir("acct-restore");
+        let (a, calls, release) = gated_account(&t, fast(), |login, _| {
             assert!(login.is_none(), "a restore never signs in");
-            wait.lock().unwrap().recv().unwrap();
             Ok(None)
         });
-        // A saved session reads as restoring before and while it starts.
-        let restoring = LosslessStatus {
-            available: true,
-            active: false,
-            restoring: true,
-            detail: "Restoring your Apple ID session".into(),
-        };
+        let restoring = status(false, true, "Restoring your Apple ID session");
         assert_eq!(a.status(), restoring);
         a.restore();
         a.restore();
         assert_eq!(a.status(), restoring);
         assert!(a.fairplay().is_none());
-        // The account is readable from the files while FairPlay starts.
         assert_eq!(a.account().unwrap().storefront_id, "143441");
         release.send(()).unwrap();
         until("the restored session", || a.status().active);
@@ -1340,32 +1306,22 @@ mod tests {
 
     #[test]
     fn failed_restore_says_why_and_can_retry() {
-        let t = TempDir::new("acct-restore-fail");
-        saved_session(&t.0.join("files"));
-        let fail = Arc::new(Mutex::new(true));
-        let script_fail = fail.clone();
+        let (t, _) = saved_dir("acct-restore-fail");
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = fail.clone();
+        let why = "Your Apple session has expired. Sign in again.";
         let (a, calls) = account(&t, fast(), move |_, _| {
-            if *script_fail.lock().unwrap() {
-                Err(Error::Native(
-                    "Your Apple session has expired. Sign in again.".into(),
-                ))
+            if flag.load(Ordering::SeqCst) {
+                Err(Error::Native(why.into()))
             } else {
                 Ok(None)
             }
         });
         a.restore();
         until("the failed restore", || !a.status().restoring);
-        assert_eq!(
-            a.status(),
-            LosslessStatus {
-                available: true,
-                active: false,
-                restoring: false,
-                detail: "session restore failed: Your Apple session has expired. Sign in again."
-                    .into(),
-            }
-        );
-        *fail.lock().unwrap() = false;
+        let msg = format!("session restore failed: {why}");
+        assert_eq!(a.status(), status(false, false, &msg));
+        fail.store(false, Ordering::SeqCst);
         a.restore();
         until("the retried restore", || a.status().active);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1378,15 +1334,14 @@ mod tests {
         a.restore();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(detail(&a), "Not signed in to FairPlay DRM");
-        assert!(matches!(a.account(), Err(lyra_core::Error::Unauthorized)));
+        assert_unauth(&a);
     }
 
     #[test]
     fn sign_out_removes_the_account_and_keeps_the_device() {
-        let t = TempDir::new("acct-signout");
-        let base = t.0.join("files");
-        saved_session(&base);
-        fs::write(base.join("33F633BF6AC7D676168B84C3594A7941AF2BEC09"), "k").unwrap();
+        let (t, base) = saved_dir("acct-signout");
+        let key_file = "33F633BF6AC7D676168B84C3594A7941AF2BEC09";
+        fs::write(base.join(key_file), "k").unwrap();
         let (a, _) = account(&t, fast(), |_, _| Ok(None));
         a.restore();
         until("the restored session", || a.status().active);
@@ -1396,7 +1351,7 @@ mod tests {
             "MUSIC_TOKEN",
             "STOREFRONT_ID",
             "session-ready",
-            "33F633BF6AC7D676168B84C3594A7941AF2BEC09",
+            key_file,
             "logout-pending",
         ] {
             assert!(!base.join(gone).exists(), "{gone} survived the sign-out");
@@ -1404,29 +1359,18 @@ mod tests {
         assert!(base.join("device-id").exists());
         assert_eq!(
             a.status(),
-            LosslessStatus {
-                available: true,
-                active: false,
-                restoring: false,
-                detail: "Not signed in to FairPlay DRM".into(),
-            }
+            status(false, false, "Not signed in to FairPlay DRM")
         );
         assert!(a.fairplay().is_none());
-        assert!(matches!(a.account(), Err(lyra_core::Error::Unauthorized)));
-        // Signed out stays signed out.
+        assert_unauth(&a);
         a.restore();
         assert!(!a.status().restoring);
     }
 
     #[test]
     fn sign_out_during_the_code_wait_is_immediate() {
-        let t = TempDir::new("acct-signout-code");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (a, _) = account(&t, fast(), two_factor(false, seen.clone()));
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            DrmAuthStep::NeedsCode
-        );
+        let (_t, a, _, seen) = two_factor_account("acct-signout-code", fast(), false);
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), DrmAuthStep::NeedsCode);
         let begun = Instant::now();
         a.sign_out().unwrap();
         assert!(begun.elapsed() < Duration::from_secs(2));
@@ -1437,73 +1381,45 @@ mod tests {
 
     #[test]
     fn stuck_native_call_defers_the_sign_out() {
-        let t = TempDir::new("acct-signout-stuck");
-        let base = t.0.join("files");
-        saved_session(&base);
-        let (release, wait) = mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
+        let (t, base) = saved_dir("acct-signout-stuck");
         let timing = Timing {
             sign_out_wait: Duration::from_millis(100),
             ..fast()
         };
-        let (a, _) = account(&t, timing, move |_, _| {
-            wait.lock().unwrap().recv().unwrap();
-            Ok(None)
-        });
+        let (a, _, release) = gated_account(&t, timing, |_, _| Ok(None));
         a.restore();
         assert!(a.sign_out().is_err());
-        assert!(
-            base.join("logout-pending").exists(),
-            "the request stays on disk"
-        );
-        assert!(
-            base.join("MUSIC_TOKEN").exists(),
-            "nothing deleted under native code"
-        );
-        assert_eq!(
-            a.sign_in("me@example.com", PASSWORD),
-            failed(FINISH_SIGN_OUT)
-        );
+        assert!(base.join("logout-pending").exists() && base.join("MUSIC_TOKEN").exists());
+        assert_eq!(a.sign_in(EMAIL, PASSWORD), failed(FINISH_SIGN_OUT));
         release.send(()).unwrap();
         until("the deferred sign-out", || {
             !base.join("logout-pending").exists()
         });
-        assert!(!base.join("MUSIC_TOKEN").exists());
-        assert!(
-            !a.status().active,
-            "a sign-out wins over a restore that finished late"
-        );
-        assert!(matches!(a.account(), Err(lyra_core::Error::Unauthorized)));
+        assert!(!base.join("MUSIC_TOKEN").exists() && !a.status().active);
+        assert_unauth(&a);
     }
 
     #[test]
     fn pending_sign_out_on_disk_is_completed_before_a_session() {
-        let t = TempDir::new("acct-pending");
-        let base = t.0.join("files");
-        saved_session(&base);
+        let (t, base) = saved_dir("acct-pending");
         fs::write(base.join("logout-pending"), "account").unwrap();
         let (a, calls) = account(&t, fast(), |_, _| Ok(None));
-        assert!(!a.status().restoring, "a pending sign-out is no session");
-        assert!(matches!(a.account(), Err(lyra_core::Error::Unauthorized)));
+        assert!(!a.status().restoring);
+        assert_unauth(&a);
         a.restore();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(!base.join("session-ready").exists());
-        assert!(!base.join("logout-pending").exists());
+        assert!(!base.join("session-ready").exists() && !base.join("logout-pending").exists());
         assert!(base.join("device-id").exists());
     }
 
     #[test]
     fn snapshot_maps_to_the_lossless_status() {
-        let mut s = Snapshot::signed_out();
+        let mut s = Snapshot::default();
         s.set_auth(Auth::LoggingIn, None, "signing in");
         assert_eq!(s.lossless_status().detail, "Signing in to Apple Account");
-        s.set_auth(
-            Auth::Failed,
-            Some(Failure::new(FailureKind::CodeRejected, CODE_WRONG)),
-            CODE_WRONG,
-        );
+        let rej = Failure::new(FailureKind::CodeRejected, CODE_WRONG);
+        s.set_auth(Auth::Failed, Some(rej), CODE_WRONG);
         assert_eq!(s.lossless_status().detail, CODE_WRONG);
-        // An update without a failure keeps it while still failed, and clears it after.
         s.set_auth(Auth::Failed, None, FINISH_SIGN_OUT);
         assert_eq!(s.lossless_status().detail, CODE_WRONG);
         s.set_auth(Auth::Challenging, None, "");
@@ -1511,16 +1427,12 @@ mod tests {
             s.lossless_status().detail,
             "Waiting for two-factor verification code"
         );
-        s.set_auth(
-            Auth::Failed,
-            Some(Failure::new(FailureKind::Unknown, " ")),
-            "",
-        );
+        let blank = Failure::new(FailureKind::Unknown, " ");
+        s.set_auth(Auth::Failed, Some(blank), "");
         assert_eq!(s.lossless_status().detail, "FairPlay sign-in failed");
-        // Signed in with FairPlay starting is restoring; a failure is not.
         let mut s = Snapshot {
             auth: Auth::LoggedIn,
-            ..Snapshot::signed_out()
+            ..Snapshot::default()
         };
         assert!(s.lossless_status().restoring);
         s.broken = true;
@@ -1528,5 +1440,25 @@ mod tests {
         s.fairplay = Fp::Ready;
         let st = s.lossless_status();
         assert!(st.active && !st.restoring && st.available);
+    }
+
+    #[test]
+    fn wait_fairplay_wakes_immediately_on_restore_failure_or_cancel() {
+        let (t, _) = saved_dir("acct-wait-fp");
+        let err = |_: Option<(&Login, Ask)>, _: &Path| Err(Error::Native("expired".into()));
+        let (a, _, release) = gated_account(&t, fast(), err);
+        a.restore();
+        let wait = Duration::from_secs(5);
+        assert!(matches!(a.wait_fairplay(wait, || true), Ok(None)));
+        let a2 = a.clone();
+        let waiter = thread::spawn(move || a2.wait_fairplay(wait, || false));
+        thread::sleep(Duration::from_millis(15));
+        let t_fail = Instant::now();
+        release.send(()).unwrap();
+        assert!(matches!(
+            waiter.join().unwrap(),
+            Err(lyra_core::Error::Unauthorized)
+        ));
+        assert!(t_fail.elapsed() < Duration::from_millis(150));
     }
 }

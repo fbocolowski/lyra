@@ -9,7 +9,7 @@ mod output;
 mod volume;
 
 pub use decode::{Block, Decoder, Format, Handoff, PacketSource};
-pub use devices::{DeviceKind, OutputDevice, output_devices};
+pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cached};
 pub use eq::{EQ_BANDS_HZ, EqFilter, Equalizer};
 pub use volume::volume_gain;
 
@@ -99,7 +99,11 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn frames_time(frames: u64, rate: u32) -> std::time::Duration {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn frames_time(frames: u64, rate: u32) -> std::time::Duration {
     let nanos = u128::from(frames) * 1_000_000_000 / u128::from(rate.max(1));
     std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
@@ -173,6 +177,10 @@ struct Controls {
     played_before: Mutex<std::time::Duration>,
     /// The rate `submitted` counts at.
     rate: AtomicU32,
+    /// PipeWire main-loop wakeup channel for instant control response (stop/pause/volume/EQ).
+    wake_tx: Mutex<Option<pipewire::channel::Sender<()>>>,
+    /// Active decode thread, unparked on resume/stop instead of waiting out a park timeout.
+    decode_thread: Mutex<Option<thread::Thread>>,
 }
 
 impl Controls {
@@ -191,13 +199,24 @@ impl Controls {
             failure: Mutex::new(None),
             played_before: Mutex::new(std::time::Duration::ZERO),
             rate: AtomicU32::new(0),
+            wake_tx: Mutex::new(None),
+            decode_thread: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        if let Some(tx) = lock(&self.wake_tx).as_ref() {
+            let _ = tx.send(());
+        }
+        if let Some(t) = lock(&self.decode_thread).as_ref() {
+            t.unpark();
         }
     }
 
     /// Folds the frames played so far into the earlier audio before the output reopens
     /// at `rate`.
     fn next_segment(&self, rate: u32) {
-        let mut before = self.played_before.lock().unwrap_or_else(|e| e.into_inner());
+        let mut before = lock(&self.played_before);
         let frames = self.submitted.swap(0, Ordering::AcqRel);
         let old = self.rate.swap(rate, Ordering::AcqRel);
         *before += frames_time(frames, old);
@@ -205,8 +224,7 @@ impl Controls {
 
     /// Audio handed to PipeWire so far, across rates.
     fn played(&self) -> std::time::Duration {
-        let before = self.played_before.lock().unwrap_or_else(|e| e.into_inner());
-        *before
+        *lock(&self.played_before)
             + frames_time(
                 self.submitted.load(Ordering::Acquire),
                 self.rate.load(Ordering::Acquire),
@@ -218,14 +236,14 @@ impl Controls {
     }
 
     fn equalizer(&self) -> Option<Equalizer> {
-        *self.equalizer.lock().unwrap_or_else(|e| e.into_inner())
+        *lock(&self.equalizer)
     }
 
     fn finish(&self, result: &Result<()>) {
         match result {
             Ok(()) => self.outcome.store(FINISHED, Ordering::Release),
             Err(e) => {
-                *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                *lock(&self.failure) = Some(e.to_string());
                 self.outcome.store(FAILED, Ordering::Release);
             }
         }
@@ -291,28 +309,25 @@ impl Player {
 
     pub fn pause(&self) {
         self.controls.paused.store(true, Ordering::Release);
+        self.controls.wake();
     }
 
     /// The description of the lost output until the user resumes playback.
     pub fn disconnected_output(&self) -> Option<String> {
-        self.controls
-            .disconnected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock(&self.controls.disconnected).clone()
     }
 
-    pub fn resume(&self) {
-        let mut reason = self
-            .controls
-            .disconnected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *reason = None;
-        self.controls.paused.store(false, Ordering::Release);
+    fn wake_worker(&self) {
+        self.controls.wake();
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
         }
+    }
+
+    pub fn resume(&self) {
+        *lock(&self.controls.disconnected) = None;
+        self.controls.paused.store(false, Ordering::Release);
+        self.wake_worker();
     }
 
     pub fn is_paused(&self) -> bool {
@@ -321,9 +336,7 @@ impl Player {
 
     pub fn stop(&self) {
         self.controls.stopped.store(true, Ordering::Release);
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
-        }
+        self.wake_worker();
     }
 
     /// Whether a stop was requested, even if the workers are still exiting.
@@ -339,6 +352,7 @@ impl Player {
             self.controls
                 .volume
                 .store(volume.to_bits(), Ordering::Relaxed);
+            self.controls.wake();
         }
     }
 
@@ -349,14 +363,11 @@ impl Player {
     /// Takes effect from the next PipeWire buffer. None (or a flat equalizer)
     /// is an exact bypass.
     pub fn set_equalizer(&self, eq: Option<Equalizer>) {
-        *self
-            .controls
-            .equalizer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = eq;
+        *lock(&self.controls.equalizer) = eq;
         self.controls
             .equalizer_version
             .fetch_add(1, Ordering::Release);
+        self.controls.wake();
     }
 
     /// Source frames handed to PipeWire since open. Updated once per graph
@@ -383,14 +394,7 @@ impl Player {
         let exited = self.worker.as_ref().is_none_or(|w| w.is_finished());
         match self.controls.outcome.load(Ordering::Acquire) {
             FINISHED => PlayerState::Finished,
-            FAILED => PlayerState::Failed(
-                self.controls
-                    .failure
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .unwrap_or_default(),
-            ),
+            FAILED => PlayerState::Failed(lock(&self.controls.failure).clone().unwrap_or_default()),
             // A panicking worker never records an outcome.
             _ if exited => PlayerState::Failed(Error::Worker.to_string()),
             _ if self.is_paused() => PlayerState::Paused,
@@ -403,9 +407,7 @@ impl Player {
     /// so return the number of frames submitted before the pause.
     pub fn wait(mut self) -> Result<u64> {
         self.controls.waiting.store(true, Ordering::Release);
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
-        }
+        self.wake_worker();
         self.join()?;
         Ok(self.submitted_frames())
     }

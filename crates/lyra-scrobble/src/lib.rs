@@ -176,8 +176,8 @@ impl Scrobbler {
             let backoff_dirty = runtime.queue.attempt != 0 || runtime.queue.next_attempt_unix != 0;
             runtime.queue.attempt = 0;
             runtime.queue.next_attempt_unix = 0;
-            if backoff_dirty && let Err(err) = queue::save(&self.inner.queue_path, &runtime.queue) {
-                log::warn!("scrobble queue save failed: {err}");
+            if backoff_dirty {
+                self.save_queue(&runtime.queue);
             }
         }
         Ok(key)
@@ -195,10 +195,7 @@ impl Scrobbler {
         if artist.is_empty() || title.is_empty() {
             return;
         }
-        let Some(session) = lock(&self.inner.session)
-            .clone()
-            .filter(|key| !key.is_empty())
-        else {
+        let Some(session) = self.active_session() else {
             log::debug!("now playing skipped: not signed in");
             return;
         };
@@ -247,12 +244,30 @@ impl Scrobbler {
     /// (the position returns to the start after the track reached its end) starts a new play
     /// that can count again. The scrobble timestamp is when playback of that play started.
     pub fn tick(&self, track: Option<&Track>, status: &PlayerStatus) {
+        let Some(track) =
+            track.filter(|t| !t.artist.trim().is_empty() && !t.title.trim().is_empty())
+        else {
+            lock(&self.inner.runtime).play = Default::default();
+            return;
+        };
         let now = self.inner.clock.instant();
         let unix = self.inner.clock.unix_secs();
         let mut runtime = lock(&self.inner.runtime);
-        let fresh = play::observe(&mut runtime.play, track, status, now, unix);
+        let fresh = play::observe(&mut runtime.play, Some(track), status, now, unix);
         if let Some(item) = fresh {
             self.enqueue(&mut runtime, item);
+        }
+    }
+
+    fn active_session(&self) -> Option<String> {
+        lock(&self.inner.session)
+            .clone()
+            .filter(|key| !key.is_empty())
+    }
+
+    fn save_queue(&self, queue: &QueueFile) {
+        if let Err(err) = queue::save(&self.inner.queue_path, queue) {
+            log::warn!("scrobble queue save failed: {err}");
         }
     }
 
@@ -262,9 +277,7 @@ impl Scrobbler {
                 "queued a scrobble ({} waiting)",
                 runtime.queue.scrobbles.len()
             );
-            if let Err(err) = queue::save(&self.inner.queue_path, &runtime.queue) {
-                log::warn!("scrobble queue save failed: {err}");
-            }
+            self.save_queue(&runtime.queue);
         }
     }
 
@@ -281,10 +294,7 @@ impl Scrobbler {
 
     /// Returns whether another batch may be waiting after a successful submit.
     fn flush_batch(&self) -> bool {
-        let Some(session) = lock(&self.inner.session)
-            .clone()
-            .filter(|key| !key.is_empty())
-        else {
+        let Some(session) = self.active_session() else {
             log::debug!("scrobble flush skipped: not signed in");
             return false;
         };
@@ -296,8 +306,8 @@ impl Scrobbler {
             }
             let expired = queue::drop_expired(&mut runtime.queue, now);
             if runtime.queue.next_attempt_unix > now || runtime.queue.scrobbles.is_empty() {
-                if expired && let Err(err) = queue::save(&self.inner.queue_path, &runtime.queue) {
-                    log::warn!("scrobble queue save failed: {err}");
+                if expired {
+                    self.save_queue(&runtime.queue);
                 }
                 return false;
             }
@@ -332,9 +342,7 @@ impl Scrobbler {
         runtime.queue.next_attempt_unix = 0;
         runtime.session_invalid = false;
         let more = !runtime.queue.scrobbles.is_empty();
-        if let Err(err) = queue::save(&self.inner.queue_path, &runtime.queue) {
-            log::warn!("scrobble queue save failed: {err}");
-        }
+        self.save_queue(&runtime.queue);
         more
     }
 
@@ -345,10 +353,8 @@ impl Scrobbler {
                 // Hold in this process until re-auth. Do not persist the hold, so a restart
                 // with a replacement key can flush.
                 runtime.session_invalid = true;
-                if expired
-                    && let Err(save_err) = queue::save(&self.inner.queue_path, &runtime.queue)
-                {
-                    log::warn!("scrobble queue save failed: {save_err}");
+                if expired {
+                    self.save_queue(&runtime.queue);
                 }
             }
             other => {
@@ -357,9 +363,7 @@ impl Scrobbler {
                     queue::backoff_secs(runtime.queue.attempt, error::is_rate_limited(other));
                 runtime.queue.attempt = runtime.queue.attempt.saturating_add(1);
                 runtime.queue.next_attempt_unix = now.saturating_add(wait);
-                if let Err(save_err) = queue::save(&self.inner.queue_path, &runtime.queue) {
-                    log::warn!("scrobble queue save failed: {save_err}");
-                }
+                self.save_queue(&runtime.queue);
             }
         }
     }

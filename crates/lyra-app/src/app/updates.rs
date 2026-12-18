@@ -24,6 +24,7 @@ pub enum UpdateUi {
     Failed(String),
 }
 
+#[derive(Default)]
 pub struct UpdateState {
     pub ui: UpdateUi,
     pub install: Install,
@@ -31,17 +32,6 @@ pub struct UpdateState {
     next_check: f64,
     /// The release a toast already announced, so a recheck does not repeat it.
     announced: Option<String>,
-}
-
-impl Default for UpdateState {
-    fn default() -> Self {
-        UpdateState {
-            ui: UpdateUi::Idle,
-            install: Install::Unmanaged,
-            next_check: 0.0,
-            announced: None,
-        }
-    }
 }
 
 impl Lyra {
@@ -53,11 +43,29 @@ impl Lyra {
         if !self.updates_enabled() {
             return;
         }
-        self.update.install = Install::detect();
-        log::info!("update: install kind {:?}", self.update.install);
-        if self.auto_update_check {
-            self.check_updates(false);
+        let check = self.auto_update_check;
+        if check {
+            self.update.next_check = self.clock + RECHECK_SECS;
+            self.update.ui = UpdateUi::Checking;
         }
+        // Detect install layout (touches disk via canonicalize/tempfile) off the UI thread.
+        self.spawn(
+            "boot updates",
+            move |_| {
+                let install = Install::detect();
+                log::info!("update: install kind {install:?}");
+                let result = check.then(update::check);
+                (install, result)
+            },
+            |s, (install, result)| {
+                s.update.install = install;
+                if let Some(result) = result {
+                    s.finish_update_check(false, result);
+                    return true;
+                }
+                false
+            },
+        );
     }
 
     /// The Check Now button.
@@ -82,30 +90,34 @@ impl Lyra {
             "check for updates",
             |_| update::check(),
             move |s, result| {
-                s.update.ui = match result {
-                    Ok(Some(release)) => {
-                        if s.update.announced.as_deref() != Some(release.version.as_str()) {
-                            s.update.announced = Some(release.version.clone());
-                            s.toast = Some(Toast {
-                                text: format!(
-                                    "Lyra {} is available. Update it in Settings.",
-                                    release.version
-                                ),
-                                until: s.clock + 6.0,
-                            });
-                        }
-                        UpdateUi::Available(release)
-                    }
-                    Ok(None) => UpdateUi::UpToDate,
-                    Err(msg) if manual => UpdateUi::Failed(msg),
-                    Err(msg) => {
-                        log::info!("update check: {msg}");
-                        UpdateUi::Idle
-                    }
-                };
+                s.finish_update_check(manual, result);
                 true
             },
         );
+    }
+
+    fn finish_update_check(&mut self, manual: bool, result: Result<Option<Release>, String>) {
+        self.update.ui = match result {
+            Ok(Some(release)) => {
+                if self.update.announced.as_deref() != Some(release.version.as_str()) {
+                    self.update.announced = Some(release.version.clone());
+                    self.toast = Some(Toast {
+                        text: format!(
+                            "Lyra {} is available. Update it in Settings.",
+                            release.version
+                        ),
+                        until: self.clock + 6.0,
+                    });
+                }
+                UpdateUi::Available(release)
+            }
+            Ok(None) => UpdateUi::UpToDate,
+            Err(msg) if manual => UpdateUi::Failed(msg),
+            Err(msg) => {
+                log::info!("update check: {msg}");
+                UpdateUi::Idle
+            }
+        };
     }
 
     pub fn install_update(&mut self) {

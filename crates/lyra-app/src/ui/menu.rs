@@ -2,16 +2,18 @@
 //! Favourite, Go to Album/Artist, and Move Up/Down in playlists you can reorder. macOS and
 //! Windows show the system menu; elsewhere a Liquid Glass menu anchored to the "…" button.
 
+use std::rc::Rc;
+
 use lyra_core::Track;
-use rune::{Align, Color, Drag, El, Phase, PopupItem, PopupMenu, Side, Tx, col, el, row, text};
+use rune::{Color, Drag, El, Phase, PopupItem, PopupMenu, Tx, col, el};
 
 use crate::app::downloads::downloadable_song;
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
 use crate::queue::{QueueEdit, Start};
 use crate::share;
-use crate::theme::{self, Theme};
-use crate::ui::kit::{Tint, glass, ic};
+use crate::theme::Theme;
+use crate::ui::kit::{self, ic};
 
 /// What a menu acts on.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,11 +68,7 @@ pub enum Line {
 }
 
 fn item(id: &'static str, title: impl Into<String>) -> Line {
-    Line::Item {
-        id,
-        title: title.into(),
-        enabled: true,
-    }
+    item_if(id, title, true)
 }
 
 fn item_if(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
@@ -78,6 +76,30 @@ fn item_if(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
         id,
         title: title.into(),
         enabled,
+    }
+}
+
+fn fav_item(s: &Lyra, track: &Track) -> Line {
+    item_if(
+        "fav",
+        if s.is_favorite(track) {
+            "Undo Favourite"
+        } else {
+            "Favourite"
+        },
+        s.can_favorite(track),
+    )
+}
+
+fn push_nav_links(v: &mut Vec<Line>, track: &Track) {
+    if track.album_id.is_some() || track.artist_id.is_some() {
+        v.push(Line::Sep);
+    }
+    if track.album_id.is_some() {
+        v.push(item("album", "Go to Album"));
+    }
+    if track.artist_id.is_some() {
+        v.push(item("artist", "Go to Artist"));
     }
 }
 
@@ -105,7 +127,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             ];
         }
         MenuTarget::Track { track, playlist } => {
-            let mut v = Vec::new();
+            let mut v = Vec::with_capacity(14);
             if track.playable() {
                 let queueable = s.queue.station().is_none();
                 v.extend([
@@ -114,37 +136,25 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     Line::Sep,
                 ]);
             }
-            v.push(item_if(
-                "fav",
-                if s.is_favorite(track) {
-                    "Undo Favourite"
-                } else {
-                    "Favourite"
-                },
-                s.can_favorite(track),
-            ));
+            v.push(fav_item(s, track));
             if track.playable() {
                 v.push(item("station", "Create Station"));
             }
-            if track.album_id.is_some() || track.artist_id.is_some() {
-                v.push(Line::Sep);
-            }
-            if track.album_id.is_some() {
-                v.push(item("album", "Go to Album"));
-            }
-            if track.artist_id.is_some() {
-                v.push(item("artist", "Go to Artist"));
-            }
-            v.push(Line::Sep);
-            v.push(item("add", "Add to Playlist"));
-            v.push(item("info", "Get Info"));
+            push_nav_links(&mut v, track);
+            v.extend([
+                Line::Sep,
+                item("add", "Add to Playlist"),
+                item("info", "Get Info"),
+            ]);
             if let Some((pid, i)) = playlist
                 && s.can_reorder(pid)
             {
                 let n = playlist_len(s, pid);
-                v.push(Line::Sep);
-                v.push(item_if("up", "Move Up", *i > 0));
-                v.push(item_if("down", "Move Down", i + 1 < n));
+                v.extend([
+                    Line::Sep,
+                    item_if("up", "Move Up", *i > 0),
+                    item_if("down", "Move Down", i + 1 < n),
+                ]);
             }
             push_library_share(
                 &mut v,
@@ -165,11 +175,9 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 item("station", "Create Station"),
             ];
             if ready.is_some_and(|a| a.artist_id.is_some()) {
-                v.push(Line::Sep);
-                v.push(item("artist", "Go to Artist"));
+                v.extend([Line::Sep, item("artist", "Go to Artist")]);
             }
-            v.push(Line::Sep);
-            v.push(item("add", "Add to Playlist"));
+            v.extend([Line::Sep, item("add", "Add to Playlist")]);
             push_library_share(&mut v, s.album_id_in_library(id), !id.trim().is_empty());
             v
         }
@@ -186,19 +194,20 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 .and_then(Load::ready)
                 .is_some_and(|p| p.is_library);
             if library {
-                v.push(Line::Sep);
-                v.push(item(
-                    "pin",
-                    if s.is_playlist_pinned(id) {
-                        "Unpin Playlist"
-                    } else {
-                        "Pin Playlist"
-                    },
-                ));
+                v.extend([
+                    Line::Sep,
+                    item(
+                        "pin",
+                        if s.is_playlist_pinned(id) {
+                            "Unpin Playlist"
+                        } else {
+                            "Pin Playlist"
+                        },
+                    ),
+                ]);
             }
             if s.has_custom_order(id) {
-                v.push(Line::Sep);
-                v.push(item("reset", "Restore Apple Music Order"));
+                v.extend([Line::Sep, item("reset", "Restore Apple Music Order")]);
             }
             push_library_share(&mut v, s.playlist_id_in_library(id), !id.trim().is_empty());
             v
@@ -218,26 +227,12 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 },
             )];
             if let Some(track) = &s.now {
-                v.push(item("now-playing", "Full-Screen Now Playing"));
-                v.push(Line::Sep);
-                v.push(item_if(
-                    "fav",
-                    if s.is_favorite(track) {
-                        "Undo Favourite"
-                    } else {
-                        "Favourite"
-                    },
-                    s.can_favorite(track),
-                ));
-                if track.album_id.is_some() || track.artist_id.is_some() {
-                    v.push(Line::Sep);
-                }
-                if track.album_id.is_some() {
-                    v.push(item("album", "Go to Album"));
-                }
-                if track.artist_id.is_some() {
-                    v.push(item("artist", "Go to Artist"));
-                }
+                v.extend([
+                    item("now-playing", "Full-Screen Now Playing"),
+                    Line::Sep,
+                    fav_item(s, track),
+                ]);
+                push_nav_links(&mut v, track);
             }
             v
         }
@@ -260,17 +255,26 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             MenuTarget::Track { track, .. } => downloadable_song(track),
             MenuTarget::Album(id) => s
                 .albums
-                .values()
-                .filter_map(Load::ready)
-                .any(|album| &album.id == id && album.tracks.iter().any(downloadable_song)),
-            MenuTarget::Playlist(id) => {
-                s.playlists
-                    .values()
-                    .filter_map(Load::ready)
-                    .any(|playlist| {
-                        &playlist.id == id && playlist.tracks.iter().any(downloadable_song)
-                    })
-            }
+                .get(id)
+                .and_then(Load::ready)
+                .or_else(|| {
+                    s.albums
+                        .values()
+                        .filter_map(Load::ready)
+                        .find(|album| &album.id == id)
+                })
+                .is_some_and(|album| album.tracks.iter().any(downloadable_song)),
+            MenuTarget::Playlist(id) => s
+                .playlists
+                .get(id)
+                .and_then(Load::ready)
+                .or_else(|| {
+                    s.playlists
+                        .values()
+                        .filter_map(Load::ready)
+                        .find(|playlist| &playlist.id == id)
+                })
+                .is_some_and(|playlist| playlist.tracks.iter().any(downloadable_song)),
             _ => true,
         };
         if downloading || ready || stored.is_some() {
@@ -289,6 +293,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
     }
     lines
 }
+
 /// "Add to Library" only when the resource is not already in the library.
 /// "Copy Link" is always offered. Apple documents no remove-from-library call.
 fn push_library_share(v: &mut Vec<Line>, in_library: bool, can_add: bool) {
@@ -400,12 +405,12 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
             s.open_track_info((**track).clone());
         }
         ("artist", MenuTarget::Album(a)) => {
-            let artist = s
+            if let Some(a) = s
                 .albums
                 .get(a)
                 .and_then(Load::ready)
-                .and_then(|a| a.artist_id.clone());
-            if let Some(a) = artist {
+                .and_then(|a| a.artist_id.clone())
+            {
                 s.go(Page::Artist(a));
             }
         }
@@ -430,13 +435,9 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
                 .as_ref()
                 .map(|menu| menu.anchor.clone())
                 .unwrap_or_default();
-            let tracks = tracks_for(s, target);
-            s.open_add_playlist(anchor, tracks);
+            s.open_add_playlist(anchor, tracks_for(s, target));
         }
-        ("add-new", target) => {
-            let tracks = tracks_for(s, target);
-            s.open_new_playlist(tracks);
-        }
+        ("add-new", target) => s.open_new_playlist(tracks_for(s, target)),
         (id, target) if id.starts_with("add:") => {
             let pid = id["add:".len()..].to_string();
             let tracks = tracks_for(s, target);
@@ -473,25 +474,29 @@ pub fn open(s: &mut Lyra, tx: &mut Tx, target: MenuTarget, anchor: String) {
     });
 }
 
+fn song_share_url(storefront: &str, track: &Track) -> Option<String> {
+    share::song_link(
+        storefront,
+        &track.id,
+        &track.title,
+        track.album_id.as_deref(),
+        &track.album,
+        track.is_music_video,
+    )
+}
+
 fn share_url(s: &Lyra, target: &MenuTarget) -> Option<String> {
     let storefront = s.settings.creds.storefront.as_str();
     match target {
         MenuTarget::Queue { .. } => None,
-        MenuTarget::Track { track, .. } => share::song_link(
-            storefront,
-            &track.id,
-            &track.title,
-            track.album_id.as_deref(),
-            &track.album,
-            track.is_music_video,
-        ),
+        MenuTarget::Track { track, .. } => song_share_url(storefront, track),
+        MenuTarget::Player => song_share_url(storefront, s.now.as_ref()?),
         MenuTarget::Album(id) => {
             let title = s
                 .albums
                 .get(id)
                 .and_then(Load::ready)
-                .map(|album| album.title.as_str())
-                .unwrap_or("");
+                .map_or("", |a| a.title.as_str());
             share::album_link(storefront, id, title)
         }
         MenuTarget::Playlist(id) => {
@@ -499,8 +504,7 @@ fn share_url(s: &Lyra, target: &MenuTarget) -> Option<String> {
                 .playlists
                 .get(id)
                 .and_then(Load::ready)
-                .map(|playlist| playlist.title.as_str())
-                .unwrap_or("");
+                .map_or("", |p| p.title.as_str());
             share::playlist_link(storefront, id, title)
         }
         MenuTarget::Artist(id) => {
@@ -508,26 +512,13 @@ fn share_url(s: &Lyra, target: &MenuTarget) -> Option<String> {
                 .artists
                 .get(id)
                 .and_then(Load::ready)
-                .map(|artist| artist.name.as_str())
-                .unwrap_or("");
+                .map_or("", |a| a.name.as_str());
             share::artist_link(storefront, id, name)
-        }
-        MenuTarget::Player => {
-            let track = s.now.as_ref()?;
-            share::song_link(
-                storefront,
-                &track.id,
-                &track.title,
-                track.album_id.as_deref(),
-                &track.album,
-                track.is_music_video,
-            )
         }
     }
 }
 
 /// The round "…" button. `key` must be unique in the window: the menu hangs from it.
-/// `ink` is the icon colour, `t.text2` on a page and white over Now Playing's artwork.
 pub fn more_button(
     key: String,
     label: &str,
@@ -536,8 +527,20 @@ pub fn more_button(
     ink: Color,
     t: Theme,
 ) -> El {
-    let anchor = key.clone();
-    el().key(key)
+    more_button_rc(Rc::from(key), label, size, Rc::new(target), ink, t)
+}
+
+/// Same as [`more_button`], sharing a pre-allocated key & target to avoid cloning `Track`s per row.
+pub fn more_button_rc(
+    key: Rc<str>,
+    label: &str,
+    size: f32,
+    target: Rc<MenuTarget>,
+    ink: Color,
+    t: Theme,
+) -> El {
+    let anchor = Rc::clone(&key);
+    el().key(&*key)
         .size(size, size)
         .radius(size / 2.0)
         .center()
@@ -547,70 +550,39 @@ pub fn more_button(
         .label(label)
         .focusable(true)
         .on_press(move |s: &mut Lyra, tx: &mut Tx| {
-            open(s, tx, target.clone(), anchor.clone());
+            open(s, tx, (*target).clone(), anchor.to_string());
         })
         .child(ic(&icons::MORE, size * 0.55, ink))
 }
 
 /// The in-app menu, mounted at the window root so no page clips it.
 pub fn popover(s: &Lyra, m: &OpenMenu, t: Theme) -> El {
-    let mut list = col().key("menu-items").w(236.0).px(5.0).pt(5.0).pb(5.0);
+    let target = Rc::new(m.target.clone());
+    let mut list = col().key("menu-items").w(236.0).px(5.0).py(5.0);
     for line in lines(s, &m.target) {
         list = list.child(match line {
-            Line::Sep => el()
-                .w_full()
-                .pt(4.0)
-                .pb(4.0)
-                .px(10.0)
-                .child(el().w_full().h(t.hair).fill(t.sep)),
+            Line::Sep => kit::padded_divider(10.0, 4.0, t.sep, t),
             Line::Item { id, title, enabled } => {
-                let target = m.target.clone();
-                let mut r = row()
-                    .key(format!("menu-{id}"))
-                    .w_full()
-                    .h(26.0)
-                    .px(10.0)
-                    .radius(6.0)
-                    .center_y()
-                    .role("menuitem")
-                    .label(title.as_str())
-                    .focusable(enabled)
-                    .disabled(!enabled)
-                    .child({
-                        let label = text(title)
-                            .font(theme::BODY)
-                            .color(if enabled { t.text } else { t.text3 })
-                            .group_color(Color::WHITE)
-                            .truncate();
-                        if id == "add" { label.grow(1.0) } else { label }
-                    });
-                if id == "add" {
-                    r = r.child(
-                        text("›")
-                            .font(theme::BODY)
-                            .color(t.text3)
-                            .group_color(Color::WHITE),
-                    );
-                }
-                if enabled {
-                    r = r.hover_group().hover(t.accent).press(t.accent).on_press(
-                        move |s: &mut Lyra, tx: &mut Tx| {
-                            // "Add to Playlist" reads the anchor off the open menu.
-                            if id != "add" {
-                                s.menu = None;
-                            }
-                            run(s, tx, &target, id);
-                        },
-                    );
-                }
-                r
+                let target = Rc::clone(&target);
+                kit::menu_row(
+                    &format!("menu-{id}"),
+                    &title,
+                    enabled,
+                    26.0,
+                    (id == "add").then_some("›"),
+                    t,
+                    move |s: &mut Lyra, tx: &mut Tx| {
+                        // "Add to Playlist" reads the anchor off the open menu.
+                        if id != "add" {
+                            s.menu = None;
+                        }
+                        run(s, tx, &target, id);
+                    },
+                )
             }
         });
     }
-    glass(list.key("menu").role("menu"), 10.0, Tint::Panel, t)
-        .anchored(m.anchor.clone(), Side::Bottom, Align::End, 4.0)
-        .modal(true, |s: &mut Lyra| s.menu = None)
-        .on_escape(|s: &mut Lyra, _| s.menu = None)
+    kit::menu_popover(list, "menu", None, m.anchor.clone(), t, |s| s.menu = None)
 }
 
 /// The grip that drags playlist row `i` into a new place (`row_h` tall rows).

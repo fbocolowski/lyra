@@ -2113,7 +2113,6 @@ dependencies = [
  "jiff",
  "log",
  "lyra-core",
- "regex",
  "serde",
  "serde_json",
  "sha2",

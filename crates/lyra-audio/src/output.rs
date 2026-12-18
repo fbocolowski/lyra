@@ -1,4 +1,4 @@
-use crate::{Controls, Decoder, EqFilter, Equalizer, Error, Output, Result, devices, volume};
+use crate::{Controls, Decoder, EqFilter, Equalizer, Error, Output, Result, devices, lock, volume};
 use pipewire as pw;
 use pw::{
     loop_::Timeout,
@@ -41,25 +41,53 @@ const ERR_CLOCK: u8 = 2;
 const ERR_PLANE: u8 = 3;
 const ERR_UNMAPPED: u8 = 4;
 
-fn error_message(code: u8) -> Option<&'static str> {
-    match code {
-        ERR_FORMAT => Some("unexpected negotiated PCM format"),
-        ERR_CLOCK => Some("graph rate differs from the source rate"),
-        ERR_PLANE => Some("missing output plane"),
-        ERR_UNMAPPED => Some("unmapped output buffer"),
-        _ => None,
+struct ResetOnDrop<'a, T>(&'a std::sync::Mutex<Option<T>>);
+
+impl<T> Drop for ResetOnDrop<'_, T> {
+    fn drop(&mut self) {
+        *lock(self.0) = None;
+    }
+}
+
+fn write_chunk(data: &mut spa::buffer::Data, chunk_size: u32) {
+    let chunk = data.chunk_mut();
+    *chunk.offset_mut() = 0;
+    *chunk.stride_mut() = STRIDE as i32;
+    *chunk.size_mut() = chunk_size;
+}
+
+/// Shared progress flags between the decode producer and PipeWire output thread.
+struct FeedSync {
+    done: AtomicBool,
+    has_audio: AtomicBool,
+    prefill_ready: AtomicBool,
+    pw_thread: thread::Thread,
+}
+
+impl FeedSync {
+    fn new(has_carry: bool) -> Arc<Self> {
+        Arc::new(Self {
+            done: AtomicBool::new(false),
+            has_audio: AtomicBool::new(has_carry),
+            prefill_ready: AtomicBool::new(false),
+            pw_thread: thread::current(),
+        })
+    }
+
+    fn signal_ready(&self, controls: &Controls) {
+        self.prefill_ready.store(true, Ordering::Release);
+        controls.wake();
+        self.pw_thread.unpark();
     }
 }
 
 /// Target ~21 ms per PipeWire quantum at every sample rate so 96/192 kHz streams
 /// do not default to 2–5 ms quantums and stutter under UI or OS load.
 fn latency_frames(rate: u32) -> u32 {
-    if rate > 96_000 {
-        4096
-    } else if rate > 48_000 {
-        2048
-    } else {
-        1024
+    match rate {
+        96_001.. => 4096,
+        48_001.. => 2048,
+        _ => 1024,
     }
 }
 
@@ -97,6 +125,16 @@ enum Fed {
     Rate(Decoder, Vec<[i32; 2]>),
 }
 
+fn error_message(code: u8) -> Option<&'static str> {
+    match code {
+        ERR_FORMAT => Some("unexpected negotiated PCM format"),
+        ERR_CLOCK => Some("graph rate differs from the source rate"),
+        ERR_PLANE => Some("missing output plane"),
+        ERR_UNMAPPED => Some("unmapped output buffer"),
+        _ => None,
+    }
+}
+
 /// Plays `decoder` at `rate` until the track ends or a handoff changes the rate.
 fn play_at_rate(
     decoder: Decoder,
@@ -109,36 +147,42 @@ fn play_at_rate(
     // Four seconds of stereo frames, independent of track duration. Using stereo
     // frames as the element type guarantees frame alignment on every transfer.
     let (writer, reader) = RingBuffer::<[i32; 2]>::new(rate as usize * BUFFER_SECONDS);
-    let done = Arc::new(AtomicBool::new(false));
+    let sync = FeedSync::new(!carry.is_empty());
     thread::scope(|scope| {
-        let finished = done.clone();
-        let (ready, start) = std::sync::mpsc::channel();
+        let feed_sync = sync.clone();
         let worker = match thread::Builder::new()
             .name("lyra-decode".into())
             // Streamed packets decrypt on this thread inside FairPlay's native code.
             .stack_size(lyra_fairplay::FFI_STACK_SIZE)
             .spawn_scoped(scope, move || {
-                let result = feed(decoder, writer, controls, carry, first, rate, ready);
-                finished.store(true, Ordering::Release);
+                *lock(&controls.decode_thread) = Some(thread::current());
+                let _guard = ResetOnDrop(&controls.decode_thread);
+                let result = feed(decoder, writer, controls, carry, first, rate, &feed_sync);
+                feed_sync.done.store(true, Ordering::Release);
+                feed_sync.signal_ready(controls);
                 result
             }) {
             Ok(worker) => worker,
             Err(e) => return (Err(e.into()), Ok(())),
         };
-        // A short track, error or panic drops the sender before reaching
-        // prefill. In that case render whatever the decoder did produce.
-        let _ = start.recv();
-        let result = if controls.stopped.load(Ordering::Acquire) || reader.is_empty() {
+        let result = if controls.stopped.load(Ordering::Acquire) {
             drop(reader);
             Ok(())
         } else {
-            render(rate, output, reader, done, controls)
+            render(rate, output, reader, sync, controls)
         };
         // The consumer is gone. Wake a full-ring producer immediately on skip.
         worker.thread().unpark();
         let fed = worker.join().map_err(|_| Error::Worker).and_then(|r| r);
         (fed, result)
     })
+}
+
+/// Two PipeWire quantums (~42 ms), capped at 125 ms: fast startup without underruns.
+fn prefill_frames(rate: u32) -> usize {
+    (latency_frames(rate) as usize * 2)
+        .min(rate as usize / 8)
+        .max(1)
 }
 
 fn feed(
@@ -148,12 +192,13 @@ fn feed(
     carry: Vec<[i32; 2]>,
     first: bool,
     rate: u32,
-    ready: std::sync::mpsc::Sender<()>,
+    sync: &FeedSync,
 ) -> Result<Fed> {
     let mut any = !first;
     let mut prefill = Prefill {
-        left: (rate as usize / 8).max(1),
-        ready,
+        left: prefill_frames(rate),
+        sent_any: !carry.is_empty(),
+        sync,
     };
     if !push(&mut writer, &carry, controls, &mut prefill) {
         return Ok(Fed::End);
@@ -179,40 +224,47 @@ fn feed(
     Ok(Fed::End)
 }
 
-/// Wake the output worker once 125 ms of PCM is ready. Nothing in the
-/// realtime callback touches this channel.
-struct Prefill {
+/// Wake the output worker once two quantums of PCM are ready. Nothing in the
+/// realtime callback touches this state.
+struct Prefill<'a> {
     left: usize,
-    ready: std::sync::mpsc::Sender<()>,
+    sent_any: bool,
+    sync: &'a FeedSync,
 }
 
 /// Pushes every frame, waiting for room. False once playback stopped.
 fn push(
     writer: &mut Producer<[i32; 2]>,
-    frames: &[[i32; 2]],
+    mut remaining: &[[i32; 2]],
     controls: &Controls,
-    prefill: &mut Prefill,
+    prefill: &mut Prefill<'_>,
 ) -> bool {
-    let mut remaining = frames;
     while !remaining.is_empty() {
         if controls.stopped.load(Ordering::Acquire) || writer.is_abandoned() {
             return false;
         }
         let before = remaining.len();
         (_, remaining) = writer.push_partial_slice(remaining);
-        if prefill.left > 0 {
-            prefill.left = prefill.left.saturating_sub(before - remaining.len());
-            if prefill.left == 0 {
-                let _ = prefill.ready.send(());
+        let written = before - remaining.len();
+        if written > 0 {
+            if !prefill.sent_any {
+                prefill.sent_any = true;
+                prefill.sync.has_audio.store(true, Ordering::Release);
+            }
+            if prefill.left > 0 {
+                prefill.left = prefill.left.saturating_sub(written);
+                if prefill.left == 0 {
+                    prefill.sync.signal_ready(controls);
+                }
             }
         }
         if !remaining.is_empty() {
-            // With four seconds queued we can refill in batches. A paused
-            // stream consumes nothing, and resume starts with the ring full.
+            // With four seconds queued we can refill in batches. While paused,
+            // resume()/stop() unpark this thread immediately.
             let ms = if controls.paused.load(Ordering::Acquire) {
-                200
+                1000
             } else {
-                40
+                100
             };
             thread::park_timeout(Duration::from_millis(ms));
         }
@@ -231,11 +283,11 @@ struct RenderState {
     /// Silent buffers queued since `hold` was set.
     held: AtomicU32,
     underruns: AtomicU32,
-    done: Arc<AtomicBool>,
+    sync: Arc<FeedSync>,
 }
 
 impl RenderState {
-    fn new(done: Arc<AtomicBool>) -> Self {
+    fn new(sync: Arc<FeedSync>) -> Self {
         Self {
             frames: AtomicU64::new(0),
             ended: AtomicBool::new(false),
@@ -244,7 +296,7 @@ impl RenderState {
             hold: AtomicBool::new(false),
             held: AtomicU32::new(0),
             underruns: AtomicU32::new(0),
-            done,
+            sync,
         }
     }
 
@@ -367,27 +419,20 @@ impl Routes {
 fn render(
     rate: u32,
     output: Output,
-    reader: Consumer<[i32; 2]>,
-    done: Arc<AtomicBool>,
+    mut reader: Consumer<[i32; 2]>,
+    sync: Arc<FeedSync>,
     controls: &Controls,
 ) -> Result<()> {
-    let mut reader = reader;
     let mut current = output.clone();
     loop {
         let Some((description, remaining)) =
-            render_stream(rate, current, reader, done.clone(), controls)?
+            render_stream(rate, current, reader, sync.clone(), controls)?
         else {
             return Ok(());
         };
         reader = remaining;
-        {
-            let mut reason = controls
-                .disconnected
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *reason = Some(description);
-            controls.paused.store(true, Ordering::Release);
-        }
+        *lock(&controls.disconnected) = Some(description);
+        controls.paused.store(true, Ordering::Release);
         (controls.notify)();
         while controls.paused.load(Ordering::Acquire) && !controls.stopped.load(Ordering::Acquire) {
             if controls.waiting.load(Ordering::Acquire) {
@@ -414,13 +459,12 @@ fn render(
 
 type Interrupted = (String, Consumer<[i32; 2]>);
 
-fn render_stream(
-    rate: u32,
-    output: Output,
-    reader: Consumer<[i32; 2]>,
-    done: Arc<AtomicBool>,
-    controls: &Controls,
-) -> Result<Option<Interrupted>> {
+fn connect_pipewire() -> Result<(
+    pw::main_loop::MainLoopRc,
+    pw::context::ContextRc,
+    pw::core::CoreRc,
+    pw::core::CoreRc,
+)> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -430,6 +474,36 @@ fn render_stream(
     // busy until the client-node replies over the same socket, deadlocking after
     // the first live update.
     let ctrl_core = context.connect_rc(None)?;
+    Ok((mainloop, context, core, ctrl_core))
+}
+
+fn render_stream(
+    rate: u32,
+    output: Output,
+    reader: Consumer<[i32; 2]>,
+    sync: Arc<FeedSync>,
+    controls: &Controls,
+) -> Result<Option<Interrupted>> {
+    let (mainloop, _context, core, ctrl_core) = match connect_pipewire() {
+        Ok(pw) => pw,
+        Err(err) => {
+            // Let decoder errors win if playback fails before any audio is produced.
+            while !sync.prefill_ready.load(Ordering::Acquire)
+                && !sync.done.load(Ordering::Acquire)
+                && !controls.stopped.load(Ordering::Acquire)
+            {
+                thread::park_timeout(Duration::from_millis(10));
+            }
+            if controls.stopped.load(Ordering::Acquire) || !sync.has_audio.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
+    let (wake_tx, wake_rx) = pw::channel::channel::<()>();
+    let _wake = wake_rx.attach(mainloop.loop_(), |_| {});
+    *lock(&controls.wake_tx) = Some(wake_tx);
+    let _wake_guard = ResetOnDrop(&controls.wake_tx);
     let strict_rate = output.strict_rate || output.exclusive;
     let mut props = properties! {
         "application.name" => "Lyra",
@@ -475,7 +549,7 @@ fn render_stream(
     eq.set(controls.equalizer().as_ref());
     let (mut eq_tx, eq_rx) = RingBuffer::<Option<Equalizer>>::new(16);
 
-    let shared = Arc::new(RenderState::new(done));
+    let shared = Arc::new(RenderState::new(sync));
     shared.frames.store(
         controls.submitted.load(Ordering::Acquire),
         Ordering::Relaxed,
@@ -560,24 +634,18 @@ fn render_stream(
                 // Pausing: PipeWire drops the buffers still queued when the
                 // stream goes inactive, so let those be silence.
                 dst[..n * STRIDE].fill(0);
-                let chunk = data.chunk_mut();
-                *chunk.offset_mut() = 0;
-                *chunk.stride_mut() = STRIDE as i32;
-                *chunk.size_mut() = chunk_size;
+                write_chunk(data, chunk_size);
                 s.held.fetch_add(1, Ordering::Release);
                 return;
             }
             let reader = rt.reader.as_mut().expect("reader lives until disconnect");
             let available = reader.slots();
-            let finished = s.done.load(Ordering::Acquire);
+            let finished = s.sync.done.load(Ordering::Acquire);
             if available < n && !finished {
                 // Transient decoder/network stall: output silence without consuming
                 // a partial quantum so we do not glitch mid-buffer or abort the track.
                 dst[..n * STRIDE].fill(0);
-                let chunk = data.chunk_mut();
-                *chunk.offset_mut() = 0;
-                *chunk.stride_mut() = STRIDE as i32;
-                *chunk.size_mut() = chunk_size;
+                write_chunk(data, chunk_size);
                 s.underruns.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -585,12 +653,9 @@ fn render_stream(
             // PipeWire can defer a short final chunk by a whole graph cycle.
             // Complete the last quantum with silence, outside the source frames.
             dst[written_frames * STRIDE..n * STRIDE].fill(0);
-            let chunk = data.chunk_mut();
-            *chunk.offset_mut() = 0;
-            *chunk.stride_mut() = STRIDE as i32;
-            *chunk.size_mut() = chunk_size;
+            write_chunk(data, chunk_size);
             s.frames.fetch_add(written_frames as u64, Ordering::Release);
-            if s.done.load(Ordering::Acquire) && reader.is_empty() {
+            if s.sync.done.load(Ordering::Acquire) && reader.is_empty() {
                 s.ended.store(true, Ordering::Release);
             }
         })
@@ -606,6 +671,7 @@ fn render_stream(
     let audio = shared.clone();
     let devices = devices::Found::watching(move |description| {
         audio.hold.store(true, Ordering::Release);
+        devices::invalidate_cache();
         let _ = loss.set(description);
     });
     let routes = Rc::new(RefCell::new(Routes {
@@ -662,6 +728,12 @@ fn render_stream(
         if controls.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }
+        if !active
+            && shared.sync.done.load(Ordering::Acquire)
+            && !shared.sync.has_audio.load(Ordering::Acquire)
+        {
+            return Ok(None);
+        }
         let id = stream.node_id();
         let routed = routes.borrow_mut().reconcile(id, &registry)?;
         if node.is_none()
@@ -690,7 +762,9 @@ fn render_stream(
         if version != eq_seen && eq_tx.push(controls.equalizer()).is_ok() {
             eq_seen = version;
         }
-        let play = ready && !controls.paused.load(Ordering::Acquire);
+        let prefilled = shared.sync.prefill_ready.load(Ordering::Acquire)
+            || shared.sync.done.load(Ordering::Acquire);
+        let play = ready && prefilled && !controls.paused.load(Ordering::Acquire);
         if !draining {
             if play {
                 // Keep the decoder and stream alive, withholding samples only
@@ -714,11 +788,14 @@ fn render_stream(
                 }
             }
         }
-        if mainloop
-            .loop_()
-            .iterate(Timeout::Finite(Duration::from_millis(20)))
-            < 0
-        {
+        // Control changes (stop/pause/resume/volume/EQ/prefill) wake the loop immediately via
+        // `wake_tx`, so an inactive paused loop needs only a slow fallback tick.
+        let poll = if active || !ready {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(250)
+        };
+        if mainloop.loop_().iterate(Timeout::Finite(poll)) < 0 {
             return Err(Error::Output("PipeWire loop failed".into()));
         }
         if let Some(description) = lost.get() {
@@ -762,16 +839,15 @@ fn render_pcm(reader: &mut Consumer<[i32; 2]>, eq: &mut EqFilter, dst: &mut [u8]
         return 0;
     };
     let (first, second) = chunk.as_slices();
-    let eq_active = !eq.is_bypassed();
     let (head, tail) = dst[..count * STRIDE].split_at_mut(first.len() * STRIDE);
     for (frames, output) in [(first, head), (second, tail)] {
-        for (&frame, slot) in frames.iter().zip(output.as_chunks_mut::<STRIDE>().0) {
-            let mut frame = frame;
-            if eq_active {
-                eq.process(&mut frame);
+        let slots = output.as_chunks_mut::<STRIDE>().0;
+        if eq.is_bypassed() {
+            for (&[l, r], slot) in frames.iter().zip(slots) {
+                *slot = (u64::from(l as u32) | (u64::from(r as u32) << 32)).to_le_bytes();
             }
-            let word = u64::from(frame[0] as u32) | (u64::from(frame[1] as u32) << 32);
-            *slot = word.to_le_bytes();
+        } else {
+            eq.process_to_le_bytes(frames, slots);
         }
     }
     chunk.commit_all();
@@ -804,21 +880,29 @@ mod tests {
     #[test]
     fn prefill_signals_once_even_when_a_block_is_larger_than_the_ring() {
         let (mut writer, mut reader) = RingBuffer::new(4);
-        let (ready, start) = std::sync::mpsc::channel();
         let controls = Controls::new(&Output::default());
-        let mut prefill = Prefill { left: 3, ready };
+        let sync = FeedSync::new(false);
+        let mut prefill = Prefill {
+            left: 3,
+            sent_any: false,
+            sync: &sync,
+        };
         assert!(push(&mut writer, &[[1; 2]; 2], &controls, &mut prefill));
-        assert!(start.try_recv().is_err());
+        assert!(sync.has_audio.load(Ordering::Acquire));
+        assert!(!sync.prefill_ready.load(Ordering::Acquire));
         thread::scope(|scope| {
             let worker = scope.spawn(|| push(&mut writer, &[[2; 2]; 5], &controls, &mut prefill));
-            let signalled = start.recv_timeout(Duration::from_secs(2)).is_ok();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !sync.prefill_ready.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "prefill did not signal");
+                thread::park_timeout(Duration::from_millis(5));
+            }
             reader.read_chunk(4).unwrap().commit_all();
             worker.thread().unpark();
             assert!(worker.join().unwrap());
-            assert!(signalled);
         });
         assert_eq!(reader.slots(), 3);
-        assert!(start.try_recv().is_err());
+        assert!(sync.prefill_ready.load(Ordering::Acquire));
     }
 
     #[test]
@@ -900,7 +984,7 @@ mod tests {
     #[test]
     fn outputting_silence_during_starvation_keeps_the_device_alive() {
         let controls = Controls::new(&Output::default());
-        let render = RenderState::new(Arc::new(AtomicBool::new(false)));
+        let render = RenderState::new(FeedSync::new(false));
         let mut underruns = 0;
         assert!(!render.report_progress(&controls, &mut underruns, 48_000));
         for n in 1..=3 {

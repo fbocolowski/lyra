@@ -2,7 +2,7 @@
 //! the latest release, then the discography shelves. Empty shelves are omitted.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use lyra_core::{Album, Artist, Track};
 use rune::tok::TextStyle;
@@ -21,6 +21,7 @@ const HERO_NAME_NARROW: TextStyle = TextStyle::new(32.0, 650.0).tracking(-0.6).l
 const LATEST_W: f32 = 208.0;
 
 /// Section titles that the page will actually draw, in order.
+#[cfg(test)]
 pub(crate) fn visible_sections(artist: &Artist) -> Vec<&'static str> {
     let mut sections = Vec::new();
     if !artist.top_songs.is_empty() {
@@ -50,7 +51,7 @@ pub(crate) fn visible_sections(artist: &Artist) -> Vec<&'static str> {
     if !artist.similar_artists.is_empty() {
         sections.push("Similar Artists");
     }
-    if about_visible(artist) {
+    if artist.bio.is_some() || !about_facts(artist).is_empty() {
         sections.push("About");
     }
     sections
@@ -83,31 +84,97 @@ pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, w: f32, t: Theme) ->
 fn ready(s: &Lyra, artist: &Artist, pad: f32, w: f32, t: Theme) -> El {
     let column_w = w + pad * 2.0;
     let mut sections = col().key("artist").w_full().px(pad).pt(28.0).gap(32.0);
-    let names = visible_sections(artist);
-    let mut index = 0;
     let mut n = 0usize;
-    while index < names.len() {
-        if names[index] == "Top Songs" || names[index] == "Latest Release" {
-            let mut show_songs = false;
-            let mut show_latest = false;
-            while index < names.len()
-                && (names[index] == "Top Songs" || names[index] == "Latest Release")
-            {
-                show_songs |= names[index] == "Top Songs";
-                show_latest |= names[index] == "Latest Release";
-                index += 1;
-            }
-            sections = sections.child(rise(top_block(s, artist, w, show_songs, show_latest, t), n));
-            n += 1;
-            continue;
-        }
-        let name = names[index];
-        index += 1;
-        if let Some(block) = section(s, artist, name, w, t) {
-            sections = sections.child(rise(block, n));
-            n += 1;
+    let mut push = |sections: &mut El, block: El| {
+        let prev = std::mem::replace(sections, el());
+        *sections = prev.child(rise(block, n));
+        n += 1;
+    };
+
+    let show_songs = !artist.top_songs.is_empty();
+    let show_latest = artist.latest_release.is_some();
+    if show_songs || show_latest {
+        push(
+            &mut sections,
+            top_block(s, artist, w, show_songs, show_latest, t),
+        );
+    }
+
+    let albums = studio_albums(artist);
+    if !albums.is_empty() {
+        push(
+            &mut sections,
+            pages::shelf_row(
+                s,
+                "artist-albums",
+                "Albums",
+                albums.into_iter().map(ItemRef::Album),
+                168.0,
+                w,
+                0,
+                t,
+            ),
+        );
+    }
+    for (key, title, list) in [
+        ("artist-singles", "Singles & EPs", &artist.singles),
+        ("artist-compilations", "Compilations", &artist.compilations),
+        ("artist-appears", "Appears On", &artist.appears_on),
+    ] {
+        if !list.is_empty() {
+            push(
+                &mut sections,
+                pages::shelf_row(
+                    s,
+                    key,
+                    title,
+                    list.iter().map(ItemRef::Album),
+                    168.0,
+                    w,
+                    0,
+                    t,
+                ),
+            );
         }
     }
+    if !artist.playlists.is_empty() {
+        push(
+            &mut sections,
+            pages::shelf_row(
+                s,
+                "artist-playlists",
+                "Artist Playlists",
+                artist.playlists.iter().map(ItemRef::Playlist),
+                168.0,
+                w,
+                0,
+                t,
+            ),
+        );
+    }
+    if !artist.music_videos.is_empty() {
+        push(&mut sections, videos(s, artist, w, t));
+    }
+    if !artist.similar_artists.is_empty() {
+        push(
+            &mut sections,
+            pages::shelf_row(
+                s,
+                "artist-similar",
+                "Similar Artists",
+                artist.similar_artists.iter().map(ItemRef::Artist),
+                132.0,
+                w,
+                0,
+                t,
+            ),
+        );
+    }
+    let facts = about_facts(artist);
+    if artist.bio.is_some() || !facts.is_empty() {
+        push(&mut sections, about(artist, &facts, t));
+    }
+
     col()
         .w_full()
         .child(hero(s, artist, column_w, pad, w, t))
@@ -126,9 +193,7 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, w: f32, t: Theme) ->
         .key("artist-hero-art")
         .matched(mid)
         .matched_motion(theme::FLIGHT);
-    let scrim = el()
-        .key("artist-hero-scrim")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    let scrim = kit::pin_fill(el().key("artist-hero-scrim"))
         .a11y_hidden()
         .linear_gradient(
             std::f32::consts::PI,
@@ -139,58 +204,56 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, w: f32, t: Theme) ->
                 (1.0, Color::BLACK.alpha(0.74)),
             ],
         );
-    let name_font = if narrow { HERO_NAME_NARROW } else { HERO_NAME };
+    let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+    let more_id = Rc::clone(&artist_id);
     let mut caption = col()
         .key("artist-caption")
         .pin(Some(pad), None, Some(pad), Some(22.0))
         .gap(6.0)
         .child(
             text(artist.name.as_str())
-                .font(name_font)
+                .font(if narrow { HERO_NAME_NARROW } else { HERO_NAME })
                 .color(Color::WHITE)
                 .w_full()
                 .wrap()
                 .max_lines(2),
         )
+        .child(kit::label_trunc(
+            artist.genre.as_deref().unwrap_or("Artist"),
+            theme::BODY,
+            Color::WHITE.alpha(0.82),
+        ))
         .child(
-            text(artist.genre.as_deref().unwrap_or("Artist"))
-                .font(theme::BODY)
-                .color(Color::WHITE.alpha(0.82))
-                .w_full()
-                .truncate(),
+            kit::icon_btn("artist-more", &icons::MORE, 16.0, Color::WHITE, "More", t).on_press(
+                move |s: &mut Lyra, tx: &mut rune::Tx| {
+                    crate::ui::menu::open(
+                        s,
+                        tx,
+                        crate::ui::menu::MenuTarget::Artist(more_id.to_string()),
+                        "artist-more".into(),
+                    );
+                },
+            ),
         );
-    let more_id = artist.id.clone();
-    caption = caption.child(
-        kit::icon_btn("artist-more", &icons::MORE, 16.0, Color::WHITE, "More", t).on_press(
-            move |s: &mut Lyra, tx: &mut rune::Tx| {
-                crate::ui::menu::open(
-                    s,
-                    tx,
-                    crate::ui::menu::MenuTarget::Artist(more_id.clone()),
-                    "artist-more".into(),
-                );
-            },
-        ),
-    );
     if !artist.top_songs.is_empty() {
-        let play = artist.top_songs.clone();
-        let shuffle = artist.top_songs.clone();
-        caption =
-            caption.child(
-                row()
-                    .key("artist-actions")
-                    .w_full()
-                    .flex_wrap()
-                    .gap(10.0)
-                    .pt(8.0)
-                    .child(
-                        accent_btn("artist-play", Some(&icons::PLAY), "Play", t)
-                            .on_press(move |s: &mut Lyra| s.play_tracks(play.clone(), Start::Play)),
-                    )
-                    .child(shuffle_btn(t).on_press(move |s: &mut Lyra| {
-                        s.play_tracks(shuffle.clone(), Start::Shuffle)
-                    })),
-            );
+        let play_id = Rc::clone(&artist_id);
+        let shuffle_id = artist_id;
+        caption = caption.child(
+            row()
+                .key("artist-actions")
+                .w_full()
+                .flex_wrap()
+                .gap(10.0)
+                .pt(8.0)
+                .child(
+                    accent_btn("artist-play", Some(&icons::PLAY), "Play", t).on_press(
+                        move |s: &mut Lyra| s.play_artist_top_songs(&play_id, false, Start::Play),
+                    ),
+                )
+                .child(shuffle_btn(t).on_press(move |s: &mut Lyra| {
+                    s.play_artist_top_songs(&shuffle_id, false, Start::Shuffle)
+                })),
+        );
     }
     el().key("artist-hero")
         .w_full()
@@ -230,21 +293,14 @@ fn top_block(
     t: Theme,
 ) -> El {
     let beside = show_songs && show_latest && w >= 860.0;
-    let songs = if show_songs {
-        Some(song_list(
-            s,
-            artist,
-            if beside {
-                (w - LATEST_W - 28.0).max(200.0)
-            } else {
-                w
-            },
-            !beside,
-            t,
-        ))
-    } else {
-        None
-    };
+    let songs = show_songs.then(|| {
+        let width = if beside {
+            (w - LATEST_W - 28.0).max(200.0)
+        } else {
+            w
+        };
+        song_list(s, artist, width, !beside, t)
+    });
     let latest = artist
         .latest_release
         .as_deref()
@@ -272,18 +328,28 @@ fn top_block(
 
 fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, t: Theme) -> El {
     let two = two_col && width >= 620.0;
-    let all = Arc::new(artist.top_songs.clone());
-    let songs: Vec<&Track> = artist
-        .top_songs
-        .iter()
-        .take(if two { 8 } else { 6 })
-        .collect();
+    let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+    let limit = if two { 8 } else { 6 };
+    let build_row = |track: &Track, i: usize| {
+        let aid = Rc::clone(&artist_id);
+        pages::song_row(
+            s,
+            track,
+            i,
+            true,
+            None,
+            false,
+            None,
+            t,
+            move |s: &mut Lyra| s.play_artist_top_songs(&aid, false, Start::Track(i)),
+        )
+    };
     let list = if two {
         let half = ((width - 24.0) / 2.0).floor();
         let mut left = col().w(half).min_w(0.0).gap(0.0);
         let mut right = col().w(half).min_w(0.0).gap(0.0);
-        for (i, track) in songs.iter().enumerate() {
-            let row = song(s, &all, track, i, t);
+        for (i, track) in artist.top_songs.iter().take(limit).enumerate() {
+            let row = build_row(track, i);
             if i.is_multiple_of(2) {
                 left = left.child(row);
             } else {
@@ -293,8 +359,8 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, t: Theme) -> 
         row().w_full().gap(24.0).child(left).child(right)
     } else {
         let mut single = col().w_full().min_w(0.0).gap(0.0);
-        for (i, track) in songs.iter().enumerate() {
-            single = single.child(song(s, &all, track, i, t));
+        for (i, track) in artist.top_songs.iter().take(limit).enumerate() {
+            single = single.child(build_row(track, i));
         }
         single
     };
@@ -307,29 +373,24 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, t: Theme) -> 
         .child(list)
 }
 
-fn song(s: &Lyra, all: &Arc<Vec<Track>>, track: &Track, i: usize, t: Theme) -> El {
-    let all = Arc::clone(all);
-    pages::song_row(
-        s,
-        track,
-        i,
-        true,
-        None,
-        false,
-        None,
-        t,
-        move |s: &mut Lyra| s.play_tracks((*all).clone(), Start::Track(i)),
-    )
-}
-
 fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
     let id = album.id.clone();
     let mid = kit::matched_id("latest", &album.id);
     let mid_press = mid.clone();
     let open = move |s: &mut Lyra| s.go_from(Page::Album(id.clone()), mid_press.clone());
     let meta = release_line(album);
+    let side = if vertical { LATEST_W } else { 96.0 };
+    let art = el()
+        .key("latest-art")
+        .size(side, side)
+        .radius(8.0)
+        .shadow(3.0, 12.0, t.shadow_soft)
+        .child(
+            artwork(s, album.artwork.as_ref(), side, side, 8.0, t)
+                .matched(mid)
+                .matched_motion(theme::FLIGHT),
+        );
     if vertical {
-        let side = LATEST_W;
         col()
             .key("latest-release")
             .w(side)
@@ -338,24 +399,10 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
             .label(album.title.as_str())
             .focusable(true)
             .on_press(open)
-            .child(text("Latest Release").font(theme::TINY).color(t.text3))
-            .child(cover(s, album, side, side, &mid, t))
-            .child(
-                text(album.title.as_str())
-                    .font(theme::CARD_TITLE)
-                    .color(t.text)
-                    .w(side)
-                    .truncate(),
-            )
-            .child(
-                text(meta)
-                    .font(theme::CARD_SUB)
-                    .color(t.text2)
-                    .w(side)
-                    .truncate(),
-            )
+            .child(kit::label("Latest Release", theme::TINY, t.text3))
+            .child(art)
+            .child(kit::card_meta(&album.title, &meta, side, t.text2, t))
     } else {
-        let side = 96.0;
         row()
             .key("latest-release")
             .w_full()
@@ -365,143 +412,32 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
             .label(album.title.as_str())
             .focusable(true)
             .on_press(open)
-            .child(cover(s, album, side, side, &mid, t))
+            .child(art)
             .child(
                 col()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
                     .gap(3.0)
-                    .child(text("Latest Release").font(theme::TINY).color(t.text3))
-                    .child(
-                        text(album.title.as_str())
-                            .font(theme::H3)
-                            .color(t.text)
-                            .w_full()
-                            .truncate(),
-                    )
-                    .child(
-                        text(meta)
-                            .font(theme::SMALL)
-                            .color(t.text2)
-                            .w_full()
-                            .truncate(),
-                    )
-                    .child(
-                        text(album.artist.as_str())
-                            .font(theme::SMALL)
-                            .color(t.text3)
-                            .w_full()
-                            .truncate(),
-                    ),
+                    .child(kit::label("Latest Release", theme::TINY, t.text3))
+                    .child(kit::label_trunc(album.title.as_str(), theme::H3, t.text))
+                    .child(kit::label_trunc(meta, theme::SMALL, t.text2))
+                    .child(kit::label_trunc(
+                        album.artist.as_str(),
+                        theme::SMALL,
+                        t.text3,
+                    )),
             )
     }
 }
 
-fn cover(s: &Lyra, album: &Album, w: f32, h: f32, mid: &str, t: Theme) -> El {
-    el().key("latest-art")
-        .size(w, h)
-        .radius(8.0)
-        .shadow(3.0, 12.0, t.shadow_soft)
-        .child(
-            artwork(s, album.artwork.as_ref(), w, h, 8.0, t)
-                .matched(mid.to_string())
-                .matched_motion(theme::FLIGHT),
-        )
-}
-
 fn release_line(album: &Album) -> String {
-    let mut parts = Vec::new();
-    if let Some(when) = album.release_label() {
-        parts.push(when);
+    match (album.release_label(), album.genre.as_deref()) {
+        (Some(when), Some(genre)) => format!("{when} · {genre}"),
+        (Some(when), None) => when,
+        (None, Some(genre)) => genre.to_string(),
+        (None, None) => album.artist.clone(),
     }
-    if let Some(genre) = &album.genre {
-        parts.push(genre.clone());
-    }
-    if parts.is_empty() {
-        album.artist.clone()
-    } else {
-        parts.join(" · ")
-    }
-}
-
-fn section(s: &Lyra, artist: &Artist, name: &str, w: f32, t: Theme) -> Option<El> {
-    match name {
-        "Albums" => Some(album_ref_shelf(
-            s,
-            "artist-albums",
-            "Albums",
-            &studio_albums(artist),
-            w,
-            t,
-        )),
-        "Singles & EPs" => Some(album_shelf(
-            s,
-            "artist-singles",
-            name,
-            &artist.singles,
-            w,
-            t,
-        )),
-        "Compilations" => Some(album_shelf(
-            s,
-            "artist-compilations",
-            name,
-            &artist.compilations,
-            w,
-            t,
-        )),
-        "Appears On" => Some(album_shelf(
-            s,
-            "artist-appears",
-            name,
-            &artist.appears_on,
-            w,
-            t,
-        )),
-        "Artist Playlists" => {
-            let items: Vec<ItemRef<'_>> = artist.playlists.iter().map(ItemRef::Playlist).collect();
-            Some(pages::shelf_refs(
-                s,
-                "artist-playlists",
-                name,
-                &items,
-                168.0,
-                w,
-                false,
-                0,
-                t,
-            ))
-        }
-        "Music Videos" => Some(videos(s, artist, w, t)),
-        "Similar Artists" => {
-            let items: Vec<ItemRef<'_>> =
-                artist.similar_artists.iter().map(ItemRef::Artist).collect();
-            Some(pages::shelf_refs(
-                s,
-                "artist-similar",
-                name,
-                &items,
-                132.0,
-                w,
-                false,
-                0,
-                t,
-            ))
-        }
-        "About" => Some(about(artist, t)),
-        _ => None,
-    }
-}
-
-fn album_shelf(s: &Lyra, key: &str, title: &str, albums: &[Album], w: f32, t: Theme) -> El {
-    let items: Vec<ItemRef<'_>> = albums.iter().map(ItemRef::Album).collect();
-    pages::shelf_refs(s, key, title, &items, 168.0, w, false, 0, t)
-}
-
-fn album_ref_shelf(s: &Lyra, key: &str, title: &str, albums: &[&Album], w: f32, t: Theme) -> El {
-    let items: Vec<ItemRef<'_>> = albums.iter().copied().map(ItemRef::Album).collect();
-    pages::shelf_refs(s, key, title, &items, 168.0, w, false, 0, t)
 }
 
 fn studio_albums(artist: &Artist) -> Vec<&Album> {
@@ -519,66 +455,50 @@ fn studio_albums(artist: &Artist) -> Vec<&Album> {
 }
 
 fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
-    let tile = if w < 560.0 { 210.0 } else { 248.0 };
+    let tile: f32 = if w < 560.0 { 210.0 } else { 248.0 };
+    let h = (tile * 9.0 / 16.0).round();
     let mut strip = row().key("strip").gap(16.0).pt(4.0).pb(8.0).pr(8.0);
     for track in &artist.music_videos {
-        strip = strip.child(video_tile(s, track, tile, t));
+        strip = strip.child(
+            col()
+                .key(format!("video-{}", track.id))
+                .w(tile)
+                .gap(7.0)
+                .child(
+                    el().key("video-art")
+                        .size(tile, h)
+                        .radius(8.0)
+                        .clip_rounded(8.0)
+                        .shadow(3.0, 12.0, t.shadow_soft)
+                        .child(artwork(s, track.artwork.as_ref(), tile, h, 8.0, t))
+                        .child(
+                            el().key("video-mark")
+                                .pin(Some(8.0), None, None, Some(8.0))
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(Color::BLACK.alpha(0.62))
+                                .child(kit::label("Video", theme::TINY, Color::WHITE)),
+                        ),
+                )
+                .child(kit::card_meta(
+                    &track.title,
+                    &track.artist,
+                    tile,
+                    t.text2,
+                    t,
+                )),
+        );
     }
     col()
         .key("artist-videos")
         .w_full()
         .gap(10.0)
         .child(section_title("Music Videos", t))
-        .child(
-            el().key("strip-scroll")
-                .w_full()
-                .scroll_x()
-                .scroll_edge_fade(20.0)
-                .child(strip),
-        )
+        .child(kit::horizontal_strip("strip-scroll", strip, 20.0))
 }
 
-/// Artwork only. The player plays songs, not video, so the tile does not start playback.
-fn video_tile(s: &Lyra, track: &Track, w: f32, t: Theme) -> El {
-    let h = (w * 9.0 / 16.0).round();
-    col()
-        .key(format!("video-{}", track.id))
-        .w(w)
-        .gap(7.0)
-        .child(
-            el().key("video-art")
-                .size(w, h)
-                .radius(8.0)
-                .clip_rounded(8.0)
-                .shadow(3.0, 12.0, t.shadow_soft)
-                .child(artwork(s, track.artwork.as_ref(), w, h, 8.0, t))
-                .child(
-                    el().key("video-mark")
-                        .pin(Some(8.0), None, None, Some(8.0))
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(Color::BLACK.alpha(0.62))
-                        .child(text("Video").font(theme::TINY).color(Color::WHITE)),
-                ),
-        )
-        .child(
-            text(track.title.as_str())
-                .font(theme::CARD_TITLE)
-                .color(t.text)
-                .w(w)
-                .truncate(),
-        )
-        .child(
-            text(track.artist.as_str())
-                .font(theme::CARD_SUB)
-                .color(t.text2)
-                .w(w)
-                .truncate(),
-        )
-}
-
-fn about(artist: &Artist, t: Theme) -> El {
+fn about(artist: &Artist, facts: &[(&'static str, String)], t: Theme) -> El {
     let mut card = kit::surface_card("about", t).child(
         text(format!("About {}", artist.name))
             .font(theme::SECTION)
@@ -586,10 +506,9 @@ fn about(artist: &Artist, t: Theme) -> El {
             .w_full()
             .wrap(),
     );
-    let facts = about_facts(artist);
     if !facts.is_empty() {
         let mut list = col().key("about-facts").w_full().gap(6.0);
-        for (label, value) in &facts {
+        for (label, value) in facts {
             list = list.child(
                 row()
                     .w_full()
@@ -620,10 +539,6 @@ fn about(artist: &Artist, t: Theme) -> El {
     card
 }
 
-fn about_visible(artist: &Artist) -> bool {
-    artist.bio.is_some() || !about_facts(artist).is_empty()
-}
-
 fn about_text(value: &Option<String>) -> Option<&str> {
     value
         .as_deref()
@@ -632,7 +547,7 @@ fn about_text(value: &Option<String>) -> Option<&str> {
 }
 
 fn about_facts(artist: &Artist) -> Vec<(&'static str, String)> {
-    let mut facts = Vec::new();
+    let mut facts = Vec::with_capacity(3);
     if let Some(born) = about_text(&artist.born_or_formed) {
         let label = if artist.is_group { "Formed" } else { "Born" };
         facts.push((label, born.to_string()));
@@ -657,16 +572,12 @@ fn genre_line(artist: &Artist) -> Option<String> {
             .filter(|genre| *genre != "Music")
             .collect()
     };
-    let names: Vec<&str> = if preferred.is_empty() {
+    let names = if preferred.is_empty() {
         artist.genres.iter().map(String::as_str).collect()
     } else {
         preferred
     };
-    if names.is_empty() {
-        None
-    } else {
-        Some(names.join(", "))
-    }
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 fn loading(w: f32, t: Theme) -> El {

@@ -2,15 +2,28 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
-    io::{self, BufReader},
-    path::{Path, PathBuf},
+    fs,
+    io::{self, BufWriter, Write},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
+use lyra_core::{Album, Artist, Item, Playlist, Shelf, Track};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{Load, Lyra};
+
+#[derive(Default)]
+pub(super) struct Loaded {
+    pub home: Load<Vec<Shelf>>,
+    pub albums: Load<Vec<Album>>,
+    pub songs: Load<Vec<Track>>,
+    pub playlists: Load<Vec<Playlist>>,
+    pub artists: Load<Vec<Artist>>,
+    pub made_for_you: Load<Vec<Playlist>>,
+    pub heavy_rotation: Vec<Item>,
+    pub recent: Load<Vec<Item>>,
+}
 
 #[derive(Default)]
 pub(super) struct Snapshots {
@@ -34,12 +47,41 @@ impl Snapshots {
         self.directory
             .as_ref()
             .and_then(|dir| {
-                let file = File::open(dir.join(format!("{name}.json"))).ok()?;
-                serde_json::from_reader(BufReader::new(file))
-                    .ok()
-                    .map(Load::Ready)
+                let bytes = fs::read(dir.join(format!("{name}.json"))).ok()?;
+                serde_json::from_slice(&bytes).ok().map(Load::Ready)
             })
             .unwrap_or_default()
+    }
+
+    /// Reads all startup snapshots in parallel when the cache directory exists.
+    pub fn load_all(&self) -> Loaded {
+        if !self.directory.as_ref().is_some_and(|dir| dir.is_dir()) {
+            return Loaded::default();
+        }
+        std::thread::scope(|s| {
+            let (songs, albums) = (
+                s.spawn(|| self.read("songs")),
+                s.spawn(|| self.read("albums")),
+            );
+            let (playlists, artists) = (
+                s.spawn(|| self.read("playlists")),
+                s.spawn(|| self.read("artists")),
+            );
+            Loaded {
+                home: self.read("home"),
+                made_for_you: self.read("made-for-you"),
+                heavy_rotation: self
+                    .read::<Vec<Item>>("heavy-rotation")
+                    .ready()
+                    .cloned()
+                    .unwrap_or_default(),
+                recent: self.read("recent"),
+                albums: albums.join().unwrap_or_default(),
+                songs: songs.join().unwrap_or_default(),
+                playlists: playlists.join().unwrap_or_default(),
+                artists: artists.join().unwrap_or_default(),
+            }
+        })
     }
 
     pub fn ticket(&self, name: &'static str) -> Option<Ticket> {
@@ -86,19 +128,17 @@ impl Ticket {
     fn write<T: Serialize>(&self, value: &T) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        serde_json::to_writer(file.as_file_mut(), value)?;
-        file.as_file().sync_all()?;
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, file.as_file_mut());
+            serde_json::to_writer(&mut writer, value)?;
+            writer.flush()?;
+        }
         let sequence = self.sequence.lock().unwrap_or_else(|e| e.into_inner());
         if sequence.get(self.name) == Some(&self.id) {
             file.persist(self.dir.join(format!("{}.json", self.name)))?;
-            sync_directory(&self.dir)?;
         }
         Ok(())
     }
-}
-
-fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
 }
 
 pub(super) fn remember<T: Serialize>(
@@ -149,9 +189,7 @@ impl Lyra {
             .filter_map(|item| item.artwork().cloned())
             .take(20)
             .collect();
-        for art in &artwork {
-            self.want_art(Some(art), crate::art::SMALL);
-        }
+        self.want_arts(artwork.iter().map(Some), crate::art::SMALL, 20);
     }
 }
 

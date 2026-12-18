@@ -49,11 +49,10 @@ impl Master {
     /// Parses a master playlist. A media playlist is accepted too and becomes a
     /// single variant pointing at `base` with no attributes.
     pub fn parse(base: &Url, text: &str) -> Result<Master> {
-        let lines = playlist_lines(text)?;
         let mut variants = Vec::new();
         let mut pending: Option<Variant> = None;
         let (mut is_master, mut is_media) = (false, false);
-        for line in lines {
+        for line in playlist_lines(text)? {
             if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
                 is_master = true;
                 pending = Some(stream_inf(attrs)?);
@@ -100,27 +99,18 @@ impl Master {
             });
         }
         let max_rate = if hi_res { 192_000 } else { 48_000 };
-        let mut best: Option<(&Variant, u32, u8)> = None;
+        let mut best: Option<((u32, u8, u64), &Variant)> = None;
         for v in &self.variants {
             if !v.codecs.eq_ignore_ascii_case("alac") {
                 continue;
             }
             let (rate, bits) = alac_format(&v.audio_group);
-            if rate > max_rate {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some((b, br, bb)) => {
-                    (rate, bits) > (br, bb)
-                        || ((rate, bits) == (br, bb) && v.bandwidth > b.bandwidth)
-                }
-            };
-            if better {
-                best = Some((v, rate, bits));
+            let key = (rate, bits, v.bandwidth);
+            if rate <= max_rate && best.is_none_or(|b| key > b.0) {
+                best = Some((key, v));
             }
         }
-        best.map(|(v, rate, bits)| AlacVariant {
+        best.map(|((rate, bits, _), v)| AlacVariant {
             url: v.url.clone(),
             rate,
             bits,
@@ -133,38 +123,39 @@ impl Master {
     /// downmix renditions (`audio-stereo-256-binaural`, `-downmix`), Atmos and
     /// AC-3 never match. A variant with no AUDIO group ranks below every labelled one.
     pub fn select_aac(&self) -> Option<AacVariant> {
-        let mut best: Option<(&Variant, u32)> = None;
+        let mut best: Option<((u32, u64), &Variant)> = None;
         for v in &self.variants {
             if !v.codecs.trim().eq_ignore_ascii_case("mp4a.40.2") {
                 continue;
             }
-            let kbps = if v.audio_group.is_empty() {
-                0
+            let Some(kbps) = (if v.audio_group.is_empty() {
+                Some(0)
             } else {
-                match aac_kbps(&v.audio_group) {
-                    Some(k) => k,
-                    None => continue,
-                }
+                aac_kbps(&v.audio_group)
+            }) else {
+                continue;
             };
-            let better = match best {
-                None => true,
-                Some((b, bk)) => kbps > bk || (kbps == bk && v.bandwidth > b.bandwidth),
-            };
-            if better {
-                best = Some((v, kbps));
+            let key = (kbps, v.bandwidth);
+            if best.is_none_or(|b| key > b.0) {
+                best = Some((key, v));
             }
         }
-        best.map(|(v, bitrate_kbps)| AacVariant {
+        best.map(|((bitrate_kbps, _), v)| AacVariant {
             url: v.url.clone(),
             bitrate_kbps,
         })
     }
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&s[prefix.len()..])
+}
+
 /// `audio-stereo-<kbps>` → kbps; None for any other group (binaural, downmix, HE, Atmos, …).
 fn aac_kbps(group: &str) -> Option<u32> {
-    let group = group.to_ascii_lowercase();
-    let kbps = group.strip_prefix("audio-stereo-")?;
+    let kbps = strip_prefix_ignore_ascii_case(group, "audio-stereo-")?;
     if kbps.is_empty() || !kbps.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -173,8 +164,7 @@ fn aac_kbps(group: &str) -> Option<u32> {
 
 /// `audio-alac-stereo-<rate>-<bits>` → (rate, bits); (0, 0) when unlabelled or implausible.
 fn alac_format(group: &str) -> (u32, u8) {
-    let group = group.to_ascii_lowercase();
-    let Some(suffix) = group.strip_prefix("audio-alac-stereo-") else {
+    let Some(suffix) = strip_prefix_ignore_ascii_case(group, "audio-alac-stereo-") else {
         return (0, 0);
     };
     let (rate, bits) = suffix.split_once('-').unwrap_or((suffix, ""));
@@ -204,8 +194,8 @@ impl CbcsMedia {
     /// Parses a CBCS media playlist, keeping only `streamingkeydelivery` keys
     /// (Apple may also list identity/PlayReady/Widevine keys).
     pub fn parse(base: &Url, text: &str) -> Result<CbcsMedia> {
-        let lines = playlist_lines(text)?;
         let mut file_url: Option<String> = None;
+        let mut first_raw_uri: Option<&str> = None;
         let mut key_uris = Vec::new();
         let mut durations = Vec::new();
         let mut ranges = Vec::new();
@@ -216,7 +206,7 @@ impl CbcsMedia {
         let mut key: Option<String> = None;
         let mut prev_end: Option<u64> = None;
 
-        for line in lines {
+        for line in playlist_lines(text)? {
             if let Some(value) = line.strip_prefix("#EXTINF:") {
                 duration = Some(extinf(value)?);
             } else if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
@@ -226,26 +216,33 @@ impl CbcsMedia {
                 if !attrs.contains("streamingkeydelivery") {
                     continue;
                 }
-                let attrs = attributes(attrs)?;
-                let format = attr(&attrs, "KEYFORMAT").unwrap_or("");
+                let (mut format, mut uri) = ("", "");
+                for_each_attr(attrs, |name, value| match name {
+                    "KEYFORMAT" if format.is_empty() => format = value,
+                    "URI" if uri.is_empty() => uri = value,
+                    _ => {}
+                })?;
                 if format.contains("streamingkeydelivery") {
-                    key = Some(attr(&attrs, "URI").unwrap_or("").to_string());
+                    key = Some(uri.to_string());
                 }
             } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
                 if map.is_none() {
-                    let attrs = attributes(attrs)?;
-                    let uri =
-                        attr(&attrs, "URI").ok_or_else(|| playlist("EXT-X-MAP without URI"))?;
-                    let r = match attr(&attrs, "BYTERANGE") {
-                        Some(v) => {
+                    let (mut uri, mut byterange) = (None, None);
+                    for_each_attr(attrs, |name, value| match name {
+                        "URI" if uri.is_none() => uri = Some(value),
+                        "BYTERANGE" if byterange.is_none() => byterange = Some(value),
+                        _ => {}
+                    })?;
+                    let uri = uri.ok_or_else(|| playlist("EXT-X-MAP without URI"))?;
+                    let r = byterange
+                        .map(|v| -> Result<(u64, u64)> {
                             let (len, off) = byte_range(v)?;
                             let off = off.unwrap_or(0);
                             off.checked_add(len)
                                 .ok_or_else(|| playlist("EXT-X-MAP range overflows"))?;
-                            Some((off, len))
-                        }
-                        None => None,
-                    };
+                            Ok((off, len))
+                        })
+                        .transpose()?;
                     map = Some((resolve(base, uri)?, r));
                 }
             } else if MASTER_TAGS.iter().any(|t| line.starts_with(t))
@@ -263,11 +260,16 @@ impl CbcsMedia {
                         "segment without EXT-X-BYTERANGE (only byte-range playlists are supported)",
                     )
                 })?;
-                let url = resolve(base, line)?;
-                match &file_url {
-                    None => file_url = Some(url),
-                    Some(f) if *f == url => {}
-                    Some(_) => return Err(playlist("segments span more than one file")),
+                if first_raw_uri != Some(line) {
+                    let url = resolve(base, line)?;
+                    match &file_url {
+                        None => {
+                            file_url = Some(url);
+                            first_raw_uri = Some(line);
+                        }
+                        Some(f) if *f == url => {}
+                        Some(_) => return Err(playlist("segments span more than one file")),
+                    }
                 }
                 // Per RFC 8216 a missing offset continues the previous sub-range of the same resource.
                 let off = off
@@ -316,8 +318,19 @@ impl CbcsMedia {
     /// (1 = prefetch, 2 = track key). The track key may start on any segment,
     /// so this is what the media itself says.
     pub fn key_for_description(&self, index: u32) -> Option<&str> {
-        let i = usize::try_from(index.checked_sub(1)?).ok()?;
-        self.keys().get(i).copied()
+        let target = usize::try_from(index.checked_sub(1)?).ok()?;
+        let mut distinct = 0usize;
+        for (i, k) in self.key_uris.iter().enumerate() {
+            let k = k.as_str();
+            if k.is_empty() || self.key_uris[..i].iter().any(|prior| prior == k) {
+                continue;
+            }
+            if distinct == target {
+                return Some(k);
+            }
+            distinct += 1;
+        }
+        None
     }
 
     /// Effective key for segment i by HLS rules: the last `EXT-X-KEY` at or before i.
@@ -376,11 +389,7 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Result<(Url, String)> {
 }
 
 fn fetch_once(agent: &ureq::Agent, base: &Url) -> Result<(Url, String)> {
-    let mut response = match agent.get(base.as_str()).call() {
-        Ok(r) => r,
-        Err(ureq::Error::StatusCode(status)) => return Err(Error::Status(status)),
-        Err(e) => return Err(e.into()),
-    };
+    let mut response = agent.get(base.as_str()).call()?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(Error::Status(status));
@@ -419,17 +428,12 @@ fn playlist(msg: &str) -> Error {
 }
 
 /// Trimmed non-empty lines; the text must contain an `#EXTM3U` line.
-fn playlist_lines(text: &str) -> Result<Vec<&str>> {
+fn playlist_lines(text: &str) -> Result<impl Iterator<Item = &str>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if !lines.contains(&"#EXTM3U") {
+    if !text.lines().any(|l| l.trim() == "#EXTM3U") {
         return Err(playlist("missing #EXTM3U"));
     }
-    Ok(lines)
+    Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()))
 }
 
 fn resolve(base: &Url, uri: &str) -> Result<String> {
@@ -441,15 +445,21 @@ fn resolve(base: &Url, uri: &str) -> Result<String> {
 }
 
 fn stream_inf(attrs: &str) -> Result<Variant> {
-    let attrs = attributes(attrs)?;
-    let bandwidth = match attr(&attrs, "BANDWIDTH") {
+    let (mut bandwidth, mut codecs, mut audio_group) = (None, None, None);
+    for_each_attr(attrs, |name, value| match name {
+        "BANDWIDTH" if bandwidth.is_none() => bandwidth = Some(value),
+        "CODECS" if codecs.is_none() => codecs = Some(value),
+        "AUDIO" if audio_group.is_none() => audio_group = Some(value),
+        _ => {}
+    })?;
+    let bandwidth = match bandwidth {
         Some(b) => b.parse().map_err(|_| playlist("invalid BANDWIDTH"))?,
         None => 0,
     };
     Ok(Variant {
         url: String::new(),
-        codecs: attr(&attrs, "CODECS").unwrap_or("").to_string(),
-        audio_group: attr(&attrs, "AUDIO").unwrap_or("").to_string(),
+        codecs: codecs.unwrap_or("").to_string(),
+        audio_group: audio_group.unwrap_or("").to_string(),
         bandwidth,
     })
 }
@@ -473,10 +483,9 @@ fn byte_range(value: &str) -> Result<(u64, Option<u64>)> {
     Ok((len.parse().map_err(|_| bad())?, off))
 }
 
-/// RFC 8216 attribute list: `NAME=value` pairs separated by commas, where a
-/// quoted-string value may itself contain commas.
-fn attributes(s: &str) -> Result<Vec<(&str, &str)>> {
-    let mut out = Vec::new();
+/// Zero-copy RFC 8216 attribute list scanner: `NAME=value` pairs separated by commas,
+/// where a quoted-string value may itself contain commas.
+fn for_each_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, &'a str)) -> Result<()> {
     let mut rest = s.trim();
     while !rest.is_empty() {
         let (name, after) = rest
@@ -500,14 +509,17 @@ fn attributes(s: &str) -> Result<Vec<(&str, &str)>> {
             let end = after.find(',').unwrap_or(after.len());
             (after[..end].trim(), &after[end..])
         };
-        out.push((name, value));
+        f(name, value);
         rest = tail.strip_prefix(',').unwrap_or(tail).trim_start();
     }
-    Ok(out)
+    Ok(())
 }
 
-fn attr<'a>(attrs: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
-    attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+#[cfg(test)]
+fn attributes(s: &str) -> Result<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    for_each_attr(s, |k, v| out.push((k, v)))?;
+    Ok(out)
 }
 
 #[cfg(test)]

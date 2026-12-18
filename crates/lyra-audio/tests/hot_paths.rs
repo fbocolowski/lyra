@@ -344,13 +344,13 @@ fn loopback_stream() {
             rate: 192_000,
             bits: 24,
         }),
-        media: CbcsMedia {
+        media: Some(CbcsMedia {
             file_url: url.clone(),
             key_uris: vec![String::new()],
             durations: vec![2.5],
             ranges: vec![(init_len as u64, (body_len - init_len) as u64)],
             init_range: Some((0, init_len as u64)),
-        },
+        }),
         aac: None,
     };
     let agent = lyra_stream::Agent::new_with_defaults();

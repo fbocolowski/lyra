@@ -14,7 +14,7 @@ lyra-apple.workspace = true
 lyra-core.workspace = true
 env_logger.workspace = true
 log.workspace = true
-symphonia = { version = "0.6.1", default-features = false, features = ["isomp4", "alac", "aac", "pcm", "wav"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["isomp4", "alac", "aac", "mp3", "pcm", "wav"] }
 thiserror.workspace = true
 rtrb = "0.3"
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }

@@ -16,6 +16,7 @@ pub mod cbcs;
 pub mod downloads;
 pub mod fmp4;
 pub mod hls;
+pub mod library;
 mod media;
 pub mod meter;
 pub mod stream;

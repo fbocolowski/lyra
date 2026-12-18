@@ -10,9 +10,10 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/vekhyat/lyra/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/vekhyat/lyra/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Linux-x86__64-1f2937?style=for-the-badge)](#install)
+[![Support Lyra on Buy Me a Coffee](https://img.shields.io/badge/Support_Lyra-41414A?style=for-the-badge&logo=buymeacoffee&logoColor=FFDD00)](https://buymeacoffee.com/vekhyat)
 
 [Install](#install) · [Getting started](#getting-started) · [Features](#features) ·
-[Screenshots](#screenshots) · [Roadmap](#roadmap) · [FAQ](#faq) · [For developers](#for-developers) · [Support](#support-lyra)
+[Screenshots](#screenshots) · [Roadmap](#roadmap) · [FAQ](#faq) · [For developers](#for-developers)
 
 <br />
 

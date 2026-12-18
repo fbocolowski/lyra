@@ -7,6 +7,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
+### Added
+- Dolby Atmos and 7.1.4 Spatial Audio playback. Turn on **Settings → Playback → Dolby Atmos** and choose **Headphone Spatial Audio** (`Auto`, `On`, or `Off`) for 7.1.4 binaural HRTF on headphones and USB DACs, or discrete 5.1 / 7.1 surround output on multichannel PipeWire sinks.
+- Clickable artist and album links in the bottom playbar, Full-Screen Now Playing, track rows, and Track Info sheet, resolving missing catalog IDs on demand.
+- Top Picks for You shelf on Home via Apple Music listen-now recommendations.
+
+### Changed
+- Faster song startup, seeking, and controls: playback dispatches immediately, audio prefill drops from 125 ms to ~42 ms (two PipeWire quantums), pause/stop/volume/EQ controls wake via PipeWire channels in under 0.05 ms, fallback stream resolution runs in a single pass, and first-packet stream startup is 35% faster with 71% less peak heap.
+- Lower CPU, memory, and disk overhead across all crates: 3.87× faster CBCS 1:9 decryption with 9.95× less RAM, 1.63× faster 10-band EQ rendering, 12.5× fewer inactive PipeWire wakeups, zero periodic UI wakeups when paused or idle, virtualized library and tracklist scrolling, streaming Apple Music JSON parsing, debounced settings persistence, and a 48 MiB artwork cache cap.
+- Playbar, Full-Screen Now Playing, and MiniPlayer subtitles use a middle dot (`·`) separator instead of an em-dash and keep artist names visible ahead of long album titles.
+
+### Fixed
+- Windowed error paths now exit cleanly via `_exit` to avoid native teardown aborts.
+
 ## [0.4.4] - 2026-12-18
 
 ### Added

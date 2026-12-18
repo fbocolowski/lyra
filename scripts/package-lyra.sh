@@ -219,6 +219,9 @@ copy_runtime_payload() {
     if [ -f "$REPO/LICENSE" ]; then
         install -m 644 "$REPO/LICENSE" "$dest/LICENSE"
     fi
+    if [ -f "$REPO/THIRD_PARTY_NOTICES.md" ]; then
+        install -m 644 "$REPO/THIRD_PARTY_NOTICES.md" "$dest/THIRD_PARTY_NOTICES.md"
+    fi
     chmod +x "$dest/lyra"
 }
 

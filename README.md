@@ -87,8 +87,9 @@ The AppImage needs no terminal.
 
 ## Features
 
-- Lyra streams ALAC at up to 24-bit/192 kHz straight to PipeWire. You can choose the
-  audio output in Settings.
+- Lyra streams ALAC at up to 24-bit/192 kHz and Dolby Atmos (7.1.4 Spatial Audio
+  binaural HRTF for headphones or discrete 5.1 / 7.1 surround) straight to PipeWire.
+  You can choose the audio output and Spatial Audio mode in Settings.
 - The interface runs natively on Wayland and X11 and draws on the GPU. It has Light,
   Dark and System themes, compact MiniPlayer modes, and settings that reduce motion and
   transparency.
@@ -142,7 +143,6 @@ change. To suggest a feature, or to ask for one of these sooner, open a
 
 ### Playback and sound
 
-- [ ] Dolby Atmos playback for tracks that offer it.
 - [ ] True gapless playback, so live albums, DJ mixes and classical works play with no
   silence between tracks.
 - [ ] Crossfade between songs, with an adjustable length.
@@ -303,6 +303,7 @@ audio CLI.
 
 - [Adam](https://github.com/silentone12725/Adam-desktop) (MIT, © 2026 SilentOne): the FairPlay library lock file and fetch
   script, and the Apple sign-in attempt limiter, are derived from Adam. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- [SADIE II Database](https://zenodo.org/records/10886409) (Apache-2.0, University of York Audio Lab) and OpenJOC (Apache-2.0): used for E-AC-3 / Dolby Atmos JOC decoding and 7.1.4 binaural HRTF rendering. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ### Contributing, security and license
 

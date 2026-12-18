@@ -3,9 +3,10 @@
 use crate::{
     Cancel, Cancels, Prefetched, Resolver,
     adapt::{Live, Renditions, bitrate},
-    lock,
+    lock, track_want,
 };
 use lyra_audio::{Decoder, Handoff};
+use lyra_core::PlaybackPref;
 use lyra_fairplay::FairPlay;
 use lyra_stream::{
     meter::Meter,
@@ -26,7 +27,7 @@ const FILE_LEAD: Duration = Duration::from_millis(125);
 /// The opening of an encrypted track, kept for the next player to consume.
 pub(crate) struct Head {
     pub id: String,
-    pub desired: Want,
+    pub desired: PlaybackPref,
     pub want: Want,
     pub track: Track,
     pub renditions: Renditions,
@@ -36,7 +37,11 @@ pub(crate) struct Head {
 
 /// Takes the head for the same entry and quality setting. A mismatched head is
 /// dropped, stopping its download.
-pub(crate) fn take_head(prefetched: &Mutex<Prefetched>, id: &str, desired: Want) -> Option<Head> {
+pub(crate) fn take_head(
+    prefetched: &Mutex<Prefetched>,
+    id: &str,
+    desired: PlaybackPref,
+) -> Option<Head> {
     lock(prefetched)
         .head
         .take()
@@ -105,7 +110,7 @@ impl Prebuffer {
         }
     }
 
-    fn warm_file(&self, generation: u64, desired: Want, track: Track) {
+    fn warm_file(&self, generation: u64, desired: PlaybackPref, track: Track) {
         let cancels = self.cancels.clone();
         let prefetched = self.resolver.resolved.clone();
         let key = track.song.id.clone();
@@ -127,8 +132,9 @@ impl Prebuffer {
         }
     }
 
-    fn prepare_stream(&self, generation: u64, id: String, desired: Want, track: Track) {
-        let mut renditions = Renditions::new(desired, desired, track);
+    fn prepare_stream(&self, generation: u64, id: String, desired: PlaybackPref, track: Track) {
+        let resolved_want = track_want(&track, desired);
+        let mut renditions = Renditions::new(desired, resolved_want, track);
         let (want, track) = renditions.pick_start(&self.resolver.agent, Meter::global().estimate());
         let Some(media) = track.media.as_ref() else {
             return;
@@ -181,7 +187,7 @@ impl Prebuffer {
 /// A late resolution remains eligible. Mark only a resolved queue entry as attempted.
 pub(super) fn next_to_buffer(
     cache: &Prefetched,
-    desired: Want,
+    desired: PlaybackPref,
     attempted: Option<u64>,
 ) -> Option<(u64, String, Track)> {
     if attempted == Some(cache.generation) || cache.head.is_some() {

@@ -82,7 +82,7 @@ fn live_native_playback_end_to_end() {
 
     // 4. Play a 96 kHz / 24-bit ALAC track ("Loser" = 1836226731).
     let q = playback
-        .play(&track("1836226731"), QualityPref::HiResLossless, 0)
+        .play(&track("1836226731"), QualityPref::HiResLossless.into(), 0)
         .expect("play ALAC");
     eprintln!("ALAC quality: {q:?}");
     assert_eq!(q.codec, "alac");
@@ -164,10 +164,10 @@ fn live_native_playback_end_to_end() {
 
     // 8. Prefetch + play AAC 256 kbps via FairPlay ("Thinkin Bout You" = 1440766128).
     playback
-        .prefetch(&[track("1440766128")], QualityPref::High)
+        .prefetch(&[track("1440766128")], QualityPref::High.into())
         .expect("prefetch");
     let q_aac = playback
-        .play(&track("1440766128"), QualityPref::High, 0)
+        .play(&track("1440766128"), QualityPref::High.into(), 0)
         .expect("play AAC");
     eprintln!("AAC quality: {q_aac:?}");
     assert_eq!(q_aac.codec, "aac");
@@ -256,7 +256,7 @@ fn live_quality_follows_the_network() {
 
     // Nothing measured yet: lossless starts, falls behind, and moves to AAC mid-track.
     let q = playback
-        .play(&track("1836226731"), QualityPref::Lossless, 0)
+        .play(&track("1836226731"), QualityPref::Lossless.into(), 0)
         .expect("play");
     eprintln!("started on {q:?}");
     assert_eq!(q.codec, "alac");
@@ -282,7 +282,7 @@ fn live_quality_follows_the_network() {
         },
     );
     let q = playback
-        .play(&track("1440766128"), QualityPref::Lossless, 0)
+        .play(&track("1440766128"), QualityPref::Lossless.into(), 0)
         .expect("play second");
     eprintln!("second track started on {q:?}");
     assert_eq!(

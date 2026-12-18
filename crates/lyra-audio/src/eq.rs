@@ -10,6 +10,8 @@ const Q: f64 = std::f64::consts::SQRT_2;
 const MAX_DB: f32 = 24.0;
 /// Full scale of the signed 32-bit samples. A power of two, so scaling is exact.
 const SCALE: f64 = 2_147_483_648.0;
+/// Maximum interleaved channels processed by one equalizer instance (up to 7.1).
+const MAX_CHANNELS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Equalizer {
@@ -41,7 +43,7 @@ struct Biquad {
     a1: f64,
     a2: f64,
     /// Transposed direct form II state, per channel.
-    state: [[f64; 2]; 2],
+    state: [[f64; 2]; MAX_CHANNELS],
 }
 
 impl Biquad {
@@ -59,7 +61,7 @@ impl Biquad {
             b2: (1.0 - alpha * a) / a0,
             a1: -2.0 * cos / a0,
             a2: (1.0 - alpha / a) / a0,
-            state: [[0.0; 2]; 2],
+            state: [[0.0; 2]; MAX_CHANNELS],
         }
     }
 
@@ -113,7 +115,7 @@ impl EqFilter {
             let state = if was_enabled && self.active[i] {
                 self.bands[i].state
             } else {
-                [[0.0; 2]; 2]
+                [[0.0; 2]; MAX_CHANNELS]
             };
             if active {
                 self.bands[i] = Biquad {
@@ -132,10 +134,16 @@ impl EqFilter {
     /// Filters interleaved stereo full-scale i32 samples in place, clipping
     /// at full scale. A bypassed filter does not touch the samples.
     pub fn process(&mut self, samples: &mut [i32]) {
-        if !self.enabled {
+        self.process_channels(samples, 2);
+    }
+
+    /// Filters interleaved full-scale i32 samples with `channels` (1..=8) per
+    /// frame in place, clipping at full scale.
+    pub fn process_channels(&mut self, samples: &mut [i32], channels: usize) {
+        if !self.enabled || channels == 0 || channels > MAX_CHANNELS {
             return;
         }
-        for frame in samples.as_chunks_mut::<2>().0 {
+        for frame in samples.chunks_exact_mut(channels) {
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let mut x = f64::from(*sample) / SCALE * self.preamp;
                 for (band, _) in self.bands.iter_mut().zip(self.active).filter(|(_, a)| *a) {

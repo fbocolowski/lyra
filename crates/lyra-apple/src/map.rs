@@ -462,15 +462,21 @@ pub(crate) fn map_artist_resource(value: &Value) -> Option<Artist> {
     let id = json_str(value.get("id")?)?;
     let attrs = &value["attributes"];
     let name = display_or_empty(&attrs["name"]);
+    let inherited = Inherited {
+        artist: &name,
+        artist_id: &id,
+        ..Inherited::default()
+    };
     let mut artist = Artist {
         id: id.clone(),
         genre: first_genre(attrs),
         bio: artist_bio(attrs),
         artwork: artwork_from_attrs(attrs),
-        top_songs: map_track_list(
+        top_songs: map_track_list_in(
             value
                 .pointer("/views/top-songs/data")
                 .unwrap_or(&Value::Null),
+            inherited,
         ),
         albums: artist_albums(value, &name, &id),
         name,
@@ -525,7 +531,7 @@ fn map_track_in(value: &Value, inherited: Inherited<'_>) -> Option<Track> {
         .or_else(|| relationship_name(value, "artists"))
         .unwrap_or_else(|| inherited.artist.to_string());
     let artist_id =
-        relationship_id(value, "artists").or_else(|| inherited_artist_id(&artist, inherited));
+        track_relationship_id(value, "artists").or_else(|| inherited_artist_id(&artist, inherited));
     let release_date = release_date(attrs).or_else(|| inherited.release_date.map(str::to_string));
     Some(Track {
         cloud_id: json_str(&attrs["playParams"]["id"])
@@ -537,7 +543,7 @@ fn map_track_in(value: &Value, inherited: Inherited<'_>) -> Option<Track> {
         title: display_or_empty(&attrs["name"]),
         artist,
         album,
-        album_id: relationship_id(value, "albums").or_else(|| non_empty(inherited.album_id)),
+        album_id: track_relationship_id(value, "albums").or_else(|| non_empty(inherited.album_id)),
         artist_id,
         duration_ms: json_u64(&attrs["durationInMillis"]).unwrap_or(0),
         date_added: json_str(&attrs["dateAdded"]),
@@ -842,6 +848,16 @@ fn relationship_id(value: &Value, name: &str) -> Option<String> {
         .first()?
         .get("id")
         .and_then(json_str)
+}
+
+/// Checks direct track relationships first, then falls back to a nested `catalog`
+/// relationship on `library-songs` when present.
+fn track_relationship_id(value: &Value, name: &str) -> Option<String> {
+    relationship_id(value, name).or_else(|| {
+        value
+            .pointer("/relationships/catalog/data/0")
+            .and_then(|catalog| relationship_id(catalog, name))
+    })
 }
 
 fn relationship_name(value: &Value, name: &str) -> Option<String> {
@@ -1698,5 +1714,58 @@ mod tests {
         assert!(matches!(&shelves[0].items[0], Item::Playlist(p) if p.id == "pl.top"));
         assert!(matches!(&shelves[0].items[1], Item::Album(a) if a.id == "101"));
         assert_eq!(shelves[1].title, "More Like Daft Punk");
+    }
+
+    #[test]
+    fn library_track_reads_nested_catalog_relationships_and_artist_top_songs_inherit_id() {
+        let library_track = serde_json::json!({
+            "id": "i.lib1",
+            "type": "library-songs",
+            "attributes": {
+                "name": "Apocalypse",
+                "artistName": "Cigarettes After Sex",
+                "albumName": "Cigarettes After Sex",
+                "playParams": { "id": "i.lib1", "catalogId": "1234567" }
+            },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "id": "1234567",
+                        "type": "songs",
+                        "relationships": {
+                            "artists": { "data": [{ "id": "998877", "type": "artists" }] },
+                            "albums": { "data": [{ "id": "445566", "type": "albums" }] }
+                        }
+                    }]
+                }
+            }
+        });
+        let mapped = map_track(&library_track).expect("library track");
+        assert_eq!(mapped.id, "1234567");
+        assert_eq!(mapped.artist_id.as_deref(), Some("998877"));
+        assert_eq!(mapped.album_id.as_deref(), Some("445566"));
+
+        let artist_json = serde_json::json!({
+            "id": "998877",
+            "type": "artists",
+            "attributes": { "name": "Cigarettes After Sex" },
+            "views": {
+                "top-songs": {
+                    "data": [{
+                        "id": "1234567",
+                        "type": "songs",
+                        "attributes": {
+                            "name": "Apocalypse",
+                            "artistName": "Cigarettes After Sex",
+                            "albumName": "Cigarettes After Sex",
+                            "playParams": { "id": "1234567", "kind": "song" }
+                        }
+                    }]
+                }
+            }
+        });
+        let artist = map_artist_resource(&artist_json).expect("artist");
+        assert_eq!(artist.top_songs.len(), 1);
+        assert_eq!(artist.top_songs[0].artist_id.as_deref(), Some("998877"));
     }
 }

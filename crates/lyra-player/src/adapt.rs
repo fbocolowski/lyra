@@ -9,8 +9,8 @@
 //! short gap.
 
 use crate::{Cancel, Cancels, lock, stream_quality};
-use lyra_audio::{Decoder, Handoff};
-use lyra_core::StreamQuality;
+use lyra_audio::{ChannelLayout, Decoder, Handoff};
+use lyra_core::{PlaybackPref, StreamQuality};
 use lyra_fairplay::FairPlay;
 use lyra_stream::{
     meter::{Estimate, Meter},
@@ -69,18 +69,18 @@ const UP_LEAD: Duration = Duration::from_secs(1);
 /// The renditions one play can switch between.
 #[derive(Clone, Debug)]
 pub(crate) struct Renditions {
-    /// What the quality setting asks for.
-    pub desired: Want,
-    /// The rendition the catalog lookup found: lossless, or AAC when that is all the
+    /// What the quality and Dolby Atmos settings ask for.
+    pub desired: PlaybackPref,
+    /// The rendition the catalog lookup found: Atmos, lossless, or AAC when that is all the
     /// song has or all the setting asks for.
     pub want: Want,
     pub track: StreamTrack,
-    /// The AAC rendition of a lossless track, fetched on first need.
+    /// The AAC rendition of an Atmos or lossless track, fetched on first need.
     pub aac: Option<StreamTrack>,
 }
 
 impl Renditions {
-    pub fn new(desired: Want, want: Want, track: StreamTrack) -> Self {
+    pub fn new(desired: PlaybackPref, want: Want, track: StreamTrack) -> Self {
         Self {
             desired,
             want,
@@ -89,13 +89,13 @@ impl Renditions {
         }
     }
 
-    fn is_lossless(&self) -> bool {
-        matches!(self.want, Want::Alac { .. })
+    fn is_high_bitrate(&self) -> bool {
+        matches!(self.want, Want::Alac { .. } | Want::Atmos)
     }
 
-    /// Whether this play can move between lossless and AAC.
+    /// Whether this play can move between lossless/Atmos and AAC.
     pub fn adaptive(&self) -> bool {
-        self.is_lossless() && (self.track.aac.is_some() || self.aac.is_some())
+        self.is_high_bitrate() && (self.track.aac.is_some() || self.aac.is_some())
     }
 
     pub fn lossless_bps(&self) -> f64 {
@@ -155,6 +155,7 @@ pub(super) fn bitrate(track: &StreamTrack) -> f64 {
         return 0.0;
     };
     match format.codec {
+        Codec::Atmos => f64::from(format.bitrate_kbps.unwrap_or(768)) * 1000.0,
         Codec::Aac => f64::from(format.bitrate_kbps.unwrap_or(256)) * 1000.0,
         // ALAC compresses to roughly 60 % of PCM.
         Codec::Alac => {
@@ -248,6 +249,8 @@ pub(crate) struct Supervisor {
     pub duration: Duration,
     /// The download of the stream playing now.
     pub download: Canceller,
+    /// Output channel layout for Dolby Atmos (`ec-3`) streams.
+    pub layout: ChannelLayout,
 }
 
 impl Supervisor {
@@ -273,10 +276,10 @@ impl Supervisor {
             if self.cancels.is_stopped() {
                 break;
             }
-            let (on_lossless, bps_now, lossless_bps, adaptive) = {
+            let (on_primary, bps_now, lossless_bps, adaptive) = {
                 let live = lock(&self.live);
                 (
-                    matches!(live.want, Want::Alac { .. }),
+                    matches!(live.want, Want::Alac { .. } | Want::Atmos),
                     bitrate(&live.track),
                     live.renditions.lossless_bps(),
                     live.renditions.adaptive(),
@@ -297,7 +300,7 @@ impl Supervisor {
                 cooldown,
                 estimate: Meter::global().estimate(),
             };
-            match step(on_lossless, &health, lossless_bps, now >= next_probe) {
+            match step(on_primary, &health, lossless_bps, now >= next_probe) {
                 Step::Stay => {}
                 Step::Down => {
                     if self.switch(false) {
@@ -364,11 +367,11 @@ impl Supervisor {
             keys: lyra_fairplay::Canceller::default(),
             download: Some(download.downgrade()),
         });
-        let quality = stream_quality(&track, &stream);
+        let quality = stream_quality(&track, &stream, self.layout);
         if !self.wait_ahead(&download, &track, starts_at, up) {
             return false;
         }
-        let decoder = match Decoder::apple(stream) {
+        let decoder = match Decoder::apple_with_layout(stream, self.layout) {
             Ok(decoder) => decoder,
             Err(e) => {
                 log::warn!("cannot decode the {} stream: {e}", codec_name(want));
@@ -463,6 +466,7 @@ fn secs(s: f64) -> Duration {
 
 fn codec_name(want: Want) -> &'static str {
     match want {
+        Want::Atmos => "Dolby Atmos",
         Want::Alac { .. } => "lossless",
         Want::Aac => "AAC",
     }

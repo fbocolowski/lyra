@@ -2,7 +2,7 @@
 //! stream quality (codec, bit depth, sample rate).
 
 use lyra_core::{StreamQuality, Track, format_release_date};
-use rune::{El, col, el, row, text};
+use rune::{Cursor, El, col, el, row, text};
 
 use crate::app::{Lyra, TrackInfoSheet};
 use crate::icons;
@@ -25,27 +25,71 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, t: Theme) -> El 
         title_row = title_row.child(kit::explicit_mark(t));
     }
 
+    let artist_el = {
+        let mut a = text(tr.artist.as_str())
+            .font(theme::BODY_STRONG)
+            .color(t.accent_text)
+            .shrink()
+            .min_w(0.0)
+            .truncate();
+        if !tr.artist.is_empty() && s.can_open_track_artist(tr) {
+            let track = tr.clone();
+            a = a
+                .key("info-artist-link")
+                .role("link")
+                .label(tr.artist.as_str())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover_brightness(1.15)
+                .on_press(move |s: &mut Lyra| {
+                    s.close_track_info();
+                    s.open_track_artist(&track);
+                });
+        }
+        row().w_full().min_w(0.0).child(a)
+    };
     let mut head_meta = col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .gap(3.0)
         .child(title_row)
-        .child(
-            text(tr.artist.as_str())
-                .font(theme::BODY_STRONG)
-                .color(t.accent_text)
-                .w_full()
-                .truncate(),
-        );
+        .child(artist_el);
     if !tr.album.is_empty() {
-        head_meta = head_meta.child(
+        let album_el = if s.can_open_track_album(tr) {
+            let track = tr.clone();
+            row().w_full().min_w(0.0).child(
+                row()
+                    .key("info-album-link")
+                    .shrink()
+                    .min_w(0.0)
+                    .role("link")
+                    .label(tr.album.as_str())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover_group()
+                    .on_press(move |s: &mut Lyra| {
+                        s.close_track_info();
+                        s.open_track_album(&track);
+                    })
+                    .child(
+                        text(tr.album.as_str())
+                            .font(theme::SMALL)
+                            .color(t.text2)
+                            .group_color(t.text)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            )
+        } else {
             text(tr.album.as_str())
                 .font(theme::SMALL)
                 .color(t.text2)
                 .w_full()
-                .truncate(),
-        );
+                .truncate()
+        };
+        head_meta = head_meta.child(album_el);
     }
     if tr.traits.lossless || tr.traits.hi_res_lossless || tr.traits.atmos {
         head_meta = head_meta.child(el().pt(3.0).child(kit::trait_badges(
@@ -181,7 +225,15 @@ fn stream_section(tr: &Track, active: Option<&StreamQuality>, t: Theme) -> El {
             )
             .child(el().w_full().h(t.hair).fill(t.sep_subtle));
 
-        let mut fields: Vec<(&'static str, String)> = vec![("Codec", q.codec.to_uppercase())];
+        let codec = if q.is_atmos() {
+            "Dolby Atmos (E-AC-3)".into()
+        } else {
+            q.codec.to_uppercase()
+        };
+        let mut fields: Vec<(&'static str, String)> = vec![("Codec", codec)];
+        if let Some(ch) = q.channels_label() {
+            fields.push(("Channels", ch.into()));
+        }
         if let Some(b) = q.bit_depth {
             fields.push(("Bit Depth", format!("{b}-bit")));
         }
@@ -273,4 +325,34 @@ fn available_formats_label(tr: &Track) -> String {
     }
     parts.push("AAC 256 kbps");
     parts.join("  ·  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{Lyra, Page, Saved};
+    use crate::backend::Backend;
+    use lyra_core::Track;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn info_sheet_artist_link_closes_sheet_and_opens_artist() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.open_track_info(Track {
+            id: "170000000000".into(),
+            title: "Signal".into(),
+            artist: "Neon Tides".into(),
+            album: "Midnight Arcade".into(),
+            artist_id: None,
+            album_id: None,
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("info-artist-link").is_some());
+        rt.click("info-artist-link");
+        rt.frame(0.1);
+        assert!(rt.state.info_sheet.is_none());
+        assert_eq!(rt.state.page, Page::Artist("artist-0".into()));
+    }
 }

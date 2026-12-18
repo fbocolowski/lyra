@@ -45,6 +45,13 @@ pub struct AacVariant {
     pub bitrate_kbps: u32,
 }
 
+/// The chosen Dolby Atmos (E-AC-3) variant. `bitrate_kbps` is 0 when the master does not label it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtmosVariant {
+    pub url: String,
+    pub bitrate_kbps: u32,
+}
+
 impl Master {
     /// Parses a master playlist. A media playlist is accepted too and becomes a
     /// single variant pointing at `base` with no attributes.
@@ -159,6 +166,65 @@ impl Master {
             bitrate_kbps,
         })
     }
+
+    /// Best Dolby Atmos (E-AC-3) variant: CODECS exactly `ec-3`, highest
+    /// labelled bitrate first (Apple's `audio-atmos-2768` / `audio-atmos-2448`),
+    /// then highest bandwidth. Labelled `audio-atmos-*` groups rank above
+    /// unlabelled `ec-3` variants. Muxed video variants never match.
+    pub fn select_atmos(&self) -> Option<AtmosVariant> {
+        let mut best: Option<(&Variant, bool, u32)> = None;
+        for v in &self.variants {
+            if !v.codecs.trim().eq_ignore_ascii_case("ec-3") {
+                continue;
+            }
+            let (labelled, kbps) = match atmos_kbps(&v.audio_group) {
+                Some(k) => (true, k),
+                None if v.audio_group.is_empty() => (false, 0),
+                None if v
+                    .audio_group
+                    .to_ascii_lowercase()
+                    .starts_with("audio-atmos")
+                    || v.audio_group.to_ascii_lowercase().starts_with("audio-ec3") =>
+                {
+                    (true, 0)
+                }
+                None => continue,
+            };
+            let better = match best {
+                None => true,
+                Some((b, bl, bk)) => {
+                    (labelled, kbps) > (bl, bk)
+                        || ((labelled, kbps) == (bl, bk) && v.bandwidth > b.bandwidth)
+                }
+            };
+            if better {
+                best = Some((v, labelled, kbps));
+            }
+        }
+        best.map(|(v, _, bitrate_kbps)| AtmosVariant {
+            url: v.url.clone(),
+            bitrate_kbps,
+        })
+    }
+}
+
+/// `audio-atmos-2768` / `audio-atmos-768` / `audio-ec3-768` → kbps.
+/// Apple prefixes Atmos bitrates with `2` (`2768` = 768 kbps, `2448` = 448 kbps).
+fn atmos_kbps(group: &str) -> Option<u32> {
+    let group = group.to_ascii_lowercase();
+    let suffix = group
+        .strip_prefix("audio-atmos-")
+        .or_else(|| group.strip_prefix("audio-ec3-"))?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let raw: u32 = suffix.parse().ok()?;
+    let kbps = if (2064..=2999).contains(&raw) {
+        raw - 2000
+    } else {
+        raw
+    };
+    (64..=1536).contains(&kbps).then_some(kbps)
 }
 
 /// `audio-stereo-<kbps>` → kbps; None for any other group (binaural, downmix, HE, Atmos, …).
@@ -554,6 +620,24 @@ mod tests {
             "",
         ] {
             assert_eq!(aac_kbps(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn atmos_kbps_labels() {
+        assert_eq!(atmos_kbps("audio-atmos-2768"), Some(768));
+        assert_eq!(atmos_kbps("AUDIO-ATMOS-2448"), Some(448));
+        assert_eq!(atmos_kbps("audio-atmos-768"), Some(768));
+        assert_eq!(atmos_kbps("audio-ec3-448"), Some(448));
+        for bad in [
+            "audio-atmos",
+            "audio-atmos-",
+            "audio-atmos-2768-extra",
+            "audio-stereo-256",
+            "audio-alac-stereo-48000-24",
+            "",
+        ] {
+            assert_eq!(atmos_kbps(bad), None, "{bad}");
         }
     }
 

@@ -80,6 +80,8 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             sample_rate: Some(192_000),
             bit_depth: Some(24),
             bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
         }),
     };
 
@@ -278,6 +280,8 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             sample_rate: Some(192_000),
             bit_depth: Some(24),
             bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
         }),
     };
     mpris.update(Some(&track), &seeked_paused_status, 0.42, true, false);
@@ -311,6 +315,8 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             sample_rate: None,
             bit_depth: None,
             bitrate_kbps: Some(256),
+            channels: Some(2),
+            spatial: false,
         }),
         ..seeked_paused_status
     };

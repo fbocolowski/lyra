@@ -1337,7 +1337,7 @@ impl MockPlayback {
 }
 
 impl Playback for MockPlayback {
-    fn play(&self, track: &Track, q: QualityPref, start_ms: u64) -> Result<StreamQuality> {
+    fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
         let mut t = self.t.lock().unwrap();
         let start_ms = if track.duration_ms > 0 {
             start_ms.min(track.duration_ms)
@@ -1348,10 +1348,30 @@ impl Playback for MockPlayback {
         t.offset = Duration::from_millis(start_ms);
         t.started = Some(Instant::now());
         t.paused = false;
-        Ok(match q {
+        if pref.dolby_atmos && track.traits.atmos {
+            let spatial = match pref.spatial {
+                SpatialMode::On => true,
+                SpatialMode::Off => false,
+                SpatialMode::Auto => {
+                    t.output_device.contains("headphones")
+                        || t.output_device.contains("bluetooth")
+                        || t.output_device.contains("usb")
+                }
+            };
+            return Ok(StreamQuality {
+                codec: "atmos".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(2),
+                spatial,
+            });
+        }
+        Ok(match pref.quality {
             QualityPref::High => StreamQuality {
                 codec: "aac".into(),
                 bitrate_kbps: Some(256),
+                channels: Some(2),
                 ..Default::default()
             },
             QualityPref::Lossless => StreamQuality {
@@ -1359,12 +1379,16 @@ impl Playback for MockPlayback {
                 sample_rate: Some(48_000),
                 bit_depth: Some(24),
                 bitrate_kbps: None,
+                channels: Some(2),
+                spatial: false,
             },
             QualityPref::HiResLossless => StreamQuality {
                 codec: "alac".into(),
                 sample_rate: Some(192_000),
                 bit_depth: Some(24),
                 bitrate_kbps: None,
+                channels: Some(2),
+                spatial: false,
             },
         })
     }
@@ -1440,7 +1464,7 @@ impl Playback for MockPlayback {
             quality: None,
         })
     }
-    fn prefetch(&self, _: &[Track], _: QualityPref) -> Result<()> {
+    fn prefetch(&self, _: &[Track], _: PlaybackPref) -> Result<()> {
         Ok(())
     }
     fn lossless_status(&self) -> Result<LosslessStatus> {
@@ -1656,7 +1680,7 @@ mod tests {
     fn paused_seek_to_the_end_stays_paused() {
         let pb = MockPlayback::default();
         let track = song(180_000);
-        pb.play(&track, QualityPref::High, 0).unwrap();
+        pb.play(&track, QualityPref::High.into(), 0).unwrap();
         pb.pause().unwrap();
         pb.seek(track.duration_ms).unwrap();
         pb.advance(Duration::from_secs(3));
@@ -1673,7 +1697,7 @@ mod tests {
     fn playing_to_the_end_still_ends() {
         let pb = MockPlayback::default();
         let track = song(30_000);
-        pb.play(&track, QualityPref::High, 0).unwrap();
+        pb.play(&track, QualityPref::High.into(), 0).unwrap();
         pb.advance(Duration::from_millis(track.duration_ms + 1_000));
         assert_eq!(pb.status().unwrap().state, PlayerState::Ended);
     }
@@ -1682,7 +1706,7 @@ mod tests {
     fn resume_while_playing_does_not_rewind() {
         let pb = MockPlayback::default();
         let track = song(180_000);
-        pb.play(&track, QualityPref::High, 0).unwrap();
+        pb.play(&track, QualityPref::High.into(), 0).unwrap();
         pb.advance(Duration::from_secs(5));
         pb.pause().unwrap();
         let paused_at = pb.status().unwrap().position;
@@ -1704,7 +1728,7 @@ mod tests {
     #[test]
     fn unknown_duration_does_not_end_immediately() {
         let pb = MockPlayback::default();
-        pb.play(&song(0), QualityPref::Lossless, 0).unwrap();
+        pb.play(&song(0), QualityPref::Lossless.into(), 0).unwrap();
         let st = pb.status().unwrap();
         assert_eq!(st.state, PlayerState::Playing);
         assert!(

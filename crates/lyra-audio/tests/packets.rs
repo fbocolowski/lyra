@@ -90,7 +90,8 @@ fn verify(rate: u32, bits: u32) {
         streamed.format(),
         Format {
             codec: "alac",
-            rate
+            rate,
+            channels: 2,
         }
     );
     let streamed = pcm(&mut streamed);

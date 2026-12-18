@@ -126,13 +126,15 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             if track.playable() {
                 v.push(item("station", "Create Station"));
             }
-            if track.album_id.is_some() || track.artist_id.is_some() {
+            let can_album = s.can_open_track_album(track);
+            let can_artist = s.can_open_track_artist(track);
+            if can_album || can_artist {
                 v.push(Line::Sep);
             }
-            if track.album_id.is_some() {
+            if can_album {
                 v.push(item("album", "Go to Album"));
             }
-            if track.artist_id.is_some() {
+            if can_artist {
                 v.push(item("artist", "Go to Artist"));
             }
             v.push(Line::Sep);
@@ -229,13 +231,15 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     },
                     s.can_favorite(track),
                 ));
-                if track.album_id.is_some() || track.artist_id.is_some() {
+                let can_album = s.can_open_track_album(track);
+                let can_artist = s.can_open_track_artist(track);
+                if can_album || can_artist {
                     v.push(Line::Sep);
                 }
-                if track.album_id.is_some() {
+                if can_album {
                     v.push(item("album", "Go to Album"));
                 }
-                if track.artist_id.is_some() {
+                if can_artist {
                     v.push(item("artist", "Go to Artist"));
                 }
             }
@@ -361,13 +365,13 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
             }
         }
         ("album", MenuTarget::Player) => {
-            if let Some(a) = s.now.as_ref().and_then(|tr| tr.album_id.clone()) {
-                s.go(Page::Album(a));
+            if let Some(tr) = s.now.clone() {
+                s.open_track_album(&tr);
             }
         }
         ("artist", MenuTarget::Player) => {
-            if let Some(a) = s.now.as_ref().and_then(|tr| tr.artist_id.clone()) {
-                s.go(Page::Artist(a));
+            if let Some(tr) = s.now.clone() {
+                s.open_track_artist(&tr);
             }
         }
         ("next", _) => s.play_next(tracks_for(s, target)),
@@ -387,14 +391,12 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
             }
         }
         ("album", MenuTarget::Track { track, .. }) => {
-            if let Some(a) = &track.album_id {
-                s.go(Page::Album(a.clone()));
-            }
+            let track = (**track).clone();
+            s.open_track_album(&track);
         }
         ("artist", MenuTarget::Track { track, .. }) => {
-            if let Some(a) = &track.artist_id {
-                s.go(Page::Artist(a.clone()));
-            }
+            let track = (**track).clone();
+            s.open_track_artist(&track);
         }
         ("info", MenuTarget::Track { track, .. }) => {
             s.open_track_info((**track).clone());

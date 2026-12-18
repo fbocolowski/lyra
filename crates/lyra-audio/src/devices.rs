@@ -49,6 +49,10 @@ pub struct OutputDevice {
     /// False when the sound card reports nothing plugged into the sink's port, such as an
     /// HDMI output with no display. A stream sent there never plays.
     pub available: bool,
+    /// Number of audio channels advertised by the sink (2 for stereo, 6 for 5.1, 8 for 7.1).
+    pub channels: u8,
+    /// True when a 5.1 sink labels its surround pair `RL`/`RR` instead of `SL`/`SR`.
+    pub surround_rear_51: bool,
 }
 
 /// The node and card properties a sink's name, kind and availability come from.
@@ -66,6 +70,8 @@ struct SinkProps {
     bus: Option<String>,
     api: Option<String>,
     form_factor: Option<String>,
+    channels: Option<u8>,
+    position: Option<String>,
 }
 
 /// Card properties sinks inherit when their own node lacks them.
@@ -386,6 +392,12 @@ fn fill_sink(sink: &mut SinkProps, props: &pw::spa::utils::dict::DictRef) {
     if let Some(d) = get("card.profile.device").and_then(|v| v.parse().ok()) {
         sink.profile_device = Some(d);
     }
+    if let Some(ch) = get("audio.channels").and_then(|v| v.parse::<u8>().ok())
+        && ch > 0
+    {
+        sink.channels = Some(ch);
+    }
+    set(&mut sink.position, "audio.position");
 }
 
 fn pod_value(pod: &Pod) -> Option<Value> {
@@ -547,6 +559,8 @@ fn describe(
                     (Some(card), Some(device)) => !unplugged.contains(&(card, device)),
                     _ => true,
                 },
+                channels: sink.channels.unwrap_or(2),
+                surround_rear_51: sink_uses_rear_51(sink.position.as_deref()),
             }
         })
         .collect();
@@ -565,6 +579,17 @@ fn describe(
             .cmp(&(b.description.to_lowercase(), &b.node_name))
     });
     devices
+}
+
+/// Whether a 5.1 sink's `audio.position` advertises `RL`/`RR` rather than `SL`/`SR`.
+/// Standard ALSA `surround51` uses `FL, FR, FC, LFE, RL, RR`, so `true` is the safe default.
+fn sink_uses_rear_51(position: Option<&str>) -> bool {
+    let Some(pos) = position else {
+        return true;
+    };
+    let has_side = pos.contains("SL") || pos.contains("SR");
+    let has_rear = pos.contains("RL") || pos.contains("RR");
+    has_rear || !has_side
 }
 
 /// The sink's properties, with the card's filling in what the node leaves out.
@@ -823,6 +848,8 @@ mod tests {
             api: Some("alsa".into()),
             form_factor: None,
             serial: None,
+            channels: Some(2),
+            position: None,
         }
     }
 

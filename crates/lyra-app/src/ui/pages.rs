@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::f32::consts::PI;
 
 use lyra_core::{Album, Availability, Item, Playlist, Track};
-use rune::{Color, El, GrowthSpec, ScrollSpec, Transition, col, el, row, text, text_input};
+use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Transition, col, el, row, text, text_input};
 
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
@@ -648,16 +648,18 @@ fn hero(
         let mut b = text(h.by)
             .font(theme::ARTIST_LINK)
             .color(t.accent_text)
-            .w_full()
+            .shrink()
+            .min_w(0.0)
             .truncate();
         if let Some(p) = h.by_page {
             b = b
                 .role("link")
                 .focusable(true)
+                .cursor(Cursor::Pointer)
                 .hover_brightness(1.15)
                 .on_press(move |s: &mut Lyra| s.go(p.clone()));
         }
-        b
+        row().w_full().min_w(0.0).child(b)
     };
 
     let mut meta_row = row()
@@ -970,32 +972,80 @@ pub(crate) fn song_row(
     }
 
     let title_col = if with_thumb {
+        let artist_el = if !tr.artist.is_empty() && s.can_open_track_artist(tr) {
+            let artist_track = tr.clone();
+            row().w_full().min_w(0.0).child(
+                row()
+                    .key(format!("row-artist-{}-{i}", tr.id))
+                    .shrink()
+                    .min_w(0.0)
+                    .role("link")
+                    .label(tr.artist.as_str())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover_group()
+                    .on_press(move |s: &mut Lyra| s.open_track_artist(&artist_track))
+                    .child(
+                        text(tr.artist.as_str())
+                            .font(theme::SMALL)
+                            .color(t.text2)
+                            .group_color(t.text)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            )
+        } else {
+            text(tr.artist.as_str())
+                .font(theme::SMALL)
+                .color(t.text2)
+                .w_full()
+                .truncate()
+        };
         col()
             .grow(1.0)
             .shrink()
             .min_w(0.0)
             .gap(1.0)
             .child(title_row)
-            .child(
-                text(tr.artist.as_str())
-                    .font(theme::SMALL)
-                    .color(t.text2)
-                    .w_full()
-                    .truncate(),
-            )
+            .child(artist_el)
     } else {
         el().grow(1.0).shrink().min_w(0.0).child(title_row)
     };
     r = r.child(title_col);
 
     if let Some(aw) = album_col_w {
-        r = r.child(
+        let album_el = if !tr.album.is_empty() && s.can_open_track_album(tr) {
+            let album_track = tr.clone();
+            row().w(aw).min_w(0.0).child(
+                row()
+                    .key(format!("row-album-{}-{i}", tr.id))
+                    .shrink()
+                    .min_w(0.0)
+                    .role("link")
+                    .label(tr.album.as_str())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover_group()
+                    .on_press(move |s: &mut Lyra| s.open_track_album(&album_track))
+                    .child(
+                        text(tr.album.as_str())
+                            .font(theme::SMALL)
+                            .color(t.text2)
+                            .group_color(t.text)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            )
+        } else {
             text(tr.album.as_str())
                 .font(theme::SMALL)
                 .color(t.text2)
                 .w(aw)
-                .truncate(),
-        );
+                .truncate()
+        };
+        r = r.child(album_el);
     }
 
     if let Some(pid) = reorder {
@@ -1573,5 +1623,52 @@ mod tests {
             ]
         );
         assert_eq!(more_by_title(""), "More by this artist");
+    }
+
+    #[test]
+    fn song_row_artist_and_album_links_navigate_without_playing() {
+        use rune::{Env, Runtime, TextEdit};
+        let track = Track {
+            id: "170000000000".into(),
+            title: "Signal".into(),
+            artist: "Neon Tides".into(),
+            album: "Midnight Arcade".into(),
+            artist_id: None,
+            album_id: None,
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.page = Page::Search;
+        app.query = TextEdit::new("signal");
+        app.results_for = "signal".into();
+        app.results = Load::Ready(lyra_core::SearchResults {
+            songs: vec![track.clone()],
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.click("row-artist-170000000000-0");
+        rt.frame(0.1);
+        assert!(rt.state.now.is_none(), "clicking artist should not play");
+        assert_eq!(rt.state.page, Page::Artist("artist-0".into()));
+
+        rt.state.page = Page::Playlist("p.mine".into());
+        rt.state.playlists.insert(
+            "p.mine".into(),
+            Load::Ready(Playlist {
+                id: "p.mine".into(),
+                title: "Mine".into(),
+                tracks: vec![track],
+                ..Default::default()
+            }),
+        );
+        rt.frame(0.1);
+        rt.click("row-album-170000000000-0");
+        rt.frame(0.1);
+        assert!(rt.state.now.is_none(), "clicking album should not play");
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
     }
 }

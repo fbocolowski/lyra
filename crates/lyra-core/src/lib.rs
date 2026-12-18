@@ -590,7 +590,7 @@ fn is_false(v: &bool) -> bool {
 // ── Playback model ───────────────────────────────────────────────────────────
 
 /// What the user asks for. [`Playback`] falls back (ALAC → AAC) when lossless is unavailable.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum QualityPref {
     /// AAC 256 kbps.
     High,
@@ -599,6 +599,70 @@ pub enum QualityPref {
     Lossless,
     /// ALAC up to 24-bit/192 kHz.
     HiResLossless,
+}
+
+/// How Dolby Atmos renders to a 2-channel stereo output (headphones or speakers).
+///
+/// Multichannel PipeWire sinks (5.1 / 7.1) always receive discrete surround channels.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum SpatialMode {
+    /// Virtual 7.1.4 binaural HRTF on headphones, Bluetooth, and USB DACs; standard stereo downmix on speakers.
+    #[default]
+    Auto,
+    /// Always render virtual 7.1.4 binaural HRTF on 2-channel outputs.
+    On,
+    /// Standard stereo downmix on 2-channel outputs.
+    Off,
+}
+
+/// Requested streaming quality, Dolby Atmos, and binaural Spatial Audio preference.
+///
+/// When `dolby_atmos` is true, [`Playback`] prefers the Dolby Atmos (`ec-3`) rendition and
+/// falls back to `quality` (and then AAC) for tracks without Atmos.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct PlaybackPref {
+    pub quality: QualityPref,
+    #[serde(default)]
+    pub dolby_atmos: bool,
+    #[serde(default)]
+    pub spatial: SpatialMode,
+}
+
+impl PlaybackPref {
+    pub const fn new(quality: QualityPref, dolby_atmos: bool) -> Self {
+        Self {
+            quality,
+            dolby_atmos,
+            spatial: SpatialMode::Auto,
+        }
+    }
+
+    pub const fn with_spatial(
+        quality: QualityPref,
+        dolby_atmos: bool,
+        spatial: SpatialMode,
+    ) -> Self {
+        Self {
+            quality,
+            dolby_atmos,
+            spatial,
+        }
+    }
+
+    /// Whether this preference asks for a rendition above plain stereo AAC (lossless or Atmos).
+    pub const fn wants_enhanced(self) -> bool {
+        self.dolby_atmos || !matches!(self.quality, QualityPref::High)
+    }
+}
+
+impl From<QualityPref> for PlaybackPref {
+    fn from(quality: QualityPref) -> Self {
+        Self {
+            quality,
+            dolby_atmos: false,
+            spatial: SpatialMode::Auto,
+        }
+    }
 }
 
 /// Whether an ID names a song in the user's library instead of the catalog.
@@ -614,14 +678,55 @@ pub struct StreamQuality {
     pub sample_rate: Option<u32>,
     pub bit_depth: Option<u32>,
     pub bitrate_kbps: Option<u32>,
+    /// Output channel count when known (e.g. 2 for stereo, 6 for 5.1, 8 for 7.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u8>,
+    /// True when Dolby Atmos is rendered through a 3D binaural HRTF for headphones.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spatial: bool,
 }
 
 impl StreamQuality {
     pub fn is_lossless(&self) -> bool {
         self.codec.eq_ignore_ascii_case("alac")
     }
-    /// e.g. "24-bit/192 kHz ALAC" or "256 kbps AAC".
+    pub fn is_atmos(&self) -> bool {
+        self.codec.eq_ignore_ascii_case("atmos") || self.codec.to_ascii_lowercase().contains("ec-3")
+    }
+    /// Short human label for [`Self::channels`], e.g. `"5.1"`, `"7.1"`, `"Stereo"`,
+    /// `"Atmos → Stereo"`, or `"7.1.4 → Binaural"`.
+    pub fn channels_label(&self) -> Option<&'static str> {
+        if self.is_atmos() {
+            if self.spatial {
+                return Some("7.1.4 → Binaural");
+            }
+            return match self.channels {
+                Some(2) => Some("Atmos → Stereo"),
+                Some(6) => Some("5.1"),
+                Some(8) => Some("7.1"),
+                _ => None,
+            };
+        }
+        match self.channels {
+            Some(1) => Some("Mono"),
+            Some(2) => Some("Stereo"),
+            Some(6) => Some("5.1"),
+            Some(8) => Some("7.1"),
+            _ => None,
+        }
+    }
+    /// e.g. "24-bit/192 kHz ALAC", "256 kbps AAC", "Dolby Atmos Spatial", or "Dolby Atmos 5.1".
     pub fn label(&self) -> String {
+        if self.is_atmos() {
+            if self.spatial {
+                return "Dolby Atmos Spatial".into();
+            }
+            return match self.channels {
+                Some(6) => "Dolby Atmos 5.1".into(),
+                Some(8) => "Dolby Atmos 7.1".into(),
+                _ => "Dolby Atmos".into(),
+            };
+        }
         use std::fmt::Write;
 
         let mut out = String::with_capacity(24 + self.codec.len());
@@ -1048,7 +1153,7 @@ impl EqualizerSettings {
 /// Lossless-capable playback. Implemented by `lyra_player::NativePlayback`.
 pub trait Playback: Send + Sync {
     /// Opens a session for `track` and starts playing at `start_ms`.
-    fn play(&self, track: &Track, quality: QualityPref, start_ms: u64) -> Result<StreamQuality>;
+    fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality>;
     fn pause(&self) -> Result<()>;
     fn resume(&self) -> Result<()>;
     fn stop(&self) -> Result<()>;
@@ -1057,7 +1162,7 @@ pub trait Playback: Send + Sync {
     fn set_volume(&self, volume: u8) -> Result<()>;
     fn status(&self) -> Result<PlayerStatus>;
     /// Tell the playback backend what comes next so it can pre-warm (decrypt ahead) for gapless starts.
-    fn prefetch(&self, upcoming: &[Track], quality: QualityPref) -> Result<()>;
+    fn prefetch(&self, upcoming: &[Track], pref: PlaybackPref) -> Result<()>;
     fn lossless_status(&self) -> Result<LosslessStatus>;
     fn drm_sign_in(&self, apple_id: &str, password: &str) -> Result<DrmAuthStep>;
     fn drm_submit_code(&self, code: &str) -> Result<DrmAuthStep>;
@@ -1170,6 +1275,8 @@ mod tests {
             sample_rate: Some(192_000),
             bit_depth: Some(24),
             bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
         };
         assert_eq!(hi_res.label(), "24-bit/192 kHz ALAC");
 
@@ -1178,6 +1285,8 @@ mod tests {
             sample_rate: Some(44_100),
             bit_depth: Some(16),
             bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
         };
         assert_eq!(cd.label(), "16-bit/44.1 kHz ALAC");
 
@@ -1186,13 +1295,40 @@ mod tests {
             sample_rate: None,
             bit_depth: None,
             bitrate_kbps: Some(256),
+            channels: None,
+            spatial: false,
         };
         assert_eq!(aac.label(), "256 kbps AAC");
 
         let atmos = StreamQuality {
             codec: "atmos".into(),
+            channels: Some(2),
             ..Default::default()
         };
-        assert_eq!(atmos.label(), "ATMOS");
+        assert!(atmos.is_atmos());
+        assert_eq!(atmos.label(), "Dolby Atmos");
+        assert_eq!(atmos.channels_label(), Some("Atmos → Stereo"));
+        let atmos_spatial = StreamQuality {
+            codec: "atmos".into(),
+            channels: Some(2),
+            spatial: true,
+            ..Default::default()
+        };
+        assert_eq!(atmos_spatial.label(), "Dolby Atmos Spatial");
+        assert_eq!(atmos_spatial.channels_label(), Some("7.1.4 → Binaural"));
+        let atmos_51 = StreamQuality {
+            codec: "atmos".into(),
+            channels: Some(6),
+            ..Default::default()
+        };
+        assert_eq!(atmos_51.channels_label(), Some("5.1"));
+        assert_eq!(atmos_51.label(), "Dolby Atmos 5.1");
+        let atmos_71 = StreamQuality {
+            codec: "ec-3".into(),
+            channels: Some(8),
+            ..Default::default()
+        };
+        assert!(atmos_71.is_atmos());
+        assert_eq!(atmos_71.label(), "Dolby Atmos 7.1");
     }
 }

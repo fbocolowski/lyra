@@ -1,6 +1,6 @@
 //! Resolved tracks for Previous and repeat. Queue edits only affect prefetch.
 
-use super::{StreamTrack, Want};
+use super::{PlaybackPref, StreamTrack};
 use std::{
     collections::VecDeque,
     time::{Duration, SystemTime},
@@ -11,7 +11,7 @@ const MARGIN: Duration = Duration::from_secs(120);
 const UNKNOWN_TTL: Duration = Duration::from_secs(300);
 
 struct Entry {
-    key: (String, Want),
+    key: (String, PlaybackPref),
     track: StreamTrack,
     until: SystemTime,
 }
@@ -29,7 +29,7 @@ impl Recent {
         self.entries.clear();
     }
 
-    pub fn get(&mut self, key: &(String, Want), now: SystemTime) -> Option<StreamTrack> {
+    pub fn get(&mut self, key: &(String, PlaybackPref), now: SystemTime) -> Option<StreamTrack> {
         self.entries.retain(|entry| entry.until > now);
         let index = self.entries.iter().position(|entry| &entry.key == key)?;
         // Promote on reuse without extending an unsigned URL's lifetime.
@@ -39,11 +39,11 @@ impl Recent {
         Some(track)
     }
 
-    pub fn remove(&mut self, key: &(String, Want)) {
+    pub fn remove(&mut self, key: &(String, PlaybackPref)) {
         self.entries.retain(|entry| &entry.key != key);
     }
 
-    pub fn insert(&mut self, key: (String, Want), track: &StreamTrack, now: SystemTime) {
+    pub fn insert(&mut self, key: (String, PlaybackPref), track: &StreamTrack, now: SystemTime) {
         self.remove(&key);
         if track.is_downloaded() {
             return;

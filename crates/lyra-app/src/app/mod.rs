@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use lyra_core::{
     Album, Artist, AudioOutputDevice, BrowseHome, EqualizerSettings, Genre, GenreDetail, Item,
-    Lyrics, PlayerStatus, Playlist, QualityPref, RadioHome, SearchResults, SearchSuggestions,
-    Shelf, StreamQuality, Track,
+    Lyrics, PlaybackPref, PlayerStatus, Playlist, QualityPref, RadioHome, SearchResults,
+    SearchSuggestions, Shelf, SpatialMode, StreamQuality, Track,
 };
 use rune::{AppHandle, Latest, TextEdit, WindowHandle};
 use serde::{Deserialize, Serialize};
@@ -195,6 +195,11 @@ pub struct Lyra {
     pub albums: HashMap<String, Load<Album>>,
     pub playlists: HashMap<String, Load<Playlist>>,
     pub artists: HashMap<String, Load<Artist>>,
+    /// Cached `(artist_id, album_id)` resolved from `catalog.song()` for tracks whose
+    /// source endpoint (e.g. library playlists/songs) omitted catalog relationships.
+    track_ids: HashMap<String, (Option<String>, Option<String>)>,
+    /// Bumped on every navigation so an in-flight track→artist/album lookup cannot hijack a newer page.
+    nav_seq: u64,
     album_lru: VecDeque<String>,
     playlist_lru: VecDeque<String>,
     artist_lru: VecDeque<String>,
@@ -258,6 +263,8 @@ pub struct Lyra {
     pub status: PlayerStatus,
     pub quality: Option<StreamQuality>,
     pub pref: QualityPref,
+    pub dolby_atmos: bool,
+    pub spatial_audio: SpatialMode,
     pub progress: Progress,
     pub volume: f32,
     pub output_picker_open: bool,
@@ -403,6 +410,8 @@ impl Lyra {
             albums: HashMap::new(),
             playlists: HashMap::new(),
             artists: HashMap::new(),
+            track_ids: HashMap::new(),
+            nav_seq: 0,
             album_lru: VecDeque::new(),
             playlist_lru: VecDeque::new(),
             artist_lru: VecDeque::new(),
@@ -443,6 +452,8 @@ impl Lyra {
             status: PlayerStatus::default(),
             quality: None,
             pref: saved.quality,
+            dolby_atmos: saved.dolby_atmos,
+            spatial_audio: saved.spatial_audio,
             progress: Progress::default(),
             volume: saved.volume.clamp(0.0, 1.0),
             output_picker_open: false,
@@ -510,6 +521,11 @@ impl Lyra {
             tray: None,
             update: updates::UpdateState::default(),
         }
+    }
+
+    /// Current streaming preference combining stereo quality, Dolby Atmos, and Spatial Audio.
+    pub fn playback_pref(&self) -> PlaybackPref {
+        PlaybackPref::with_spatial(self.pref, self.dolby_atmos, self.spatial_audio)
     }
 
     // ── Background work ─────────────────────────────────────────────────────
@@ -632,6 +648,7 @@ impl Lyra {
     /// Opens `page`. Pages show only outside Now Playing, so this always leaves full screen,
     /// even when `page` is already the current one.
     pub fn go(&mut self, page: Page) {
+        self.nav_seq = self.nav_seq.wrapping_add(1);
         self.fullscreen = false;
         if page == self.page {
             if page == Page::Home {
@@ -658,6 +675,7 @@ impl Lyra {
 
     pub fn go_back(&mut self) {
         if let Some(p) = self.back.pop() {
+            self.nav_seq = self.nav_seq.wrapping_add(1);
             let cur = std::mem::replace(&mut self.page, p.clone());
             self.fwd.push(cur);
             self.hero_match = None;
@@ -667,10 +685,179 @@ impl Lyra {
 
     pub fn go_forward(&mut self) {
         if let Some(p) = self.fwd.pop() {
+            self.nav_seq = self.nav_seq.wrapping_add(1);
             let cur = std::mem::replace(&mut self.page, p.clone());
             push_history(&mut self.back, cur);
             self.hero_match = None;
             self.ensure_page(&p);
+        }
+    }
+
+    pub fn can_open_track_artist(&self, track: &Track) -> bool {
+        track.artist_id.is_some()
+            || self
+                .track_ids
+                .get(&track.id)
+                .is_some_and(|(artist_id, _)| artist_id.is_some())
+            || (!track.artist.trim().is_empty() && is_catalog_song_id(&track.id))
+    }
+
+    pub fn can_open_track_album(&self, track: &Track) -> bool {
+        track.album_id.is_some()
+            || self
+                .track_ids
+                .get(&track.id)
+                .is_some_and(|(_, album_id)| album_id.is_some())
+            || (!track.album.trim().is_empty() && is_catalog_song_id(&track.id))
+    }
+
+    /// Navigates to the track's artist page, resolving the catalog artist id on demand
+    /// when the track came from a library endpoint that omits it.
+    pub fn open_track_artist(&mut self, track: &Track) {
+        self.open_track_page(track, true);
+    }
+
+    /// Navigates to the track's album page, resolving the catalog album id on demand
+    /// when the track came from a library endpoint that omits it.
+    pub fn open_track_album(&mut self, track: &Track) {
+        self.open_track_page(track, false);
+    }
+
+    fn open_track_page(&mut self, track: &Track, want_artist: bool) {
+        let known = if want_artist {
+            track.artist_id.clone().or_else(|| {
+                self.track_ids
+                    .get(&track.id)
+                    .and_then(|(artist_id, _)| artist_id.clone())
+            })
+        } else {
+            track.album_id.clone().or_else(|| {
+                self.track_ids
+                    .get(&track.id)
+                    .and_then(|(_, album_id)| album_id.clone())
+            })
+        };
+        if let Some(id) = known {
+            self.go(if want_artist {
+                Page::Artist(id)
+            } else {
+                Page::Album(id)
+            });
+            return;
+        }
+        if !is_catalog_song_id(&track.id) {
+            return;
+        }
+        self.nav_seq = self.nav_seq.wrapping_add(1);
+        let seq = self.nav_seq;
+        let epoch = self.catalog_gen;
+        let id = track.id.clone();
+        self.spawn(
+            "track page",
+            move |be| (id.clone(), be.catalog.song(&id)),
+            move |s, (id, res)| {
+                if epoch != s.catalog_gen {
+                    return false;
+                }
+                match res {
+                    Ok(full) => {
+                        s.remember_track_ids(&id, &full);
+                        if seq != s.nav_seq {
+                            return true;
+                        }
+                        let target = if want_artist {
+                            full.artist_id
+                        } else {
+                            full.album_id
+                        };
+                        if let Some(target_id) = target {
+                            s.go(if want_artist {
+                                Page::Artist(target_id)
+                            } else {
+                                Page::Album(target_id)
+                            });
+                        } else {
+                            s.show_toast(if want_artist {
+                                "Artist page unavailable."
+                            } else {
+                                "Album page unavailable."
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        s.note_session_error(&err);
+                        if seq == s.nav_seq {
+                            s.show_toast(if want_artist {
+                                "Could not open artist page."
+                            } else {
+                                "Could not open album page."
+                            });
+                        }
+                    }
+                }
+                true
+            },
+        );
+    }
+
+    pub(super) fn apply_cached_track_ids(&self, track: &mut Track) {
+        if let Some((artist_id, album_id)) = self.track_ids.get(&track.id) {
+            if track.artist_id.is_none() {
+                track.artist_id = artist_id.clone();
+            }
+            if track.album_id.is_none() {
+                track.album_id = album_id.clone();
+            }
+        }
+    }
+
+    pub(super) fn remember_track_ids(&mut self, id: &str, full: &Track) {
+        if full.artist_id.is_some() || full.album_id.is_some() {
+            if self.track_ids.len() >= 512 && !self.track_ids.contains_key(id) {
+                self.track_ids.clear();
+            }
+            self.track_ids.insert(
+                id.to_string(),
+                (full.artist_id.clone(), full.album_id.clone()),
+            );
+        }
+        if let Some(now) = &mut self.now
+            && now.id == id
+        {
+            if now.artist_id.is_none() {
+                now.artist_id = full.artist_id.clone();
+            }
+            if now.album_id.is_none() {
+                now.album_id = full.album_id.clone();
+            }
+            if now.composer.is_none() {
+                now.composer = full.composer.clone();
+            }
+            if now.genre.is_none() {
+                now.genre = full.genre.clone();
+            }
+            if now.release_date.is_none() {
+                now.release_date = full.release_date.clone();
+            }
+            if now.isrc.is_none() {
+                now.isrc = full.isrc.clone();
+            }
+            if now.track_number.is_none() {
+                now.track_number = full.track_number;
+            }
+            if now.disc_number.is_none() {
+                now.disc_number = full.disc_number;
+            }
+        }
+        if let Some(sheet) = &mut self.info_sheet
+            && sheet.track.id == id
+        {
+            if sheet.track.artist_id.is_none() {
+                sheet.track.artist_id = full.artist_id.clone();
+            }
+            if sheet.track.album_id.is_none() {
+                sheet.track.album_id = full.album_id.clone();
+            }
         }
     }
 
@@ -689,6 +876,12 @@ impl Lyra {
 }
 
 const HISTORY_CAP: usize = 64;
+
+/// True when `id` is a catalog adamId (all ASCII digits) that `catalog.song()` can
+/// resolve for missing `artist_id` / `album_id` relationships.
+pub(crate) fn is_catalog_song_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
 
 fn push_history(stack: &mut Vec<Page>, page: Page) {
     stack.push(page);

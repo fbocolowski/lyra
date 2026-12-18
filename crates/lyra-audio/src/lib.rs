@@ -4,12 +4,14 @@
 
 mod decode;
 mod devices;
+mod eac3;
 mod eq;
 mod output;
 mod volume;
 
 pub use decode::{Block, Decoder, Format, Handoff, PacketSource};
 pub use devices::{DeviceKind, OutputDevice, output_devices};
+pub use eac3::ChannelLayout;
 pub use eq::{EQ_BANDS_HZ, EqFilter, Equalizer};
 pub use volume::volume_gain;
 
@@ -26,12 +28,21 @@ impl<D: lyra_stream::SampleDecryptor + Send> PacketSource for lyra_stream::strea
 }
 
 impl Decoder {
-    /// Decode a decrypted Apple Music stream (ALAC or AAC, by its codec).
+    /// Decode a decrypted Apple Music stream (ALAC, AAC, or Dolby Atmos in stereo).
     pub fn apple<D: lyra_stream::SampleDecryptor + Send + 'static>(
         stream: lyra_stream::stream::AudioStream<D>,
     ) -> Result<Self> {
+        Self::apple_with_layout(stream, ChannelLayout::Stereo)
+    }
+
+    /// Decode a decrypted Apple Music stream, rendering Dolby Atmos (`ec-3`) to `layout`.
+    pub fn apple_with_layout<D: lyra_stream::SampleDecryptor + Send + 'static>(
+        stream: lyra_stream::stream::AudioStream<D>,
+        layout: ChannelLayout,
+    ) -> Result<Self> {
         let config = stream.init().codec_config.clone();
         match stream.codec() {
+            lyra_stream::stream::Codec::Atmos => Decoder::eac3(&config, layout, Box::new(stream)),
             lyra_stream::stream::Codec::Alac => Decoder::alac(&config, Box::new(stream)),
             lyra_stream::stream::Codec::Aac => Decoder::aac(&config, Box::new(stream)),
         }
@@ -84,6 +95,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("decode: {0}")]
     Decode(#[from] symphonia::core::errors::Error),
+    #[error("eac3: {0}")]
+    Eac3(String),
     #[error("unsupported source: {0}")]
     Source(&'static str),
     #[error("PipeWire: {0}")]
@@ -123,6 +136,9 @@ pub struct Output {
     pub volume: f32,
     /// Initial equalizer. None, the default, is an exact bypass.
     pub equalizer: Option<Equalizer>,
+    /// For 5.1 output: label the surround pair `RL`/`RR` instead of `SL`/`SR`
+    /// to match standard Linux ALSA/PipeWire `surround51` sinks.
+    pub surround_rear_51: bool,
 }
 
 impl Default for Output {
@@ -133,6 +149,7 @@ impl Default for Output {
             strict_rate: false,
             volume: 1.0,
             equalizer: None,
+            surround_rear_51: true,
         }
     }
 }

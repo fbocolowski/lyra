@@ -625,8 +625,10 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
     }
     let subtitle = if tr.album.is_empty() {
         tr.artist.clone()
+    } else if tr.artist.is_empty() {
+        tr.album.clone()
     } else {
-        format!("{} — {}", tr.artist, tr.album)
+        format!("{} · {}", tr.artist, tr.album)
     };
     col()
         .key("mini-meta")

@@ -1,6 +1,6 @@
 //! Audio quality, output device picker, equalizer, and Song "Get Info" sheet.
 
-use lyra_core::{EqualizerPreset, QualityPref, Track};
+use lyra_core::{EqualizerPreset, QualityPref, SpatialMode, Track};
 
 use super::{Load, Lyra};
 
@@ -32,8 +32,34 @@ impl Lyra {
         }
         self.pref = q;
         self.save_soon();
+        self.prefetch();
         // Reopen the session at the same spot in the new quality.
         if self.now.is_some() && self.is_playing() {
+            let pos = self.progress.position_ms(self.clock) as u64;
+            self.open_current_at(pos);
+        }
+    }
+
+    pub fn toggle_dolby_atmos(&mut self) {
+        self.dolby_atmos = !self.dolby_atmos;
+        self.save_soon();
+        self.prefetch();
+        // Reopen the session at the same spot so Dolby Atmos applies right away.
+        if self.now.is_some() && self.is_playing() {
+            let pos = self.progress.position_ms(self.clock) as u64;
+            self.open_current_at(pos);
+        }
+    }
+
+    pub fn set_spatial_audio(&mut self, mode: SpatialMode) {
+        if self.spatial_audio == mode {
+            return;
+        }
+        self.spatial_audio = mode;
+        self.save_soon();
+        self.prefetch();
+        // Reopen the session at the same spot so binaural HRTF applies right away.
+        if self.dolby_atmos && self.now.is_some() && self.is_playing() {
             let pos = self.progress.position_ms(self.clock) as u64;
             self.open_current_at(pos);
         }
@@ -208,6 +234,7 @@ impl Lyra {
         self.playlist_menu = None;
         self.output_picker_open = false;
         self.eq_open = false;
+        self.apply_cached_track_ids(&mut track);
 
         let mut album_tracks = None;
         let mut album_copyright = None;
@@ -234,7 +261,9 @@ impl Lyra {
             && (track.composer.is_none()
                 || track.isrc.is_none()
                 || track.genre.is_none()
-                || track.release_date.is_none());
+                || track.release_date.is_none()
+                || (super::is_catalog_song_id(&track.id)
+                    && (track.artist_id.is_none() || track.album_id.is_none())));
         let id = track.id.clone();
         self.info_sheet = Some(TrackInfoSheet {
             track,
@@ -248,6 +277,9 @@ impl Lyra {
                 "track info",
                 move |be| (id.clone(), be.catalog.song(&id)),
                 |s, (id, res)| {
+                    if let Ok(full) = &res {
+                        s.remember_track_ids(&id, full);
+                    }
                     let Some(sheet) = &mut s.info_sheet else {
                         return false;
                     };
@@ -256,6 +288,12 @@ impl Lyra {
                     }
                     sheet.loading = false;
                     if let Ok(full) = res {
+                        if sheet.track.artist_id.is_none() {
+                            sheet.track.artist_id = full.artist_id;
+                        }
+                        if sheet.track.album_id.is_none() {
+                            sheet.track.album_id = full.album_id;
+                        }
                         if sheet.track.composer.is_none() {
                             sheet.track.composer = full.composer;
                         }
@@ -402,5 +440,61 @@ mod tests {
 
         s.close_track_info();
         assert!(s.info_sheet.is_none());
+    }
+
+    #[test]
+    fn toggle_dolby_atmos_reopens_atmos_tracks_and_falls_back_for_stereo() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.pref = QualityPref::Lossless;
+
+        let mut atmos_track = Track {
+            id: "atmos-1".into(),
+            title: "Spatial Song".into(),
+            duration_ms: 180_000,
+            ..Track::default()
+        };
+        atmos_track.traits.atmos = true;
+        atmos_track.traits.lossless = true;
+
+        let mut stereo_track = Track {
+            id: "stereo-1".into(),
+            title: "Stereo Song".into(),
+            duration_ms: 180_000,
+            ..Track::default()
+        };
+        stereo_track.traits.lossless = true;
+
+        s.play_tracks(
+            vec![atmos_track, stereo_track],
+            crate::queue::Start::Track(0),
+        );
+        assert!(s.quality.as_ref().unwrap().is_lossless());
+
+        s.toggle_dolby_atmos();
+        assert!(s.dolby_atmos);
+        assert!(s.quality.as_ref().unwrap().is_atmos());
+        assert!(!s.quality.as_ref().unwrap().spatial);
+
+        // Enabling Headphone Spatial Audio reopens the active Atmos track with binaural HRTF.
+        s.set_spatial_audio(SpatialMode::On);
+        assert!(s.quality.as_ref().unwrap().spatial);
+        assert_eq!(
+            s.quality.as_ref().unwrap().channels_label(),
+            Some("7.1.4 → Binaural")
+        );
+        s.set_spatial_audio(SpatialMode::Off);
+        assert!(!s.quality.as_ref().unwrap().spatial);
+
+        // Non-Atmos track falls back to the selected stereo quality.
+        s.next();
+        assert!(s.quality.as_ref().unwrap().is_lossless());
+
+        // Toggling Atmos back off returns an Atmos-capable track to Lossless.
+        s.prev();
+        assert!(s.quality.as_ref().unwrap().is_atmos());
+        s.toggle_dolby_atmos();
+        assert!(!s.dolby_atmos);
+        assert!(s.quality.as_ref().unwrap().is_lossless());
     }
 }

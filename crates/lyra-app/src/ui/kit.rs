@@ -204,8 +204,19 @@ pub fn toast_capsule(label: &str, t: Theme) -> El {
 
 // ── Quality badges & honest stream readout ───────────────────────────────────
 
-/// Formats a [`StreamQuality`] cleanly as e.g. `"ALAC 24-bit/192 kHz"` or `"AAC 256 kbps"`.
+/// Formats a [`StreamQuality`] cleanly as e.g. `"ALAC 24-bit/192 kHz"`, `"AAC 256 kbps"`,
+/// `"Dolby Atmos"`, `"Dolby Atmos Spatial"`, or `"Dolby Atmos 5.1"`.
 pub fn format_stream_quality(q: &StreamQuality) -> String {
+    if q.is_atmos() {
+        if q.spatial {
+            return "Dolby Atmos Spatial".into();
+        }
+        return match q.channels {
+            Some(6) => "Dolby Atmos 5.1".into(),
+            Some(8) => "Dolby Atmos 7.1".into(),
+            _ => "Dolby Atmos".into(),
+        };
+    }
     let codec = q.codec.to_uppercase();
     match (q.bit_depth, q.sample_rate, q.bitrate_kbps) {
         (Some(b), Some(r), _) => {
@@ -222,8 +233,8 @@ pub fn format_stream_quality(q: &StreamQuality) -> String {
     }
 }
 
-/// Quiet grey stream format readout with a small lossless glyph (used in the toolbar LCD and
-/// full-screen Now Playing).
+/// Quiet grey stream format readout with a small lossless or Dolby glyph (used in the toolbar LCD
+/// and full-screen Now Playing).
 pub fn stream_readout(key: &str, q: &StreamQuality, color: Color) -> El {
     let label = format_stream_quality(q);
     let mut r = row()
@@ -234,8 +245,7 @@ pub fn stream_readout(key: &str, q: &StreamQuality, color: Color) -> El {
         .label(label.as_str());
     if q.is_lossless() {
         r = r.child(ic(&icons::WAVE, 11.0, color));
-    } else if q.codec.eq_ignore_ascii_case("atmos") || q.codec.to_ascii_lowercase().contains("ec-3")
-    {
+    } else if q.is_atmos() {
         r = r.child(ic(&icons::DOLBY, 11.0, color));
     }
     r.child(text(label).font(theme::NUM_TINY).color(color))
@@ -753,4 +763,79 @@ pub fn modal_sheet(
                 .center()
                 .child(sheet),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_stream_quality_handles_lossless_aac_and_atmos() {
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "alac".into(),
+                sample_rate: Some(192_000),
+                bit_depth: Some(24),
+                bitrate_kbps: None,
+                channels: Some(2),
+                spatial: false,
+            }),
+            "ALAC 24-bit/192 kHz"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "aac".into(),
+                sample_rate: Some(44_100),
+                bit_depth: None,
+                bitrate_kbps: Some(256),
+                channels: Some(2),
+                spatial: false,
+            }),
+            "AAC 256 kbps"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "atmos".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(2),
+                spatial: false,
+            }),
+            "Dolby Atmos"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "atmos".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(2),
+                spatial: true,
+            }),
+            "Dolby Atmos Spatial"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "atmos".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(6),
+                spatial: false,
+            }),
+            "Dolby Atmos 5.1"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "ec-3".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(8),
+                spatial: false,
+            }),
+            "Dolby Atmos 7.1"
+        );
+    }
 }

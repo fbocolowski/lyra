@@ -341,6 +341,7 @@ fn save_pack(
         entry.url = sanitized_url(&entry.url);
     }
     match &mut variant {
+        Selected::Atmos(a) => a.url = sanitized_url(&a.url),
         Selected::Alac(a) => a.url = sanitized_url(&a.url),
         Selected::Aac(a) => a.url = sanitized_url(&a.url),
         Selected::File { .. } => unreachable!("checked stream codec"),

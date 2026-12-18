@@ -1,15 +1,12 @@
 //! Resolve the pinned rendition with the same catalog credentials as streaming.
 
 use lyra_core::{
-    Artwork, QualityPref, Result,
+    Artwork, PlaybackPref, Result,
     downloads::{Collection, Progress},
 };
-use lyra_stream::{
-    downloads::Store,
-    stream::{Track, Want},
-};
+use lyra_stream::{downloads::Store, stream::Track};
 
-use super::{NativePlayback, stream_err, wait_fairplay, want_for};
+use super::{NativePlayback, stream_err, wait_fairplay, wants_for};
 
 pub use lyra_stream::cache as media_cache;
 
@@ -27,14 +24,14 @@ impl NativePlayback {
     pub fn download(
         &self,
         collection: Collection,
-        quality: QualityPref,
+        pref: PlaybackPref,
         image: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         progress: impl FnMut(Progress),
     ) -> Result<()> {
         let store = Store::system().map_err(stream_err)?;
         let account = self.account_opt();
         let credentials = self.tokens();
-        let want = want_for(quality);
+        let wants = wants_for(pref);
         store
             .pin(
                 &self.agent,
@@ -58,12 +55,19 @@ impl NativePlayback {
                             },
                         )
                     };
-                    match resolve(want) {
-                        Err(lyra_stream::Error::Unavailable(_)) if want != Want::Aac => {
-                            resolve(Want::Aac)
+                    let mut last_err = None;
+                    for &want in &wants {
+                        match resolve(want) {
+                            Ok(resolved) => return Ok(resolved),
+                            Err(lyra_stream::Error::Unavailable(msg)) => {
+                                last_err = Some(lyra_stream::Error::Unavailable(msg));
+                            }
+                            Err(e) => return Err(e),
                         }
-                        result => result,
                     }
+                    Err(last_err.unwrap_or_else(|| {
+                        lyra_stream::Error::Unavailable("no supported stream rendition".into())
+                    }))
                 },
                 image,
                 progress,

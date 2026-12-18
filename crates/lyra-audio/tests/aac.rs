@@ -98,7 +98,8 @@ fn packets_match_the_file() {
         streamed.format(),
         Format {
             codec: "aac",
-            rate: 44100
+            rate: 44100,
+            channels: 2,
         }
     );
     let streamed = pcm(&mut streamed);

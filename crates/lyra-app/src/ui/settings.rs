@@ -1,6 +1,6 @@
 //! Settings page: Apple Music account, audio quality, playback, appearance, and desktop integration.
 
-use lyra_core::QualityPref;
+use lyra_core::{QualityPref, SpatialMode};
 use rune::{Color, El, col, el, row, secret_input, text, text_input};
 
 use super::pages::page_header;
@@ -501,10 +501,69 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
             );
         }
     }
-    c = c.child(list);
+    c = c
+        .child(list)
+        .child(el().w_full().h(t.hair).fill(t.sep_subtle))
+        .child(toggle_row(
+            "dolby-atmos-switch",
+            "Dolby Atmos",
+            "Play Dolby Atmos when available. Tracks without Atmos use the quality above, and multichannel outputs receive surround audio.",
+            s.dolby_atmos,
+            t,
+            Lyra::toggle_dolby_atmos,
+        ));
+    if s.dolby_atmos {
+        let spatial = segmented_choice(
+            "spatial-audio",
+            s.spatial_audio,
+            [
+                (SpatialMode::Auto, "Auto"),
+                (SpatialMode::On, "On"),
+                (SpatialMode::Off, "Off"),
+            ],
+            180.0,
+            t,
+            |s, mode, _| s.set_spatial_audio(mode),
+        );
+        c = c
+            .child(
+                el().key("spatial-audio-sep")
+                    .w_full()
+                    .h(t.hair)
+                    .fill(t.sep_subtle),
+            )
+            .child(
+                row()
+                    .key("spatial-audio-row")
+                    .w_full()
+                    .center_y()
+                    .gap(14.0)
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .child(
+                                text("Headphone Spatial Audio")
+                                    .font(theme::BODY)
+                                    .color(t.text),
+                            )
+                            .child(
+                                text("Virtual 7.1.4 binaural HRTF on 2-channel outputs. Auto enables it on headphones, Bluetooth, and USB DACs.")
+                                    .font(theme::SMALL)
+                                    .color(t.text3)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    )
+                    .child(spatial),
+            );
+    }
     if let Some(q) = &s.quality {
         c = c.child(
             row()
+                .key("q-now-row")
                 .gap(8.0)
                 .center_y()
                 .pt(2.0)

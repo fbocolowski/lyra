@@ -1,5 +1,5 @@
 use lyra_stream::hls::{
-    AacVariant, AlacVariant, CbcsMedia, Master, PREFETCH_KEY, Variant, key_adam_id,
+    AacVariant, AlacVariant, AtmosVariant, CbcsMedia, Master, PREFETCH_KEY, Variant, key_adam_id,
 };
 use url::Url;
 
@@ -214,6 +214,85 @@ fn real_spatial_master_skips_binaural_downmix_atmos_and_he() {
     .unwrap();
     assert!(aac.url.ends_with("_gr128_mp4a-40-2.m3u8"), "{}", aac.url);
     assert_eq!(aac.bitrate_kbps, 128);
+}
+
+#[test]
+fn real_spatial_master_selects_highest_atmos_variant() {
+    let m = Master::parse(&url(APPLE_BASE), MASTER_SPATIAL).unwrap();
+    let atmos = m.select_atmos().unwrap();
+    assert!(
+        atmos
+            .url
+            .ends_with("P1249516815_A1739659142_audio_en_gr2768_mp4a-A6.m3u8"),
+        "{}",
+        atmos.url
+    );
+    assert_eq!(atmos.bitrate_kbps, 768);
+
+    // Without 768, the 448 kbps variant wins.
+    let without_768: Vec<Variant> = m
+        .variants
+        .iter()
+        .filter(|v| v.audio_group != "audio-atmos-2768")
+        .cloned()
+        .collect();
+    let atmos = Master {
+        variants: without_768,
+    }
+    .select_atmos()
+    .unwrap();
+    assert!(atmos.url.ends_with("_gr2448_mp4a-A6.m3u8"), "{}", atmos.url);
+    assert_eq!(atmos.bitrate_kbps, 448);
+
+    // Non-spatial master has no Atmos variant.
+    let plain = Master::parse(&url(APPLE_BASE), MASTER_ENHANCED).unwrap();
+    assert_eq!(plain.select_atmos(), None);
+}
+
+#[test]
+fn atmos_selection_rules() {
+    let pick = |variants: Vec<Variant>| Master { variants }.select_atmos();
+    assert_eq!(
+        pick(vec![
+            variant("a", "ec-3", "audio-atmos-2448", 900_000),
+            variant("b", "ec-3", "audio-atmos-2768", 760_000),
+            variant("c", "EC-3", "AUDIO-ATMOS-2768", 771_000),
+        ]),
+        Some(AtmosVariant {
+            url: "c".into(),
+            bitrate_kbps: 768,
+        })
+    );
+    // Labelled beats unlabelled; among unlabelled, bandwidth decides.
+    assert_eq!(
+        pick(vec![
+            variant("u", "ec-3", "", 900_000),
+            variant("l", "ec-3", "audio-atmos-2448", 450_000),
+        ])
+        .unwrap()
+        .url,
+        "l"
+    );
+    assert_eq!(
+        pick(vec![
+            variant("u1", "ec-3", "", 450_000),
+            variant("u2", "ec-3", "", 770_000),
+        ]),
+        Some(AtmosVariant {
+            url: "u2".into(),
+            bitrate_kbps: 0,
+        })
+    );
+    // Never: AAC, ALAC, AC-3, muxed video.
+    assert_eq!(
+        pick(vec![
+            variant("aac", "mp4a.40.2", "audio-stereo-256", 270_000),
+            variant("alac", "alac", "audio-alac-stereo-48000-24", 1_800_000),
+            variant("ac3", "ac-3", "audio-ac3-384", 400_000),
+            variant("vid", "avc1.640028,ec-3", "audio-atmos-2768", 5_000_000),
+        ]),
+        None
+    );
 }
 
 #[test]
@@ -605,7 +684,12 @@ fn truncated_and_mutated_playlists_never_panic() {
                 assert_eq!(m.ranges.len(), m.durations.len());
             }
             if let Ok(m) = Master::parse(&base, &s) {
-                let _ = (m.select_alac(true), m.select_alac(false), m.select_aac());
+                let _ = (
+                    m.select_alac(true),
+                    m.select_alac(false),
+                    m.select_aac(),
+                    m.select_atmos(),
+                );
             }
         }
     }

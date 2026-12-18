@@ -41,6 +41,7 @@ pub struct OpenMenu {
 }
 
 pub struct QueueDrag {
+    pub dy: f32,
     pub from: usize,
     pub to: usize,
     pub id: String,

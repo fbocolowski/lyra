@@ -736,6 +736,7 @@ pub fn inspector(s: &Lyra, w: f32, t: Theme) -> El {
 
 const QUEUE_ROW_HEIGHT: f32 = 50.0;
 const QUEUE_GAP: f32 = 2.0;
+const QUEUE_STRIDE: f32 = QUEUE_ROW_HEIGHT + QUEUE_GAP;
 const QUEUE_LIMIT: usize = 30;
 
 pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El {
@@ -762,39 +763,20 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         .grow(1.0),
     );
     if s.queue.station().is_none() {
-        if s.queue.can_next() || s.recommendations.loading {
-            header = header.child(
-                el().key("clear-queue")
-                    .role("button")
-                    .label("Clear Queue")
-                    .focusable(true)
-                    .px(8.0)
-                    .h(30.0)
-                    .center()
-                    .radius(6.0)
-                    .hover(t.hover)
-                    .press(t.press)
-                    .child(text("Clear Queue").font(theme::SMALL).color(if on_dark {
-                        Color::WHITE
-                    } else {
-                        t.accent_text
-                    }))
-                    .on_press(|s: &mut Lyra| s.clear_queue()),
-            );
-        }
-        let label = if s.autoplay {
-            "Turn off Autoplay"
+        let ink = if on_dark {
+            Color::WHITE.alpha(0.85)
         } else {
-            "Turn on Autoplay"
+            t.text2
         };
-        let ink = if s.autoplay { Color::WHITE } else { hdr_color };
-        let mut button = icon_btn("autoplay", &icons::INFINITY, 19.0, ink, label, t)
-            .checked(s.autoplay)
-            .on_press(|s: &mut Lyra| s.toggle_autoplay());
-        if s.autoplay {
-            button = button.fill(t.accent);
-        }
-        header = header.child(button);
+        header = header
+            .pr(8.0)
+            .gap(6.0)
+            .child(ic(&icons::INFINITY, 16.0, ink))
+            .child(text("Autoplay").font(theme::SMALL).color(ink))
+            .child(
+                super::settings::switch("autoplay", "Autoplay", s.autoplay, t)
+                    .on_press(|s: &mut Lyra| s.toggle_autoplay()),
+            );
     }
     c = c.child(header);
     if let Some(tr) = &s.now {
@@ -802,6 +784,58 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     }
     let up = s.queue.upcoming(QUEUE_LIMIT);
     let explicit = s.queue.remaining();
+    let suggestions =
+        s.queue.station().is_none() && s.repeat() == Repeat::Off && up.len() > explicit;
+    if s.queue.station().is_none() && (!up.is_empty() || s.recommendations.loading) {
+        let title = if suggestions && explicit == 0 {
+            "Similar songs"
+        } else {
+            "Playing next"
+        };
+        let ink = if on_dark {
+            Color::WHITE.alpha(0.9)
+        } else {
+            t.text2
+        };
+        let fill = if on_dark {
+            Color::WHITE.alpha(0.12)
+        } else {
+            t.control
+        };
+        c = c.child(
+            row()
+                .w_full()
+                .center_y()
+                .pl(8.0)
+                .pr(4.0)
+                .pt(9.0)
+                .pb(3.0)
+                .child(
+                    text(title)
+                        .font(theme::SIDEBAR_SECTION)
+                        .color(hdr_color)
+                        .grow(1.0),
+                )
+                .child(
+                    el().key("clear-queue")
+                        .role("button")
+                        .label("Clear Queue")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(11.0)
+                        .h(26.0)
+                        .center()
+                        .radius(13.0)
+                        .fill(fill)
+                        .hover(t.hover)
+                        .press(t.press)
+                        .press_scale(0.96)
+                        .motion(theme::SNAP)
+                        .child(text("Clear Queue").font(theme::SMALL).color(ink))
+                        .on_press(|s: &mut Lyra| s.clear_queue()),
+                ),
+        );
+    }
     if up.is_empty() {
         if s.now.is_some() && s.queue.station().is_none() {
             let message = if s.recommendations.cleared && s.autoplay {
@@ -860,12 +894,8 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                 6.0
             })
     };
-    let suggestions =
-        s.queue.station().is_none() && s.repeat() == Repeat::Off && up.len() > explicit;
-    if !suggestions || explicit > 0 {
-        c = c.child(section("Playing next"));
-    }
     if s.queue.station().is_some() {
+        c = c.child(section("Playing next"));
         let note = if on_dark {
             Color::WHITE.alpha(0.55)
         } else {
@@ -881,7 +911,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         );
     }
     for (k, tr) in up.iter().enumerate() {
-        if suggestions && k == explicit {
+        if suggestions && explicit > 0 && k == explicit {
             c = c.child(section("Autoplay · Similar songs"));
         }
         c = c.child(queue_row(s, tr, Some(k), w, false, t, on_dark));
@@ -889,44 +919,55 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     c
 }
 
-fn queue_grip(k: usize, id: String, start: usize, end: usize, ink: Color) -> El {
-    el().key(format!("queue-grip-{k}"))
-        .size(22.0, 32.0)
-        .center()
-        .role("button")
-        .label("Drag to reorder")
-        .child(ic(&icons::GRIP, 14.0, ink))
-        .on_drag(
-            move |s: &mut Lyra, d: &mut rune::Drag, _: &mut rune::Tx| match d.phase {
-                Phase::Down => {
-                    s.queue_drag = Some(menu::QueueDrag {
-                        from: k,
-                        to: k,
-                        id: id.clone(),
-                    })
+// Preview the new order with offsets. Commit once on release so a cancelled
+// drag never changes playback or starts a prefetch.
+fn draggable_song(mut row: El, s: &Lyra, k: usize, id: String, start: usize, end: usize) -> El {
+    use super::playlists::REORDER_SLOP;
+    row = row.cursor(Cursor::Grab).click_slop(REORDER_SLOP);
+    if let Some(drag) = &s.queue_drag {
+        if k == drag.from && drag.dy.abs() >= REORDER_SLOP {
+            row = row.offset(0.0, drag.dy).raise().cursor(Cursor::Grabbing);
+        } else if drag.from < k && k <= drag.to {
+            row = row.offset(0.0, -QUEUE_STRIDE).offset_motion(theme::SNAP);
+        } else if drag.to <= k && k < drag.from {
+            row = row.offset(0.0, QUEUE_STRIDE).offset_motion(theme::SNAP);
+        }
+    }
+    row.on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
+        tx.instant();
+        match d.phase {
+            Phase::Down => {
+                s.queue_drag = Some(menu::QueueDrag {
+                    from: k,
+                    to: k,
+                    dy: 0.0,
+                    id: id.clone(),
+                })
+            }
+            Phase::Move => {
+                if let Some(drag) = &mut s.queue_drag {
+                    let origin = drag.from as f32;
+                    drag.dy = d.dy.clamp(
+                        (start as f32 - origin) * QUEUE_STRIDE,
+                        ((end - 1) as f32 - origin) * QUEUE_STRIDE,
+                    );
+                    drag.to = (origin + drag.dy / QUEUE_STRIDE).round() as usize;
                 }
-                Phase::Move => {
-                    if let Some(drag) = &mut s.queue_drag {
-                        drag.to = (drag.from as f32 + d.dy / (QUEUE_ROW_HEIGHT + QUEUE_GAP))
-                            .round()
-                            .clamp(start as f32, (end - 1) as f32)
-                            as usize;
-                    }
+            }
+            Phase::Up => {
+                if let Some(drag) = s.queue_drag.take()
+                    && !d.cancelled()
+                    && drag.from != drag.to
+                {
+                    s.edit_queue(
+                        drag.from,
+                        &drag.id,
+                        crate::queue::QueueEdit::MoveTo(drag.to),
+                    );
                 }
-                Phase::Up => {
-                    if let Some(drag) = s.queue_drag.take()
-                        && !d.cancelled()
-                        && drag.from != drag.to
-                    {
-                        s.edit_queue(
-                            drag.from,
-                            &drag.id,
-                            crate::queue::QueueEdit::MoveTo(drag.to),
-                        );
-                    }
-                }
-            },
-        )
+            }
+        }
+    })
 }
 
 fn queue_row(
@@ -1044,26 +1085,17 @@ fn queue_row(
             };
             let end = end.min(QUEUE_LIMIT);
             if end > start + 1 {
-                if let Some(drag) = &s.queue_drag {
-                    if k == drag.from {
-                        r = r.fill(eq_c.alpha(0.16));
-                    } else if k == drag.to {
-                        let above = drag.to < drag.from;
-                        r = r.child(
-                            el().pin(
-                                Some(8.0),
-                                above.then_some(0.0),
-                                Some(8.0),
-                                (!above).then_some(0.0),
-                            )
-                            .h(2.0)
-                            .radius(1.0)
-                            .fill(eq_c)
-                            .a11y_hidden(),
-                        );
-                    }
+                if s.queue_drag
+                    .as_ref()
+                    .is_some_and(|d| d.from == k && d.dy.abs() >= super::playlists::REORDER_SLOP)
+                {
+                    r = r.fill(if on_dark {
+                        Color::srgb(0x343438)
+                    } else {
+                        t.sidebar_sel
+                    });
                 }
-                r = r.child(queue_grip(k, tr.id.clone(), start, end, sub_c));
+                r = draggable_song(r, s, k, tr.id.clone(), start, end);
             }
             r = r.child(menu::more_button(
                 format!("queue-more-{k}"),

@@ -18,7 +18,7 @@ const ART: f32 = 18.0;
 const ROW_H: f32 = 30.0;
 /// Row height plus the list's 1 pt gap. Drag steps are measured in this stride.
 const STRIDE: f32 = 31.0;
-const REORDER_SLOP: f32 = 6.0;
+pub(super) const REORDER_SLOP: f32 = 6.0;
 
 static FAVORITE_STAR: rune::Icon = rune::Icon {
     name: "favorite-songs",

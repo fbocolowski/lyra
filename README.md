@@ -12,7 +12,7 @@
 [![Platform](https://img.shields.io/badge/Linux-x86__64-1f2937?style=for-the-badge)](#install)
 
 [Install](#install) · [Getting started](#getting-started) · [Features](#features) ·
-[Screenshots](#screenshots) · [Roadmap](#roadmap) · [FAQ](#faq) · [For developers](#for-developers)
+[Screenshots](#screenshots) · [Roadmap](#roadmap) · [FAQ](#faq) · [For developers](#for-developers) · [Support](#support-lyra)
 
 <br />
 
@@ -209,6 +209,13 @@ an exclusive link to the device with `--exclusive`. The Lyra app has no exclusiv
 yet.
 
 </details>
+
+## Support Lyra
+
+Lyra is free and open source under the MIT License. If it works well for you and you'd
+like to support its development, you can send a tip on [Buy Me a Coffee](https://buymeacoffee.com/vekhyat).
+
+You can also help by reporting bugs, suggesting features or opening a pull request.
 
 ---
 

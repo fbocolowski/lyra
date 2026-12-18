@@ -263,23 +263,38 @@ pub(crate) struct Supervisor {
     cooldown: Duration,
 }
 
-/// Runs both adaptive quality supervision and next-track prebuffering on one event-driven
-/// monitor thread. Parks with zero periodic wakeups once both are idle, waking at once on
-/// queue/prefetch updates or cancellation.
-pub(crate) fn spawn_monitor(prebuffer: Prebuffer, mut supervisor: Option<Supervisor>) {
+/// Runs adaptive quality supervision, next-track prebuffering, and seamless next-track
+/// promotion on one event-driven monitor thread. Parks with zero periodic wakeups once
+/// all tasks are idle, waking at once on queue/prefetch updates, track transitions, or stop.
+pub(crate) fn spawn_monitor(mut prebuffer: Prebuffer, mut supervisor: Option<Supervisor>) {
     let cancels = prebuffer.cancels.clone();
     if let Err(e) = thread::Builder::new()
         .name("lyra-monitor".into())
         .spawn(move || {
             let mut attempted = None;
+            let mut failed_promote = None;
+            let mut monitor_transitions = 0u64;
             while !cancels.is_stopped() {
                 let seen = cancels.wake.stamp();
+                prebuffer.sync_transition(
+                    &mut supervisor,
+                    &mut attempted,
+                    &mut failed_promote,
+                    &mut monitor_transitions,
+                );
                 let prebuf_poll = prebuffer.prepare_next(&mut attempted);
+                let promote_wait = prebuffer.promote_next(monitor_transitions, &mut failed_promote);
                 let adapt_poll = supervisor.as_mut().is_some_and(|s| s.tick(&prebuffer));
                 if cancels.is_stopped() {
                     break;
                 }
-                let timeout = (prebuf_poll || adapt_poll).then_some(POLL);
+                let base_poll = (prebuf_poll || adapt_poll).then_some(POLL);
+                let timeout = match (base_poll, promote_wait) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
                 cancels.wake.wait_since(seen, timeout);
             }
         })

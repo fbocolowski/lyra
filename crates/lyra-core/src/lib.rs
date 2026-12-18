@@ -766,6 +766,86 @@ pub enum PlayerState {
     Error,
 }
 
+/// Minimum crossfade duration in seconds.
+pub const MIN_CROSSFADE_SECS: f32 = 1.0;
+/// Maximum crossfade duration in seconds.
+pub const MAX_CROSSFADE_SECS: f32 = 12.0;
+/// Default crossfade duration in seconds.
+pub const DEFAULT_CROSSFADE_SECS: f32 = 4.0;
+
+fn default_true() -> bool {
+    true
+}
+
+/// How playback transitions from one track to the next.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum TransitionMode {
+    /// Bit-exact gapless playback with zero silent frames between consecutive tracks.
+    #[default]
+    Gapless,
+    /// Equal-power crossfade over `secs` seconds (clamped to `1.0..=12.0`).
+    Crossfade {
+        secs: f32,
+        /// Keep sequential tracks from the same album gapless instead of crossfading.
+        #[serde(default = "default_true")]
+        preserve_albums: bool,
+    },
+    /// Energy- and beat-aware adaptive transition with smooth low-end blending.
+    AutoMix,
+}
+
+impl TransitionMode {
+    /// Clamps a crossfade length in seconds into [`MIN_CROSSFADE_SECS..=MAX_CROSSFADE_SECS`],
+    /// replacing non-finite values with [`DEFAULT_CROSSFADE_SECS`].
+    pub fn clamp_crossfade_secs(secs: f32) -> f32 {
+        if secs.is_finite() {
+            secs.clamp(MIN_CROSSFADE_SECS, MAX_CROSSFADE_SECS)
+        } else {
+            DEFAULT_CROSSFADE_SECS
+        }
+    }
+
+    /// Constructs a normalized [`Self::Crossfade`] variant.
+    pub fn crossfade(secs: f32, preserve_albums: bool) -> Self {
+        Self::Crossfade {
+            secs: Self::clamp_crossfade_secs(secs),
+            preserve_albums,
+        }
+    }
+
+    /// Returns a copy with any crossfade duration sanitized and clamped into valid bounds.
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Crossfade {
+                secs,
+                preserve_albums,
+            } => Self::Crossfade {
+                secs: Self::clamp_crossfade_secs(secs),
+                preserve_albums,
+            },
+            other => other,
+        }
+    }
+
+    /// Maximum lookahead / overlap window in seconds required by this transition mode.
+    pub fn effective_window_secs(self) -> f32 {
+        match self {
+            Self::Gapless => 0.0,
+            Self::Crossfade { secs, .. } => Self::clamp_crossfade_secs(secs),
+            Self::AutoMix => 10.0,
+        }
+    }
+
+    /// Short human-readable label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gapless => "Gapless",
+            Self::Crossfade { .. } => "Crossfade",
+            Self::AutoMix => "AutoMix",
+        }
+    }
+}
+
 /// Polled transport state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerStatus {
@@ -775,6 +855,8 @@ pub struct PlayerStatus {
     pub position: Duration,
     pub duration: Duration,
     pub quality: Option<StreamQuality>,
+    /// Track ID currently playing in the backend (updates on seamless transitions).
+    pub track_id: Option<String>,
 }
 
 /// FairPlay/lossless readiness, from the native playback stack's DRM status.
@@ -1199,6 +1281,10 @@ pub trait Playback: Send + Sync {
     fn set_equalizer(&self, _eq: &EqualizerSettings) -> Result<()> {
         Err(Error::Other("equalizer unavailable".into()))
     }
+    /// Configures how playback transitions between consecutive tracks.
+    fn set_transition_mode(&self, _mode: TransitionMode) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1330,5 +1416,46 @@ mod tests {
         };
         assert!(atmos_71.is_atmos());
         assert_eq!(atmos_71.label(), "Dolby Atmos 7.1");
+    }
+
+    #[test]
+    fn transition_mode_clamps_normalizes_and_reports_windows() {
+        assert_eq!(TransitionMode::default(), TransitionMode::Gapless);
+        assert_eq!(
+            TransitionMode::clamp_crossfade_secs(0.1),
+            MIN_CROSSFADE_SECS
+        );
+        assert_eq!(
+            TransitionMode::clamp_crossfade_secs(99.0),
+            MAX_CROSSFADE_SECS
+        );
+        assert_eq!(
+            TransitionMode::clamp_crossfade_secs(f32::NAN),
+            DEFAULT_CROSSFADE_SECS
+        );
+        assert_eq!(
+            TransitionMode::clamp_crossfade_secs(f32::INFINITY),
+            DEFAULT_CROSSFADE_SECS
+        );
+        assert_eq!(
+            TransitionMode::Crossfade {
+                secs: 0.25,
+                preserve_albums: false,
+            }
+            .normalized(),
+            TransitionMode::Crossfade {
+                secs: 1.0,
+                preserve_albums: false,
+            }
+        );
+        assert_eq!(TransitionMode::Gapless.effective_window_secs(), 0.0);
+        assert_eq!(
+            TransitionMode::crossfade(6.5, true).effective_window_secs(),
+            6.5
+        );
+        assert_eq!(TransitionMode::AutoMix.effective_window_secs(), 10.0);
+        assert_eq!(TransitionMode::Gapless.label(), "Gapless");
+        assert_eq!(TransitionMode::crossfade(4.0, true).label(), "Crossfade");
+        assert_eq!(TransitionMode::AutoMix.label(), "AutoMix");
     }
 }

@@ -1268,6 +1268,7 @@ struct MockTransport {
     playing: bool,
     output_device: String,
     equalizer: EqualizerSettings,
+    transition_mode: TransitionMode,
 }
 
 /// A clock that pretends to play.
@@ -1283,6 +1284,11 @@ impl MockPlayback {
                 .filter(|_| t.playing)
                 .map(|s| s.elapsed())
                 .unwrap_or_default()
+    }
+
+    /// Returns the currently configured transition mode on this mock backend.
+    pub fn transition_mode(&self) -> TransitionMode {
+        lock(&self.t).transition_mode
     }
 
     /// Moves the transport clock without sleeping. Paused time does not advance the playhead.
@@ -1422,6 +1428,7 @@ impl Playback for MockPlayback {
             duration,
             disconnected_output: None,
             quality: None,
+            track_id: Some(track.id.clone()),
         })
     }
 
@@ -1515,6 +1522,11 @@ impl Playback for MockPlayback {
 
     fn set_equalizer(&self, eq: &EqualizerSettings) -> Result<()> {
         lock(&self.t).equalizer = eq.clone();
+        Ok(())
+    }
+
+    fn set_transition_mode(&self, mode: TransitionMode) -> Result<()> {
+        lock(&self.t).transition_mode = mode.normalized();
         Ok(())
     }
 }
@@ -1851,5 +1863,36 @@ mod tests {
                 .is_err()
         );
         assert!(cat.add_playlist_tracks("pl-fav", &[song]).is_err());
+    }
+
+    #[test]
+    fn mock_playback_reports_track_id_and_stores_transition_mode() {
+        let pb = MockPlayback::default();
+        assert_eq!(pb.transition_mode(), TransitionMode::Gapless);
+        assert_eq!(pb.status().unwrap().track_id, None);
+
+        pb.set_transition_mode(TransitionMode::Crossfade {
+            secs: 20.0,
+            preserve_albums: false,
+        })
+        .unwrap();
+        assert_eq!(
+            pb.transition_mode(),
+            TransitionMode::Crossfade {
+                secs: MAX_CROSSFADE_SECS,
+                preserve_albums: false,
+            }
+        );
+
+        let track = album_track(0, 0);
+        pb.play(&track, PlaybackPref::default(), 0).unwrap();
+        let st = pb.status().unwrap();
+        assert_eq!(st.state, PlayerState::Playing);
+        assert_eq!(st.track_id.as_deref(), Some(track.id.as_str()));
+
+        pb.set_transition_mode(TransitionMode::AutoMix).unwrap();
+        assert_eq!(pb.transition_mode(), TransitionMode::AutoMix);
+        pb.stop().unwrap();
+        assert_eq!(pb.status().unwrap().track_id, None);
     }
 }

@@ -13,11 +13,14 @@ mod recent;
 
 use adapt::{Live, Renditions, Supervisor};
 pub use downloads::{download_store, media_cache};
-use lyra_audio::{ChannelLayout, Decoder, Equalizer, Output, Player, PlayerState as AudioState};
+use lyra_audio::{
+    ChannelLayout, Decoder, Equalizer, Handoff, Output, Player, PlayerState as AudioState,
+    QueueHandle,
+};
 use lyra_core::{
     AudioOutputDevice, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
     LosslessStatus, OutputKind, Playback, PlaybackPref, PlayerState, PlayerStatus, QualityPref,
-    Result, SpatialMode, StreamQuality, Track,
+    Result, SpatialMode, StreamQuality, Track, TransitionMode,
 };
 use lyra_fairplay::{Account, Decryptor, FairPlay, Paths};
 use lyra_stream::{
@@ -28,7 +31,7 @@ use lyra_stream::{
 use prebuffer::Prebuffer;
 use recent::Recent;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -50,7 +53,7 @@ const PREFETCH_TRACKS: usize = 3;
 /// How often work waiting on a retiring player or un-signalled test closure polls.
 const POLL: Duration = Duration::from_millis(20);
 /// Reuse a recent PipeWire sink snapshot across rapid skips/seeks (auto-invalidated on sink loss).
-const DEVICE_CACHE_TTL: Duration = Duration::from_secs(5);
+pub(crate) const DEVICE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -165,20 +168,174 @@ impl Cancels {
     }
 }
 
+/// Album/sequencing metadata kept per track so Crossfade/AutoMix can detect sequential
+/// same-album transitions cleanly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrackMeta {
+    pub album_id: Option<String>,
+    pub album: String,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+}
+
+impl TrackMeta {
+    pub(crate) fn from_track(track: &Track) -> Self {
+        Self {
+            album_id: track.album_id.clone(),
+            album: track.album.clone(),
+            track_number: track.track_number,
+            disc_number: track.disc_number,
+        }
+    }
+
+    pub(crate) fn same_album_sequential(&self, next: &Self) -> bool {
+        let same_album = match (&self.album_id, &next.album_id) {
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a == b,
+            _ => !self.album.is_empty() && self.album == next.album,
+        };
+        if !same_album {
+            return false;
+        }
+        match (self.track_number, next.track_number) {
+            (Some(a), Some(b)) => {
+                let same_disc = self.disc_number.unwrap_or(1) == next.disc_number.unwrap_or(1);
+                let next_disc_first = next.disc_number == self.disc_number.map(|d| d + 1) && b == 1;
+                (same_disc && b == a + 1) || next_disc_first
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Live quality/rendition replacement queued for a seamlessly promoted Track B.
+pub(crate) struct LiveUpdate {
+    pub want: Want,
+    pub quality: StreamQuality,
+    pub renditions: Renditions,
+    pub download: Option<Canceller>,
+}
+
+/// Metadata consumed by `Current::sync_transition` when PipeWire crosses into Track B.
+pub(crate) struct PromotedCurrent {
+    pub id: String,
+    pub meta: TrackMeta,
+    pub duration: Duration,
+    pub downloaded: bool,
+}
+
+/// Monitor/supervisor state consumed by `Prebuffer::sync_transition` when Track B starts.
+pub(crate) struct PromotedMonitor {
+    #[allow(dead_code)]
+    pub id: String,
+    pub meta: TrackMeta,
+    pub duration: Duration,
+    pub handoff: Handoff,
+    pub download: Option<Canceller>,
+    pub layout: ChannelLayout,
+}
+
+#[derive(Default)]
+pub(crate) struct TransitionBridgeState {
+    pub enqueued: u64,
+    pub live_transitions: u64,
+    pub queued_id: Option<String>,
+    pub queued_generation: Option<u64>,
+    pub next_cancel: Option<Arc<Cancels>>,
+    pub active_cancels: Vec<Arc<Cancels>>,
+    pub pending_live: VecDeque<LiveUpdate>,
+    pub for_player: VecDeque<PromotedCurrent>,
+    pub for_monitor: VecDeque<PromotedMonitor>,
+}
+
+/// Shared seamless-transition coordinator between `Current` and the background monitor.
+pub(crate) struct TransitionBridge {
+    pub queue: QueueHandle,
+    pub state: Mutex<TransitionBridgeState>,
+}
+
+impl TransitionBridge {
+    fn new(queue: QueueHandle) -> Self {
+        Self {
+            queue,
+            state: Mutex::default(),
+        }
+    }
+
+    /// Applies any completed audible transitions to `live` (idempotent across callers).
+    pub(crate) fn sync_live(&self, live: &Mutex<Live>) {
+        let seen = self.queue.transitions();
+        let mut updates = Vec::new();
+        {
+            let mut st = lock(&self.state);
+            while st.live_transitions < seen {
+                st.live_transitions += 1;
+                if let Some(u) = st.pending_live.pop_front() {
+                    updates.push(u);
+                }
+            }
+        }
+        if let Some(last) = updates.pop() {
+            let mut live = lock(live);
+            live.want = last.want;
+            live.quality = last.quality;
+            live.renditions = last.renditions;
+            live.download = last.download;
+        }
+    }
+
+    /// Cancels an unconsumed queued Track B if the queue changed before the transition began.
+    pub(crate) fn clear_pending(&self) -> bool {
+        let mut st = lock(&self.state);
+        if !self.queue.clear_next() {
+            return false;
+        }
+        st.enqueued = st.enqueued.saturating_sub(1);
+        st.for_player.pop_back();
+        st.for_monitor.pop_back();
+        st.pending_live.pop_back();
+        if let Some(cancel) = st.next_cancel.take() {
+            cancel.cancel();
+        }
+        st.queued_id = None;
+        st.queued_generation = None;
+        true
+    }
+
+    /// Cancels every promoted/active transition stream (used when stopping or dropping `Current`).
+    pub(crate) fn cancel_all(&self) {
+        let _ = self.queue.clear_next();
+        let mut st = lock(&self.state);
+        if let Some(cancel) = st.next_cancel.take() {
+            cancel.cancel();
+        }
+        for cancel in st.active_cancels.drain(..) {
+            cancel.cancel();
+        }
+    }
+}
+
 /// Cancels a player's streams when dropped.
-struct CancelOnDrop(Arc<Cancels>);
+struct CancelOnDrop {
+    cancels: Arc<Cancels>,
+    bridge: Arc<TransitionBridge>,
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.cancels.cancel();
+        self.bridge.cancel_all();
     }
 }
 
 struct Current {
     id: String,
-    /// The rendition playing, which the supervisor may change.
+    meta: TrackMeta,
+    /// The rendition playing, which the supervisor or seamless transitions may change.
     live: Arc<Mutex<Live>>,
     downloaded: bool,
+    /// Number of seamless track transitions already applied to `Current`.
+    active_transitions: u64,
+    bridge: Arc<TransitionBridge>,
     /// Declared before `player` so it drops first: dropping the player joins its decode
     /// thread, which may be waiting on a stalled download or retrying a key.
     cancel: CancelOnDrop,
@@ -192,11 +349,43 @@ impl Current {
     /// Stops the player and ends its decode thread's waits (see [`Cancel`]).
     fn stop(&self) {
         self.player.stop();
-        self.cancel.0.cancel();
+        self.cancel.cancels.cancel();
+        self.bridge.cancel_all();
+    }
+
+    /// Syncs `Current` if the audio engine seamlessly crossed into a queued next track.
+    fn sync_transition(&mut self) {
+        let seen = self.player.track_transitions();
+        if seen <= self.active_transitions {
+            return;
+        }
+        self.bridge.sync_live(&self.live);
+        while self.active_transitions < seen {
+            self.active_transitions += 1;
+            let next = lock(&self.bridge.state).for_player.pop_front();
+            if let Some(next) = next {
+                self.id = next.id;
+                self.meta = next.meta;
+                self.offset = Duration::ZERO;
+                self.duration = next.duration;
+                self.downloaded = next.downloaded;
+            } else if let Some(active_id) = self.player.active_track_id() {
+                self.id = active_id;
+                self.offset = Duration::ZERO;
+                if let Some(dur) = self.player.active_duration() {
+                    self.duration = dur;
+                }
+            }
+        }
     }
 
     fn position(&self) -> Duration {
-        (self.offset + self.player.position()).min(self.duration)
+        let pos = self.offset + self.player.position();
+        if self.duration.is_zero() {
+            pos
+        } else {
+            pos.min(self.duration)
+        }
     }
 }
 
@@ -206,6 +395,7 @@ impl Current {
 /// follow-up `seek` still knows the track and desired pause state.
 struct Opening {
     id: String,
+    meta: TrackMeta,
     renditions: Renditions,
     offset: Duration,
     quality: StreamQuality,
@@ -225,6 +415,7 @@ impl Opening {
             duration: self.duration,
             disconnected_output: None,
             quality: Some(self.quality.clone()),
+            track_id: Some(self.id.clone()),
         }
     }
 }
@@ -278,6 +469,7 @@ impl PlaybackState {
                         .then(|| c.player.disconnected_output())
                         .flatten(),
                     quality: Some(lock(&c.live).quality.clone()),
+                    track_id: Some(c.id.clone()),
                 }
             }
         })
@@ -329,15 +521,18 @@ struct Prefetched {
     tracks: HashMap<(String, PlaybackPref), StreamTrack>,
     /// The track the newest prefetch said plays next.
     next: Option<String>,
+    /// Metadata for `next` (`(id, meta, duration_ms)`), used for album-preserving transitions.
+    next_meta: Option<(String, TrackMeta, u64)>,
     /// Its opening, downloading while the current track plays.
     head: Option<prebuffer::Head>,
 }
 
-struct Settings {
-    volume: f32,
-    equalizer: Option<Equalizer>,
-    device: Option<String>,
-    end_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+pub(crate) struct Settings {
+    pub volume: f32,
+    pub equalizer: Option<Equalizer>,
+    pub device: Option<String>,
+    pub transition_mode: TransitionMode,
+    pub end_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for Settings {
@@ -346,6 +541,7 @@ impl Default for Settings {
             volume: 1.0,
             equalizer: None,
             device: None,
+            transition_mode: TransitionMode::Gapless,
             end_waker: None,
         }
     }
@@ -404,7 +600,7 @@ pub struct NativePlayback {
     signal: Signal,
     /// Notified when `Prefetched` changes or a player stops, driving the playback monitor.
     monitor_wake: Signal,
-    settings: Mutex<Settings>,
+    settings: Arc<Mutex<Settings>>,
     resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
 }
@@ -468,7 +664,7 @@ impl NativePlayback {
             seek_gen: AtomicU64::new(0),
             signal: Signal::default(),
             monitor_wake: Signal::default(),
-            settings: Mutex::default(),
+            settings: Arc::default(),
             resolved: Arc::default(),
             recent: Arc::default(),
         }
@@ -538,6 +734,7 @@ impl NativePlayback {
     fn open(
         &self,
         id: &str,
+        meta: TrackMeta,
         renditions: Renditions,
         start: Duration,
         stamp: OpenStamp,
@@ -560,6 +757,7 @@ impl NativePlayback {
         let at_end = renditions.track.is_at_end(start.as_secs_f64());
         let opening = Opening {
             id: id.to_owned(),
+            meta: meta.clone(),
             renditions: renditions.clone(),
             offset: start.min(duration),
             quality: estimated.clone(),
@@ -655,17 +853,27 @@ impl NativePlayback {
         }
         let handoff = decoder.handoff();
         let wake = lock(&self.settings).end_waker.clone();
-        let player = match Player::open_notifying(decoder, output, state.is_paused(), move || {
-            if let Some(wake) = &wake {
-                wake();
-            }
-        }) {
+        let monitor_wake = self.monitor_wake.clone();
+        let player = match Player::open_track_notifying(
+            Some(id.to_owned()),
+            (!duration.is_zero()).then_some(duration),
+            decoder,
+            output,
+            state.is_paused(),
+            move || {
+                monitor_wake.notify();
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            },
+        ) {
             Ok(p) => p,
             Err(e) => {
                 *state = PlaybackState::Idle;
                 return Err(audio_err(e));
             }
         };
+        let bridge = Arc::new(TransitionBridge::new(player.queue_handle()));
         let live = Arc::new(Mutex::new(Live {
             want,
             quality: quality.clone(),
@@ -687,14 +895,22 @@ impl NativePlayback {
                 decoded: handoff,
                 cancels: cancels.clone(),
                 remaining: duration.saturating_sub(start),
+                offset: start,
+                duration,
+                current_meta: meta.clone(),
+                settings: self.settings.clone(),
+                bridge: Some(bridge.clone()),
             },
             supervisor,
         );
         *state = PlaybackState::Active(Current {
             id: id.to_owned(),
+            meta,
             live,
             downloaded,
-            cancel: CancelOnDrop(cancels),
+            active_transitions: 0,
+            bridge: bridge.clone(),
+            cancel: CancelOnDrop { cancels, bridge },
             player,
             offset: start,
             duration,
@@ -898,10 +1114,14 @@ impl NativePlayback {
             track: self.track_gen.load(Ordering::Acquire),
             seek,
         };
-        let (id, renditions) = match &*state {
-            PlaybackState::Active(c) => (c.id.clone(), lock(&c.live).renditions.clone()),
+        let (id, meta, renditions) = match &*state {
+            PlaybackState::Active(c) => (
+                c.id.clone(),
+                c.meta.clone(),
+                lock(&c.live).renditions.clone(),
+            ),
             PlaybackState::Opening(o) | PlaybackState::Ended(o) => {
-                (o.id.clone(), o.renditions.clone())
+                (o.id.clone(), o.meta.clone(), o.renditions.clone())
             }
             PlaybackState::Idle | PlaybackState::Resolving { .. } => {
                 return Err(Error::Engine("nothing is playing".into()));
@@ -909,7 +1129,8 @@ impl NativePlayback {
         };
         drop(state);
         let replay = renditions.track.is_library_file().then(|| self.resolver());
-        self.open(&id, renditions, at, stamp, replay).map(|_| ())
+        self.open(&id, meta, renditions, at, stamp, replay)
+            .map(|_| ())
     }
 }
 
@@ -1397,7 +1618,7 @@ fn output_kind(kind: lyra_audio::DeviceKind) -> OutputKind {
 struct DeviceCheck(Option<AsyncJob<Option<Vec<lyra_audio::OutputDevice>>>>);
 
 /// Result of a [`DeviceCheck`]. `None` when PipeWire did not answer or the check was abandoned.
-struct CheckedDevices(Option<Vec<lyra_audio::OutputDevice>>);
+pub(crate) struct CheckedDevices(pub(crate) Option<Vec<lyra_audio::OutputDevice>>);
 
 impl DeviceCheck {
     fn start(
@@ -1439,7 +1660,7 @@ impl CheckedDevices {
             .or_else(|| devices.iter().find(|d| d.is_default && d.available))
     }
 
-    fn atmos_layout(&self, target: Option<&str>, spatial: SpatialMode) -> ChannelLayout {
+    pub(crate) fn atmos_layout(&self, target: Option<&str>, spatial: SpatialMode) -> ChannelLayout {
         match self.active_sink(target) {
             Some(sink) => ChannelLayout::from_sink(sink.channels, sink.kind, spatial),
             None if spatial == SpatialMode::On => ChannelLayout::Binaural,
@@ -1489,6 +1710,7 @@ impl NativePlayback {
                         state: PlayerState::Loading,
                         position: Duration::from_millis(start_ms),
                         duration: Duration::from_millis(track.duration_ms),
+                        track_id: Some(track.id.clone()),
                         ..PlayerStatus::default()
                     },
                 },
@@ -1541,6 +1763,7 @@ impl NativePlayback {
         let renditions = Renditions::new(pref, want, resolved);
         self.open(
             &track.id,
+            TrackMeta::from_track(track),
             renditions,
             Duration::from_millis(start_ms),
             stamp,
@@ -1596,18 +1819,22 @@ impl NativePlayback {
         pref: PlaybackPref,
         resolve: impl Fn(&str, PlaybackPref) -> Result<StreamTrack> + Send + 'static,
     ) -> Result<()> {
-        let ids: Vec<String> = upcoming
+        let eligible: Vec<&Track> = upcoming
             .iter()
             .filter(|t| !t.id.is_empty() && !t.is_music_video)
             .take(PREFETCH_TRACKS)
-            .map(|t| t.id.clone())
             .collect();
-        let needs_work = {
+        let ids: Vec<String> = eligible.iter().map(|t| t.id.clone()).collect();
+        let next_meta = eligible
+            .first()
+            .map(|t| (t.id.clone(), TrackMeta::from_track(t), t.duration_ms));
+        let (needs_work, next_id) = {
             let mut cache = lock(&self.resolved);
             if cache.generation != claim {
                 return Ok(());
             }
             cache.next = ids.first().cloned();
+            cache.next_meta = next_meta;
             cache
                 .tracks
                 .retain(|(id, quality), _| *quality == pref && ids.contains(id));
@@ -1618,9 +1845,27 @@ impl NativePlayback {
             {
                 cache.head = None;
             }
-            ids.iter()
-                .any(|id| !cache.tracks.contains_key(&(id.clone(), pref)))
+            let needs_work = ids
+                .iter()
+                .any(|id| !cache.tracks.contains_key(&(id.clone(), pref)));
+            (needs_work, cache.next.clone())
         };
+        // If the user changed the upcoming track mid-song, drop any stale queued track on
+        // the active player before waking the monitor to prepare the new one.
+        {
+            let state = lock(&self.state);
+            if let PlaybackState::Active(c) = &*state {
+                let stale = {
+                    let st = lock(&c.bridge.state);
+                    st.queued_id.as_ref().is_some_and(|qid| {
+                        next_id.as_ref() != Some(qid) || lock(&c.live).renditions.desired != pref
+                    })
+                };
+                if stale {
+                    c.bridge.clear_pending();
+                }
+            }
+        }
         self.monitor_wake.notify();
         if !needs_work {
             return Ok(());
@@ -1667,6 +1912,7 @@ impl NativePlayback {
         cache.generation += 1;
         cache.tracks.clear();
         cache.next = None;
+        cache.next_meta = None;
         cache.head = None;
     }
 }
@@ -1697,6 +1943,9 @@ impl Playback for NativePlayback {
     fn seek(&self, position_ms: u64) -> Result<()> {
         let at = Duration::from_millis(position_ms);
         let mut state = lock(&self.state);
+        if let PlaybackState::Active(c) = &mut *state {
+            c.sync_transition();
+        }
         state.signal_stop();
         let seek = self.bump_seek();
         if let PlaybackState::Resolving { status } = &mut *state {
@@ -1718,7 +1967,11 @@ impl Playback for NativePlayback {
     }
 
     fn status(&self) -> Result<PlayerStatus> {
-        lock(&self.state).status_checked()
+        let mut state = lock(&self.state);
+        if let PlaybackState::Active(c) = &mut *state {
+            c.sync_transition();
+        }
+        state.status_checked()
     }
 
     fn prefetch(&self, upcoming: &[Track], pref: PlaybackPref) -> Result<()> {
@@ -1804,7 +2057,7 @@ impl Playback for NativePlayback {
 
     fn set_output_device(&self, device_id: &str) -> Result<()> {
         let device = (!device_id.is_empty()).then(|| device_id.to_owned());
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         {
             let mut settings = lock(&self.settings);
             if settings.device == device {
@@ -1814,9 +2067,10 @@ impl Playback for NativePlayback {
         }
         // Pending opens read the latest target before starting the player.
         // An active stream keeps its target and needs to move.
-        let PlaybackState::Active(c) = &*state else {
+        let PlaybackState::Active(c) = &mut *state else {
             return Ok(());
         };
+        c.sync_transition();
         if c.player.is_stopped() || c.player.state() == AudioState::Finished {
             return Ok(());
         }
@@ -1833,6 +2087,19 @@ impl Playback for NativePlayback {
         if let PlaybackState::Active(c) = &*state {
             c.player.set_equalizer(eq);
         }
+        Ok(())
+    }
+
+    fn set_transition_mode(&self, mode: TransitionMode) -> Result<()> {
+        let mode = mode.normalized();
+        {
+            let state = lock(&self.state);
+            lock(&self.settings).transition_mode = mode;
+            if let PlaybackState::Active(c) = &*state {
+                c.player.set_transition_mode(mode);
+            }
+        }
+        self.monitor_wake.notify();
         Ok(())
     }
 }
@@ -2286,6 +2553,7 @@ mod tests {
         let quality = track_quality(&track);
         let mut state = PlaybackState::Opening(Opening {
             id: "1".into(),
+            meta: TrackMeta::default(),
             renditions: Renditions::new(HIRES_PREF, HIRES, track),
             offset: Duration::from_secs(42),
             quality,
@@ -2294,6 +2562,7 @@ mod tests {
         });
         let st = state.status();
         assert_eq!(st.state, PlayerState::Loading);
+        assert_eq!(st.track_id.as_deref(), Some("1"));
         assert_eq!(st.position, Duration::from_secs(42));
         assert_eq!(st.duration, Duration::from_secs(120));
         assert_eq!(st.quality.as_ref().unwrap().sample_rate, Some(96_000));
@@ -2605,6 +2874,11 @@ mod tests {
             decoded: decoder.handoff(),
             cancels: Arc::default(),
             remaining: Duration::from_millis(1),
+            offset: Duration::ZERO,
+            duration: Duration::from_millis(1),
+            current_meta: TrackMeta::default(),
+            settings: Arc::default(),
+            bridge: None,
         };
         let mut attempted = None;
         assert!(task.prepare_next(&mut attempted) && attempted.is_none());
@@ -2968,5 +3242,86 @@ mod tests {
         checked.apply(&mut out_missing);
         assert!(out_missing.target.is_none());
         assert!(out_missing.surround_rear_51);
+    }
+
+    #[test]
+    fn transition_mode_and_same_album_sequencing_behave_cleanly() {
+        let pb = playback();
+        assert_eq!(lock(&pb.settings).transition_mode, TransitionMode::Gapless);
+        pb.set_transition_mode(TransitionMode::Crossfade {
+            secs: 25.0,
+            preserve_albums: true,
+        })
+        .unwrap();
+        assert_eq!(
+            lock(&pb.settings).transition_mode,
+            TransitionMode::Crossfade {
+                secs: lyra_core::MAX_CROSSFADE_SECS,
+                preserve_albums: true,
+            }
+        );
+        pb.set_transition_mode(TransitionMode::AutoMix).unwrap();
+        assert_eq!(lock(&pb.settings).transition_mode, TransitionMode::AutoMix);
+
+        let t1 = TrackMeta {
+            album_id: Some("alb-1".into()),
+            album: "Album".into(),
+            track_number: Some(1),
+            disc_number: Some(1),
+        };
+        let t2 = TrackMeta {
+            track_number: Some(2),
+            ..t1.clone()
+        };
+        let t4 = TrackMeta {
+            track_number: Some(4),
+            ..t1.clone()
+        };
+        let d2_t1 = TrackMeta {
+            track_number: Some(1),
+            disc_number: Some(2),
+            ..t1.clone()
+        };
+        let other_album = TrackMeta {
+            album_id: Some("alb-2".into()),
+            album: "Other".into(),
+            track_number: Some(2),
+            disc_number: Some(1),
+        };
+        assert!(t1.same_album_sequential(&t2));
+        assert!(t1.same_album_sequential(&d2_t1));
+        assert!(!t1.same_album_sequential(&t4));
+        assert!(!t1.same_album_sequential(&other_album));
+
+        // Prefetch records next_meta alongside track ids.
+        let mut upcoming_a = Track {
+            id: "next-1".into(),
+            album_id: Some("alb-1".into()),
+            album: "Album".into(),
+            track_number: Some(2),
+            disc_number: Some(1),
+            duration_ms: 210_000,
+            ..Track::default()
+        };
+        pb.prefetch_with(
+            &[upcoming_a.clone()],
+            HIGH_PREF,
+            |_, _| Ok(resolved_track()),
+        )
+        .unwrap();
+        {
+            let cache = lock(&pb.resolved);
+            let (id, meta, dur) = cache.next_meta.as_ref().expect("next_meta recorded");
+            assert_eq!(id, "next-1");
+            assert_eq!(meta.track_number, Some(2));
+            assert_eq!(*dur, 210_000);
+        }
+        upcoming_a.id = "next-2".into();
+        pb.prefetch_with(&[upcoming_a], HIGH_PREF, |_, _| Ok(resolved_track()))
+            .unwrap();
+        assert_eq!(
+            lock(&pb.resolved).next_meta.as_ref().map(|m| m.0.as_str()),
+            Some("next-2")
+        );
     }
 }

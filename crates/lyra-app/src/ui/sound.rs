@@ -3,7 +3,10 @@
 
 use std::borrow::Cow;
 
-use lyra_core::{AudioOutputDevice, EQ_BAND_LABELS, EqualizerPreset, OutputKind};
+use lyra_core::{
+    AudioOutputDevice, EQ_BAND_LABELS, EqualizerPreset, MAX_CROSSFADE_SECS, MIN_CROSSFADE_SECS,
+    OutputKind, TransitionMode,
+};
 use rune::{Align, Color, Drag, El, Phase, Side, Tx, col, el, row};
 
 use crate::app::{Load, Lyra};
@@ -191,6 +194,259 @@ fn toggle_eq(s: &mut Lyra) {
     s.set_equalizer_enabled(!s.equalizer.enabled);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransitionChoice {
+    Gapless,
+    Crossfade,
+    AutoMix,
+}
+
+fn transition_segmented(s: &Lyra, t: Theme) -> El {
+    const OPTIONS: [(TransitionChoice, &str); 3] = [
+        (TransitionChoice::Gapless, "Gapless"),
+        (TransitionChoice::Crossfade, "Crossfade"),
+        (TransitionChoice::AutoMix, "AutoMix"),
+    ];
+    let active = match s.transition_mode {
+        TransitionMode::Gapless => TransitionChoice::Gapless,
+        TransitionMode::Crossfade { .. } => TransitionChoice::Crossfade,
+        TransitionMode::AutoMix => TransitionChoice::AutoMix,
+    };
+    let (width, seg_h, pad) = (246.0, 28.0, 2.0);
+    let each = (width - pad * 2.0) / 3.0;
+    let idx = OPTIONS.iter().position(|(c, _)| *c == active).unwrap_or(0);
+    let mut segs = row().key("transition-mode-segs");
+    for (i, (choice, lbl)) in OPTIONS.into_iter().enumerate() {
+        let on = i == idx;
+        segs = segs.child(
+            el().key(format!("transition-mode-{lbl}"))
+                .size(each, seg_h - pad * 2.0)
+                .center()
+                .radius(5.0)
+                .hover(if on { Color::TRANSPARENT } else { t.hover })
+                .role("segment")
+                .label(lbl)
+                .checked(on)
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| {
+                    let mode = match choice {
+                        TransitionChoice::Gapless => TransitionMode::Gapless,
+                        TransitionChoice::Crossfade => {
+                            TransitionMode::crossfade(s.crossfade_secs, s.crossfade_preserve_albums)
+                        }
+                        TransitionChoice::AutoMix => TransitionMode::AutoMix,
+                    };
+                    s.set_transition_mode(mode);
+                })
+                .child(kit::label(
+                    lbl,
+                    if on {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    if on { t.text } else { t.text2 },
+                )),
+        );
+    }
+    el().key("transition-mode-segmented")
+        .role("segmented")
+        .size(width, seg_h)
+        .padding(pad)
+        .radius(7.0)
+        .fill(t.surface_alt)
+        .border(t.hair, t.sep)
+        .motion(theme::SNAP)
+        .child(
+            el().key("transition-mode-indicator")
+                .size(each, seg_h - pad * 2.0)
+                .absolute(pad + idx as f32 * each, pad)
+                .radius(5.0)
+                .fill(if t.dark {
+                    Color::srgb(0x3A3A3D)
+                } else {
+                    Color::WHITE
+                })
+                .shadow(0.5, 2.0, t.shadow_soft)
+                .motion(theme::SNAP)
+                .a11y_hidden(),
+        )
+        .child(segs)
+}
+
+fn crossfade_slider(secs: f32, t: Theme) -> El {
+    let span = MAX_CROSSFADE_SECS - MIN_CROSSFADE_SECS;
+    let clamped = TransitionMode::clamp_crossfade_secs(secs);
+    let frac = ((clamped - MIN_CROSSFADE_SECS) / span).clamp(0.0, 1.0);
+    let (w, thumb): (f32, f32) = (172.0, 14.0);
+    let thumb_x = ((w - thumb) * frac).clamp(0.0, w - thumb);
+    let value_lbl = if (clamped.fract()).abs() < 0.05 {
+        format!("{clamped:.0} s")
+    } else {
+        format!("{clamped:.1} s")
+    };
+    row()
+        .key("crossfade-length-row")
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .gap(10.0)
+        .child(
+            flex_col()
+                .gap(1.0)
+                .child(kit::label("Crossfade length", theme::BODY, t.text))
+                .child(kit::label(
+                    "Overlap duration between tracks (1–12 s).",
+                    theme::SMALL,
+                    t.text3,
+                )),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(kit::label("1 s", theme::NUM_TINY, t.text3))
+                .child(
+                    el().key("crossfade-length-slider")
+                        .size(w, 22.0)
+                        .center_y()
+                        .role("slider")
+                        .label("Crossfade length")
+                        .range_value(
+                            f64::from(clamped),
+                            f64::from(MIN_CROSSFADE_SECS),
+                            f64::from(MAX_CROSSFADE_SECS),
+                        )
+                        .focusable(true)
+                        .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
+                            let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+                            let raw = MIN_CROSSFADE_SECS + f * span;
+                            let snapped = (raw * 2.0).round() / 2.0;
+                            if d.phase == Phase::Up {
+                                s.set_crossfade_secs(snapped);
+                            } else {
+                                s.set_crossfade_secs_preview(snapped);
+                            }
+                        })
+                        .child(
+                            el().size(w, 4.0)
+                                .radius(2.0)
+                                .fill(t.track)
+                                .a11y_hidden()
+                                .child(el().size(w * frac, 4.0).radius(2.0).fill(t.accent)),
+                        )
+                        .child(
+                            el().absolute(thumb_x, (22.0 - thumb) / 2.0)
+                                .size(thumb, thumb)
+                                .radius(thumb / 2.0)
+                                .fill(if t.dark {
+                                    Color::srgb(0xE5E5EA)
+                                } else {
+                                    Color::WHITE
+                                })
+                                .border(0.75, Color::BLACK.alpha(if t.dark { 0.25 } else { 0.20 }))
+                                .shadow(1.0, 2.5, Color::BLACK.alpha(0.24))
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(kit::label("12 s", theme::NUM_TINY, t.text3))
+                .child(
+                    el().w(38.0)
+                        .items_end()
+                        .child(kit::label(value_lbl, theme::NUM, t.text2)),
+                ),
+        )
+}
+
+fn transitions_section(s: &Lyra, t: Theme) -> El {
+    let subtitle = match s.transition_mode {
+        TransitionMode::Gapless => "Bit-exact playback with zero silence between tracks.",
+        TransitionMode::Crossfade { .. } => "Smooth equal-power blend between consecutive songs.",
+        TransitionMode::AutoMix => "Matches energy, tempo, and basslines between songs.",
+    };
+    let mut section = col().key("settings-transitions").w_full().gap(10.0).child(
+        row()
+            .w_full()
+            .flex_wrap()
+            .center_y()
+            .gap(12.0)
+            .child(
+                flex_col()
+                    .gap(2.0)
+                    .child(kit::label("Playback transitions", theme::BODY, t.text))
+                    .child(kit::label_wrap(subtitle, theme::SMALL, t.text3)),
+            )
+            .child(transition_segmented(s, t)),
+    );
+    match s.transition_mode {
+        TransitionMode::Gapless => {}
+        TransitionMode::Crossfade {
+            secs,
+            preserve_albums,
+        } => {
+            section = section.child(
+                col()
+                    .key("settings-crossfade-details")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .radius(8.0)
+                    .fill(t.surface_alt)
+                    .border(t.hair, t.sep_subtle)
+                    .child(crossfade_slider(secs, t))
+                    .child(kit::divider_subtle(t))
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(12.0)
+                            .child(
+                                flex_col()
+                                    .gap(1.0)
+                                    .child(kit::label(
+                                        "Keep album transitions gapless",
+                                        theme::BODY,
+                                        t.text,
+                                    ))
+                                    .child(kit::label_wrap(
+                                        "Skip crossfading between sequential tracks from the same album.",
+                                        theme::SMALL,
+                                        t.text3,
+                                    )),
+                            )
+                            .child(
+                                switch(
+                                    "transition-preserve-albums",
+                                    "Keep album transitions gapless",
+                                    preserve_albums,
+                                    t,
+                                )
+                                .on_press(|s: &mut Lyra| s.toggle_crossfade_preserve_albums()),
+                            ),
+                    ),
+            );
+        }
+        TransitionMode::AutoMix => {
+            section = section.child(
+                el().key("settings-automix-note")
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(8.0)
+                    .fill(t.surface_alt)
+                    .border(t.hair, t.sep_subtle)
+                    .child(kit::label_wrap(
+                        "Analyzes outro decay, intro silence, and tempo to beat-match compatible tracks with a smooth low-end blend over 3–10 s, falling back to an energy-matched crossfade for quiet or divergent passages.",
+                        theme::SMALL,
+                        t.text3,
+                    )),
+            );
+        }
+    }
+    section
+}
+
 pub fn playback_card(s: &Lyra, t: Theme) -> El {
     let mut out_col =
         col()
@@ -225,10 +481,12 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
     let card = kit::surface_card("playback", t)
         .child(card_head(
             "Playback",
-            "Choose where Lyra plays, and shape the sound with the equalizer.",
+            "Choose where Lyra plays, how tracks transition, and shape the sound with the equalizer.",
             t,
         ))
         .child(out_col)
+        .child(kit::divider_subtle(t))
+        .child(transitions_section(s, t))
         .child(kit::divider_subtle(t))
         .child(
             row()

@@ -83,6 +83,7 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             channels: Some(2),
             spatial: false,
         }),
+        track_id: None,
     };
 
     mpris.update(Some(&track), &lossless_status, 0.75, true, false);
@@ -283,6 +284,7 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             channels: Some(2),
             spatial: false,
         }),
+        track_id: None,
     };
     mpris.update(Some(&track), &seeked_paused_status, 0.42, true, false);
 
@@ -355,6 +357,7 @@ fn stale_status_does_not_rewind_volume_or_seek() {
         duration: Duration::from_millis(track.duration_ms),
         disconnected_output: None,
         quality: None,
+        track_id: None,
     };
     mpris.update(Some(&track), &playing, 0.8, false, false);
 

@@ -1,6 +1,6 @@
 //! Audio quality, output device picker, equalizer, and Song "Get Info" sheet.
 
-use lyra_core::{EqualizerPreset, QualityPref, SpatialMode, Track};
+use lyra_core::{EqualizerPreset, QualityPref, SpatialMode, Track, TransitionMode};
 
 use super::{Load, Lyra};
 
@@ -65,9 +65,9 @@ impl Lyra {
         }
     }
 
-    // ── Audio output, equalizer & Get Info ──────────────────────────────────
+    // ── Audio output, transitions, equalizer & Get Info ─────────────────────
 
-    /// Applies saved output device & equalizer state on launch.
+    /// Applies saved output device, transition mode & equalizer state on launch.
     pub(super) fn restore_audio_prefs(&mut self) {
         let dev = self
             .output_device
@@ -78,11 +78,13 @@ impl Lyra {
             self.save_soon();
         }
         let eq = self.equalizer.clone();
+        let transition = self.transition_mode;
         let vol = (self.volume * 100.0).round() as u8;
         self.spawn(
             "restore audio",
             move |be| {
                 let _ = be.playback.set_volume(vol);
+                let _ = be.playback.set_transition_mode(transition);
                 if let Some(id) = dev.as_deref() {
                     let _ = be.playback.set_output_device(id);
                 }
@@ -92,6 +94,72 @@ impl Lyra {
             },
             |_, _| false,
         );
+    }
+
+    pub fn set_transition_mode(&mut self, mode: TransitionMode) {
+        let mode = mode.normalized();
+        if let TransitionMode::Crossfade {
+            secs,
+            preserve_albums,
+        } = mode
+        {
+            self.crossfade_secs = secs;
+            self.crossfade_preserve_albums = preserve_albums;
+        }
+        if self.transition_mode == mode {
+            return;
+        }
+        self.transition_mode = mode;
+        self.save_soon();
+        self.spawn(
+            "set transition mode",
+            move |be| be.playback.set_transition_mode(mode),
+            |_, res| {
+                if let Err(e) = res {
+                    log::warn!("transition mode update failed: {e}");
+                }
+                false
+            },
+        );
+    }
+
+    pub fn set_crossfade_secs_preview(&mut self, secs: f32) {
+        let snapped = (TransitionMode::clamp_crossfade_secs(secs) * 2.0).round() / 2.0;
+        self.crossfade_secs = snapped;
+        self.transition_mode = TransitionMode::Crossfade {
+            secs: snapped,
+            preserve_albums: self.crossfade_preserve_albums,
+        };
+    }
+
+    pub fn set_crossfade_secs(&mut self, secs: f32) {
+        let secs = TransitionMode::clamp_crossfade_secs(secs);
+        self.crossfade_secs = secs;
+        let mode = TransitionMode::Crossfade {
+            secs,
+            preserve_albums: self.crossfade_preserve_albums,
+        };
+        self.transition_mode = mode;
+        self.save_soon();
+        self.spawn(
+            "set transition mode",
+            move |be| be.playback.set_transition_mode(mode),
+            |_, res| {
+                if let Err(e) = res {
+                    log::warn!("transition mode update failed: {e}");
+                }
+                false
+            },
+        );
+    }
+
+    pub fn toggle_crossfade_preserve_albums(&mut self) {
+        self.crossfade_preserve_albums = !self.crossfade_preserve_albums;
+        let mode = TransitionMode::Crossfade {
+            secs: self.crossfade_secs,
+            preserve_albums: self.crossfade_preserve_albums,
+        };
+        self.set_transition_mode(mode);
     }
 
     pub fn toggle_output_picker(&mut self) {
@@ -481,5 +549,49 @@ mod tests {
         s.toggle_dolby_atmos();
         assert!(!s.dolby_atmos);
         assert!(s.quality.as_ref().unwrap().is_lossless());
+    }
+
+    #[test]
+    fn transition_mode_actions_clamp_remember_and_forward_to_backend() {
+        let mock_pb = std::sync::Arc::new(lyra_core::mock::MockPlayback::default());
+        let mut s = Lyra::new(Backend::with_playback(mock_pb.clone()), Saved::default());
+        s.sync = true;
+
+        assert_eq!(s.transition_mode, TransitionMode::Gapless);
+        s.set_crossfade_secs(6.5);
+        assert_eq!(
+            s.transition_mode,
+            TransitionMode::Crossfade {
+                secs: 6.5,
+                preserve_albums: true,
+            }
+        );
+        assert_eq!(mock_pb.transition_mode(), s.transition_mode);
+
+        s.toggle_crossfade_preserve_albums();
+        assert_eq!(
+            s.transition_mode,
+            TransitionMode::Crossfade {
+                secs: 6.5,
+                preserve_albums: false,
+            }
+        );
+        assert_eq!(mock_pb.transition_mode(), s.transition_mode);
+
+        s.set_transition_mode(TransitionMode::AutoMix);
+        assert_eq!(s.transition_mode, TransitionMode::AutoMix);
+        assert_eq!(mock_pb.transition_mode(), TransitionMode::AutoMix);
+        // Remembers previous crossfade settings for when user switches back.
+        assert_eq!(s.crossfade_secs, 6.5);
+        assert!(!s.crossfade_preserve_albums);
+
+        s.set_crossfade_secs(99.0);
+        assert_eq!(
+            mock_pb.transition_mode(),
+            TransitionMode::Crossfade {
+                secs: lyra_core::MAX_CROSSFADE_SECS,
+                preserve_albums: false,
+            }
+        );
     }
 }

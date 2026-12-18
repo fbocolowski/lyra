@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use lyra_core::{
-    Album, Artist, AudioOutputDevice, BrowseHome, EqualizerSettings, Genre, GenreDetail, Item,
-    Lyrics, PlaybackPref, PlayerStatus, Playlist, QualityPref, RadioHome, SearchResults,
-    SearchSuggestions, Shelf, SpatialMode, StreamQuality, Track,
+    Album, Artist, AudioOutputDevice, BrowseHome, DEFAULT_CROSSFADE_SECS, EqualizerSettings, Genre,
+    GenreDetail, Item, Lyrics, PlaybackPref, PlayerStatus, Playlist, QualityPref, RadioHome,
+    SearchResults, SearchSuggestions, Shelf, SpatialMode, StreamQuality, Track, TransitionMode,
 };
 use rune::{AppHandle, Latest, TextEdit, WindowHandle};
 use serde::{Deserialize, Serialize};
@@ -290,6 +290,11 @@ pub struct Lyra {
     pub eq_open: bool,
     pub eq_preset_menu_open: bool,
     pub equalizer: EqualizerSettings,
+    pub transition_mode: TransitionMode,
+    /// Last configured crossfade duration (retained when switching temporarily to Gapless/AutoMix).
+    pub crossfade_secs: f32,
+    /// Last configured album-preservation flag for Crossfade mode.
+    pub crossfade_preserve_albums: bool,
     /// Song "Get Info" sheet. Holds the track, including its composer credit.
     pub info_sheet: Option<TrackInfoSheet>,
     pub fullscreen: bool,
@@ -382,6 +387,14 @@ impl Lyra {
         lyra_apple::forbid_retries_on_this_thread();
         let startup = startup::Snapshots::new(!be.mock);
         let loaded = startup.load_all();
+        let transition_mode = saved.transition_mode.normalized();
+        let (crossfade_secs, crossfade_preserve_albums) = match transition_mode {
+            TransitionMode::Crossfade {
+                secs,
+                preserve_albums,
+            } => (secs, preserve_albums),
+            _ => (DEFAULT_CROSSFADE_SECS, true),
+        };
         Lyra {
             home: loaded.home,
             lib_albums: loaded.albums,
@@ -474,6 +487,9 @@ impl Lyra {
             eq_open: false,
             eq_preset_menu_open: false,
             equalizer: saved.equalizer.clone(),
+            transition_mode,
+            crossfade_secs,
+            crossfade_preserve_albums,
             info_sheet: None,
             fullscreen: false,
             focus_preview: false,

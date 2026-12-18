@@ -1,26 +1,30 @@
-//! Prepare the next queue entry while the current player has audio to spare.
+//! Prepare the next queue entry while the current player has audio to spare,
+//! and promote it into `lyra-audio`'s seamless transition queue before Track A ends.
 
 use crate::{
-    Cancel, Cancels, Prefetched, Resolver,
-    adapt::{Live, Renditions, bitrate},
-    lock, track_want,
+    Cancel, Cancels, CheckedDevices, DEVICE_CACHE_TTL, LiveUpdate, Prefetched, PromotedCurrent,
+    PromotedMonitor, Resolver, Settings, TrackMeta, TransitionBridge,
+    adapt::{Live, Renditions, Supervisor, bitrate},
+    lock, stream_quality, track_want,
 };
-use lyra_audio::{Decoder, Handoff};
-use lyra_core::PlaybackPref;
+use lyra_audio::{ChannelLayout, Decoder, Handoff, QueuedTrack};
+use lyra_core::{PlaybackPref, StreamQuality};
 use lyra_fairplay::FairPlay;
 use lyra_stream::{
     meter::Meter,
-    stream::{Download, Track, Want},
+    stream::{AudioStream, Codec, Download, Track, Want},
 };
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const SETTLE: Duration = Duration::from_secs(3);
 const STREAM_MARGIN: Duration = Duration::from_secs(30);
 const STREAM_LEAD: Duration = Duration::from_secs(5);
 const FILE_LEAD: Duration = Duration::from_millis(125);
+const PROMOTE_FLOOR_SECS: f32 = 15.0;
+const PROMOTE_EXTRA_SECS: f32 = 6.0;
 
 /// The opening of an encrypted track, kept for the next player to consume.
 pub(crate) struct Head {
@@ -75,9 +79,69 @@ pub(crate) struct Prebuffer {
     pub decoded: Handoff,
     pub cancels: Arc<Cancels>,
     pub remaining: Duration,
+    pub offset: Duration,
+    pub duration: Duration,
+    pub current_meta: TrackMeta,
+    pub settings: Arc<Mutex<Settings>>,
+    pub bridge: Option<Arc<TransitionBridge>>,
 }
 
 impl Prebuffer {
+    /// Advances monitor and adaptive-supervisor tracking whenever `lyra-audio` crosses an
+    /// audible seamless transition boundary into the next track.
+    pub(crate) fn sync_transition(
+        &mut self,
+        supervisor: &mut Option<Supervisor>,
+        attempted: &mut Option<u64>,
+        failed_promote: &mut Option<u64>,
+        monitor_transitions: &mut u64,
+    ) -> bool {
+        let Some(bridge) = self.bridge.clone() else {
+            return false;
+        };
+        let seen = bridge.queue.transitions();
+        if seen <= *monitor_transitions {
+            return false;
+        }
+        bridge.sync_live(&self.live);
+        let mut switched = false;
+        while *monitor_transitions < seen {
+            *monitor_transitions += 1;
+            let next = {
+                let mut st = lock(&bridge.state);
+                if let Some(cancel) = st.next_cancel.take() {
+                    st.active_cancels.push(cancel);
+                    if st.active_cancels.len() > 2 {
+                        st.active_cancels.remove(0);
+                    }
+                }
+                st.queued_id = None;
+                st.queued_generation = None;
+                st.for_monitor.pop_front()
+            };
+            if let Some(next) = next {
+                self.decoded = next.handoff;
+                self.current_meta = next.meta;
+                self.offset = Duration::ZERO;
+                self.duration = next.duration;
+                self.remaining = next.duration;
+                *supervisor = match (next.download, self.fairplay.is_some()) {
+                    (Some(dl), true) => Some(Supervisor::new(
+                        Duration::ZERO,
+                        next.duration,
+                        dl,
+                        next.layout,
+                    )),
+                    _ => None,
+                };
+                *attempted = None;
+                *failed_promote = None;
+                switched = true;
+            }
+        }
+        switched
+    }
+
     /// Attempts to prebuffer the next track. Returns `true` if the monitor should keep
     /// polling (current track still settling or filling `STREAM_MARGIN`), or `false` once
     /// idle until `Prefetched` changes or playback stops.
@@ -119,6 +183,273 @@ impl Prebuffer {
             self.prepare_stream(generation, id, desired, track);
         }
         false
+    }
+
+    /// Promotes the prebuffered next track into `lyra-audio`'s [`Player::queue_next`]
+    /// ahead of Track A EOF so gapless, crossfade, or AutoMix runs inside the audio engine.
+    /// Returns an optional sleep interval before checking again.
+    pub(crate) fn promote_next(
+        &self,
+        monitor_transitions: u64,
+        failed_promote: &mut Option<u64>,
+    ) -> Option<Duration> {
+        if self.cancels.is_stopped() {
+            return None;
+        }
+        let bridge = self.bridge.as_ref()?;
+        {
+            let st = lock(&bridge.state);
+            if st.enqueued > monitor_transitions {
+                // Already queued a next track (or transition is in the ring buffer).
+                return None;
+            }
+        }
+        let desired = lock(&self.live).renditions.desired;
+        let (generation, id, track, next_meta, next_dur_ms, head_ready) = {
+            let cache = lock(&self.resolver.resolved);
+            let generation = cache.generation;
+            if *failed_promote == Some(generation) {
+                return None;
+            }
+            let id = cache.next.as_ref()?.clone();
+            let track = cache.tracks.get(&(id.clone(), desired))?.clone();
+            let (meta, dur_ms) = cache
+                .next_meta
+                .as_ref()
+                .filter(|(mid, _, _)| mid == &id)
+                .map(|(_, m, d)| (m.clone(), *d))
+                .unwrap_or_else(|| (TrackMeta::default(), track.song.duration_ms));
+            let head_ready = cache
+                .head
+                .as_ref()
+                .is_some_and(|h| h.id == id && h.desired == desired && h.init_ready());
+            (generation, id, track, meta, dur_ms, head_ready)
+        };
+
+        let settle = if self.remaining.is_zero() {
+            SETTLE
+        } else {
+            SETTLE.min(self.remaining / 2)
+        };
+        if self.decoded.decoded() < settle {
+            return Some(Duration::from_millis(500));
+        }
+
+        let (mode, target_device) = {
+            let s = lock(&self.settings);
+            (s.transition_mode, s.device.clone())
+        };
+        let promote_window = Duration::from_secs_f32(
+            (mode.effective_window_secs() + PROMOTE_EXTRA_SECS).max(PROMOTE_FLOOR_SECS),
+        );
+        if !self.duration.is_zero() {
+            let decoded_pos = self.offset + self.decoded.decoded();
+            let left = self.duration.saturating_sub(decoded_pos);
+            if left > promote_window {
+                let wait = left
+                    .saturating_sub(promote_window)
+                    .clamp(Duration::from_millis(500), Duration::from_secs(2));
+                return Some(wait);
+            }
+        }
+
+        let duration_ms = if next_dur_ms > 0 {
+            next_dur_ms
+        } else {
+            track.song.duration_ms
+        };
+        let b_duration = Duration::from_millis(duration_ms);
+        let same_album = self.current_meta.same_album_sequential(&next_meta);
+
+        let promoted = if track.is_library_file() {
+            self.promote_library_file(generation, &id, desired, track, b_duration)
+        } else {
+            if !head_ready {
+                return Some(Duration::from_millis(250));
+            }
+            self.promote_stream(generation, &id, desired, target_device.as_deref())
+        };
+
+        let Some(opened) = promoted else {
+            *failed_promote = Some(generation);
+            return None;
+        };
+
+        // Ensure neither the current track nor the queue generation changed while opening.
+        if self.cancels.is_stopped() || lock(&self.resolver.resolved).generation != generation {
+            opened.cancels.cancel();
+            return None;
+        }
+
+        let mut decoder = opened.decoder;
+        let handoff = decoder.handoff();
+        let live_update = LiveUpdate {
+            want: opened.want,
+            quality: opened.quality.clone(),
+            renditions: opened.renditions.clone(),
+            download: opened.download.clone(),
+        };
+        let queued = QueuedTrack {
+            track_id: id.clone(),
+            decoder,
+            mode,
+            same_album,
+            duration: (!b_duration.is_zero()).then_some(b_duration),
+        };
+
+        {
+            let mut st = lock(&bridge.state);
+            if st.enqueued > monitor_transitions || self.cancels.is_stopped() {
+                opened.cancels.cancel();
+                return None;
+            }
+            st.enqueued += 1;
+            st.queued_id = Some(id.clone());
+            st.queued_generation = Some(generation);
+            st.next_cancel = Some(opened.cancels);
+            st.pending_live.push_back(live_update);
+            st.for_player.push_back(PromotedCurrent {
+                id: id.clone(),
+                meta: next_meta.clone(),
+                duration: b_duration,
+                downloaded: opened.downloaded,
+            });
+            st.for_monitor.push_back(PromotedMonitor {
+                id: id.clone(),
+                meta: next_meta,
+                duration: b_duration,
+                handoff,
+                download: opened.download,
+                layout: opened.layout,
+            });
+            bridge.queue.queue_next(queued);
+        }
+        log::debug!("queued {id} onto active audio engine ({mode:?}, same_album={same_album})");
+        None
+    }
+
+    fn promote_library_file(
+        &self,
+        generation: u64,
+        id: &str,
+        desired: PlaybackPref,
+        mut track: Track,
+        duration: Duration,
+    ) -> Option<PromotedOpened> {
+        track.song.duration_ms = duration.as_millis() as u64;
+        let b_cancels = Cancels::with_wake(self.cancels.wake.clone());
+        let parent_cancels = self.cancels.clone();
+        let reader_cancels = b_cancels.clone();
+        let prefetched = self.resolver.resolved.clone();
+        let reader = match self
+            .resolver
+            .clone()
+            .library_reader(&track, desired, move || {
+                parent_cancels.is_stopped()
+                    || reader_cancels.is_stopped()
+                    || lock(&prefetched).generation != generation
+            }) {
+            Ok(r) => r,
+            Err(e) => {
+                log::debug!("cannot promote library file {id}: {e}");
+                return None;
+            }
+        };
+        let decoder = match Decoder::library(reader, Duration::ZERO) {
+            Ok(d) => d,
+            Err(e) => {
+                log::debug!("cannot decode promoted library file {id}: {e}");
+                return None;
+            }
+        };
+        let fmt = decoder.format();
+        let bit_depth = decoder.alac_bit_depth();
+        let want = track_want(&track, desired);
+        Some(PromotedOpened {
+            decoder,
+            quality: StreamQuality {
+                codec: fmt.codec.into(),
+                sample_rate: Some(fmt.rate),
+                bit_depth,
+                bitrate_kbps: None,
+                channels: Some(fmt.channels),
+                spatial: false,
+            },
+            want,
+            downloaded: false,
+            renditions: Renditions::new(desired, want, track),
+            download: None,
+            layout: ChannelLayout::Stereo,
+            cancels: b_cancels,
+        })
+    }
+
+    fn promote_stream(
+        &self,
+        generation: u64,
+        id: &str,
+        desired: PlaybackPref,
+        target_device: Option<&str>,
+    ) -> Option<PromotedOpened> {
+        let fairplay = self.fairplay.clone().or_else(|| {
+            lock(&self.resolver.account)
+                .as_ref()
+                .and_then(|account| account.fairplay())
+        })?;
+        let head = take_head(&self.resolver.resolved, id, desired)?;
+        if let Ok(mut recent) = self.resolver.recent() {
+            recent.insert((id.to_owned(), desired), &head.track, SystemTime::now());
+        }
+        let decryptor = fairplay.decryptor();
+        let mut cancel = Cancel::keys(decryptor.canceller());
+        let stream = match AudioStream::open_with(
+            &self.resolver.agent,
+            &head.track,
+            decryptor,
+            0.0,
+            Some(head.download),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                log::debug!("cannot promote stream {id}: {e}");
+                return None;
+            }
+        };
+        if self.cancels.is_stopped() || lock(&self.resolver.resolved).generation != generation {
+            return None;
+        }
+        let layout = if stream.codec() == Codec::Atmos || head.renditions.want == Want::Atmos {
+            let checked = CheckedDevices(lyra_audio::output_devices_cached(DEVICE_CACHE_TTL).ok());
+            checked.atmos_layout(target_device, desired.spatial)
+        } else {
+            ChannelLayout::Stereo
+        };
+        let downloaded = head.track.is_downloaded();
+        let quality = stream_quality(&head.track, &stream, layout);
+        let download = stream.canceller();
+        cancel.download = Some(download.downgrade());
+        let decoder = match Decoder::apple_with_layout(stream, layout) {
+            Ok(d) => d,
+            Err(e) => {
+                log::debug!("cannot decode promoted stream {id}: {e}");
+                return None;
+            }
+        };
+        let b_cancels = Cancels::with_wake(self.cancels.wake.clone());
+        b_cancels.add(cancel);
+        if let Some(warmup) = head.warmup {
+            b_cancels.add(warmup);
+        }
+        Some(PromotedOpened {
+            decoder,
+            quality,
+            want: head.want,
+            downloaded,
+            renditions: head.renditions,
+            download: Some(download),
+            layout,
+            cancels: b_cancels,
+        })
     }
 
     fn warm_file(&self, generation: u64, desired: PlaybackPref, track: Track) {
@@ -190,6 +521,17 @@ impl Prebuffer {
             });
         }
     }
+}
+
+struct PromotedOpened {
+    decoder: Decoder,
+    quality: StreamQuality,
+    want: Want,
+    downloaded: bool,
+    renditions: Renditions,
+    download: Option<lyra_stream::stream::Canceller>,
+    layout: ChannelLayout,
+    cancels: Arc<Cancels>,
 }
 
 /// A late resolution remains eligible. Mark only a resolved queue entry as attempted.

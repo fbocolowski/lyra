@@ -1,4 +1,7 @@
-use crate::{Controls, Decoder, EqFilter, Equalizer, Error, Output, Result, devices, lock, volume};
+use crate::{
+    Controls, Decoder, EqFilter, Equalizer, Error, Output, QueuedTrack, Result, TrackBoundary,
+    devices, lock, mixer, volume,
+};
 use pipewire as pw;
 use pw::{
     loop_::Timeout,
@@ -16,7 +19,7 @@ use spa::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
     rc::Rc,
     sync::{
@@ -95,12 +98,14 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
     // Samples of a new rate or channel layout that arrived with the switch to it (see `Fed::Format`).
     let mut carry = Vec::new();
     let mut first = true;
+    let mut track_frames_so_far = 0u64;
     loop {
         let format = decoder.format();
         let (fed, result) = play_at_format(
             decoder,
             carry,
             first,
+            track_frames_so_far,
             output.clone(),
             controls,
             format.rate,
@@ -108,8 +113,13 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
         );
         match fed? {
             Fed::End => return result,
-            // A handoff brought another rate or channel count: drain this stream, then open one at the new format.
-            Fed::Format(next, samples) => {
+            // A handoff or post-crossfade switch brought another rate or channel count:
+            // drain this stream, then open one at the new format.
+            Fed::Format {
+                decoder: next,
+                carry: samples,
+                track_frames,
+            } => {
                 result?;
                 if controls.stopped.load(Ordering::Acquire) {
                     return Ok(());
@@ -122,9 +132,34 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                     format.rate,
                     format.channels
                 );
-                controls.next_segment(next_format.rate);
+                controls.next_segment(next_format.rate, next_format.channels);
                 decoder = next;
                 carry = samples;
+                track_frames_so_far = track_frames;
+                first = false;
+            }
+            // Track A drained cleanly and Track B begins at a different sample rate or channel layout.
+            Fed::NextTrackFormat {
+                next,
+                carry: samples,
+                b_offset,
+            } => {
+                result?;
+                if controls.stopped.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let next_format = next.decoder.format();
+                log::info!(
+                    "lyra-audio: seamless track transition reopening output at {} Hz {} ch (was {} Hz {} ch)",
+                    next_format.rate,
+                    next_format.channels,
+                    format.rate,
+                    format.channels
+                );
+                controls.flip_to_next_segment(next.track_id, next_format, next.duration, b_offset);
+                decoder = next.decoder;
+                carry = samples;
+                track_frames_so_far = 0;
                 first = false;
             }
         }
@@ -135,8 +170,19 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
 enum Fed {
     /// The track ended, or playback stopped.
     End,
-    /// The decoder moved to another rate or channel count. Its first block comes along.
-    Format(Decoder, Vec<i32>),
+    /// The active track moved to another rate or channel count (quality handoff or
+    /// post-crossfade continuation into Track B's native rate).
+    Format {
+        decoder: Decoder,
+        carry: Vec<i32>,
+        track_frames: u64,
+    },
+    /// Track A ended without overlap and Track B requires a different sample rate or channel layout.
+    NextTrackFormat {
+        next: QueuedTrack,
+        carry: Vec<i32>,
+        b_offset: Duration,
+    },
 }
 
 fn error_message(code: u8) -> Option<&'static str> {
@@ -149,11 +195,13 @@ fn error_message(code: u8) -> Option<&'static str> {
     }
 }
 
-/// Plays `decoder` at `(rate, channels)` until the track ends or a handoff changes format.
+/// Plays `decoder` at `(rate, channels)` until the track ends or a handoff/transition changes format.
+#[allow(clippy::too_many_arguments)]
 fn play_at_format(
     decoder: Decoder,
     carry: Vec<i32>,
     first: bool,
+    track_frames_so_far: u64,
     output: Output,
     controls: &Controls,
     rate: u32,
@@ -174,7 +222,15 @@ fn play_at_format(
                 *lock(&controls.decode_thread) = Some(thread::current());
                 let _guard = ResetOnDrop(&controls.decode_thread);
                 let result = feed(
-                    decoder, writer, controls, carry, first, rate, channels, &feed_sync,
+                    decoder,
+                    writer,
+                    controls,
+                    carry,
+                    first,
+                    track_frames_so_far,
+                    rate,
+                    channels,
+                    &feed_sync,
                 );
                 feed_sync.done.store(true, Ordering::Release);
                 feed_sync.signal_ready(controls);
@@ -203,6 +259,71 @@ fn prefill_frames(rate: u32) -> usize {
         .max(1)
 }
 
+fn push_counted(
+    writer: &mut Producer<i32>,
+    samples: &[i32],
+    channels: usize,
+    controls: &Controls,
+    prefill: &mut Prefill<'_>,
+    produced_frames: &mut u64,
+) -> bool {
+    let whole = samples.len() - samples.len() % channels;
+    if whole == 0 {
+        return true;
+    }
+    if !push(writer, &samples[..whole], channels, controls, prefill) {
+        return false;
+    }
+    *produced_frames += (whole / channels) as u64;
+    true
+}
+
+fn flush_deque(
+    buf: &mut VecDeque<i32>,
+    writer: &mut Producer<i32>,
+    channels: usize,
+    controls: &Controls,
+    prefill: &mut Prefill<'_>,
+    produced_frames: &mut u64,
+) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    let slice = buf.make_contiguous();
+    let ok = push_counted(writer, slice, channels, controls, prefill, produced_frames);
+    buf.clear();
+    ok
+}
+
+fn flush_prefix(
+    buf: &mut VecDeque<i32>,
+    samples: usize,
+    writer: &mut Producer<i32>,
+    channels: usize,
+    controls: &Controls,
+    prefill: &mut Prefill<'_>,
+    produced_frames: &mut u64,
+) -> bool {
+    let count = samples.min(buf.len());
+    let count = count - count % channels;
+    if count == 0 {
+        return true;
+    }
+    let slice = buf.make_contiguous();
+    if !push_counted(
+        writer,
+        &slice[..count],
+        channels,
+        controls,
+        prefill,
+        produced_frames,
+    ) {
+        return false;
+    }
+    buf.drain(..count);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn feed(
     mut decoder: Decoder,
@@ -210,30 +331,289 @@ fn feed(
     controls: &Controls,
     carry: Vec<i32>,
     first: bool,
+    mut track_frames_so_far: u64,
     rate: u32,
     channels: u8,
     sync: &FeedSync,
 ) -> Result<Fed> {
     let ch = usize::from(channels).max(1);
+    let ring_cap_samples = rate as usize * BUFFER_SECONDS * ch;
+    let min_ring_samples = rate as usize * ch;
     let mut any = !first;
+    let mut segment_produced = 0u64;
     let mut prefill = Prefill {
         left: prefill_frames(rate),
         sent_any: !carry.is_empty(),
         sync,
     };
-    if !push(&mut writer, &carry, ch, controls, &mut prefill) {
+    if !push_counted(
+        &mut writer,
+        &carry,
+        ch,
+        controls,
+        &mut prefill,
+        &mut segment_produced,
+    ) {
         return Ok(Fed::End);
     }
-    while let Some(block) = decoder.next_pcm()? {
-        any = true;
-        if block.rate != rate || block.channels != channels {
-            let samples = block.samples.to_vec();
-            return Ok(Fed::Format(decoder, samples));
+    track_frames_so_far += (carry.len() / ch) as u64;
+
+    let mut tail_a: VecDeque<i32> = VecDeque::new();
+
+    loop {
+        while let Some(block) = decoder.next_pcm()? {
+            any = true;
+            if block.rate != rate || block.channels != channels {
+                if !flush_deque(
+                    &mut tail_a,
+                    &mut writer,
+                    ch,
+                    controls,
+                    &mut prefill,
+                    &mut segment_produced,
+                ) {
+                    return Ok(Fed::End);
+                }
+                let samples = block.samples.to_vec();
+                return Ok(Fed::Format {
+                    decoder,
+                    carry: samples,
+                    track_frames: track_frames_so_far,
+                });
+            }
+
+            let block_frames = (block.samples.len() / ch) as u64;
+            track_frames_so_far += block_frames;
+
+            let lookahead_frames = controls.peek_next_lookahead(rate, channels);
+            if lookahead_frames == 0 {
+                // Fast path (Gapless or no queued track): zero lookahead delay, push straight to ring.
+                if !tail_a.is_empty()
+                    && !flush_deque(
+                        &mut tail_a,
+                        &mut writer,
+                        ch,
+                        controls,
+                        &mut prefill,
+                        &mut segment_produced,
+                    )
+                {
+                    return Ok(Fed::End);
+                }
+                if !push_counted(
+                    &mut writer,
+                    block.samples,
+                    ch,
+                    controls,
+                    &mut prefill,
+                    &mut segment_produced,
+                ) {
+                    return Ok(Fed::End);
+                }
+            } else {
+                let max_tail_samples = lookahead_frames * ch;
+                tail_a.extend(block.samples.iter().copied());
+                if tail_a.len() > max_tail_samples {
+                    let excess = tail_a.len() - max_tail_samples;
+                    if !flush_prefix(
+                        &mut tail_a,
+                        excess,
+                        &mut writer,
+                        ch,
+                        controls,
+                        &mut prefill,
+                        &mut segment_produced,
+                    ) {
+                        return Ok(Fed::End);
+                    }
+                }
+                // Never starve PipeWire's ring buffer while accumulating a lookahead tail.
+                let queued_in_ring = ring_cap_samples.saturating_sub(writer.slots());
+                if queued_in_ring < min_ring_samples && tail_a.len() >= ch {
+                    let need = (min_ring_samples - queued_in_ring).min(tail_a.len());
+                    if !flush_prefix(
+                        &mut tail_a,
+                        need,
+                        &mut writer,
+                        ch,
+                        controls,
+                        &mut prefill,
+                        &mut segment_produced,
+                    ) {
+                        return Ok(Fed::End);
+                    }
+                }
+            }
         }
-        if !push(&mut writer, block.samples, ch, controls, &mut prefill) {
+
+        // Track A reached EOF. Check for a prepared next track.
+        let Some(mut next) = controls.take_next() else {
+            if !flush_deque(
+                &mut tail_a,
+                &mut writer,
+                ch,
+                controls,
+                &mut prefill,
+                &mut segment_produced,
+            ) {
+                return Ok(Fed::End);
+            }
+            break;
+        };
+
+        if controls.stopped.load(Ordering::Acquire) {
             return Ok(Fed::End);
         }
+
+        let next_fmt = next.decoder.format();
+        let need_overlap =
+            mixer::lookahead_secs(next.mode, next.same_album, channels, next_fmt.channels) > 0.0;
+
+        if !need_overlap {
+            if !flush_deque(
+                &mut tail_a,
+                &mut writer,
+                ch,
+                controls,
+                &mut prefill,
+                &mut segment_produced,
+            ) {
+                return Ok(Fed::End);
+            }
+            if next_fmt.rate == rate && next_fmt.channels == channels {
+                controls.push_boundary(TrackBoundary {
+                    at_frame: segment_produced,
+                    b_offset: Duration::ZERO,
+                    track_id: next.track_id,
+                    format: next_fmt,
+                    duration: next.duration,
+                });
+                decoder = next.decoder;
+                track_frames_so_far = 0;
+                any = true;
+                continue;
+            }
+            return Ok(Fed::NextTrackFormat {
+                next,
+                carry: Vec::new(),
+                b_offset: Duration::ZERO,
+            });
+        }
+
+        // Crossfade or AutoMix transition using buffered Track A tail + Track B head.
+        let tail_slice = tail_a.make_contiguous();
+        let prepared = match mixer::prepare_transition(
+            tail_slice,
+            rate,
+            channels,
+            track_frames_so_far as usize,
+            &mut next.decoder,
+            next.duration,
+            next.mode,
+            next.same_album,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!(
+                    "lyra-audio: next track transition failed, finishing current track: {e}"
+                );
+                let _ = flush_deque(
+                    &mut tail_a,
+                    &mut writer,
+                    ch,
+                    controls,
+                    &mut prefill,
+                    &mut segment_produced,
+                );
+                return Ok(Fed::End);
+            }
+        };
+        tail_a.clear();
+
+        if !prepared.a_prefix.is_empty()
+            && !push_counted(
+                &mut writer,
+                &prepared.a_prefix,
+                ch,
+                controls,
+                &mut prefill,
+                &mut segment_produced,
+            )
+        {
+            return Ok(Fed::End);
+        }
+
+        let flip_frame = segment_produced + prepared.flip_offset_in_overlap as u64;
+        let same_format = next_fmt.rate == rate && next_fmt.channels == channels;
+        if !prepared.overlap.is_empty() || same_format {
+            controls.push_boundary(TrackBoundary {
+                at_frame: flip_frame,
+                b_offset: prepared.b_offset_at_flip,
+                track_id: next.track_id.clone(),
+                format: next_fmt,
+                duration: next.duration,
+            });
+        }
+
+        if !prepared.overlap.is_empty()
+            && !push_counted(
+                &mut writer,
+                &prepared.overlap,
+                ch,
+                controls,
+                &mut prefill,
+                &mut segment_produced,
+            )
+        {
+            return Ok(Fed::End);
+        }
+
+        if same_format {
+            let rem_frames = (prepared.b_remainder.len() / ch) as u64;
+            if !prepared.b_remainder.is_empty()
+                && !push_counted(
+                    &mut writer,
+                    &prepared.b_remainder,
+                    ch,
+                    controls,
+                    &mut prefill,
+                    &mut segment_produced,
+                )
+            {
+                return Ok(Fed::End);
+            }
+            decoder = next.decoder;
+            track_frames_so_far = (prepared.overlap.len() / ch) as u64 + rem_frames;
+            any = true;
+            continue;
+        }
+
+        if prepared.overlap.is_empty() {
+            return Ok(Fed::NextTrackFormat {
+                next,
+                carry: prepared.b_remainder,
+                b_offset: prepared.b_offset_at_flip,
+            });
+        }
+
+        // Overlap played at Track A's rate; continue Track B at its native rate.
+        let mut carry_b = prepared.b_remainder;
+        if carry_b.is_empty() {
+            match next.decoder.next_pcm()? {
+                Some(block) => carry_b = block.samples.to_vec(),
+                None => break,
+            }
+        }
+        let played_b_frames = ((prepared.overlap.len() / ch) as f64 * f64::from(next_fmt.rate)
+            / f64::from(rate.max(1)))
+        .round() as u64;
+        return Ok(Fed::Format {
+            decoder: next.decoder,
+            carry: carry_b,
+            track_frames: played_b_frames,
+        });
     }
+
     if !any {
         return Err(Error::Source("empty audio track"));
     }
@@ -342,7 +722,10 @@ impl RenderState {
             *underruns_seen = underruns;
         }
         let frames = self.frames.load(Ordering::Acquire);
-        let submitted = controls.submitted.swap(frames, Ordering::Relaxed) != frames;
+        let submitted = controls.submitted.swap(frames, Ordering::Release) != frames;
+        if controls.advance_boundaries(frames) && !controls.stopped.load(Ordering::Acquire) {
+            (controls.notify)();
+        }
         submitted || filled_silence
     }
 }
@@ -988,7 +1371,12 @@ mod tests {
     #[test]
     fn prefill_signals_once_even_when_a_block_is_larger_than_the_ring() {
         let (mut writer, mut reader) = RingBuffer::new(4 * 2);
-        let controls = Controls::new(&Output::default());
+        let fmt = crate::Format {
+            codec: "alac",
+            rate: 48_000,
+            channels: 2,
+        };
+        let controls = Controls::new(&Output::default(), fmt, None, None);
         let sync = FeedSync::new(false);
         let mut prefill = Prefill {
             left: 3,
@@ -1140,7 +1528,12 @@ mod tests {
 
     #[test]
     fn outputting_silence_during_starvation_keeps_the_device_alive() {
-        let controls = Controls::new(&Output::default());
+        let fmt = crate::Format {
+            codec: "alac",
+            rate: 48_000,
+            channels: 2,
+        };
+        let controls = Controls::new(&Output::default(), fmt, Some("track-a".into()), None);
         let render = RenderState::new(FeedSync::new(false));
         let mut underruns = 0;
         assert!(!render.report_progress(&controls, &mut underruns, 48_000));
@@ -1150,5 +1543,60 @@ mod tests {
             assert_eq!(controls.submitted.load(Ordering::Relaxed), 0);
         }
         assert!(!render.report_progress(&controls, &mut underruns, 48_000));
+    }
+
+    #[test]
+    fn crossing_track_boundary_flips_active_track_and_resets_position_atomically() {
+        let fmt_a = crate::Format {
+            codec: "alac",
+            rate: 48_000,
+            channels: 2,
+        };
+        let fmt_b = crate::Format {
+            codec: "alac",
+            rate: 48_000,
+            channels: 2,
+        };
+        let notified = Arc::new(AtomicU64::new(0));
+        let notified_clone = notified.clone();
+        let controls = Controls {
+            notify: Box::new(move || {
+                notified_clone.fetch_add(1, Ordering::AcqRel);
+            }),
+            ..Controls::new(
+                &Output::default(),
+                fmt_a,
+                Some("track-a".into()),
+                Some(Duration::from_secs(10)),
+            )
+        };
+        controls.push_boundary(TrackBoundary {
+            at_frame: 48_000,
+            b_offset: Duration::ZERO,
+            track_id: "track-b".into(),
+            format: fmt_b,
+            duration: Some(Duration::from_secs(20)),
+        });
+
+        let render = RenderState::new(FeedSync::new(false));
+        let mut underruns = 0;
+
+        // Half a second into Track A: still Track A.
+        render.frames.store(24_000, Ordering::Release);
+        render.report_progress(&controls, &mut underruns, 48_000);
+        assert_eq!(controls.active_track_id().as_deref(), Some("track-a"));
+        assert_eq!(controls.played(), Duration::from_millis(500));
+        assert_eq!(controls.transitions.load(Ordering::Acquire), 0);
+        assert_eq!(notified.load(Ordering::Acquire), 0);
+
+        // Cross exact boundary at frame 48_000 + 24_000 frames into Track B:
+        // active track flips to B, position resets relative to B's start, notify fires once!
+        render.frames.store(72_000, Ordering::Release);
+        render.report_progress(&controls, &mut underruns, 48_000);
+        assert_eq!(controls.active_track_id().as_deref(), Some("track-b"));
+        assert_eq!(controls.active_duration(), Some(Duration::from_secs(20)));
+        assert_eq!(controls.played(), Duration::from_millis(500));
+        assert_eq!(controls.transitions.load(Ordering::Acquire), 1);
+        assert_eq!(notified.load(Ordering::Acquire), 1);
     }
 }

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lyra_core::{EqualizerSettings, QualityPref, SpatialMode};
+use lyra_core::{EqualizerSettings, QualityPref, SpatialMode, TransitionMode};
 use rune::Tx;
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +111,8 @@ pub struct Saved {
     pub output_device: Option<String>,
     /// 10-band graphic equalizer state and preset.
     pub equalizer: EqualizerSettings,
+    /// Track transition mode (gapless, crossfade, or AutoMix).
+    pub transition_mode: TransitionMode,
     /// Launch directly in MiniPlayer mode.
     pub miniplayer: bool,
     /// MiniPlayer layout: square artwork (340×340) or compact strip (340×84).
@@ -149,6 +151,7 @@ impl Default for Saved {
             library_sort: LibrarySort::default(),
             output_device: None,
             equalizer: EqualizerSettings::default(),
+            transition_mode: TransitionMode::Gapless,
             miniplayer: false,
             miniplayer_style: MiniStyle::Square,
             miniplayer_on_top: false,
@@ -193,6 +196,7 @@ impl Lyra {
             library_sort: self.library_sort,
             output_device: self.output_device.clone(),
             equalizer: self.equalizer.clone(),
+            transition_mode: self.transition_mode,
             miniplayer: self.mini.active,
             miniplayer_style: self.mini.style,
             miniplayer_on_top: self.mini.on_top,
@@ -299,6 +303,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         library_sort: field!(library_sort),
         output_device: field!(output_device),
         equalizer: field!(equalizer),
+        transition_mode: field!(transition_mode).normalized(),
         miniplayer: field!(miniplayer),
         miniplayer_style: field!(miniplayer_style),
         miniplayer_on_top: field!(miniplayer_on_top),
@@ -456,5 +461,55 @@ mod tests {
         let newer = PREFS_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         assert!(!should_write_prefs(older));
         assert!(should_write_prefs(newer));
+    }
+
+    #[test]
+    fn transition_mode_defaults_to_gapless_clamps_and_round_trips() {
+        assert_eq!(
+            saved_from_value(&serde_json::json!({})).transition_mode,
+            TransitionMode::Gapless
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"transition_mode": "invalid"})).transition_mode,
+            TransitionMode::Gapless
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({
+                "transition_mode": {"Crossfade": {"secs": 99.0, "preserve_albums": false}}
+            }))
+            .transition_mode,
+            TransitionMode::Crossfade {
+                secs: lyra_core::MAX_CROSSFADE_SECS,
+                preserve_albums: false,
+            }
+        );
+
+        for mode in [
+            TransitionMode::Gapless,
+            TransitionMode::crossfade(5.5, true),
+            TransitionMode::crossfade(2.0, false),
+            TransitionMode::AutoMix,
+        ] {
+            let saved = Saved {
+                transition_mode: mode,
+                ..Saved::default()
+            };
+            let json = serde_json::to_string(&saved).unwrap();
+            let back: Saved = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.transition_mode, mode);
+            let from_val = saved_from_value(&serde_json::to_value(saved).unwrap());
+            assert_eq!(from_val.transition_mode, mode);
+        }
+
+        // Backwards-compatible default for preserve_albums when omitted in Crossfade JSON.
+        let partial: TransitionMode =
+            serde_json::from_str(r#"{"Crossfade":{"secs":5.0}}"#).unwrap();
+        assert_eq!(
+            partial,
+            TransitionMode::Crossfade {
+                secs: 5.0,
+                preserve_albums: true,
+            }
+        );
     }
 }

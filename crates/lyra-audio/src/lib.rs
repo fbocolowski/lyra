@@ -2,17 +2,22 @@
 //! No Apple account, playback service, or desktop event loop is required.
 #![forbid(unsafe_code)]
 
+pub mod automix;
 mod decode;
 mod devices;
 mod eac3;
 mod eq;
+pub mod mixer;
 mod output;
 mod volume;
 
+pub use automix::{AutoMixPlan, IntroAnalysis, OutroAnalysis, TempoEstimate};
 pub use decode::{Block, Decoder, Format, Handoff, PacketSource};
 pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cached};
 pub use eac3::ChannelLayout;
 pub use eq::{EQ_BANDS_HZ, EqFilter, Equalizer};
+pub use lyra_core::TransitionMode;
+pub use mixer::{BassSwapFilter, MixedOverlap, equal_power_gains, mix_overlap, soft_clip_to_i32};
 pub use volume::volume_gain;
 
 impl<D: lyra_stream::SampleDecryptor + Send> PacketSource for lyra_stream::stream::AudioStream<D> {
@@ -84,10 +89,12 @@ impl symphonia::core::io::MediaSource for LibrarySource {
     }
 }
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -175,8 +182,45 @@ const RUNNING: u8 = 0;
 const FINISHED: u8 = 1;
 const FAILED: u8 = 2;
 
+/// A prepared next track queued onto an active [`Player`] for gapless, crossfade,
+/// or AutoMix playback.
+pub struct QueuedTrack {
+    pub track_id: String,
+    pub decoder: Decoder,
+    pub mode: TransitionMode,
+    /// True when this track is the sequential next song on the same album.
+    pub same_album: bool,
+    /// Known total duration of the next track, if available.
+    pub duration: Option<Duration>,
+}
+
+/// Audible track transition point inside the current PipeWire format segment.
+pub(crate) struct TrackBoundary {
+    /// Segment frame count at which Track B becomes the active track.
+    pub at_frame: u64,
+    /// Elapsed position inside Track B at `at_frame` (zero for gapless;
+    /// overlap midpoint + intro skip for crossfade/AutoMix).
+    pub b_offset: Duration,
+    pub track_id: String,
+    pub format: Format,
+    pub duration: Option<Duration>,
+}
+
+struct TrackClock {
+    track_id: Option<String>,
+    format: Format,
+    duration: Option<Duration>,
+    /// Audio played for the active track before `segment_start_frame` (across rate changes
+    /// or before a crossfade flip point).
+    played_before: Duration,
+    /// Segment frame count corresponding to `played_before`.
+    segment_start_frame: u64,
+    /// Pending audible track boundaries in monotonic `at_frame` order.
+    boundaries: VecDeque<TrackBoundary>,
+}
+
 /// Shared between the handle, the PipeWire thread and the decode thread.
-/// Locks for settings and disconnects are only taken off the realtime thread.
+/// Locks for settings, track transitions, and disconnects are only taken off the realtime thread.
 struct Controls {
     paused: AtomicBool,
     disconnected: Mutex<Option<String>>,
@@ -190,18 +234,33 @@ struct Controls {
     equalizer_version: AtomicU64,
     outcome: AtomicU8,
     failure: Mutex<Option<String>>,
-    /// Audio played at earlier rates (a handoff to another rate restarts `submitted`).
-    played_before: Mutex<std::time::Duration>,
+    /// Active track identity, format, duration, and segment-relative clock.
+    clock: Mutex<TrackClock>,
+    /// Lock-free earliest pending boundary frame (`u64::MAX` when none).
+    next_boundary_frame: AtomicU64,
+    /// Number of audible track transitions completed on this player.
+    transitions: AtomicU64,
+    /// Fast lock-free flag indicating whether `next_track` holds a queued track.
+    has_next: AtomicBool,
+    /// Prepared next track awaiting transition at Track A's tail.
+    next_track: Mutex<Option<QueuedTrack>>,
+    /// Incremented by the decode thread when it takes `next_track` to begin transitioning.
+    next_consumed: AtomicU64,
     /// The rate `submitted` counts at.
     rate: AtomicU32,
     /// PipeWire main-loop wakeup channel for instant control response (stop/pause/volume/EQ).
     wake_tx: Mutex<Option<pipewire::channel::Sender<()>>>,
-    /// Active decode thread, unparked on resume/stop instead of waiting out a park timeout.
+    /// Active decode thread, unparked on resume/stop/queue changes instead of waiting out a park timeout.
     decode_thread: Mutex<Option<thread::Thread>>,
 }
 
 impl Controls {
-    fn new(output: &Output) -> Self {
+    fn new(
+        output: &Output,
+        format: Format,
+        track_id: Option<String>,
+        duration: Option<Duration>,
+    ) -> Self {
         Self {
             paused: AtomicBool::new(false),
             disconnected: Mutex::new(None),
@@ -214,8 +273,20 @@ impl Controls {
             equalizer_version: AtomicU64::new(0),
             outcome: AtomicU8::new(RUNNING),
             failure: Mutex::new(None),
-            played_before: Mutex::new(std::time::Duration::ZERO),
-            rate: AtomicU32::new(0),
+            clock: Mutex::new(TrackClock {
+                track_id,
+                format,
+                duration,
+                played_before: Duration::ZERO,
+                segment_start_frame: 0,
+                boundaries: VecDeque::new(),
+            }),
+            next_boundary_frame: AtomicU64::new(u64::MAX),
+            transitions: AtomicU64::new(0),
+            has_next: AtomicBool::new(false),
+            next_track: Mutex::new(None),
+            next_consumed: AtomicU64::new(0),
+            rate: AtomicU32::new(format.rate),
             wake_tx: Mutex::new(None),
             decode_thread: Mutex::new(None),
         }
@@ -230,22 +301,204 @@ impl Controls {
         }
     }
 
-    /// Folds the frames played so far into the earlier audio before the output reopens
-    /// at `rate`.
-    fn next_segment(&self, rate: u32) {
-        let mut before = lock(&self.played_before);
-        let frames = self.submitted.swap(0, Ordering::AcqRel);
-        let old = self.rate.swap(rate, Ordering::AcqRel);
-        *before += frames_time(frames, old);
+    pub(crate) fn push_boundary(&self, boundary: TrackBoundary) {
+        let mut clock = lock(&self.clock);
+        clock.boundaries.push_back(boundary);
+        let next = clock.boundaries.front().map_or(u64::MAX, |b| b.at_frame);
+        self.next_boundary_frame.store(next, Ordering::Release);
     }
 
-    /// Audio handed to PipeWire so far, across rates.
-    fn played(&self) -> std::time::Duration {
-        *lock(&self.played_before)
-            + frames_time(
-                self.submitted.load(Ordering::Acquire),
-                self.rate.load(Ordering::Acquire),
-            )
+    /// Advances active track metadata when PipeWire's consumed frame count crosses any
+    /// queued [`TrackBoundary`]. Returns true if at least one transition occurred.
+    pub(crate) fn advance_boundaries(&self, frames: u64) -> bool {
+        if frames < self.next_boundary_frame.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut flipped = false;
+        {
+            let mut clock = lock(&self.clock);
+            while clock
+                .boundaries
+                .front()
+                .is_some_and(|b| frames >= b.at_frame)
+            {
+                let b = clock.boundaries.pop_front().expect("checked front");
+                clock.track_id = (!b.track_id.is_empty()).then_some(b.track_id);
+                clock.format = b.format;
+                clock.duration = b.duration;
+                clock.played_before = b.b_offset;
+                clock.segment_start_frame = b.at_frame;
+                self.transitions.fetch_add(1, Ordering::AcqRel);
+                flipped = true;
+            }
+            let next = clock.boundaries.front().map_or(u64::MAX, |b| b.at_frame);
+            self.next_boundary_frame.store(next, Ordering::Release);
+        }
+        flipped
+    }
+
+    /// Folds the frames played so far into the earlier audio before the output reopens
+    /// at `(rate, channels)` for the same active track (quality handoff or post-crossfade
+    /// rate switch to Track B's native rate).
+    pub(crate) fn next_segment(&self, rate: u32, channels: u8) {
+        let mut flipped = self.advance_boundaries(self.submitted.load(Ordering::Acquire));
+        {
+            let mut clock = lock(&self.clock);
+            let frames = self.submitted.swap(0, Ordering::AcqRel);
+            let old = self.rate.swap(rate, Ordering::AcqRel);
+            if let Some(last) = clock.boundaries.pop_back() {
+                // Segment drained completely: apply any boundary sitting right on the end.
+                let count = (clock.boundaries.len() + 1) as u64;
+                clock.boundaries.clear();
+                clock.track_id = (!last.track_id.is_empty()).then_some(last.track_id);
+                clock.format = last.format;
+                clock.duration = last.duration;
+                clock.played_before =
+                    last.b_offset + frames_time(frames.saturating_sub(last.at_frame), old);
+                clock.segment_start_frame = 0;
+                self.transitions.fetch_add(count, Ordering::AcqRel);
+                flipped = true;
+            } else {
+                let delta = frames.saturating_sub(clock.segment_start_frame);
+                clock.played_before += frames_time(delta, old);
+                clock.segment_start_frame = 0;
+            }
+            self.next_boundary_frame.store(u64::MAX, Ordering::Release);
+            clock.format.rate = rate;
+            clock.format.channels = channels;
+        }
+        if flipped && !self.stopped.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+    }
+
+    /// Flips directly to Track B when reopening PipeWire at a different format after
+    /// Track A drained cleanly without overlap.
+    pub(crate) fn flip_to_next_segment(
+        &self,
+        track_id: String,
+        format: Format,
+        duration: Option<Duration>,
+        b_offset: Duration,
+    ) {
+        {
+            let mut clock = lock(&self.clock);
+            self.submitted.store(0, Ordering::Release);
+            self.rate.store(format.rate, Ordering::Release);
+            clock.boundaries.clear();
+            self.next_boundary_frame.store(u64::MAX, Ordering::Release);
+            clock.track_id = (!track_id.is_empty()).then_some(track_id);
+            clock.format = format;
+            clock.duration = duration;
+            clock.played_before = b_offset;
+            clock.segment_start_frame = 0;
+            self.transitions.fetch_add(1, Ordering::AcqRel);
+        }
+        if !self.stopped.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+    }
+
+    /// Audio handed to PipeWire so far for the active track, across rates.
+    fn played(&self) -> Duration {
+        let frames = self.submitted.load(Ordering::Acquire);
+        let flipped = self.advance_boundaries(frames);
+        let pos = {
+            let clock = lock(&self.clock);
+            let rate = self.rate.load(Ordering::Acquire);
+            let delta = frames.saturating_sub(clock.segment_start_frame);
+            clock.played_before + frames_time(delta, rate)
+        };
+        if flipped && !self.stopped.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+        pos
+    }
+
+    pub(crate) fn queue_next(&self, mut next: QueuedTrack) {
+        next.mode = next.mode.normalized();
+        *lock(&self.next_track) = Some(next);
+        self.has_next.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    pub(crate) fn clear_next(&self) -> bool {
+        let removed = lock(&self.next_track).take().is_some();
+        self.has_next.store(false, Ordering::Release);
+        if removed {
+            self.wake();
+        }
+        removed
+    }
+
+    pub(crate) fn set_transition_mode(&self, mode: TransitionMode) {
+        let mode = mode.normalized();
+        if let Some(next) = lock(&self.next_track).as_mut() {
+            next.mode = mode;
+            self.wake();
+        }
+    }
+
+    /// Lookahead tail frames needed for the currently queued next track, or `0` for gapless.
+    pub(crate) fn peek_next_lookahead(&self, rate: u32, channels: u8) -> usize {
+        if !self.has_next.load(Ordering::Acquire) {
+            return 0;
+        }
+        let slot = lock(&self.next_track);
+        let Some(next) = slot.as_ref() else {
+            return 0;
+        };
+        let secs = mixer::lookahead_secs(
+            next.mode,
+            next.same_album,
+            channels,
+            next.decoder.format().channels,
+        );
+        (secs * f64::from(rate)).round() as usize
+    }
+
+    /// Consumes the queued next track on the decode thread and increments `next_consumed`.
+    pub(crate) fn take_next(&self) -> Option<QueuedTrack> {
+        if !self.has_next.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = lock(&self.next_track);
+        let taken = slot.take();
+        self.has_next.store(false, Ordering::Release);
+        if taken.is_some() {
+            self.next_consumed.fetch_add(1, Ordering::AcqRel);
+        }
+        taken
+    }
+
+    fn active_track_id(&self) -> Option<String> {
+        let frames = self.submitted.load(Ordering::Acquire);
+        let flipped = self.advance_boundaries(frames);
+        let id = lock(&self.clock).track_id.clone();
+        if flipped && !self.stopped.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+        id
+    }
+
+    fn active_format(&self) -> Format {
+        let frames = self.submitted.load(Ordering::Acquire);
+        let flipped = self.advance_boundaries(frames);
+        let fmt = lock(&self.clock).format;
+        if flipped && !self.stopped.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+        fmt
+    }
+
+    fn active_duration(&self) -> Option<Duration> {
+        let frames = self.submitted.load(Ordering::Acquire);
+        let flipped = self.advance_boundaries(frames);
+        let dur = lock(&self.clock).duration;
+        if flipped && !self.stopped.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+        dur
     }
 
     fn volume(&self) -> f32 {
@@ -264,6 +517,52 @@ impl Controls {
                 self.outcome.store(FAILED, Ordering::Release);
             }
         }
+    }
+}
+
+/// Lightweight cloneable handle for queuing upcoming tracks and observing seamless
+/// transitions on a running [`Player`] from background monitor threads without holding
+/// the player handle itself.
+#[derive(Clone)]
+pub struct QueueHandle {
+    controls: Arc<Controls>,
+}
+
+impl QueueHandle {
+    pub fn queue_next(&self, next: QueuedTrack) {
+        self.controls.queue_next(next);
+    }
+
+    pub fn clear_next(&self) -> bool {
+        self.controls.clear_next()
+    }
+
+    pub fn set_transition_mode(&self, mode: TransitionMode) {
+        self.controls.set_transition_mode(mode);
+    }
+
+    pub fn active_track_id(&self) -> Option<String> {
+        self.controls.active_track_id()
+    }
+
+    pub fn active_format(&self) -> Format {
+        self.controls.active_format()
+    }
+
+    pub fn active_duration(&self) -> Option<Duration> {
+        self.controls.active_duration()
+    }
+
+    pub fn transitions(&self) -> u64 {
+        self.controls.transitions.load(Ordering::Acquire)
+    }
+
+    pub fn next_consumed(&self) -> u64 {
+        self.controls.next_consumed.load(Ordering::Acquire)
+    }
+
+    pub fn position(&self) -> Duration {
+        self.controls.played()
     }
 }
 
@@ -291,18 +590,32 @@ impl Player {
     }
 
     /// Like [`Self::open_decoder_with_pause`], notifying the caller when the
-    /// output worker pauses on device loss, finishes naturally or fails. The callback runs off the
-    /// realtime thread, after publishing the outcome. It must not join the player.
+    /// output worker pauses on device loss, transitions tracks, finishes naturally or fails.
+    /// The callback runs off the realtime thread, after publishing the outcome. It must not join the player.
     pub fn open_notifying(
         decoder: Decoder,
         output: Output,
         paused: bool,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::open_track_notifying(None, None, decoder, output, paused, notify)
+    }
+
+    /// Like [`Self::open_notifying`], attaching initial `track_id` and `duration` metadata
+    /// for seamless track-transition tracking.
+    pub fn open_track_notifying(
+        track_id: Option<String>,
+        duration: Option<Duration>,
+        decoder: Decoder,
+        output: Output,
+        paused: bool,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
         let format = decoder.format();
+        let track_id = track_id.filter(|id| !id.is_empty());
         let controls = Arc::new(Controls {
             notify: Box::new(notify),
-            ..Controls::new(&output)
+            ..Controls::new(&output, format, track_id, duration)
         });
         controls.paused.store(paused, Ordering::Relaxed);
         controls.rate.store(format.rate, Ordering::Relaxed);
@@ -322,6 +635,50 @@ impl Player {
             controls,
             worker: Some(worker),
         })
+    }
+
+    /// Queues a prepared next track to play after the current track via gapless,
+    /// crossfade, or AutoMix transition. Replaces any unconsumed queued track.
+    pub fn queue_next(&self, next: QueuedTrack) {
+        self.controls.queue_next(next);
+    }
+
+    /// Removes a pending queued next track if the transition has not started yet.
+    /// Returns true if a pending track was removed.
+    pub fn clear_next(&self) -> bool {
+        self.controls.clear_next()
+    }
+
+    /// Updates the transition mode on any pending queued next track.
+    pub fn set_transition_mode(&self, mode: TransitionMode) {
+        self.controls.set_transition_mode(mode);
+    }
+
+    /// Returns a cloneable [`QueueHandle`] for background monitor threads.
+    pub fn queue_handle(&self) -> QueueHandle {
+        QueueHandle {
+            controls: self.controls.clone(),
+        }
+    }
+
+    /// Track ID currently audible on this player (updates atomically across seamless transitions).
+    pub fn active_track_id(&self) -> Option<String> {
+        self.controls.active_track_id()
+    }
+
+    /// Format currently active on this player.
+    pub fn active_format(&self) -> Format {
+        self.controls.active_format()
+    }
+
+    /// Known duration of the active track, if provided.
+    pub fn active_duration(&self) -> Option<Duration> {
+        self.controls.active_duration()
+    }
+
+    /// Number of audible seamless track transitions completed on this player.
+    pub fn track_transitions(&self) -> u64 {
+        self.controls.transitions.load(Ordering::Acquire)
     }
 
     pub fn pause(&self) {
@@ -415,7 +772,7 @@ impl Player {
             // A panicking worker never records an outcome.
             _ if exited => PlayerState::Failed(Error::Worker.to_string()),
             _ if self.is_paused() => PlayerState::Paused,
-            _ if self.position_frames() > 0 => PlayerState::Playing,
+            _ if self.position_frames() > 0 || self.track_transitions() > 0 => PlayerState::Playing,
             _ => PlayerState::Starting,
         }
     }

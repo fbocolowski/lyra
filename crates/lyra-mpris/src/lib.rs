@@ -197,6 +197,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: Some(lossless_quality()),
+            track_id: None,
         };
 
         let meta = MetadataSnapshot::from_track(Some(&track), &lossless_status);
@@ -236,6 +237,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: Some(lossless_quality()),
+            track_id: None,
         };
 
         // First update: populates state, no Seeked signal on initial track load.
@@ -330,6 +332,7 @@ mod tests {
             duration: Duration::from_millis(next_track.duration_ms),
             disconnected_output: None,
             quality: Some(lossless_quality()),
+            track_id: None,
         };
         let d8 = snap.apply_update(Some(&next_track), &next_status, 0.8, true, true, t8);
         assert_eq!(d8.playback_status, Some(PlaybackStatus::Playing));
@@ -350,6 +353,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: None,
+            track_id: None,
         };
         snap.apply_update(Some(&track), &status, 1.0, false, false, t0);
 
@@ -394,6 +398,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: None,
+            track_id: None,
         };
         snap.apply_update(Some(&track), &playing, 1.0, false, false, t0);
 
@@ -446,6 +451,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: None,
+            track_id: None,
         };
         snap.apply_update(Some(&track), &status, 1.0, false, false, Instant::now());
 
@@ -478,6 +484,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: None,
+            track_id: None,
         };
         snap.apply_update(Some(&track), &playing, 0.8, false, false, t0);
         snap.hold_volume(0.3, t0 + Duration::from_millis(10));
@@ -529,6 +536,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: None,
+            track_id: None,
         };
         snap.apply_update(Some(&track), &playing, 1.0, false, false, t0);
         snap.hold_position(Duration::from_secs(90), t0 + Duration::from_millis(20));
@@ -588,6 +596,7 @@ mod tests {
             duration: Duration::from_millis(track.duration_ms),
             disconnected_output: None,
             quality: Some(aac_quality()),
+            track_id: None,
         };
 
         let d0 = snap.apply_update(Some(&track), &status, 0.8, false, false, t0);

@@ -193,6 +193,7 @@ impl Lyra {
             state: PlayerState::Loading,
             position: Duration::from_millis(start_ms),
             duration: Duration::from_millis(track.duration_ms),
+            track_id: Some(track.id.clone()),
             ..Default::default()
         };
         self.progress
@@ -784,6 +785,83 @@ impl Lyra {
         );
     }
 
+    /// Handles a seamless backend-initiated transition (gapless, crossfade, or AutoMix)
+    /// when `status.track_id` flips to the next queued track without ending the stream.
+    fn maybe_accept_seamless_transition(&mut self, st: &PlayerStatus) -> bool {
+        if !matches!(st.state, PlayerState::Playing | PlayerState::Paused) {
+            return false;
+        }
+        let Some(next_id) = st.track_id.as_deref() else {
+            return false;
+        };
+        if self.now.as_ref().is_none_or(|cur| cur.id == next_id) {
+            return false;
+        }
+        if !self
+            .queue
+            .upcoming_refs(1)
+            .first()
+            .is_some_and(|t| t.id == next_id)
+        {
+            return false;
+        }
+        self.queue_drag = None;
+        self.finish_history(EndReason::Natural);
+        let Some(mut track) = self.queue.on_ended().cloned() else {
+            return false;
+        };
+        self.apply_cached_track_ids(&mut track);
+        self.ended_handled = false;
+        self.status_failures = 0;
+        self.lyric_line = None;
+        self.lyric_glide = None;
+        self.lyric_hand.clear();
+        self.lyric_was_held = false;
+        self.lyric_scroll_pending = true;
+        self.now = Some(track.clone());
+        let pos = st.position.as_millis() as f64;
+        let dur = if st.duration.is_zero() {
+            track.duration_ms as f64
+        } else {
+            st.duration.as_millis() as f64
+        };
+        self.progress
+            .sync(pos, dur, st.state == PlayerState::Playing, self.clock);
+        if st.quality.is_some() {
+            self.quality = st.quality.clone();
+        }
+        if !self.sync
+            && (track.artist_id.is_none() || track.album_id.is_none())
+            && super::is_catalog_song_id(&track.id)
+        {
+            let id = track.id.clone();
+            let epoch = self.catalog_gen;
+            self.spawn(
+                "track ids",
+                move |be| (id.clone(), be.catalog.song(&id)),
+                move |s, (id, res)| {
+                    if epoch != s.catalog_gen {
+                        return false;
+                    }
+                    if let Ok(full) = res {
+                        s.remember_track_ids(&id, &full);
+                        return true;
+                    }
+                    false
+                },
+            );
+        }
+        self.want_art(track.artwork.as_ref(), crate::art::LARGE);
+        self.load_lyrics(&track.id);
+        if st.state == PlayerState::Playing {
+            self.maybe_notify_track(&track);
+        }
+        self.maybe_refill_station();
+        self.refill_recommendations();
+        self.prefetch();
+        true
+    }
+
     fn on_status(&mut self, seq: u64, r: lyra_core::Result<PlayerStatus>) -> bool {
         self.status_in_flight = false;
         if self.status_wake && self.now.is_some() && !self.sync {
@@ -821,7 +899,8 @@ impl Lyra {
             return false;
         }
         self.progress.clear_seek_pin();
-        let mut changed = st.state != self.status.state;
+        let mut changed = self.maybe_accept_seamless_transition(&st);
+        changed |= st.state != self.status.state;
         let dur = if st.duration.is_zero() {
             self.progress.duration_ms()
         } else {
@@ -1427,5 +1506,140 @@ mod tests {
         app.load_artist("artist-0");
         app.play_artist_top_songs("artist-0", false, Start::Play);
         assert!(app.now.is_some());
+    }
+
+    #[test]
+    fn backend_seamless_transition_advances_queue_without_restarting_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct SpyPlayback {
+            inner: lyra_core::mock::MockPlayback,
+            play_calls: AtomicUsize,
+            prefetched: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl lyra_core::Playback for SpyPlayback {
+            fn play(
+                &self,
+                track: &Track,
+                pref: lyra_core::PlaybackPref,
+                start_ms: u64,
+            ) -> lyra_core::Result<StreamQuality> {
+                self.play_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.play(track, pref, start_ms)
+            }
+            fn pause(&self) -> lyra_core::Result<()> {
+                self.inner.pause()
+            }
+            fn resume(&self) -> lyra_core::Result<()> {
+                self.inner.resume()
+            }
+            fn stop(&self) -> lyra_core::Result<()> {
+                self.inner.stop()
+            }
+            fn seek(&self, ms: u64) -> lyra_core::Result<()> {
+                self.inner.seek(ms)
+            }
+            fn set_volume(&self, vol: u8) -> lyra_core::Result<()> {
+                self.inner.set_volume(vol)
+            }
+            fn status(&self) -> lyra_core::Result<PlayerStatus> {
+                self.inner.status()
+            }
+            fn prefetch(
+                &self,
+                upcoming: &[Track],
+                pref: lyra_core::PlaybackPref,
+            ) -> lyra_core::Result<()> {
+                self.prefetched
+                    .lock()
+                    .unwrap()
+                    .push(upcoming.iter().map(|t| t.id.clone()).collect());
+                self.inner.prefetch(upcoming, pref)
+            }
+            fn lossless_status(&self) -> lyra_core::Result<lyra_core::LosslessStatus> {
+                self.inner.lossless_status()
+            }
+            fn drm_sign_in(&self, a: &str, p: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+                self.inner.drm_sign_in(a, p)
+            }
+            fn drm_submit_code(&self, c: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+                self.inner.drm_submit_code(c)
+            }
+            fn drm_sign_out(&self) -> lyra_core::Result<()> {
+                self.inner.drm_sign_out()
+            }
+            fn set_credentials(&self, c: &lyra_core::Credentials) -> lyra_core::Result<()> {
+                self.inner.set_credentials(c)
+            }
+        }
+
+        let spy = Arc::new(SpyPlayback {
+            inner: lyra_core::mock::MockPlayback::default(),
+            play_calls: AtomicUsize::new(0),
+            prefetched: Mutex::new(Vec::new()),
+        });
+        let mut app = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app.sync = true;
+        app.autoplay = false;
+
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 210_000), song("c", 195_000)],
+            Start::Track(0),
+        );
+        assert_eq!(spy.play_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(app.now.as_ref().unwrap().id, "a");
+        let seq = app.play_seq;
+
+        // Unknown track_id does not disturb queue.
+        let unknown = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_secs(5),
+            duration: Duration::from_secs(180),
+            track_id: Some("unrelated".into()),
+            ..Default::default()
+        };
+        app.on_status(seq, Ok(unknown));
+        assert_eq!(app.now.as_ref().unwrap().id, "a");
+
+        // Backend transitions seamlessly to Track B while Playing.
+        let hi_res = StreamQuality {
+            codec: "alac".into(),
+            sample_rate: Some(96_000),
+            bit_depth: Some(24),
+            channels: Some(2),
+            ..Default::default()
+        };
+        let flipped = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_millis(350),
+            duration: Duration::from_millis(210_000),
+            quality: Some(hi_res.clone()),
+            track_id: Some("b".into()),
+            disconnected_output: None,
+        };
+        assert!(app.on_status(seq, Ok(flipped)));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.queue.current().unwrap().id, "b");
+        assert_eq!(
+            spy.play_calls.load(Ordering::SeqCst),
+            1,
+            "seamless backend transition must not call play() again"
+        );
+        assert_eq!(app.play_seq, seq);
+        assert_eq!(app.quality.as_ref(), Some(&hi_res));
+        assert!((app.progress.position_ms(app.clock) - 350.0).abs() < 1.0);
+        assert!((app.progress.duration_ms() - 210_000.0).abs() < 1.0);
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(vec!["c".to_string()]),
+            "prefetch must immediately queue Track C after seamless flip to B"
+        );
+
+        // Fallback Ended still advances to Track C and calls play().
+        assert!(app.on_status(app.play_seq, Ok(ended(210_000))));
+        assert_eq!(app.now.as_ref().unwrap().id, "c");
+        assert_eq!(spy.play_calls.load(Ordering::SeqCst), 2);
     }
 }

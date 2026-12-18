@@ -7,10 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.4.2] - 2026-12-18
+## [0.4.3] - 2026-12-18
+
+### Added
+- Choose red, orange, green, blue, purple or pink in Settings → Appearance. Lyra remembers your accent color across restarts and adjusts it for light and dark themes.
 
 ### Changed
-- Autoplay has a labeled switch. Clear Queue sits beside the songs it clears.
+- The Autoplay infinity button uses your accent color when active and a neutral background when off. Clear Queue sits beside the songs it clears.
 - Drag anywhere on an upcoming song to reorder it, just like a playlist in the sidebar. Other songs move aside as you drag. Click to play or use the “…” menu as before.
 
 ## [0.4.1] - 2026-12-18

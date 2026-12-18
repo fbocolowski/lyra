@@ -263,6 +263,7 @@ pub struct Lyra {
     home_request: u64,
     pub autoplay: bool,
     pub recommendations: autoplay::Recommendations,
+    pub recommender: crate::recommend::Recommender,
     /// Why a station did not start, shown on Radio and the playbar.
     pub station_notice: Option<String>,
     pub pending_play: Option<PendingPlay>,
@@ -389,6 +390,11 @@ impl Lyra {
         lyra_apple::forbid_retries_on_this_thread();
         let startup = startup::Snapshots::new(!be.mock);
         let loaded = startup.load_all();
+        let recommender = if be.mock || rune::is_headless() {
+            crate::recommend::Recommender::in_memory()
+        } else {
+            crate::recommend::Recommender::load_default()
+        };
         let transition_mode = saved.transition_mode.normalized();
         let (crossfade_secs, crossfade_preserve_albums) = match transition_mode {
             TransitionMode::Crossfade {
@@ -463,6 +469,7 @@ impl Lyra {
             station_seq: 0,
             autoplay: saved.autoplay,
             recommendations: Default::default(),
+            recommender,
             station_notice: None,
             pending_play: None,
             query: TextEdit::new(""),

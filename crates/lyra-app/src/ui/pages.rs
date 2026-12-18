@@ -373,8 +373,9 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
         .motion(theme::SNAP)
     });
 
+    let show_recent_panel = query.is_empty() && s.search_focused && !s.recent_searches.is_empty();
     let show_suggestions = !query.is_empty()
-        && s.results_for != query
+        && (s.results_for != query || s.search_focused)
         && (!s.suggestions.terms.is_empty() || !s.suggestions.top.is_empty());
     let head = col()
         .key("search-head")
@@ -382,12 +383,16 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
         .gap(14.0)
         .child(page_header("Search", None, t))
         .child_opt(field)
-        .child_opt(show_suggestions.then(|| browse::suggestion_panel(s, t)));
+        .child_opt(show_suggestions.then(|| browse::suggestion_panel(s, t)))
+        .child_opt(show_recent_panel.then(|| browse::recent_searches_panel(s, t)));
 
     let mut c = col().key("search").w_full().gap(28.0).child(head);
     if query.is_empty() {
         return c
-            .child_opt((!s.recent_searches.is_empty()).then(|| recent_searches(s, t)))
+            .child_opt(
+                (!show_recent_panel && !s.recent_searches.is_empty())
+                    .then(|| recent_searches(s, t)),
+            )
             .child(browse::categories(s, w, t));
     }
     match &s.results {
@@ -438,7 +443,11 @@ fn recent_searches(s: &Lyra, t: Theme) -> El {
         .flex_wrap()
         .w_full()
         .max_w(640.0);
-    for query in s.recent_searches.iter().take(8) {
+    for query in s
+        .recent_searches
+        .iter()
+        .take(crate::recommend::RECENT_SEARCH_LIMIT)
+    {
         let q: Rc<str> = Rc::from(query.as_str());
         let remove_q = Rc::clone(&q);
         list = list.child(

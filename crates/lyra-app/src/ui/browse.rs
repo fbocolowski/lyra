@@ -115,6 +115,15 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
     let split = !s.suggestions.terms.is_empty() && !s.suggestions.top.is_empty();
     for (index, term) in s.suggestions.terms.iter().take(6).enumerate() {
         let query = term.clone();
+        let is_recent = s
+            .recent_searches
+            .iter()
+            .any(|saved| saved.eq_ignore_ascii_case(term));
+        let icon = if is_recent {
+            &icons::CLOCK
+        } else {
+            &icons::SEARCH
+        };
         list = list.child(
             row()
                 .key(format!("sug-term-{index}"))
@@ -128,7 +137,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
                 .label(term.as_str())
                 .focusable(true)
                 .on_press(move |s: &mut Lyra| s.pick_suggestion(&query))
-                .child(ic(&icons::SEARCH, 13.0, t.text3))
+                .child(ic(icon, 13.0, t.text3))
                 .child(
                     text(term.as_str())
                         .font(theme::BODY)
@@ -170,13 +179,98 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
                             .truncate(),
                     )
                     .child(
-                        text(hit_meta(item))
+                        text(hit_meta(s, item))
                             .font(theme::SMALL)
                             .color(t.text3)
                             .truncate(),
                     ),
             );
         list = list.child(ItemRef::from(item).action(hit, move |s| s.open_suggestion(&saved)));
+    }
+    list
+}
+
+/// Recent searches dropdown shown when the search field is focused and empty.
+pub fn recent_searches_panel(s: &Lyra, t: Theme) -> El {
+    let mut list = col()
+        .key("recent-suggestions")
+        .w_full()
+        .max_w(540.0)
+        .radius(10.0)
+        .fill(t.surface)
+        .border(t.hair, t.sep)
+        .clip_rounded(10.0)
+        .shadow(4.0, 18.0, t.shadow_soft)
+        .child(
+            row()
+                .key("recent-suggestions-head")
+                .w_full()
+                .h(34.0)
+                .px(12.0)
+                .center_y()
+                .child(
+                    text("Recent searches")
+                        .font(theme::SMALL_STRONG)
+                        .color(t.text2)
+                        .grow(1.0),
+                )
+                .child(
+                    text("Clear")
+                        .key("recent-suggestions-clear")
+                        .font(theme::SMALL)
+                        .color(t.accent_text)
+                        .role("button")
+                        .label("Clear recent searches")
+                        .focusable(true)
+                        .on_press(|s: &mut Lyra| s.clear_recent_searches()),
+                ),
+        )
+        .child(el().key("recent-sug-rule").w_full().h(1.0).fill(t.sep));
+    for (index, term) in s
+        .recent_searches
+        .iter()
+        .take(crate::recommend::RECENT_SEARCH_LIMIT)
+        .enumerate()
+    {
+        let query = term.clone();
+        let remove_q = term.clone();
+        list = list.child(
+            row()
+                .key(format!("recent-sug-{index}"))
+                .w_full()
+                .h(36.0)
+                .pl(12.0)
+                .pr(8.0)
+                .gap(8.0)
+                .center_y()
+                .hover(t.hover)
+                .hover_group()
+                .role("button")
+                .label(term.as_str())
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| s.pick_suggestion(&query))
+                .child(ic(&icons::CLOCK, 13.0, t.text3))
+                .child(
+                    text(term.as_str())
+                        .font(theme::BODY)
+                        .color(t.text)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    el().key(format!("recent-sug-remove-{index}"))
+                        .size(22.0, 22.0)
+                        .radius(11.0)
+                        .center()
+                        .group_opacity(0.35, 1.0)
+                        .hover(t.press)
+                        .role("button")
+                        .label(format!("Remove {term} from recent searches"))
+                        .on_press(move |s: &mut Lyra| s.remove_recent_search(&remove_q))
+                        .child(ic(&icons::CLOSE, 10.0, t.text2)),
+                ),
+        );
     }
     list
 }
@@ -254,7 +348,20 @@ fn chart_shelf(s: &Lyra, shelf: &Shelf, width: f32, index: usize, t: Theme) -> E
     )
 }
 
-fn hit_meta(item: &Item) -> String {
+fn item_in_library(s: &Lyra, item: &Item) -> bool {
+    match item {
+        Item::Track(track) => s.track_in_library(track),
+        Item::Album(album) => s.album_in_library(album),
+        Item::Playlist(playlist) => s.playlist_in_library(playlist),
+        Item::Artist(artist) => s
+            .lib_artists
+            .ready()
+            .is_some_and(|list| list.iter().any(|entry| entry.id == artist.id)),
+        Item::Station(_) => false,
+    }
+}
+
+fn hit_meta(s: &Lyra, item: &Item) -> String {
     let kind = match item {
         Item::Track(track) if track.is_music_video => "Music Video",
         Item::Track(_) => "Song",
@@ -265,11 +372,15 @@ fn hit_meta(item: &Item) -> String {
         Item::Station(_) => "Station",
     };
     let subtitle = item.subtitle();
-    if subtitle.is_empty() || subtitle.eq_ignore_ascii_case(kind) {
+    let mut meta = if subtitle.is_empty() || subtitle.eq_ignore_ascii_case(kind) {
         kind.to_string()
     } else {
         format!("{kind} · {subtitle}")
+    };
+    if item_in_library(s, item) {
+        meta.push_str(" · Library");
     }
+    meta
 }
 
 fn loading(key: &str, t: Theme) -> El {

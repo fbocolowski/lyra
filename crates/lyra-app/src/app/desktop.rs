@@ -55,8 +55,72 @@ impl Lyra {
                 self.set_volume(vol as f32);
                 self.save_soon();
             }
+            lyra_mpris::Command::PlayTrack(id) => self.play_track_from_control(id),
             lyra_mpris::Command::Raise | lyra_mpris::Command::Quit => {}
         }
+    }
+
+    fn find_cached_track(&self, id: &str) -> Option<Track> {
+        if let Some(now) = &self.now
+            && now.id == id
+        {
+            return Some(now.clone());
+        }
+        if let Some(songs) = self.lib_songs.ready()
+            && let Some(t) = songs
+                .iter()
+                .find(|t| t.id == id || t.cloud_id.as_deref() == Some(id))
+        {
+            return Some(t.clone());
+        }
+        if let Some(res) = self.results.ready()
+            && let Some(t) = res.songs.iter().find(|t| t.id == id)
+        {
+            return Some(t.clone());
+        }
+        for album in self.albums.values().filter_map(super::Load::ready) {
+            if let Some(t) = album.tracks.iter().find(|t| t.id == id) {
+                return Some(t.clone());
+            }
+        }
+        for playlist in self.playlists.values().filter_map(super::Load::ready) {
+            if let Some(t) = playlist.tracks.iter().find(|t| t.id == id) {
+                return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    fn play_track_from_control(&mut self, id: String) {
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return;
+        }
+        if let Some(track) = self.find_cached_track(&id) {
+            self.play_tracks(vec![track], crate::queue::Start::Track(0));
+            return;
+        }
+        let epoch = self.catalog_gen;
+        self.spawn(
+            "control-play-track",
+            move |be| be.catalog.song(&id),
+            move |s, res| {
+                if epoch != s.catalog_gen {
+                    return false;
+                }
+                match res {
+                    Ok(track) => {
+                        s.play_tracks(vec![track], crate::queue::Start::Track(0));
+                        true
+                    }
+                    Err(e) => {
+                        log::warn!("control PlayTrack failed: {e}");
+                        s.show_toast(e.to_string());
+                        true
+                    }
+                }
+            },
+        );
     }
 
     pub fn sync_mpris(&self) {
@@ -80,6 +144,13 @@ impl Lyra {
             self.queue.can_next(),
             self.queue.can_prev(),
         );
+        let repeat = match self.queue.repeat() {
+            crate::queue::Repeat::Off => lyra_mpris::RepeatMode::Off,
+            crate::queue::Repeat::All => lyra_mpris::RepeatMode::All,
+            crate::queue::Repeat::One => lyra_mpris::RepeatMode::One,
+        };
+        let upcoming = self.queue.upcoming_refs(50);
+        mpris.update_control(self.queue.shuffle(), repeat, self.now.as_ref(), &upcoming);
     }
 
     // ── MiniPlayer, notifications, window title & system tray ───────────────

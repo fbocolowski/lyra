@@ -1,13 +1,15 @@
 //! Linux MPRIS2 D-Bus media controls for Lyra.
 //!
-//! Exposes `org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player` on the session bus
-//! under `org.mpris.MediaPlayer2.lyra` using `zbus::blocking` (no tokio runtime). On
-//! non-Linux targets, compiles to a no-op stub with the same API.
+//! Exposes `org.mpris.MediaPlayer2`, `org.mpris.MediaPlayer2.Player`, and the optional
+//! `org.lyra.Control` interface on the session bus under `org.mpris.MediaPlayer2.lyra` using
+//! `zbus::blocking` (no tokio runtime). On non-Linux targets, compiles to a no-op stub with
+//! the same API.
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
-use lyra_core::{PlayerStatus, Track};
+use lyra_core::{PlayerStatus, StreamQuality, Track};
+use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "linux", test))]
 mod state;
@@ -28,8 +30,118 @@ pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.lyra";
 /// Standard MPRIS2 object path.
 pub const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 
-/// Media control command delivered from D-Bus clients (media keys, desktop widgets, `playerctl`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Optional extended D-Bus control interface exposed alongside MPRIS2 on [`OBJECT_PATH`].
+pub const CONTROL_INTERFACE: &str = "org.lyra.Control";
+
+/// Repeat mode exposed via [`ControlStatus`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+}
+
+/// Stream quality metadata returned inside [`ControlStatus`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualitySnapshot {
+    pub label: String,
+    pub codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u8>,
+    #[serde(default)]
+    pub spatial: bool,
+}
+
+impl From<&StreamQuality> for QualitySnapshot {
+    fn from(q: &StreamQuality) -> Self {
+        Self {
+            label: q.label(),
+            codec: q.codec.clone(),
+            sample_rate: q.sample_rate,
+            bit_depth: q.bit_depth,
+            bitrate_kbps: q.bitrate_kbps,
+            channels: q.channels,
+            spatial: q.spatial,
+        }
+    }
+}
+
+/// Rich playback snapshot returned as JSON by `org.lyra.Control.StatusJson`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ControlStatus {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub volume: f64,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: RepeatMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualitySnapshot>,
+    #[serde(default)]
+    pub can_next: bool,
+    #[serde(default)]
+    pub can_prev: bool,
+}
+
+/// Track entry returned in the JSON array from `org.lyra.Control.QueueJson`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub current: bool,
+}
+
+impl QueueEntry {
+    pub fn from_track(track: &Track, current: bool) -> Self {
+        Self {
+            id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration_ms: track.duration_ms,
+            current,
+        }
+    }
+}
+
+/// Media control command delivered from D-Bus clients (media keys, desktop widgets, `playerctl`,
+/// `lyra-cli`).
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Play,
     Pause,
@@ -43,6 +155,8 @@ pub enum Command {
     SetPosition(Duration),
     /// Volume in `0.0..=1.0`.
     SetVolume(f64),
+    /// Start playback of a track by catalog/library ID (`org.lyra.Control.PlayTrack`).
+    PlayTrack(String),
     Raise,
     Quit,
 }
@@ -86,6 +200,19 @@ impl Mpris {
         can_prev: bool,
     ) {
         self.inner.update(track, status, volume, can_next, can_prev);
+    }
+
+    /// Updates optional `org.lyra.Control` metadata (shuffle/repeat flags and current + upcoming
+    /// queue tracks). Safe to omit for callers that only use standard MPRIS2.
+    pub fn update_control(
+        &self,
+        shuffle: bool,
+        repeat: RepeatMode,
+        current: Option<&Track>,
+        upcoming: &[&Track],
+    ) {
+        self.inner
+            .update_control(shuffle, repeat, current, upcoming);
     }
 }
 
@@ -154,7 +281,7 @@ mod tests {
     fn public_types_satisfy_thread_safety_bounds() {
         fn assert_clone_send_sync<T: Clone + Send + Sync>() {}
         fn assert_error_send_sync<T: std::error::Error + Send + Sync>() {}
-        fn assert_command_traits<T: Clone + Copy + std::fmt::Debug + PartialEq>() {}
+        fn assert_command_traits<T: Clone + std::fmt::Debug + PartialEq + Send + Sync>() {}
 
         assert_clone_send_sync::<Mpris>();
         assert_error_send_sync::<MprisError>();
@@ -166,6 +293,64 @@ mod tests {
         let stub = crate::stub::PlatformMpris::start(|_| {}).expect("stub start never fails");
         let cloned = stub.clone();
         cloned.update(None, &PlayerStatus::default(), 0.5, false, false);
+        cloned.update_control(false, crate::RepeatMode::Off, None, &[]);
+    }
+
+    #[test]
+    fn control_snapshot_works_with_and_without_explicit_queue() {
+        let track = sample_track();
+        let mut next = sample_track();
+        next.id = "9999999".into();
+        next.title = "Solo".into();
+
+        let mut snap = PlayerSnapshot::default();
+        let t0 = Instant::now();
+        let status = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_secs(12),
+            duration: Duration::from_millis(track.duration_ms),
+            disconnected_output: None,
+            quality: Some(aac_quality()),
+        };
+
+        // Without calling apply_control(), StatusJson and QueueJson still produce
+        // backwards-compatible output from standard update().
+        snap.apply_update(Some(&track), &status, 0.65, true, false, t0);
+        let ctrl = snap.control_status(t0 + Duration::from_secs(3));
+        assert_eq!(ctrl.state, "Playing");
+        assert_eq!(ctrl.track_id.as_deref(), Some("1440935467"));
+        assert_eq!(ctrl.title.as_deref(), Some("Nights"));
+        assert_eq!(ctrl.artist.as_deref(), Some("Frank Ocean"));
+        assert_eq!(ctrl.album.as_deref(), Some("Blonde"));
+        assert_eq!(ctrl.position_ms, 15_000);
+        assert_eq!(ctrl.duration_ms, 307_000);
+        assert!((ctrl.volume - 0.65).abs() < 1e-6);
+        assert!(!ctrl.shuffle);
+        assert_eq!(ctrl.repeat, crate::RepeatMode::Off);
+        assert_eq!(
+            ctrl.quality.as_ref().map(|q| q.label.as_str()),
+            Some("256 kbps AAC")
+        );
+        assert_eq!(ctrl.quality.as_ref().map(|q| q.codec.as_str()), Some("aac"));
+
+        let fallback_q = snap.control_queue();
+        assert_eq!(fallback_q.len(), 1);
+        assert_eq!(fallback_q[0].id, "1440935467");
+        assert!(fallback_q[0].current);
+
+        // With apply_control(), shuffle/repeat and upcoming queue tracks are reported.
+        snap.apply_control(true, crate::RepeatMode::All, Some(&track), &[&next]);
+        let ctrl2 = snap.control_status(t0 + Duration::from_secs(3));
+        assert!(ctrl2.shuffle);
+        assert_eq!(ctrl2.repeat, crate::RepeatMode::All);
+
+        let full_q = snap.control_queue();
+        assert_eq!(full_q.len(), 2);
+        assert_eq!(full_q[0].id, "1440935467");
+        assert!(full_q[0].current);
+        assert_eq!(full_q[1].id, "9999999");
+        assert_eq!(full_q[1].title, "Solo");
+        assert!(!full_q[1].current);
     }
 
     #[test]

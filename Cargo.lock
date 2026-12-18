@@ -2156,6 +2156,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyra-cli"
+version = "0.5.0"
+dependencies = [
+ "dirs",
+ "env_logger",
+ "libc",
+ "log",
+ "lyra-apple",
+ "lyra-core",
+ "lyra-mpris",
+ "lyra-player",
+ "serde",
+ "serde_json",
+ "zbus",
+]
+
+[[package]]
 name = "lyra-core"
 version = "0.5.0"
 dependencies = [
@@ -2183,6 +2200,8 @@ version = "0.5.0"
 dependencies = [
  "log",
  "lyra-core",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "zbus",
 ]

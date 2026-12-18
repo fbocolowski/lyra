@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use lyra_core::{PlayerState, PlayerStatus, StreamQuality, Track};
 
+use crate::{ControlStatus, QualitySnapshot, QueueEntry, RepeatMode};
+
 /// Position delta threshold (versus the extrapolated playback clock) above which
 /// an MPRIS2 `Seeked` signal is emitted.
 pub(crate) const SEEK_THRESHOLD: Duration = Duration::from_millis(1_500);
@@ -165,6 +167,8 @@ pub(crate) struct PlayerSnapshot {
     pub playback_status: PlaybackStatus,
     pub metadata: Arc<MetadataSnapshot>,
     meta_inputs: MetadataInputs,
+    raw_track_id: Option<String>,
+    raw_quality: Option<StreamQuality>,
     pub volume: f64,
     pub can_go_next: bool,
     pub can_go_previous: bool,
@@ -173,6 +177,10 @@ pub(crate) struct PlayerSnapshot {
     pub can_seek: bool,
     pub position_anchor: Duration,
     pub position_at: Option<Instant>,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    queue: Vec<QueueEntry>,
+    queue_explicit: bool,
     volume_hold: Option<(f64, Instant)>,
     position_hold: Option<PositionHold>,
     seeked_pending: Option<i64>,
@@ -191,6 +199,8 @@ impl Default for PlayerSnapshot {
             playback_status: PlaybackStatus::Stopped,
             metadata: Arc::new(MetadataSnapshot::default()),
             meta_inputs: MetadataInputs::default(),
+            raw_track_id: None,
+            raw_quality: None,
             volume: 1.0,
             can_go_next: false,
             can_go_previous: false,
@@ -199,6 +209,10 @@ impl Default for PlayerSnapshot {
             can_seek: false,
             position_anchor: Duration::ZERO,
             position_at: None,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            queue: Vec::new(),
+            queue_explicit: false,
             volume_hold: None,
             position_hold: None,
             seeked_pending: None,
@@ -415,8 +429,98 @@ impl PlayerSnapshot {
         self.can_seek = new_can_seek;
         self.position_anchor = new_position;
         self.position_at = Some(now);
+        let incoming_raw_id = track.map(|t| t.id.as_str());
+        if self.raw_track_id.as_deref() != incoming_raw_id {
+            self.raw_track_id = incoming_raw_id.map(str::to_string);
+        }
+        if self.raw_quality != status.quality {
+            self.raw_quality = status.quality.clone();
+        }
 
         diff
+    }
+
+    /// Updates optional `org.lyra.Control` queue and mode snapshot. Avoids re-allocating the
+    /// queue entries when the track list has not changed.
+    pub(crate) fn apply_control(
+        &mut self,
+        shuffle: bool,
+        repeat: RepeatMode,
+        current: Option<&Track>,
+        upcoming: &[&Track],
+    ) {
+        self.shuffle = shuffle;
+        self.repeat = repeat;
+        let expected_len = usize::from(current.is_some()) + upcoming.len();
+        let unchanged = self.queue_explicit
+            && self.queue.len() == expected_len
+            && current
+                .into_iter()
+                .map(|t| (t.id.as_str(), true))
+                .chain(upcoming.iter().map(|t| (t.id.as_str(), false)))
+                .zip(self.queue.iter())
+                .all(|((id, cur), entry)| entry.id == id && entry.current == cur);
+        if unchanged {
+            return;
+        }
+        self.queue.clear();
+        self.queue.reserve(expected_len);
+        if let Some(track) = current {
+            self.queue.push(QueueEntry::from_track(track, true));
+        }
+        for track in upcoming {
+            self.queue.push(QueueEntry::from_track(track, false));
+        }
+        self.queue_explicit = true;
+    }
+
+    /// Builds a rich JSON-serializable snapshot for `org.lyra.Control.StatusJson`.
+    pub(crate) fn control_status(&self, now: Instant) -> ControlStatus {
+        let pos_ms = (self.live_position_us(now).max(0) / 1_000) as u64;
+        let dur_ms = self
+            .metadata
+            .length_us
+            .map(|us| (us.max(0) / 1_000) as u64)
+            .unwrap_or(0);
+        ControlStatus {
+            state: self.playback_status.as_str().to_string(),
+            track_id: self.raw_track_id.clone(),
+            title: self.metadata.title.clone(),
+            artist: self.metadata.artist.clone(),
+            album: self.metadata.album.clone(),
+            position_ms: pos_ms,
+            duration_ms: dur_ms,
+            volume: self.volume,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+            quality: self.raw_quality.as_ref().map(QualitySnapshot::from),
+            can_next: self.can_go_next,
+            can_prev: self.can_go_previous,
+        }
+    }
+
+    /// Returns the queue entries for `org.lyra.Control.QueueJson`. If `apply_control` was never
+    /// called, falls back to the currently playing track (if any).
+    pub(crate) fn control_queue(&self) -> Vec<QueueEntry> {
+        if self.queue_explicit {
+            return self.queue.clone();
+        }
+        let Some(id) = &self.raw_track_id else {
+            return Vec::new();
+        };
+        let duration_ms = self
+            .metadata
+            .length_us
+            .map(|us| (us.max(0) / 1_000) as u64)
+            .unwrap_or(0);
+        vec![QueueEntry {
+            id: id.clone(),
+            title: self.metadata.title.clone().unwrap_or_default(),
+            artist: self.metadata.artist.clone().unwrap_or_default(),
+            album: self.metadata.album.clone().unwrap_or_default(),
+            duration_ms,
+            current: true,
+        }]
     }
 
     /// Computes the live playback position in microseconds from the last anchor.

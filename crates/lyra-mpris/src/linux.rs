@@ -11,7 +11,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
 use crate::state::{MetadataSnapshot, PlayerSnapshot, UpdateDiff};
-use crate::{BUS_NAME, Command, MprisError, OBJECT_PATH};
+use crate::{BUS_NAME, Command, MprisError, OBJECT_PATH, RepeatMode};
 
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
@@ -276,6 +276,53 @@ impl MediaPlayer2Player {
     }
 }
 
+// ── org.lyra.Control ─────────────────────────────────────────────────────────
+
+struct LyraControl {
+    state: Arc<Mutex<PlayerSnapshot>>,
+    emit_lock: Arc<Mutex<()>>,
+    on_command: CommandHandler,
+}
+
+#[zbus::interface(name = "org.lyra.Control")]
+impl LyraControl {
+    fn status_json(&self) -> String {
+        let status = lock_unpoisoned(&self.state).control_status(Instant::now());
+        serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn queue_json(&self) -> String {
+        let queue = lock_unpoisoned(&self.state).control_queue();
+        serde_json::to_string(&queue).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    fn play_track(&self, track_id: &str) -> zbus::fdo::Result<()> {
+        let id = track_id.trim();
+        if id.is_empty() {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "track_id must not be empty".into(),
+            ));
+        }
+        (self.on_command)(Command::PlayTrack(id.to_string()));
+        Ok(())
+    }
+
+    fn set_volume(&self, volume: f64) -> zbus::fdo::Result<()> {
+        if !volume.is_finite() {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "volume must be finite".into(),
+            ));
+        }
+        let clamped = volume.clamp(0.0, 1.0);
+        {
+            let _emit = lock_unpoisoned(&self.emit_lock);
+            lock_unpoisoned(&self.state).hold_volume(clamped, Instant::now());
+        }
+        (self.on_command)(Command::SetVolume(clamped));
+        Ok(())
+    }
+}
+
 // ── Handle ───────────────────────────────────────────────────────────────────
 
 struct Inner {
@@ -316,6 +363,11 @@ impl PlatformMpris {
         let player_iface = MediaPlayer2Player {
             state: Arc::clone(&state),
             emit_lock: Arc::clone(&emit_lock),
+            on_command: Arc::clone(&on_command),
+        };
+        let control_iface = LyraControl {
+            state: Arc::clone(&state),
+            emit_lock: Arc::clone(&emit_lock),
             on_command,
         };
 
@@ -326,6 +378,8 @@ impl PlatformMpris {
             .serve_at(OBJECT_PATH, root_iface)
             .map_err(bus_err)?
             .serve_at(OBJECT_PATH, player_iface)
+            .map_err(bus_err)?
+            .serve_at(OBJECT_PATH, control_iface)
             .map_err(bus_err)?
             .build()
             .map_err(bus_err)?;
@@ -357,6 +411,17 @@ impl PlatformMpris {
         if diff.has_property_changes() || diff.seeked_us.is_some() {
             self.emit_diff(&diff);
         }
+    }
+
+    pub(crate) fn update_control(
+        &self,
+        shuffle: bool,
+        repeat: RepeatMode,
+        current: Option<&Track>,
+        upcoming: &[&Track],
+    ) {
+        let mut state = lock_unpoisoned(&self.inner.state);
+        state.apply_control(shuffle, repeat, current, upcoming);
     }
 
     fn emit_diff(&self, diff: &UpdateDiff) {

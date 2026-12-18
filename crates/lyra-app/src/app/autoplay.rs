@@ -14,6 +14,7 @@ pub struct Recommendations {
     offset: usize,
     pub loading: bool,
     exhausted: bool,
+    pub cleared: bool,
     advance_pending: bool,
 }
 
@@ -39,6 +40,7 @@ impl Lyra {
         if !self.autoplay
             || self.queue.station().is_some()
             || self.repeat() != Repeat::Off
+            || self.recommendations.cleared
             || self.recommendations.loading
             || self.recommendations.exhausted
             || missing == 0
@@ -171,6 +173,33 @@ mod tests {
         rt.frame(0.1);
         rt.click("autoplay");
         assert!(rt.state.queue.can_next());
+    }
+
+    #[test]
+    fn queue_controls_edit_suggestions_without_skipping_playback() {
+        use crate::app::Panel;
+        use rune::{Env, Runtime};
+        let mut app = player();
+        app.boot();
+        app.panel = Panel::Queue;
+        app.play_tracks(vec![seed()], Start::Play);
+        let seq = app.play_seq;
+        let first = app.queue.upcoming(1).remove(0);
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        rt.click("queue-more-0");
+        rt.frame(0.1);
+        rt.click("menu-remove");
+        assert_ne!(rt.state.queue.upcoming(1)[0], first);
+        rt.frame(0.1);
+        rt.click("clear-queue");
+        assert_eq!(rt.state.play_seq, seq);
+        assert!(!rt.state.queue.can_next());
+        assert!(rt.state.autoplay);
+        rt.state.play_last(vec![first]);
+        assert!(rt.state.queue.can_next());
+        assert!(!rt.state.recommendations.cleared);
     }
 
     #[test]

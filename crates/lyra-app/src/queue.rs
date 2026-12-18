@@ -55,7 +55,105 @@ pub struct Queue {
     seed: u64,
 }
 
+#[derive(Clone, Copy)]
+pub enum QueueEdit {
+    Up,
+    Down,
+    Next,
+    Last,
+    Remove,
+}
+
 impl Queue {
+    /// Discard unused backing entries so changing shuffle cannot restore removed songs.
+    /// A shuffled repeat can reference the same index in both history and the tail.
+    fn compact(&mut self) {
+        let mut remap = vec![None; self.tracks.len()];
+        for &i in &self.order {
+            remap[i] = Some(0);
+        }
+        for (next, index) in remap.iter_mut().flatten().enumerate() {
+            *index = next;
+        }
+        let mut keep = remap.iter();
+        self.tracks.retain(|_| keep.next().unwrap().is_some());
+        for index in &mut self.order {
+            *index = remap[*index].unwrap();
+        }
+    }
+
+    pub fn clear_upcoming(&mut self) {
+        self.order.truncate(self.pos.map_or(0, |p| p + 1));
+        self.manual_end = 0;
+        self.repeat = Repeat::Off;
+        self.clear_suggestions();
+        self.compact();
+    }
+
+    /// Only edit actual entries, never the preview of a future repeat cycle.
+    pub fn edit_upcoming(&mut self, k: usize, id: &str, edit: QueueEdit) -> bool {
+        let Some(p) = self.pos else { return false };
+        if self.station.is_some() {
+            return false;
+        }
+        let first = p + 1;
+        let remaining = self.remaining();
+        // Adjacent moves stay within the manual or AutoPlay section.
+        let adjacent = match edit {
+            QueueEdit::Up if k == 0 => return false,
+            QueueEdit::Up => Some(k - 1),
+            QueueEdit::Down => Some(k.saturating_add(1)),
+            _ => None,
+        };
+        let index = if k < remaining {
+            let at = first + k;
+            if self.tracks[self.order[at]].id != id {
+                return false;
+            }
+            if let Some(to) = adjacent {
+                if to >= remaining {
+                    return false;
+                }
+                self.order.swap(at, first + to);
+                return true;
+            }
+            if at < self.manual_end {
+                self.manual_end -= 1;
+            }
+            self.order.remove(at)
+        } else {
+            let at = k - self.remaining();
+            if self.repeat != Repeat::Off || self.suggested.get(at).is_none_or(|t| t.id != id) {
+                return false;
+            }
+            if let Some(to) = adjacent {
+                if to < remaining || to - remaining >= self.suggested.len() {
+                    return false;
+                }
+                self.suggested.swap(at, to - remaining);
+                return true;
+            }
+            let song = self.suggested.remove(at).unwrap();
+            if matches!(edit, QueueEdit::Remove) {
+                return true;
+            }
+            self.tracks.push(song);
+            self.tracks.len() - 1
+        };
+        match edit {
+            QueueEdit::Up | QueueEdit::Down => unreachable!(),
+            QueueEdit::Remove => self.compact(),
+            QueueEdit::Next => {
+                self.order.insert(first, index);
+                if self.shuffle() {
+                    self.manual_end = self.manual_end.max(first) + 1;
+                }
+            }
+            QueueEdit::Last => self.order.push(index),
+        }
+        true
+    }
+
     pub fn station(&self) -> Option<&StationSession> {
         self.station.as_ref()
     }
@@ -490,6 +588,51 @@ mod tests {
     }
     fn id(q: &Queue) -> &str {
         &q.current().unwrap().id
+    }
+
+    #[test]
+    fn edits_target_one_entry_and_keep_the_current_song() {
+        let mut q = Queue::default();
+        q.set(tracks(4), Start::Play);
+        q.play_last(vec![tracks(2).pop().unwrap()]);
+        assert!(q.edit_upcoming(0, "t1", QueueEdit::Remove));
+        assert!(!q.edit_upcoming(0, "t1", QueueEdit::Remove));
+        assert!(q.edit_upcoming(2, "t1", QueueEdit::Next));
+        assert!(q.edit_upcoming(1, "t2", QueueEdit::Last));
+        assert_eq!(id(&q), "t0");
+        assert_eq!(q.autoplay_seeds(), ["t0", "t1", "t3", "t2"]);
+        q.set_shuffle(true);
+        assert_eq!(q.remaining(), 3);
+    }
+
+    #[test]
+    fn adjacent_moves_stay_within_their_section() {
+        let mut q = Queue::default();
+        q.set(tracks(3), Start::Play);
+        q.suggest(tracks(5));
+        assert!(q.edit_upcoming(0, "t1", QueueEdit::Down));
+        assert!(!q.edit_upcoming(1, "t1", QueueEdit::Down));
+        assert!(q.edit_upcoming(3, "t4", QueueEdit::Up));
+        assert!(!q.edit_upcoming(2, "t4", QueueEdit::Up));
+        assert_eq!(
+            q.upcoming(4)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t2", "t1", "t4", "t3"]
+        );
+    }
+
+    #[test]
+    fn clear_keeps_history_and_cancels_wrapping() {
+        let mut q = Queue::default();
+        q.set(tracks(80), Start::Track(2));
+        q.repeat = Repeat::All;
+        q.clear_upcoming();
+        assert_eq!(id(&q), "t2");
+        assert!(q.on_ended().is_none());
+        assert_eq!(q.prev().unwrap().id, "t1");
+        assert_eq!(q.track_ids(), ["t0", "t1", "t2"]);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use rune::{Align, Color, Drag, El, Phase, PopupItem, PopupMenu, Side, Tx, col, e
 use crate::app::downloads::downloadable_song;
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
-use crate::queue::Start;
+use crate::queue::{QueueEdit, Start};
 use crate::share;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{Tint, glass, ic};
@@ -16,6 +16,10 @@ use crate::ui::kit::{Tint, glass, ic};
 /// What a menu acts on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuTarget {
+    Queue {
+        k: usize,
+        id: String,
+    },
     /// A song; `playlist` is the playlist id and row when it sits in one.
     Track {
         track: Box<Track>,
@@ -73,6 +77,26 @@ fn item_if(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
 /// The menu's lines for `target` in the current state.
 pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
     let mut lines = match target {
+        MenuTarget::Queue { k, .. } => {
+            let remaining = s.queue.remaining();
+            let (start, end) = if *k < remaining {
+                (0, remaining)
+            } else {
+                (remaining, remaining + s.queue.suggestion_count())
+            };
+            return vec![
+                item_if("move-up", "Move Up", *k > start),
+                item_if("move-down", "Move Down", k + 1 < end),
+                item_if(
+                    "move-next",
+                    "Move to Next",
+                    *k > 0 || s.queue.remaining() == 0,
+                ),
+                item_if("move-last", "Move to End of Queue", k + 1 != remaining),
+                Line::Sep,
+                item("remove", "Remove from Queue"),
+            ];
+        }
         MenuTarget::Track { track, playlist } => {
             let mut v = Vec::new();
             if track.playable() {
@@ -292,7 +316,7 @@ fn tracks_for(s: &Lyra, target: &MenuTarget) -> Vec<Track> {
             .and_then(Load::ready)
             .map(|p| p.tracks.clone())
             .unwrap_or_default(),
-        MenuTarget::Artist(_) => Vec::new(),
+        MenuTarget::Artist(_) | MenuTarget::Queue { .. } => Vec::new(),
         MenuTarget::Player => s.now.clone().into_iter().collect(),
     }
 }
@@ -300,6 +324,17 @@ fn tracks_for(s: &Lyra, target: &MenuTarget) -> Vec<Track> {
 /// Carries out the picked line.
 pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
     match (id, target) {
+        (action, MenuTarget::Queue { k, id }) => {
+            let edit = match action {
+                "move-up" => QueueEdit::Up,
+                "move-down" => QueueEdit::Down,
+                "move-next" => QueueEdit::Next,
+                "move-last" => QueueEdit::Last,
+                "remove" => QueueEdit::Remove,
+                _ => return,
+            };
+            s.edit_queue(*k, id, edit);
+        }
         ("download", target) => s.pin_target(target),
         ("remove-download", target) => {
             if let Some(pin) = crate::app::downloads::pin_for(target) {
@@ -434,6 +469,7 @@ pub fn open(s: &mut Lyra, tx: &mut Tx, target: MenuTarget, anchor: String) {
 fn share_url(s: &Lyra, target: &MenuTarget) -> Option<String> {
     let storefront = s.settings.creds.storefront.as_str();
     match target {
+        MenuTarget::Queue { .. } => None,
         MenuTarget::Track { track, .. } => share::song_link(
             storefront,
             &track.id,

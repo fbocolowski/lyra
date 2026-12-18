@@ -7,7 +7,7 @@ use lyra_core::{Item, PlayerState, PlayerStatus, QualityPref, StreamQuality, Tra
 use rune::Tx;
 
 use super::{LibTab, Load, Lyra, Page, Panel, PendingPlay};
-use crate::queue::{Repeat, Start};
+use crate::queue::{QueueEdit, Repeat, Start};
 
 /// Status polls that fail in a row before the transport is shown as stopped.
 const STATUS_FAILURES: u8 = 3;
@@ -138,6 +138,7 @@ impl Lyra {
         if self.queue.current().is_none() {
             return self.play_tracks(tracks, Start::Track(first));
         }
+        self.recommendations.cleared = false;
         if next {
             self.queue.play_next(tracks);
         } else {
@@ -369,6 +370,25 @@ impl Lyra {
         }
     }
 
+    pub fn clear_queue(&mut self) {
+        if self.queue.station().is_some() {
+            return;
+        }
+        self.queue.clear_upcoming();
+        self.reset_recommendations();
+        self.recommendations.cleared = true;
+        self.prefetch();
+        self.sync_mpris();
+    }
+
+    pub fn edit_queue(&mut self, k: usize, id: &str, edit: QueueEdit) {
+        if self.queue.edit_upcoming(k, id, edit) {
+            self.refill_recommendations();
+            self.prefetch();
+            self.sync_mpris();
+        }
+    }
+
     pub fn jump_upcoming(&mut self, k: usize) {
         if self.queue.station().is_some() {
             return;
@@ -570,10 +590,8 @@ impl Lyra {
     }
 
     pub(super) fn prefetch(&mut self) {
+        // An empty list tells the player to discard obsolete prebuffered audio.
         let upcoming = self.queue.upcoming(2);
-        if upcoming.is_empty() {
-            return;
-        }
         let pref = self.pref;
         self.spawn(
             "prefetch",

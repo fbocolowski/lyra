@@ -758,6 +758,26 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         .grow(1.0),
     );
     if s.queue.station().is_none() {
+        if s.queue.can_next() || s.recommendations.loading {
+            header = header.child(
+                el().key("clear-queue")
+                    .role("button")
+                    .label("Clear Queue")
+                    .focusable(true)
+                    .px(8.0)
+                    .h(30.0)
+                    .center()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.press)
+                    .child(text("Clear Queue").font(theme::SMALL).color(if on_dark {
+                        Color::WHITE
+                    } else {
+                        t.accent_text
+                    }))
+                    .on_press(|s: &mut Lyra| s.clear_queue()),
+            );
+        }
         let label = if s.autoplay {
             "Turn off Autoplay"
         } else {
@@ -780,7 +800,9 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     let explicit = s.queue.remaining();
     if up.is_empty() {
         if s.now.is_some() && s.queue.station().is_none() {
-            let message = if !s.autoplay {
+            let message = if s.recommendations.cleared && s.autoplay {
+                "Queue cleared. Autoplay resumes when you add music."
+            } else if !s.autoplay {
                 "Turn on Autoplay to hear similar songs."
             } else if s.recommendations.loading {
                 "Finding similar songs…"
@@ -969,6 +991,19 @@ fn queue_row(
                 s.go_to_current(tx);
             });
     } else if let Some(k) = k.filter(|_| s.queue.station().is_none()) {
+        if k < s.queue.remaining() || s.repeat() == Repeat::Off {
+            r = r.child(menu::more_button(
+                format!("queue-more-{k}"),
+                "Queue options",
+                26.0,
+                MenuTarget::Queue {
+                    k,
+                    id: tr.id.clone(),
+                },
+                sub_c,
+                t,
+            ));
+        }
         r = r
             .role("button")
             .label(tr.title.as_str())

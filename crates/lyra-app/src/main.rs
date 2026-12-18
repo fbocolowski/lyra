@@ -111,21 +111,41 @@ fn main() {
             });
         });
     }
-    app.init(move || {
-        let mut s = Lyra::new(Backend::for_launch(mock), saved);
-        s.sync = headless;
-        if !headless {
-            s.handle = Some(handle.clone());
-            s.start_mpris(handle.clone());
-            s.start_tray(handle);
+    let code = if headless {
+        app.init(move || {
+            let mut s = Lyra::new(Backend::for_launch(mock), saved);
+            s.sync = true;
+            s
+        })
+        .run();
+        0
+    } else {
+        match app
+            .init(move || {
+                let mut s = Lyra::new(Backend::for_launch(mock), saved);
+                s.sync = false;
+                s.handle = Some(handle.clone());
+                s.start_mpris(handle.clone());
+                s.start_tray(handle);
+                s
+            })
+            .try_run()
+        {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("lyra: {err}");
+                1
+            }
         }
-        s
-    })
-    .run();
-    // Once FairPlay has loaded, its Android libraries hang in exit handlers.
+    };
+    // Once FairPlay has loaded, its Android libraries hang in exit handlers, and C
+    // destructors (such as aws-lc's global DRBG teardown) race live `rune-task` workers.
     #[cfg(feature = "real")]
     if !mock {
-        lyra_player::exit(0);
+        lyra_player::exit(code);
+    }
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 

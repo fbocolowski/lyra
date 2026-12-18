@@ -30,6 +30,11 @@ fn write_prefs(epoch: u64, saved: &Saved) {
     if !should_write_prefs(epoch) {
         return;
     }
+    if let Some(dir) = dirs::config_dir().map(|d| d.join(PREFS_ID))
+        && let Err(e) = crate::account::ensure_private_dir(&dir)
+    {
+        log::warn!("prefs: couldn't secure config directory: {e}");
+    }
     let mut prefs = rune::prefs::Prefs::open(PREFS_ID);
     if let Err(e) = prefs.set("lyra", saved) {
         log::warn!("prefs: {e}");

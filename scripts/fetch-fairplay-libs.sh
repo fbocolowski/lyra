@@ -25,9 +25,9 @@ limit=67108864 # bytes per file; the largest library is about 14 MiB
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
     case "$1" in
-        --dest) dest="$2"; shift 2 ;;
-        --lock) lock="$2"; shift 2 ;;
-        --stubs) stubs="$2"; shift 2 ;;
+        --dest) [ $# -ge 2 ] || { echo "fetch-fairplay-libs: --dest requires an argument" >&2; exit 2; }; dest="$2"; shift 2 ;;
+        --lock) [ $# -ge 2 ] || { echo "fetch-fairplay-libs: --lock requires an argument" >&2; exit 2; }; lock="$2"; shift 2 ;;
+        --stubs) [ $# -ge 2 ] || { echo "fetch-fairplay-libs: --stubs requires an argument" >&2; exit 2; }; stubs="$2"; shift 2 ;;
         --quiet) quiet=true; shift ;;
         -h | --help) usage; exit 0 ;;
         *) echo "fetch-fairplay-libs: unknown option $1" >&2; exit 2 ;;
@@ -45,43 +45,55 @@ first_existing() { # first argument that exists, else the last one
 [ -n "$stubs" ] || stubs=$(first_existing "$self_dir/../android/stubs/out" "$self_dir/android-stubs")
 [ -r "$lock" ] || { fail "cannot read $lock"; exit 1; }
 
-sum_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+sum_of() {
+    [ -f "$1" ] || return 1
+    sha256sum -- "$1" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9a-fA-F]{64}$/ { print tolower($1) }'
+}
 command -v sha256sum >/dev/null 2>&1 || { fail "sha256sum is required"; exit 1; }
+command -v mktemp >/dev/null 2>&1 || { fail "mktemp is required"; exit 1; }
 
 download() { # url file
     if command -v curl >/dev/null 2>&1; then
         curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 20 --max-time 600 \
-            --max-filesize "$limit" -o "$2" "$1"
+            --max-filesize "$limit" -o "$2" -- "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --https-only --tries=3 --timeout=60 -O "$2" "$1" &&
+        wget -q --https-only --tries=3 --timeout=60 -O "$2" -- "$1" &&
             [ "$(cksum < "$2" | cut -d' ' -f2)" -le "$limit" ]
     else
-        fail "curl or wget is required to download $(basename "$2")"
+        fail "curl or wget is required to download $(basename -- "$2")"
         return 1
     fi
 }
 
-mkdir -p "$dest" || { fail "cannot create $dest"; exit 1; }
-sources=$(awk '$1 == "source" { print $2 }' "$lock")
-libs=$(awk '$1 ~ /^[0-9a-f]{64}$/ && $2 ~ /\.so$/ { print $1 " " $2 }' "$lock")
-[ -n "$sources" ] && [ -n "$libs" ] || { fail "$lock lists no sources or libraries"; exit 1; }
+mkdir -p -- "$dest" || { fail "cannot create $dest"; exit 1; }
+work=$(mktemp -d "$dest/.fetch-tmp.XXXXXX") || { fail "cannot create temporary directory in $dest"; exit 1; }
+chmod 700 -- "$work"
+trap 'rm -rf -- "${work:-}"' EXIT INT TERM
+
+sources=$(awk 'NF == 2 && $1 == "source" && $2 ~ /^https:\/\/[^[:space:]]+$/ { print $2 }' "$lock")
+libs=$(awk 'NF == 2 && $1 ~ /^[0-9a-fA-F]{64}$/ && $2 ~ /^[A-Za-z0-9._+-]+\.so$/ && $2 !~ /\.\./ { print tolower($1) " " $2 }' "$lock")
+[ -n "$sources" ] && [ -n "$libs" ] || { fail "$lock lists no valid sources or libraries"; exit 1; }
 
 missing=""
 count=0
 fresh=0
 while read -r want name; do
     count=$((count + 1))
-    [ "$(sum_of "$dest/$name")" = "$want" ] && continue
-    tmp="$dest/.$name.download"
+    current=$(sum_of "$dest/$name" || true)
+    [ -n "$current" ] && [ "$current" = "$want" ] && continue
+    tmp="$work/$name.download"
     got=false
     for base in $sources; do
-        rm -f "$tmp"
-        if download "$base/$name" "$tmp" && [ "$(sum_of "$tmp")" = "$want" ]; then
-            chmod 644 "$tmp" && mv -f "$tmp" "$dest/$name" && got=true && break
+        rm -f -- "$tmp"
+        if download "$base/$name" "$tmp"; then
+            actual=$(sum_of "$tmp" || true)
+            if [ -n "$actual" ] && [ "$actual" = "$want" ]; then
+                chmod 644 -- "$tmp" && mv -f -- "$tmp" "$dest/$name" && got=true && break
+            fi
         fi
         fail "$name: $base gave no file matching its pinned sum"
     done
-    rm -f "$tmp"
+    rm -f -- "$tmp"
     if $got; then
         fresh=$((fresh + 1))
         note "  $name"
@@ -93,8 +105,9 @@ $libs
 EOF
 
 compile_stub() { # name: last resort when no prebuilt stub is shipped
-    src="$dest/.stub.c"
-    map="$dest/.stub.map"
+    src="$work/stub.c"
+    map="$work/stub.map"
+    out="$work/$1"
     echo "char lyra_android_stub;" > "$src"
     echo "LIBC { };" > "$map"
     extra=""
@@ -103,15 +116,15 @@ compile_stub() { # name: last resort when no prebuilt stub is shipped
         command -v "$c" >/dev/null 2>&1 || continue
         # shellcheck disable=SC2086
         "$c" -shared -fPIC -nostdlib -O2 -Wl,--hash-style=both -Wl,-soname,"$1" $extra \
-            -o "$dest/$1" "$src" 2>/dev/null && break
+            -o "$out" "$src" 2>/dev/null && break
     done
-    rm -f "$src" "$map"
-    [ -f "$dest/$1" ] && chmod 644 "$dest/$1"
+    rm -f -- "$src" "$map"
+    [ -f "$out" ] && chmod 644 -- "$out" && mv -f -- "$out" "$dest/$1"
 }
 
 for stub in libandroid.so libOpenSLES.so libdl.so; do
     if [ -f "$stubs/$stub" ]; then
-        cp -f "$stubs/$stub" "$dest/$stub" && chmod 644 "$dest/$stub"
+        cp -f -- "$stubs/$stub" "$work/$stub" && chmod 644 -- "$work/$stub" && mv -f -- "$work/$stub" "$dest/$stub"
     elif [ ! -f "$dest/$stub" ] && ! compile_stub "$stub"; then
         fail "$stub is not in $stubs and no C compiler could build it"
         missing="$missing $stub"

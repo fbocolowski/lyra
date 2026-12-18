@@ -4,7 +4,7 @@ use lyra_core::Track;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -142,14 +142,79 @@ fn socket_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn current_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// Verifies `path` is a real Unix socket (without following symlinks) owned by `expected_uid`,
+/// connects to it, and verifies the connected peer's UID via `SO_PEERCRED` before returning.
+fn connect_verified(path: &Path, expected_uid: u32) -> io::Result<UnixStream> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Discord IPC path is not a Unix socket",
+        ));
+    }
+    if meta.uid() != expected_uid {
+        log::warn!(
+            "refusing Discord IPC socket {} owned by uid {} (expected {expected_uid})",
+            path.display(),
+            meta.uid()
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Discord IPC socket is owned by another user",
+        ));
+    }
+    let stream = UnixStream::connect(path)?;
+    verify_peer_uid(&stream, expected_uid)?;
+    Ok(stream)
+}
+
+fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let cred = rustix::net::sockopt::socket_peercred(stream).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("could not read Discord IPC peer credentials: {err}"),
+            )
+        })?;
+        if cred.uid.as_raw() != expected_uid {
+            log::warn!(
+                "refusing Discord IPC peer with uid {} (expected {expected_uid})",
+                cred.uid.as_raw()
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Discord IPC peer UID mismatch",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (stream, expected_uid);
+        Ok(())
+    }
+}
+
 fn connect() -> io::Result<UnixStream> {
+    let uid = current_uid();
     for dir in socket_dirs() {
         if !dir.is_dir() {
             continue;
         }
         for n in 0..10 {
-            if let Ok(socket) = UnixStream::connect(dir.join(format!("discord-ipc-{n}"))) {
-                return handshake(socket, APPLICATION_ID);
+            let path = dir.join(format!("discord-ipc-{n}"));
+            let Ok(socket) = connect_verified(&path, uid) else {
+                continue;
+            };
+            if let Ok(stream) = handshake(socket, APPLICATION_ID) {
+                return Ok(stream);
             }
         }
     }
@@ -424,5 +489,74 @@ mod tests {
         }
         publish(&mut socket, None, 2).expect("Discord failed to acknowledge clear");
         result.expect("Discord failed to acknowledge song");
+    }
+
+    #[test]
+    fn connect_verified_rejects_non_socket_symlink_and_uid_mismatch() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uid = current_uid();
+
+        // 1. Regular file is rejected as non-socket.
+        let regular = dir.path().join("discord-ipc-0");
+        std::fs::write(&regular, b"not a socket").unwrap();
+        assert_eq!(
+            connect_verified(&regular, uid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // 2. Real Unix socket owned by current user succeeds for matching UID.
+        let real_sock = dir.path().join("discord-ipc-1");
+        let listener = UnixListener::bind(&real_sock).unwrap();
+        let server = std::thread::spawn(move || listener.accept().ok());
+        let stream = connect_verified(&real_sock, uid).unwrap();
+        verify_peer_uid(&stream, uid).unwrap();
+
+        // 3. Peer UID mismatch is rejected via SO_PEERCRED.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(
+            verify_peer_uid(&stream, uid.wrapping_add(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop(stream);
+        let _ = server.join();
+
+        // 4. Pre-connect socket owner UID mismatch is rejected without connecting.
+        assert_eq!(
+            connect_verified(&real_sock, uid.wrapping_add(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // 5. Symlink pointing to a real socket is rejected by symlink_metadata.
+        let link = dir.path().join("discord-ipc-2");
+        std::os::unix::fs::symlink(&real_sock, &link).unwrap();
+        assert_eq!(
+            connect_verified(&link, uid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn socket_dirs_prefers_xdg_runtime_dir_before_tmp() {
+        let dirs = socket_dirs();
+        let tmp_pos = dirs
+            .iter()
+            .position(|d| d == Path::new("/tmp"))
+            .expect("/tmp fallback");
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            let xdg_pos = dirs
+                .iter()
+                .position(|d| d == &xdg)
+                .expect("XDG_RUNTIME_DIR");
+            assert!(xdg_pos < tmp_pos);
+        }
     }
 }

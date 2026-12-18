@@ -101,10 +101,10 @@ remove_data_assets() {
     local apps="$data/applications"
     local icons="$data/icons/hicolor"
 
-    rm -f "$apps/lyra.desktop"
-    rm -f "$icons/scalable/apps/lyra.svg"
+    rm -f -- "$apps/lyra.desktop"
+    rm -f -- "$icons/scalable/apps/lyra.svg"
     for sz in "${ICON_SIZES[@]}"; do
-        rm -f "$icons/${sz}x${sz}/apps/lyra.png"
+        rm -f -- "$icons/${sz}x${sz}/apps/lyra.png"
     done
 
     if [ -d "$apps" ]; then
@@ -152,8 +152,8 @@ remove_legacy_data_assets() {
 do_uninstall() {
     echo "Uninstalling Lyra from $PREFIX ..."
 
-    rm -rf "$LIB_DIR"
-    rm -f "$BIN_DIR/lyra"
+    rm -rf -- "$LIB_DIR"
+    rm -f -- "$BIN_DIR/lyra"
     remove_data_assets "$DATA_DIR"
     remove_legacy_data_assets
 
@@ -247,8 +247,8 @@ echo "Installing Lyra into $PREFIX ..."
 mkdir -p "$LIB_DIR" "$BIN_DIR" "$APPS_DIR" "$ICON_THEME_DIR/scalable/apps"
 
 # Refresh $LIB_DIR cleanly so stale files from an older version do not linger.
-rm -rf "$LIB_DIR"
-mkdir -p "$LIB_DIR"
+rm -rf -- "$LIB_DIR"
+mkdir -p -- "$LIB_DIR"
 
 for item in lyra libhybris-core.so NOTICE.libhybris; do
     cp -a "$PAYLOAD_DIR/$item" "$LIB_DIR/"

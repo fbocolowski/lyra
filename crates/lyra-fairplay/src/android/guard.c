@@ -14,7 +14,7 @@
 #include <signal.h>
 #include <string.h>
 
-static __thread sigjmp_buf *innermost;
+static __thread sigjmp_buf *volatile innermost;
 /* The SIGABRT disposition before ours, for aborts outside any guard. */
 static struct sigaction previous;
 static pthread_once_t installed = PTHREAD_ONCE_INIT;
@@ -45,9 +45,12 @@ static void install(void)
 /* Calls body(ctx). Returns 0 when it returned, 1 when it aborted. */
 int lyra_guarded_call(void (*body)(void *), void *ctx)
 {
+    if (!body) {
+        return 1;
+    }
     pthread_once(&installed, install);
     sigjmp_buf here;
-    sigjmp_buf *outer = innermost;
+    sigjmp_buf *volatile outer = innermost;
     volatile int aborted = 0;
     if (sigsetjmp(here, 1) == 0) {
         innermost = &here;

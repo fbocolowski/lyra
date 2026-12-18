@@ -249,27 +249,34 @@ fetch_verified() {
     local sha="$2"
     local dest="$3"
 
-    if [ -f "$dest" ] && echo "$sha  $dest" | sha256sum -c --status 2>/dev/null; then
+    if [ -f "$dest" ] && printf '%s  %s\n' "$sha" "$dest" | sha256sum -c --status 2>/dev/null; then
         return 0
     fi
 
-    mkdir -p "$(dirname "$dest")"
-    local tmp="${dest}.part.$$"
-    echo "    downloading $(basename "$dest") ..."
+    mkdir -p "$(dirname -- "$dest")"
+    local tmp
+    tmp="$(mktemp "${dest}.part.XXXXXX")"
+    echo "    downloading $(basename -- "$dest") ..."
     if command -v curl >/dev/null 2>&1; then
-        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp" "$url"
+        if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp" -- "$url"; then
+            rm -f -- "$tmp"
+            die "failed to download $url"
+        fi
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --https-only --tries=3 -O "$tmp" "$url"
+        if ! wget -q --https-only --tries=3 -O "$tmp" -- "$url"; then
+            rm -f -- "$tmp"
+            die "failed to download $url"
+        fi
     else
-        rm -f "$tmp"
-        die "need curl or wget to download $(basename "$dest")"
+        rm -f -- "$tmp"
+        die "need curl or wget to download $(basename -- "$dest")"
     fi
 
-    if ! echo "$sha  $tmp" | sha256sum -c --status; then
-        rm -f "$tmp"
+    if ! printf '%s  %s\n' "$sha" "$tmp" | sha256sum -c --status; then
+        rm -f -- "$tmp"
         die "SHA-256 verification failed for $url"
     fi
-    mv -f "$tmp" "$dest"
+    mv -f -- "$tmp" "$dest"
 }
 
 # ── 6. Build AppImage ────────────────────────────────────────────────────────

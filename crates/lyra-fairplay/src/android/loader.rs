@@ -175,8 +175,43 @@ unsafe extern "C" fn register_atfork(
     0
 }
 
-/// `memchr` with Bionic's destination-size check, which is dropped.
-unsafe extern "C" fn memchr_chk(s: *const c_void, c: c_int, n: usize, _size: usize) -> *mut c_void {
-    // SAFETY: the caller passes a buffer of at least `n` bytes, as for memchr.
+/// `memchr` with Bionic's FORTIFY destination-size check enforced.
+///
+/// Bionic passes `usize::MAX` (`__BOS_UNKNOWN`) when the buffer size is unknown at compile
+/// time, so `n > size` is only true on a genuine out-of-bounds read; aborting mirrors
+/// Bionic's `__fortify_fatal` and is caught cleanly when inside `guarded()`.
+unsafe extern "C" fn memchr_chk(s: *const c_void, c: c_int, n: usize, size: usize) -> *mut c_void {
+    if n > size {
+        log::error!("__memchr_chk: read length {n} exceeds buffer size {size}");
+        // SAFETY: terminates on FORTIFY bounds violation, mirroring Bionic's __memchr_chk.
+        unsafe { libc::abort() };
+    }
+    if s.is_null() || n == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `s` is non-null and `n <= size`, within the caller's buffer.
     unsafe { libc::memchr(s, c, n) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memchr_chk_respects_null_zero_bounds_and_fortify() {
+        let buf = b"abcdef";
+        // SAFETY: valid slice within bounds.
+        let found = unsafe { memchr_chk(buf.as_ptr().cast(), i32::from(b'd'), 6, 6) };
+        assert_eq!(found as usize, buf.as_ptr() as usize + 3);
+
+        // SAFETY: NULL with zero length is safe and returns NULL.
+        assert!(unsafe { memchr_chk(std::ptr::null(), i32::from(b'a'), 0, 0) }.is_null());
+
+        // Out-of-bounds `n > size` aborts and is caught by the abort guard.
+        let aborted = super::super::guarded(|| {
+            // SAFETY: intentionally exercises FORTIFY check; aborts before calling memchr.
+            unsafe { memchr_chk(buf.as_ptr().cast(), i32::from(b'a'), 7, 6) }
+        });
+        assert!(aborted.is_err());
+    }
 }

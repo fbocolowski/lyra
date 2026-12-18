@@ -101,7 +101,7 @@ fn update_card(s: &Lyra, t: Theme) -> El {
             secondary_btn(key, None, lbl, t)
         };
         btn.on_press(move |_: &mut Lyra, tx: &mut rune::Tx| {
-            let _ = tx.open_url(&page);
+            let _ = crate::share::safe_open_url(tx, &page);
         })
     };
     let status = row()

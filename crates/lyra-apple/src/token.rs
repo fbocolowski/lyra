@@ -301,7 +301,26 @@ fn write_cache(token: &str, exp: u64) -> std::io::Result<()> {
     let Some(path) = cache_path() else {
         return Ok(());
     };
-    if let Some(dir) = path.parent() {
+    write_cache_at(&path, token, exp)
+}
+
+fn write_cache_at(path: &Path, token: &str, exp: u64) -> std::io::Result<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            let meta = std::fs::metadata(dir)?;
+            if (meta.permissions().mode() & 0o777) != 0o700 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(dir)?;
     }
     let body = serde_json::to_vec(&TokenFile {
@@ -309,33 +328,22 @@ fn write_cache(token: &str, exp: u64) -> std::io::Result<()> {
         exp,
     })
     .map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    write_private(&tmp, &body)?;
-    if std::fs::rename(&tmp, &path).is_err() {
-        write_private(&path, &body)?;
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(())
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(bytes)?;
-        file.flush()
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
-    }
+    use std::io::Write;
+    tmp.write_all(&body)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -415,6 +423,25 @@ mod tests {
         assert_eq!(
             bundle_path(dashed).as_deref(),
             Some("/assets/index-abc123.js")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_cache_uses_private_dir_and_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lyra-cache");
+        let path = dir.join("devtoken.json");
+        write_cache_at(&path, "eyJ.test.sig", 1_893_456_000).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }

@@ -7,19 +7,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Added
+- Clear Queue keeps the current song playing and preserves history. It turns off repeat and pauses AutoPlay until you add music. Use the “…” menu to move a song up, down, next or to the end, or remove it from the queue. Station queues stay in order.
+- Lyra now reports plays to Apple Music for Recently Played and recommendations. This is on by default. Turn off Use listening history in Settings to stop reporting and clear pending plays.
+- Songs uploaded to iCloud Music Library without an Apple Music match now play in AAC, ALAC and MP3 formats.
 - Full-screen Now Playing has a "…" button with the same menu as a song row, and the artist and album names under the title open their pages.
 
 ### Changed
+- The sign-in screen explains how to get a verification code if the prompt doesn’t appear.
 - Uploaded songs play as they download and count toward the media cache limit. Seeks fetch only the ranges they need when the server supports them. Otherwise Lyra reads ahead and caches the intervening audio. Lyra prebuffers the next song after an upload too.
 
 ### Fixed
 - If an upload link expires during playback or a seek, Lyra requests a fresh link once and resumes at the same byte.
 - Uploaded songs show their actual codec and ALAC bit depth. Damaged packets preserve playback position, and sustained corruption shows a playback error.
 - Lyra skips catalog lyrics, favourite actions, and lossless upgrades for uploads without a catalog match.
-- Songs uploaded to iCloud Music Library that have no Apple Music version now play, instead of failing with "invalid song id". AAC, ALAC and MP3 files are supported.
 - The README and this changelog said Lyra scrobbles to Last.fm. It doesn't yet: the Last.fm code in `lyra-scrobble` isn't used by the app.
-- Lyra now reports plays to Apple Music for Recently Played and recommendations. Turn off Use listening history in Settings to stop reporting and clear pending plays.
 - Unreleased and unavailable songs are dimmed and skipped during playback and downloads. Upcoming songs show their release date when known.
 - Shuffle now picks a random first song and stays on when you select a song. Play on an album or playlist restores the listed order.
 - The GNOME dock can match Lyra to its name and icon even when the desktop session cannot find the launcher on its PATH.

@@ -19,15 +19,15 @@ pub fn volume_gain(volume: f32) -> f32 {
     v * v * v
 }
 
-/// A Props param setting both channel volumes to `gain`.
-pub(crate) fn props_pod(gain: f32) -> Result<Vec<u8>> {
+/// A Props param setting every channel volume to `gain`.
+pub(crate) fn props_pod(gain: f32, channels: usize) -> Result<Vec<u8>> {
     let value = Value::Object(Object {
         type_: spa::sys::SPA_TYPE_OBJECT_Props,
         id: spa::sys::SPA_PARAM_Props,
         properties: vec![Property {
             key: spa::sys::SPA_PROP_channelVolumes,
             flags: PropertyFlags::empty(),
-            value: Value::ValueArray(ValueArray::Float(vec![gain, gain])),
+            value: Value::ValueArray(ValueArray::Float(vec![gain; channels.max(1)])),
         }],
     });
     let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &value)

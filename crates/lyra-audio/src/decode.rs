@@ -1,4 +1,7 @@
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    eac3::{ChannelLayout, Eac3Decoder},
+};
 use std::{
     fs::File,
     path::Path,
@@ -25,6 +28,7 @@ use symphonia::default::codecs::{AacDecoder, AlacDecoder};
 pub struct Format {
     pub codec: &'static str,
     pub rate: u32,
+    pub channels: u8,
 }
 
 /// Compressed packets from outside a container file, e.g. a decrypted Apple Music stream.
@@ -71,9 +75,14 @@ impl Packets {
     }
 }
 
+enum CodecBackend {
+    Symphonia(Box<dyn AudioDecoder>),
+    Eac3(Box<Eac3Decoder>),
+}
+
 pub struct Decoder {
     packets: Packets,
-    decoder: Box<dyn AudioDecoder>,
+    decoder: CodecBackend,
     format: Format,
     samples: Vec<i32>,
     /// Frames still to drop; None until the source was asked after its first packet.
@@ -93,7 +102,9 @@ pub struct Block<'a> {
     /// The rate of these samples. It changes only when a [`Handoff`] brings a source at
     /// another rate.
     pub rate: u32,
-    /// Interleaved stereo, full-scale signed 32-bit PCM.
+    /// Number of interleaved channels per frame (2 for stereo, 6 for 5.1, 8 for 7.1).
+    pub channels: u8,
+    /// Interleaved full-scale signed 32-bit PCM.
     pub samples: &'a [i32],
 }
 
@@ -268,6 +279,29 @@ impl Decoder {
         Self::new(Packets::Source(source), decoder)
     }
 
+    /// Decodes raw E-AC-3 / Dolby Atmos JOC access units from `source`. `dec3` is
+    /// the MP4 'dec3' (`EC3SpecificBox`) payload (or empty for 48 kHz default).
+    pub fn eac3(dec3: &[u8], layout: ChannelLayout, source: Box<dyn PacketSource>) -> Result<Self> {
+        let eac3 = Eac3Decoder::new(dec3, layout)?;
+        let format = Format {
+            codec: "atmos",
+            rate: eac3.rate(),
+            channels: eac3.channels(),
+        };
+        Ok(Self {
+            packets: Packets::Source(source),
+            decoder: CodecBackend::Eac3(Box::new(eac3)),
+            format,
+            samples: Vec::new(),
+            discard: None,
+            skip: 0,
+            frames: 0,
+            base: Elapsed::ZERO,
+            handoff: None,
+            damage: FileDamage::default(),
+        })
+    }
+
     fn new(packets: Packets, decoder: Box<dyn AudioDecoder>) -> Result<Self> {
         // The ALAC cookie has the real rate, even when the MP4 sample entry
         // cannot represent rates above 65535 Hz.
@@ -279,10 +313,11 @@ impl Decoder {
         let format = Format {
             codec: decoder.codec_info().short_name,
             rate,
+            channels: 2,
         };
         Ok(Self {
             packets,
-            decoder,
+            decoder: CodecBackend::Symphonia(decoder),
             format,
             samples: Vec::new(),
             discard: None,
@@ -301,7 +336,10 @@ impl Decoder {
 
     /// ALAC's source precision, from the magic cookie accepted by the decoder.
     pub fn alac_bit_depth(&self) -> Option<u32> {
-        let params = self.decoder.codec_params();
+        let CodecBackend::Symphonia(decoder) = &self.decoder else {
+            return None;
+        };
+        let params = decoder.codec_params();
         if params.codec != CODEC_ID_ALAC {
             return None;
         }
@@ -374,16 +412,13 @@ impl Decoder {
         Ok(self.next_pcm()?.map(|block| block.samples))
     }
 
-    /// [`next_block`](Self::next_block) with the block's rate, which a [`Handoff`] can change.
+    /// [`next_block`](Self::next_block) with the block's rate and channel count, which a [`Handoff`] can change.
     pub fn next_pcm(&mut self) -> Result<Option<Block<'_>>> {
         loop {
             self.take_handoff();
             let packet = match self.packets.next() {
-                Ok(Some(packet)) => packet,
-                Ok(None) => {
-                    self.damage.check_eof()?;
-                    return Ok(None);
-                }
+                Ok(Some(packet)) => Some(packet),
+                Ok(None) => None,
                 // The source failed, maybe cancelled for the offer waiting to replace it.
                 Err(e) => {
                     if self.take_handoff() {
@@ -392,50 +427,85 @@ impl Decoder {
                     return Err(e);
                 }
             };
-            if self.discard.is_none() {
-                let own = match &self.packets {
-                    Packets::Source(source) => source.discard_frames(),
-                    Packets::File { .. } => 0,
-                };
-                self.discard = Some(own.saturating_add(std::mem::take(&mut self.skip)));
-            }
-            let is_file = matches!(self.packets, Packets::File { .. });
-            let decoded = self.decoder.decode(&packet).and_then(|buf| {
-                if is_file && buf.frames() == 0 && packet.dur.get() != 0 {
-                    return Err(SymphoniaError::DecodeError("empty audio packet"));
-                }
-                Ok(buf)
-            });
-            let frames = match decoded {
-                Ok(buf) => {
-                    let channels = buf.spec().channels().count();
-                    let mono = channels == 1 && is_file;
-                    if buf.spec().rate() != self.format.rate || (channels != 2 && !mono) {
-                        return Err(Error::Source("expected stereo at a constant sample rate"));
+            let frames = match packet {
+                None => {
+                    self.damage.check_eof()?;
+                    let CodecBackend::Eac3(eac3) = &mut self.decoder else {
+                        return Ok(None);
+                    };
+                    let drained = eac3.drain(&mut self.samples)?;
+                    if drained == 0 {
+                        return Ok(None);
                     }
-                    let frames = buf.frames();
-                    self.damage.decoded(frames);
-                    self.samples.resize(buf.samples_interleaved(), 0);
-                    buf.copy_to_slice_interleaved(&mut self.samples);
-                    if mono {
-                        stereo_from_mono(&mut self.samples);
+                    drained
+                }
+                Some(packet) => {
+                    if self.discard.is_none() {
+                        let own = match &self.packets {
+                            Packets::Source(source) => source.discard_frames(),
+                            Packets::File { .. } => 0,
+                        };
+                        self.discard = Some(own.saturating_add(std::mem::take(&mut self.skip)));
                     }
-                    frames
+                    match &mut self.decoder {
+                        CodecBackend::Eac3(eac3) => {
+                            let frames = eac3.decode(&packet.data, &mut self.samples)?;
+                            if frames == 0 {
+                                continue;
+                            }
+                            frames
+                        }
+                        CodecBackend::Symphonia(decoder) => {
+                            let is_file = matches!(self.packets, Packets::File { .. });
+                            let decoded = decoder.decode(&packet).and_then(|buf| {
+                                if is_file && buf.frames() == 0 && packet.dur.get() != 0 {
+                                    return Err(SymphoniaError::DecodeError("empty audio packet"));
+                                }
+                                Ok(buf)
+                            });
+                            match decoded {
+                                Ok(buf) => {
+                                    let channels = buf.spec().channels().count();
+                                    let mono = channels == 1 && is_file;
+                                    if buf.spec().rate() != self.format.rate
+                                        || (channels != 2 && !mono)
+                                    {
+                                        return Err(Error::Source(
+                                            "expected stereo at a constant sample rate",
+                                        ));
+                                    }
+                                    let frames = buf.frames();
+                                    self.damage.decoded(frames);
+                                    self.samples.resize(buf.samples_interleaved(), 0);
+                                    buf.copy_to_slice_interleaved(&mut self.samples);
+                                    if mono {
+                                        stereo_from_mono(&mut self.samples);
+                                    }
+                                    frames
+                                }
+                                Err(e)
+                                    if let Packets::File { time_base, .. } = self.packets
+                                        && damaged_packet(&e) =>
+                                {
+                                    let frames = self.damage.silence(
+                                        packet.dur,
+                                        time_base,
+                                        self.format.rate,
+                                    )?;
+                                    log::debug!(
+                                        "concealing a damaged packet with {frames} silent frames: {e}"
+                                    );
+                                    self.samples.clear();
+                                    self.samples.resize(frames * 2, 0);
+                                    frames
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                    }
                 }
-                Err(e)
-                    if let Packets::File { time_base, .. } = self.packets
-                        && damaged_packet(&e) =>
-                {
-                    let frames = self
-                        .damage
-                        .silence(packet.dur, time_base, self.format.rate)?;
-                    log::debug!("concealing a damaged packet with {frames} silent frames: {e}");
-                    self.samples.clear();
-                    self.samples.resize(frames * 2, 0);
-                    frames
-                }
-                Err(e) => return Err(e.into()),
             };
+            let channels = usize::from(self.format.channels);
             let drop = self.discard.unwrap_or(0).min(frames as u64) as usize;
             self.discard = self.discard.map(|d| d - drop as u64);
             if frames == drop {
@@ -448,7 +518,8 @@ impl Decoder {
             }
             return Ok(Some(Block {
                 rate: self.format.rate,
-                samples: &self.samples[drop * 2..],
+                channels: self.format.channels,
+                samples: &self.samples[drop * channels..],
             }));
         }
     }

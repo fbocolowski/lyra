@@ -2,9 +2,7 @@
 
 use std::time::Duration;
 
-use lyra_core::{
-    Credentials, DrmAuthStep, LosslessStatus, PlayerState, QualityPref, SearchSuggestions,
-};
+use lyra_core::{Credentials, DrmAuthStep, LosslessStatus, PlayerState, SearchSuggestions};
 use rune::TextEdit;
 use rune::edit::SecretInput;
 
@@ -320,20 +318,20 @@ impl Lyra {
         ))
     }
 
-    /// FairPlay just became ready: queue lossless for upcoming tracks and reopen the
+    /// FairPlay just became ready: queue enhanced streams for upcoming tracks and reopen the
     /// current one if it started as AAC while the session was restoring.
     fn on_lossless_ready(&mut self) {
-        if matches!(self.pref, QualityPref::High) {
+        if !self.playback_pref().wants_enhanced() {
             return;
         }
         self.prefetch();
         self.maybe_upgrade_to_lossless();
     }
 
-    /// Reopens the playing track in lossless at the same spot, once per track. Only a
-    /// track that is playing as AAC with a lossless preference and FairPlay active.
+    /// Reopens the playing track in lossless/Atmos at the same spot, once per track. Only a
+    /// track that is playing as AAC with an enhanced preference and FairPlay active.
     pub(super) fn maybe_upgrade_to_lossless(&mut self) {
-        if matches!(self.pref, QualityPref::High)
+        if !self.playback_pref().wants_enhanced()
             || !self.lossless_active()
             || self.status.state != PlayerState::Playing
         {
@@ -766,6 +764,7 @@ impl Lyra {
         self.albums.clear();
         self.playlists.clear();
         self.artists.clear();
+        self.track_ids.clear();
         self.lrus.clear();
         self.lyrics.clear();
         self.lyric_order.clear();
@@ -806,8 +805,8 @@ mod tests {
     };
 
     use lyra_core::{
-        Credentials, DrmAuthStep, LosslessStatus, PlayerState, PlayerStatus, QualityPref,
-        StreamQuality, Track,
+        Credentials, DrmAuthStep, LosslessStatus, PlaybackPref, PlayerState, PlayerStatus,
+        QualityPref, StreamQuality, Track,
     };
     use rune::TextEdit;
     use rune::edit::SecretInput;
@@ -858,11 +857,11 @@ mod tests {
         status_now: Mutex<Option<LosslessStatus>>,
         /// `play` answers AAC whatever was asked, like the engine before FairPlay is ready.
         play_aac: AtomicBool,
-        plays: Mutex<Vec<(String, QualityPref, u64)>>,
+        plays: Mutex<Vec<(String, PlaybackPref, u64)>>,
     }
 
     impl lyra_core::Playback for FakeDrm {
-        fn play(&self, t: &Track, q: QualityPref, at: u64) -> lyra_core::Result<StreamQuality> {
+        fn play(&self, t: &Track, q: PlaybackPref, at: u64) -> lyra_core::Result<StreamQuality> {
             self.plays.lock().unwrap().push((t.id.clone(), q, at));
             let got = self.inner.play(t, q, at)?;
             if self.play_aac.load(Ordering::SeqCst) {
@@ -892,7 +891,7 @@ mod tests {
         fn status(&self) -> lyra_core::Result<PlayerStatus> {
             self.inner.status()
         }
-        fn prefetch(&self, up: &[Track], q: QualityPref) -> lyra_core::Result<()> {
+        fn prefetch(&self, up: &[Track], q: PlaybackPref) -> lyra_core::Result<()> {
             self.inner.prefetch(up, q)
         }
         fn lossless_status(&self) -> lyra_core::Result<LosslessStatus> {
@@ -1283,7 +1282,7 @@ mod tests {
             let plays = fake.plays.lock().unwrap();
             assert_eq!(plays.len(), 2, "exactly one reopen");
             assert_eq!(plays[1].0, "a");
-            assert_eq!(plays[1].1, QualityPref::HiResLossless);
+            assert_eq!(plays[1].1, PlaybackPref::from(QualityPref::HiResLossless));
             assert!(
                 (38_000..=40_000).contains(&plays[1].2),
                 "reopened at {} ms, not from the start",

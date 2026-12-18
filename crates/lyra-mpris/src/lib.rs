@@ -134,6 +134,8 @@ mod tests {
             sample_rate: Some(192_000),
             bit_depth: Some(24),
             bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
         }
     }
 
@@ -143,6 +145,8 @@ mod tests {
             sample_rate: None,
             bit_depth: None,
             bitrate_kbps: Some(256),
+            channels: Some(2),
+            spatial: false,
         }
     }
 

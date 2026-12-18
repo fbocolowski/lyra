@@ -415,8 +415,19 @@ pub fn format_khz(hz: u32) -> String {
     }
 }
 
-/// Formats a [`StreamQuality`] cleanly as e.g. `"ALAC 24-bit/192 kHz"` or `"AAC 256 kbps"`.
+/// Formats a [`StreamQuality`] cleanly as e.g. `"ALAC 24-bit/192 kHz"`, `"AAC 256 kbps"`,
+/// `"Dolby Atmos"`, `"Dolby Atmos Spatial"`, or `"Dolby Atmos 5.1"`.
 pub fn format_stream_quality(q: &StreamQuality) -> String {
+    if q.is_atmos() {
+        if q.spatial {
+            return "Dolby Atmos Spatial".into();
+        }
+        return match q.channels {
+            Some(6) => "Dolby Atmos 5.1".into(),
+            Some(8) => "Dolby Atmos 7.1".into(),
+            _ => "Dolby Atmos".into(),
+        };
+    }
     let mut out = String::with_capacity(24);
     for ch in q.codec.chars() {
         out.push(ch.to_ascii_uppercase());
@@ -438,16 +449,13 @@ pub fn format_stream_quality(q: &StreamQuality) -> String {
     out
 }
 
+/// Quiet grey stream format readout with a small lossless or Dolby glyph (used in the toolbar LCD
+/// and full-screen Now Playing).
 pub fn stream_readout(key: &str, q: &StreamQuality, color: Color) -> El {
     let title = format_stream_quality(q);
     let glyph = if q.is_lossless() {
         Some(&icons::WAVE)
-    } else if q.codec.eq_ignore_ascii_case("atmos")
-        || q.codec
-            .as_bytes()
-            .windows(4)
-            .any(|w| w.eq_ignore_ascii_case(b"ec-3"))
-    {
+    } else if q.is_atmos() {
         Some(&icons::DOLBY)
     } else {
         None
@@ -1075,4 +1083,79 @@ pub fn emit_indexed_key(prefix: &str, id: &str, index: usize, emit: &mut dyn FnM
         return;
     }
     emit(&format!("{prefix}{id}-{index}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_stream_quality_handles_lossless_aac_and_atmos() {
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "alac".into(),
+                sample_rate: Some(192_000),
+                bit_depth: Some(24),
+                bitrate_kbps: None,
+                channels: Some(2),
+                spatial: false,
+            }),
+            "ALAC 24-bit/192 kHz"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "aac".into(),
+                sample_rate: Some(44_100),
+                bit_depth: None,
+                bitrate_kbps: Some(256),
+                channels: Some(2),
+                spatial: false,
+            }),
+            "AAC 256 kbps"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "atmos".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(2),
+                spatial: false,
+            }),
+            "Dolby Atmos"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "atmos".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(2),
+                spatial: true,
+            }),
+            "Dolby Atmos Spatial"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "atmos".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(6),
+                spatial: false,
+            }),
+            "Dolby Atmos 5.1"
+        );
+        assert_eq!(
+            format_stream_quality(&StreamQuality {
+                codec: "ec-3".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(768),
+                channels: Some(8),
+                spatial: false,
+            }),
+            "Dolby Atmos 7.1"
+        );
+    }
 }

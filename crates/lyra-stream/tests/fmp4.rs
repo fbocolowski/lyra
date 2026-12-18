@@ -1263,3 +1263,51 @@ fn aac_seek_keeps_preroll_across_batches_and_detects_a_truncated_tail() {
     }
     assert!(matches!(stream.next_packet(), Err(Error::Mp4(_))));
 }
+
+/// Synthetic encrypted E-AC-3 ('enca' with frma='ec-3' and 7-byte Apple Atmos 'dec3').
+fn apple_ec3_init() -> Vec<u8> {
+    // 768 kbps (0x300 << 3 = 0x1800), num_ind_sub=0, fscod=0 (48kHz), bsid=16, acmod=7 (5ch),
+    // lfeon=1 (6ch total), num_dep_sub=0, plus 2-byte Atmos JOC extension (flag=1, complexity=16).
+    let dec3 = [0x18u8, 0x00, 0x20, 0x0f, 0x00, 0x01, 0x10];
+    let mut b = vec![0u8; 6];
+    b.extend_from_slice(&1u16.to_be_bytes());
+    b.extend_from_slice(&[0; 8]);
+    // Apple sets channels=2 in the sample entry; real channel count comes from dec3.
+    b.extend_from_slice(&2u16.to_be_bytes());
+    b.extend_from_slice(&16u16.to_be_bytes());
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&be32(48000 << 16));
+    b.extend_from_slice(&bx(b"dec3", &dec3));
+    let mut t = vec![0, 0, 1, 0];
+    t.extend_from_slice(&KID);
+    t.push(16);
+    t.extend_from_slice(&IV);
+    let sinf = bx(
+        b"sinf",
+        &cat(&[
+            &bx(b"frma", b"ec-3"),
+            &full(b"schm", 0, 0, &cat(&[b"cbcs", &be32(0x10000)])),
+            &bx(b"schi", &full(b"tenc", 1, 0, &t)),
+        ]),
+    );
+    b.extend_from_slice(&sinf);
+    let entry = bx(b"enca", &b);
+    init_with_entries(&[entry.clone(), entry], 1, 48000 * 10)
+}
+
+#[test]
+fn parses_encrypted_ec3_dec3_and_bitrate() {
+    let init_bytes = apple_ec3_init();
+    let (_, init) = Reader::new(init_bytes.as_slice()).unwrap();
+    assert_eq!(&init.codec, b"ec-3");
+    assert_eq!(init.sample_rate, 48_000);
+    assert_eq!(init.channels, 6);
+    assert_eq!(init.bits, 16);
+    assert!(init.tenc.is_some());
+    assert_eq!(init.codec_config.len(), 7);
+    assert_eq!(
+        lyra_stream::fmp4::ec3_bitrate_kbps(&init.codec_config),
+        Some(768)
+    );
+    assert_eq!(lyra_stream::fmp4::ec3_bitrate_kbps(&[]), None);
+}

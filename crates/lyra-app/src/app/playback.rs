@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use lyra_core::play::EndReason;
-use lyra_core::{Item, PlayerState, PlayerStatus, QualityPref, StreamQuality, Track};
+use lyra_core::{Item, PlayerState, PlayerStatus, StreamQuality, Track};
 use rune::Tx;
 
 use super::{LibTab, Load, Lyra, Page, Panel, PendingPlay};
@@ -176,11 +176,13 @@ impl Lyra {
 
     /// Quality changes reopen the same play, even at position zero.
     pub(super) fn open_current_at(&mut self, start_ms: u64) {
-        let Some(track) = self.queue.current().cloned() else {
+        let Some(mut track) = self.queue.current().cloned() else {
             return;
         };
+        self.apply_cached_track_ids(&mut track);
+        let pref = self.playback_pref();
         self.lossless_upgrade_pending = !self.lossless_active()
-            && !matches!(self.pref, QualityPref::High)
+            && pref.wants_enhanced()
             && (self.settings.restore_since.is_some()
                 || matches!(self.settings.lossless, Load::Loading | Load::Idle));
         self.play_seq += 1;
@@ -201,7 +203,6 @@ impl Lyra {
         self.lyric_was_held = false;
         self.lyric_scroll_pending = true;
         self.now = Some(track.clone());
-        let pref = self.pref;
         let playing = track.clone();
         let volume = (self.volume * 100.0).round() as u8;
         self.spawn(
@@ -213,8 +214,8 @@ impl Lyra {
             move |s, r| s.finish_play(seq, start_ms, r),
         );
         // Only fetch hero-size artwork ahead of play() when it is immediately on screen;
-        // lyrics, notifications, autoplay, and prefetch run once audio opens so they never
-        // contend with the time-to-first-audio critical path.
+        // lyrics, track-id enrichment, notifications, autoplay, and prefetch run once audio
+        // opens so they never contend with the time-to-first-audio critical path.
         if self.fullscreen || self.mini.active {
             self.want_art(track.artwork.as_ref(), crate::art::LARGE);
         }
@@ -252,6 +253,27 @@ impl Lyra {
                     self.progress.sync(at, d, true, self.clock);
                 }
                 if let Some(track) = self.now.clone() {
+                    if !self.sync
+                        && (track.artist_id.is_none() || track.album_id.is_none())
+                        && super::is_catalog_song_id(&track.id)
+                    {
+                        let id = track.id.clone();
+                        let epoch = self.catalog_gen;
+                        self.spawn(
+                            "track ids",
+                            move |be| (id.clone(), be.catalog.song(&id)),
+                            move |s, (id, res)| {
+                                if epoch != s.catalog_gen {
+                                    return false;
+                                }
+                                if let Ok(full) = res {
+                                    s.remember_track_ids(&id, &full);
+                                    return true;
+                                }
+                                false
+                            },
+                        );
+                    }
                     self.want_art(track.artwork.as_ref(), crate::art::LARGE);
                     self.load_lyrics(&track.id);
                     if !paused {
@@ -629,7 +651,7 @@ impl Lyra {
     pub(super) fn prefetch(&mut self) {
         // An empty list tells the player to discard obsolete prebuffered audio.
         let upcoming = self.queue.upcoming(2);
-        let pref = self.pref;
+        let pref = self.playback_pref();
         self.spawn(
             "prefetch",
             move |be| be.playback.prefetch(&upcoming, pref),

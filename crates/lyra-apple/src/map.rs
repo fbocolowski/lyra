@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::text::{contains_ignore_ascii_case, normalize_display, strip_html};
 use crate::wire::{
-    RawArtwork, RawAttrs, RawChartsEnvelope, RawNotes, RawRef, RawResource, RawSearchEnvelope,
-    RawSearchSections,
+    RawArtwork, RawAttrs, RawChartsEnvelope, RawNotes, RawRef, RawRelationships, RawResource,
+    RawSearchEnvelope, RawSearchSections,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -175,7 +175,7 @@ pub(crate) fn into_album(mut res: RawResource, include_full: bool) -> Option<Alb
     into_album_body(res, include_full)
 }
 
-fn library_membership(kind: &str, rels: Option<&crate::wire::RawRelationships>) -> bool {
+fn library_membership(kind: &str, rels: Option<&RawRelationships>) -> bool {
     kind.starts_with("library-") || rels.is_some_and(|r| r.library.non_empty)
 }
 
@@ -287,12 +287,17 @@ pub(crate) fn into_artist(res: RawResource) -> Option<Artist> {
     let mut attrs = res.attributes.unwrap_or_default();
     let name = attrs.name.take().unwrap_or_default();
     let mut views = res.views.map(|b| *b);
+    let inherited = Inherited {
+        artist: &name,
+        artist_id: &id,
+        ..Inherited::default()
+    };
     let top_songs: Vec<Track> = views
         .as_mut()
         .map(|v| {
             std::mem::take(&mut v.top_songs.data)
                 .into_iter()
-                .filter_map(into_track)
+                .filter_map(|t| into_track_in(t, inherited))
                 .map(|mut t| {
                     t.source = Some(lyra_core::PlaySource::Artist);
                     t
@@ -371,14 +376,9 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
                 .and_then(|r| first_ref_name(&mut r.artists.data))
         })
         .unwrap_or_else(|| inherited.artist.to_string());
-    let artist_id = rels
-        .as_mut()
-        .and_then(|r| first_ref_id(&mut r.artists.data))
-        .or_else(|| inherited_artist_id(&artist, inherited));
-    let album_id = rels
-        .as_mut()
-        .and_then(|r| r.albums.data.first_mut().and_then(|a| a.id.take()))
-        .or_else(|| non_empty(inherited.album_id));
+    let artist_id =
+        track_artist_id(rels.as_mut()).or_else(|| inherited_artist_id(&artist, inherited));
+    let album_id = track_album_id(rels.as_mut()).or_else(|| non_empty(inherited.album_id));
     let composer = attrs.composer_name.take().or_else(|| {
         let names: Vec<String> = rels
             .as_mut()?
@@ -859,6 +859,39 @@ fn positive_u32(n: Option<u64>) -> Option<u32> {
     n.filter(|&v| v > 0).and_then(|v| u32::try_from(v).ok())
 }
 
+/// Checks direct track `artists` first, then falls back to a nested `catalog`
+/// relationship on `library-songs` when present.
+fn track_artist_id(rels: Option<&mut RawRelationships>) -> Option<String> {
+    let rels = rels?;
+    first_ref_id(&mut rels.artists.data).or_else(|| {
+        rels.catalog
+            .data
+            .first_mut()
+            .and_then(|c| c.relationships.as_deref_mut())
+            .and_then(|r| first_ref_id(&mut r.artists.data))
+    })
+}
+
+/// Checks direct track `albums` first, then falls back to a nested `catalog`
+/// relationship on `library-songs` when present.
+fn track_album_id(rels: Option<&mut RawRelationships>) -> Option<String> {
+    let rels = rels?;
+    rels.albums
+        .data
+        .first_mut()
+        .and_then(|a| a.id.take())
+        .or_else(|| {
+            rels.catalog
+                .data
+                .first_mut()
+                .and_then(|c| c.relationships.as_deref_mut())
+                .and_then(|r| r.albums.data.first_mut())
+                .and_then(|a| a.id.take())
+        })
+}
+
+/// Album artist id is only safe to copy onto a track that is actually by that artist.
+/// Compilation tracks otherwise all link to "Various Artists" (or whoever is listed first).
 fn inherited_artist_id(track_artist: &str, inherited: Inherited<'_>) -> Option<String> {
     if inherited.artist_id.is_empty() {
         return None;
@@ -1617,5 +1650,58 @@ mod tests {
         assert!(matches!(&shelves[0].items[0], Item::Playlist(p) if p.id == "pl.top"));
         assert!(matches!(&shelves[0].items[1], Item::Album(a) if a.id == "101"));
         assert_eq!(shelves[1].title, "More Like Daft Punk");
+    }
+
+    #[test]
+    fn library_track_reads_nested_catalog_relationships_and_artist_top_songs_inherit_id() {
+        let library_track = serde_json::json!({
+            "id": "i.lib1",
+            "type": "library-songs",
+            "attributes": {
+                "name": "Apocalypse",
+                "artistName": "Cigarettes After Sex",
+                "albumName": "Cigarettes After Sex",
+                "playParams": { "id": "i.lib1", "catalogId": "1234567" }
+            },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "id": "1234567",
+                        "type": "songs",
+                        "relationships": {
+                            "artists": { "data": [{ "id": "998877", "type": "artists" }] },
+                            "albums": { "data": [{ "id": "445566", "type": "albums" }] }
+                        }
+                    }]
+                }
+            }
+        });
+        let mapped = map_track(&library_track).expect("library track");
+        assert_eq!(mapped.id, "1234567");
+        assert_eq!(mapped.artist_id.as_deref(), Some("998877"));
+        assert_eq!(mapped.album_id.as_deref(), Some("445566"));
+
+        let artist_json = serde_json::json!({
+            "id": "998877",
+            "type": "artists",
+            "attributes": { "name": "Cigarettes After Sex" },
+            "views": {
+                "top-songs": {
+                    "data": [{
+                        "id": "1234567",
+                        "type": "songs",
+                        "attributes": {
+                            "name": "Apocalypse",
+                            "artistName": "Cigarettes After Sex",
+                            "albumName": "Cigarettes After Sex",
+                            "playParams": { "id": "1234567", "kind": "song" }
+                        }
+                    }]
+                }
+            }
+        });
+        let artist = map_artist_resource(&artist_json).expect("artist");
+        assert_eq!(artist.top_songs.len(), 1);
+        assert_eq!(artist.top_songs[0].artist_id.as_deref(), Some("998877"));
     }
 }

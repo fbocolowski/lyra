@@ -13,15 +13,15 @@ mod recent;
 
 use adapt::{Live, Renditions, Supervisor};
 pub use downloads::{download_store, media_cache};
-use lyra_audio::{Decoder, Equalizer, Output, Player, PlayerState as AudioState};
+use lyra_audio::{ChannelLayout, Decoder, Equalizer, Output, Player, PlayerState as AudioState};
 use lyra_core::{
     AudioOutputDevice, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
-    LosslessStatus, OutputKind, Playback, PlayerState, PlayerStatus, QualityPref, Result,
-    StreamQuality, Track,
+    LosslessStatus, OutputKind, Playback, PlaybackPref, PlayerState, PlayerStatus, QualityPref,
+    Result, SpatialMode, StreamQuality, Track,
 };
 use lyra_fairplay::{Account, Decryptor, FairPlay, Paths};
 use lyra_stream::{
-    library::{LibraryReader, is_library_id},
+    library::LibraryReader,
     meter::Meter,
     stream::{AudioStream, Canceller, Codec, Track as StreamTrack, Want, WeakCanceller},
 };
@@ -80,14 +80,6 @@ impl Signal {
             Some(dur) => drop(self.0.1.wait_timeout_while(g, dur, |v| *v == seen)),
             None => drop(self.0.1.wait_while(g, |v| *v == seen)),
         }
-    }
-}
-
-pub(crate) fn actual_want(track: &StreamTrack, desired: Want) -> Want {
-    if desired == Want::Aac || track.codec() == Some(Codec::Aac) {
-        Want::Aac
-    } else {
-        desired
     }
 }
 
@@ -334,7 +326,7 @@ struct Prefetched {
     /// Bumped by every prefetch and whenever the account or credentials change. A
     /// prefetch stores its tracks only if nothing bumped it after it started.
     generation: u64,
-    tracks: HashMap<(String, Want), StreamTrack>,
+    tracks: HashMap<(String, PlaybackPref), StreamTrack>,
     /// The track the newest prefetch said plays next.
     next: Option<String>,
     /// Its opening, downloading while the current track plays.
@@ -389,7 +381,7 @@ struct Opened {
     renditions: Renditions,
     cancels: Arc<Cancels>,
     /// What a [`Supervisor`] needs. None when the track has one rendition.
-    supervised: Option<(Arc<FairPlay>, Canceller)>,
+    supervised: Option<(Arc<FairPlay>, Canceller, ChannelLayout)>,
 }
 
 /// Transport commands never wait on the work they replace. Each bumps `track_gen` and/or
@@ -592,11 +584,24 @@ impl NativePlayback {
         }
         let superseded = || self.is_superseded(stamp);
         let query_devices = || lyra_audio::output_devices_cached(DEVICE_CACHE_TTL).ok();
-        let mut device_check = lock(&self.settings)
-            .device
-            .is_some()
-            .then(|| DeviceCheck::spawn(Some(&self.signal), query_devices));
+        let needs_devices =
+            lock(&self.settings).device.is_some() || renditions.track.codec() == Some(Codec::Atmos);
+        let mut device_check = DeviceCheck::start(needs_devices, Some(&self.signal), query_devices);
+        let mut devices: Option<CheckedDevices> = None;
         let replay_generation = replay.as_ref().map(|r| r.generation);
+        let opened = if renditions.track.is_library_file() {
+            self.open_library_file(id, renditions, start, stamp, replay)
+        } else {
+            self.open_stream(
+                id,
+                renditions,
+                start,
+                stamp,
+                replay,
+                &mut device_check,
+                &mut devices,
+            )
+        };
         let Opened {
             mut decoder,
             quality,
@@ -605,11 +610,7 @@ impl NativePlayback {
             renditions,
             cancels,
             supervised,
-        } = match if renditions.track.is_library_file() {
-            self.open_library_file(id, renditions, start, stamp, replay)
-        } else {
-            self.open_stream(id, renditions, start, stamp, replay)
-        } {
+        } = match opened {
             None => return Ok(estimated),
             Some(Ok(opened)) => opened,
             Some(Err(e)) => {
@@ -617,7 +618,6 @@ impl NativePlayback {
                 return Err(e);
             }
         };
-        let mut devices: Option<Option<Vec<lyra_audio::OutputDevice>>> = None;
         // Start only once every retired player is gone. New players retire only under the
         // state lock, so none can start retiring while this one starts.
         let (mut state, output) = loop {
@@ -633,7 +633,7 @@ impl NativePlayback {
             }
             drop(retiring);
             let mut output = self.output();
-            if output.target.is_some() {
+            if output.target.is_some() || decoder.format().channels > 2 || devices.is_some() {
                 // Settings can change during startup, including default → selected.
                 // Never wait for PipeWire under the transport lock.
                 let Some(checked) = &devices else {
@@ -644,7 +644,7 @@ impl NativePlayback {
                     devices = Some(check.wait(superseded));
                     continue;
                 };
-                apply_devices(checked.as_deref(), &mut output);
+                checked.apply(&mut output);
             }
             break (state, output);
         };
@@ -670,10 +670,13 @@ impl NativePlayback {
             want,
             quality: quality.clone(),
             renditions,
-            download: supervised.as_ref().map(|(_, download)| download.clone()),
+            download: supervised.as_ref().map(|(_, download, _)| download.clone()),
         }));
         let (fairplay, supervisor) = match supervised {
-            Some((fp, download)) => (Some(fp), Some(Supervisor::new(start, duration, download))),
+            Some((fp, download, layout)) => (
+                Some(fp),
+                Some(Supervisor::new(start, duration, download, layout)),
+            ),
             None => (None, None),
         };
         adapt::spawn_monitor(
@@ -700,6 +703,7 @@ impl NativePlayback {
     }
 
     /// Opens an encrypted Apple Music stream at `start`. None once superseded.
+    #[allow(clippy::too_many_arguments)]
     fn open_stream(
         &self,
         id: &str,
@@ -707,6 +711,8 @@ impl NativePlayback {
         start: Duration,
         stamp: OpenStamp,
         replay: Option<Resolver>,
+        device_check: &mut Option<DeviceCheck>,
+        devices: &mut Option<CheckedDevices>,
     ) -> Option<Result<Opened>> {
         let superseded = || self.is_superseded(stamp);
         let fairplay = match self
@@ -773,21 +779,35 @@ impl NativePlayback {
             replay,
             Some(&self.signal),
             superseded,
-            Resolver::lookup,
+            Resolver::lookup_pref,
             attempt,
         )?;
         let ((want, track, renditions, stream), mut cancel) = match opened {
             Ok(opened) => opened,
             Err(e) => return Some(Err(e)),
         };
-        let quality = stream_quality(&track, &stream);
         let downloaded = track.is_downloaded();
+        let layout = if stream.codec() == Codec::Atmos || renditions.want == Want::Atmos {
+            let checked = devices.get_or_insert_with(|| {
+                let check = device_check.take().unwrap_or_else(|| {
+                    DeviceCheck::spawn(Some(&self.signal), || {
+                        lyra_audio::output_devices_cached(DEVICE_CACHE_TTL).ok()
+                    })
+                });
+                check.wait(superseded)
+            });
+            let target = lock(&self.settings).device.clone();
+            checked.atmos_layout(target.as_deref(), renditions.desired.spatial)
+        } else {
+            ChannelLayout::Stereo
+        };
+        let quality = stream_quality(&track, &stream, layout);
         let download = stream.canceller();
         cancel.download = Some(download.downgrade());
         if superseded() {
             return None;
         }
-        let decoder = match Decoder::apple(stream) {
+        let decoder = match Decoder::apple_with_layout(stream, layout) {
             Ok(d) => d,
             Err(e) => return Some(Err(audio_err(e))),
         };
@@ -803,7 +823,7 @@ impl NativePlayback {
             downloaded,
             renditions,
             cancels,
-            supervised: Some((fairplay, download)),
+            supervised: Some((fairplay, download, layout)),
         }))
     }
 
@@ -830,7 +850,7 @@ impl NativePlayback {
             move |abandoned| {
                 let abandoned = abandoned.clone();
                 let reader =
-                    resolver.library_reader(&renditions.track, renditions.want, move || {
+                    resolver.library_reader(&renditions.track, renditions.desired, move || {
                         abandoned.load(Ordering::Acquire) || reader_cancels.is_stopped()
                     })?;
                 let decoder = Decoder::library(reader, start).map_err(library_open_error)?;
@@ -851,6 +871,8 @@ impl NativePlayback {
                 sample_rate: Some(format.rate),
                 bit_depth: decoder.alac_bit_depth(),
                 bitrate_kbps: None,
+                channels: Some(format.channels),
+                spatial: false,
             },
             decoder,
             want: renditions.want,
@@ -913,11 +935,11 @@ impl Resolver {
 
     /// Fast-path lookup checking pinned downloads, prefetched tracks, and recent cache
     /// without hitting the network or spawning a thread.
-    fn resolve_cached(&self, id: &str, want: Want) -> Result<Option<(StreamTrack, bool)>> {
+    fn resolve_cached(&self, id: &str, pref: PlaybackPref) -> Result<Option<(StreamTrack, bool)>> {
         if let Some(track) = downloads::pinned_track(id)? {
             return Ok(Some((track, false)));
         }
-        let key = (id.to_owned(), want);
+        let key = (id.to_owned(), pref);
         let mut recent = self.recent()?;
         if let Some(track) = lock(&self.resolved).tracks.remove(&key) {
             if track.is_downloaded() {
@@ -937,29 +959,29 @@ impl Resolver {
     fn resolve(
         &self,
         id: &str,
-        want: Want,
+        pref: PlaybackPref,
         lookup: impl FnOnce() -> Result<StreamTrack>,
     ) -> Result<(StreamTrack, bool)> {
-        if let Some(hit) = self.resolve_cached(id, want)? {
+        if let Some(hit) = self.resolve_cached(id, pref)? {
             return Ok(hit);
         }
         let track = lookup()?;
         self.recent()?
-            .insert((id.to_owned(), want), &track, SystemTime::now());
+            .insert((id.to_owned(), pref), &track, SystemTime::now());
         Ok((track, false))
     }
 
     fn library_reader(
         self,
         track: &StreamTrack,
-        want: Want,
+        pref: PlaybackPref,
         cancelled: impl Fn() -> bool + Send + Sync + 'static,
     ) -> lyra_stream::Result<LibraryReader> {
         LibraryReader::open_with_refresh(self.agent.clone(), track, cancelled, move |agent, id| {
             let unauthorized = |_| lyra_stream::Error::Status(401);
             self.recent()
                 .map_err(unauthorized)?
-                .remove(&(id.to_owned(), want));
+                .remove(&(id.to_owned(), pref));
             let (dev, user, _) = tokens(self.creds.clone(), &self.account).map_err(unauthorized)?;
             let url = lyra_stream::library::lookup_url(agent, &dev, &user, id)?;
             drop(self.recent().map_err(unauthorized)?);
@@ -967,27 +989,71 @@ impl Resolver {
         })
     }
 
-    fn lookup(&self, id: &str, want: Want, abandoned: &AtomicBool) -> Result<StreamTrack> {
+    /// Resolves `id` with single-pass preference fallback (Atmos → Lossless → AAC).
+    fn lookup_pref(
+        &self,
+        id: &str,
+        pref: PlaybackPref,
+        abandoned: &AtomicBool,
+    ) -> Result<StreamTrack> {
         let (dev, mut_, storefront) = tokens(self.creds.clone(), &self.account)?;
-        resolve_track(&self.agent, &dev, &mut_, &storefront, id, want, |song_id| {
-            discover_account(&self.account)?
-                .wait_fairplay(RESTORE_WAIT, || abandoned.load(Ordering::Acquire))
-                .ok()??
-                .hls_url(song_id)
-        })
+        let wants = wants_for(pref);
+        resolve_track_fallbacks(
+            &self.agent,
+            &dev,
+            &mut_,
+            &storefront,
+            id,
+            &wants,
+            |song_id| {
+                discover_account(&self.account)?
+                    .wait_fairplay(RESTORE_WAIT, || abandoned.load(Ordering::Acquire))
+                    .ok()??
+                    .hls_url(song_id)
+            },
+        )
     }
 }
 
-fn resolve_track(
+/// Tries every [`Want`] in `wants_for(pref)` in order until one succeeds.
+/// Auth failures, missing catalog songs, library uploads, and cancellations stop immediately.
+#[cfg(test)]
+fn lookup_with_fallback(
+    id: &str,
+    pref: PlaybackPref,
+    abandoned: &AtomicBool,
+    mut lookup: impl FnMut(Want) -> Result<StreamTrack>,
+) -> Result<StreamTrack> {
+    let wants = wants_for(pref);
+    let mut last_err = None;
+    for (idx, &want) in wants.iter().enumerate() {
+        match lookup(want) {
+            Ok(track) => return Ok(track),
+            Err(e)
+                if idx + 1 < wants.len()
+                    && !lyra_stream::library::is_library_id(id)
+                    && !matches!(e, Error::Unauthorized | Error::SongUnavailable)
+                    && !abandoned.load(Ordering::Acquire) =>
+            {
+                log::info!("{want:?} unavailable for {id} ({e}); trying fallback");
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::Engine("no supported stream rendition".into())))
+}
+
+fn resolve_track_fallbacks(
     agent: &lyra_stream::Agent,
     dev: &str,
     mut_: &str,
     storefront: &str,
     id: &str,
-    want: Want,
+    wants: &[Want],
     device_hls: impl FnOnce(&str) -> Option<String>,
 ) -> Result<StreamTrack> {
-    StreamTrack::resolve_with_fallback(agent, dev, mut_, storefront, id, want, device_hls)
+    StreamTrack::resolve_with_fallbacks(agent, dev, mut_, storefront, id, wants, device_hls)
         .map(|(track, _)| track)
         .map_err(stream_err)
 }
@@ -1000,10 +1066,12 @@ fn open_with_refresh<T>(
     replay: Option<Resolver>,
     signal: Option<&Signal>,
     superseded: impl Fn() -> bool,
-    lookup: impl FnOnce(&Resolver, &str, Want, &AtomicBool) -> Result<StreamTrack> + Send + 'static,
+    lookup: impl FnOnce(&Resolver, &str, PlaybackPref, &AtomicBool) -> Result<StreamTrack>
+    + Send
+    + 'static,
     mut open: impl FnMut(Renditions) -> Option<lyra_stream::Result<T>>,
 ) -> Option<Result<T>> {
-    let (desired, want) = (renditions.desired, renditions.want);
+    let desired = renditions.desired;
     let (resolver, error) = match (replay, open(renditions)?) {
         (Some(resolver), Err(e)) if e.is_url_rejected() => (resolver, e),
         (_, result) => return Some(result.map_err(stream_err)),
@@ -1018,7 +1086,7 @@ fn open_with_refresh<T>(
         return None;
     }
     let refreshed = off_thread("lyra-resolve", signal, &superseded, move |abandoned| {
-        let track = lookup(&resolver, &key.0, want, abandoned)?;
+        let track = lookup(&resolver, &key.0, desired, abandoned)?;
         drop(resolver.recent()?);
         Ok((resolver, key, track))
     })?;
@@ -1029,12 +1097,9 @@ fn open_with_refresh<T>(
     if superseded() {
         return None;
     }
-    let result = open(Renditions::new(
-        desired,
-        actual_want(&track, want),
-        track.clone(),
-    ))?
-    .map_err(stream_err);
+    let resolved_want = track_want(&track, desired);
+    let fresh = Renditions::new(desired, resolved_want, track.clone());
+    let result = open(fresh)?.map_err(stream_err);
     if result.is_ok()
         && let Ok(mut cache) = resolver.recent()
     {
@@ -1172,15 +1237,37 @@ fn track_quality(track: &StreamTrack) -> StreamQuality {
         sample_rate: f.sample_rate,
         bit_depth: f.bits.map(u32::from),
         bitrate_kbps: f.bitrate_kbps,
+        channels: None,
+        spatial: false,
     }
 }
 
-fn stream_quality(track: &StreamTrack, stream: &AudioStream<Decryptor>) -> StreamQuality {
+fn stream_quality(
+    track: &StreamTrack,
+    stream: &AudioStream<Decryptor>,
+    layout: ChannelLayout,
+) -> StreamQuality {
+    let codec = stream.codec();
     StreamQuality {
-        codec: stream.codec().as_str().into(),
+        codec: codec.as_str().into(),
         sample_rate: Some(stream.init().sample_rate),
-        bit_depth: (stream.codec() == Codec::Alac).then(|| u32::from(stream.init().bits)),
-        bitrate_kbps: track.format().and_then(|format| format.bitrate_kbps),
+        bit_depth: match codec {
+            Codec::Alac => Some(u32::from(stream.init().bits)),
+            Codec::Aac | Codec::Atmos => None,
+        },
+        bitrate_kbps: track
+            .format()
+            .and_then(|format| format.bitrate_kbps)
+            .or_else(|| {
+                (codec == Codec::Atmos)
+                    .then(|| lyra_stream::fmp4::ec3_bitrate_kbps(&stream.init().codec_config))
+                    .flatten()
+            }),
+        channels: Some(match codec {
+            Codec::Atmos => layout.channels(),
+            Codec::Alac | Codec::Aac => 2,
+        }),
+        spatial: codec == Codec::Atmos && layout.is_binaural(),
     }
 }
 
@@ -1189,6 +1276,32 @@ fn want_for(quality: QualityPref) -> Want {
         QualityPref::High => Want::Aac,
         QualityPref::Lossless => Want::Alac { hi_res: false },
         QualityPref::HiResLossless => Want::Alac { hi_res: true },
+    }
+}
+
+/// Ordered rendition preference list for `pref`, from most preferred to AAC fallback.
+pub(crate) fn wants_for(pref: PlaybackPref) -> Vec<Want> {
+    let stereo = want_for(pref.quality);
+    let mut wants = Vec::with_capacity(3);
+    if pref.dolby_atmos {
+        wants.push(Want::Atmos);
+    }
+    wants.push(stereo);
+    if stereo != Want::Aac {
+        wants.push(Want::Aac);
+    }
+    wants
+}
+
+/// Concrete [`Want`] represented by an already-resolved track under `pref`.
+pub(crate) fn track_want(track: &StreamTrack, pref: PlaybackPref) -> Want {
+    match track.codec() {
+        Some(Codec::Atmos) => Want::Atmos,
+        Some(Codec::Alac) => Want::Alac {
+            hi_res: matches!(pref.quality, QualityPref::HiResLossless),
+        },
+        Some(Codec::Aac) => Want::Aac,
+        None => want_for(pref.quality),
     }
 }
 
@@ -1283,7 +1396,18 @@ fn output_kind(kind: lyra_audio::DeviceKind) -> OutputKind {
 /// with no player state and no blocking send.
 struct DeviceCheck(Option<AsyncJob<Option<Vec<lyra_audio::OutputDevice>>>>);
 
+/// Result of a [`DeviceCheck`]. `None` when PipeWire did not answer or the check was abandoned.
+struct CheckedDevices(Option<Vec<lyra_audio::OutputDevice>>);
+
 impl DeviceCheck {
+    fn start(
+        needed: bool,
+        signal: Option<&Signal>,
+        query: impl FnOnce() -> Option<Vec<lyra_audio::OutputDevice>> + Send + 'static,
+    ) -> Option<Self> {
+        needed.then(|| Self::spawn(signal, query))
+    }
+
     fn spawn(
         signal: Option<&Signal>,
         query: impl FnOnce() -> Option<Vec<lyra_audio::OutputDevice>> + Send + 'static,
@@ -1297,20 +1421,42 @@ impl DeviceCheck {
         }
     }
 
-    fn wait(self, superseded: impl FnMut() -> bool) -> Option<Vec<lyra_audio::OutputDevice>> {
-        self.0
-            .and_then(|job| job.wait(superseded))
-            .and_then(std::result::Result::ok)
-            .flatten()
+    fn wait(self, superseded: impl FnMut() -> bool) -> CheckedDevices {
+        CheckedDevices(
+            self.0
+                .and_then(|job| job.wait(superseded))
+                .and_then(std::result::Result::ok)
+                .flatten(),
+        )
     }
 }
 
-fn apply_devices(devices: Option<&[lyra_audio::OutputDevice]>, output: &mut Output) {
-    if let Some(target) = &output.target
-        && !target_playable(target, devices)
-    {
-        log::warn!("audio output {target} is not connected; playing on the system default");
-        output.target = None;
+impl CheckedDevices {
+    fn active_sink(&self, target: Option<&str>) -> Option<&lyra_audio::OutputDevice> {
+        let devices = self.0.as_deref()?;
+        target
+            .and_then(|t| devices.iter().find(|d| d.node_name == t && d.available))
+            .or_else(|| devices.iter().find(|d| d.is_default && d.available))
+    }
+
+    fn atmos_layout(&self, target: Option<&str>, spatial: SpatialMode) -> ChannelLayout {
+        match self.active_sink(target) {
+            Some(sink) => ChannelLayout::from_sink(sink.channels, sink.kind, spatial),
+            None if spatial == SpatialMode::On => ChannelLayout::Binaural,
+            None => ChannelLayout::Stereo,
+        }
+    }
+
+    fn apply(&self, output: &mut Output) {
+        if let Some(target) = &output.target
+            && !target_playable(target, self.0.as_deref())
+        {
+            log::warn!("audio output {target} is not connected; playing on the system default");
+            output.target = None;
+        }
+        if let Some(sink) = self.active_sink(output.target.as_deref()) {
+            output.surround_rear_51 = sink.surround_rear_51;
+        }
     }
 }
 
@@ -1324,12 +1470,14 @@ impl NativePlayback {
     /// `play` with the catalog lookup injected. Cached hits resolve inline without spawning
     /// a thread; cold lookups run on their own thread so a newer play, stop or sign-out
     /// abandons them at once (a seek only moves the start).
-    fn play_resolving(
+    fn play_with_lookup(
         &self,
         track: &Track,
-        quality: QualityPref,
+        pref: PlaybackPref,
         start_ms: u64,
-        lookup: impl Fn(&Resolver, &str, Want, &AtomicBool) -> Result<StreamTrack> + Send + 'static,
+        lookup: impl FnOnce(&Resolver, &str, PlaybackPref, &AtomicBool) -> Result<StreamTrack>
+        + Send
+        + 'static,
     ) -> Result<StreamQuality> {
         let stamp = {
             let mut state = lock(&self.state);
@@ -1348,7 +1496,6 @@ impl NativePlayback {
             self.retire(old);
             stamp
         };
-        let desired = want_for(quality);
         let id = track.id.clone();
         let resolver = self.resolver();
         let clear_resolving = |e| {
@@ -1358,9 +1505,9 @@ impl NativePlayback {
             }
             Err(e)
         };
-        let (want, resolved, replay) = match resolver.resolve_cached(&id, desired) {
+        let (want, resolved, replay) = match resolver.resolve_cached(&id, pref) {
             Ok(Some((resolved, cached))) => (
-                actual_want(&resolved, desired),
+                track_want(&resolved, pref),
                 resolved,
                 cached.then_some(resolver),
             ),
@@ -1371,25 +1518,11 @@ impl NativePlayback {
                     Some(&self.signal),
                     || self.track_gen.load(Ordering::Acquire) != stamp.track,
                     move |abandoned| {
-                        let (want, track) = match lookup(&resolver, &id, desired, abandoned) {
-                            Ok(t) => (actual_want(&t, desired), t),
-                            Err(e)
-                                if desired != Want::Aac
-                                    && !is_library_id(&id)
-                                    && !matches!(
-                                        e,
-                                        Error::Unauthorized | Error::SongUnavailable
-                                    )
-                                    && !abandoned.load(Ordering::Acquire) =>
-                            {
-                                log::info!("lossless unavailable for {id} ({e}); playing AAC");
-                                (Want::Aac, lookup(&resolver, &id, Want::Aac, abandoned)?)
-                            }
-                            Err(e) => return Err(e),
-                        };
+                        let track = lookup(&resolver, &id, pref, abandoned)?;
+                        let want = track_want(&track, pref);
                         resolver
                             .recent()?
-                            .insert((id, desired), &track, SystemTime::now());
+                            .insert((id, pref), &track, SystemTime::now());
                         Ok((want, track, None))
                     },
                 );
@@ -1405,7 +1538,7 @@ impl NativePlayback {
             // Only the library says how long its files are.
             resolved.song.duration_ms = track.duration_ms;
         }
-        let renditions = Renditions::new(desired, want, resolved);
+        let renditions = Renditions::new(pref, want, resolved);
         self.open(
             &track.id,
             renditions,
@@ -1415,16 +1548,36 @@ impl NativePlayback {
         )
     }
 
+    #[cfg(test)]
+    fn play_resolving(
+        &self,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+        lookup: impl Fn(&Resolver, &str, Want, &AtomicBool) -> Result<StreamTrack> + Send + 'static,
+    ) -> Result<StreamQuality> {
+        self.play_with_lookup(
+            track,
+            pref,
+            start_ms,
+            move |resolver, id, pref, abandoned| {
+                lookup_with_fallback(id, pref, abandoned, |want| {
+                    lookup(resolver, id, want, abandoned)
+                })
+            },
+        )
+    }
+
     /// `prefetch` with the catalog lookup injected.
     #[cfg(test)]
     fn prefetch_with(
         &self,
         upcoming: &[Track],
-        want: Want,
-        resolve: impl Fn(&str, Want) -> Result<StreamTrack> + Send + 'static,
+        pref: PlaybackPref,
+        resolve: impl Fn(&str, PlaybackPref) -> Result<StreamTrack> + Send + 'static,
     ) -> Result<()> {
         let claim = self.claim_prefetch();
-        self.spawn_prefetch(claim, upcoming, want, resolve)
+        self.spawn_prefetch(claim, upcoming, pref, resolve)
     }
 
     /// Supersedes every earlier prefetch: only the newest one stores its tracks.
@@ -1440,8 +1593,8 @@ impl NativePlayback {
         &self,
         claim: u64,
         upcoming: &[Track],
-        want: Want,
-        resolve: impl Fn(&str, Want) -> Result<StreamTrack> + Send + 'static,
+        pref: PlaybackPref,
+        resolve: impl Fn(&str, PlaybackPref) -> Result<StreamTrack> + Send + 'static,
     ) -> Result<()> {
         let ids: Vec<String> = upcoming
             .iter()
@@ -1457,16 +1610,16 @@ impl NativePlayback {
             cache.next = ids.first().cloned();
             cache
                 .tracks
-                .retain(|(id, quality), _| *quality == want && ids.contains(id));
+                .retain(|(id, quality), _| *quality == pref && ids.contains(id));
             if cache
                 .head
                 .as_ref()
-                .is_some_and(|h| cache.next.as_ref() != Some(&h.id) || h.desired != want)
+                .is_some_and(|h| cache.next.as_ref() != Some(&h.id) || h.desired != pref)
             {
                 cache.head = None;
             }
             ids.iter()
-                .any(|id| !cache.tracks.contains_key(&(id.clone(), want)))
+                .any(|id| !cache.tracks.contains_key(&(id.clone(), pref)))
         };
         self.monitor_wake.notify();
         if !needs_work {
@@ -1477,7 +1630,7 @@ impl NativePlayback {
             .name("lyra-prefetch".into())
             .spawn(move || {
                 for id in ids {
-                    let key = (id.clone(), want);
+                    let key = (id.clone(), pref);
                     let cache = lock(&resolved);
                     if cache.generation != claim {
                         return;
@@ -1486,7 +1639,7 @@ impl NativePlayback {
                         continue;
                     }
                     drop(cache);
-                    match resolve(&id, want) {
+                    match resolve(&id, pref) {
                         Ok(t) => {
                             // A skip can consume this result while later lookups are
                             // still on the network. Never put consumed tracks back.
@@ -1519,8 +1672,8 @@ impl NativePlayback {
 }
 
 impl Playback for NativePlayback {
-    fn play(&self, track: &Track, quality: QualityPref, start_ms: u64) -> Result<StreamQuality> {
-        self.play_resolving(track, quality, start_ms, Resolver::lookup)
+    fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
+        self.play_with_lookup(track, pref, start_ms, Resolver::lookup_pref)
     }
 
     fn pause(&self) -> Result<()> {
@@ -1568,7 +1721,7 @@ impl Playback for NativePlayback {
         lock(&self.state).status_checked()
     }
 
-    fn prefetch(&self, upcoming: &[Track], quality: QualityPref) -> Result<()> {
+    fn prefetch(&self, upcoming: &[Track], pref: PlaybackPref) -> Result<()> {
         // Claim before reading the tokens, so changing them later supersedes this prefetch.
         let claim = self.claim_prefetch();
         let Ok((dev, mut_, storefront)) = self.tokens() else {
@@ -1576,11 +1729,12 @@ impl Playback for NativePlayback {
         };
         let agent = self.agent.clone();
         let account = self.account_opt();
-        self.spawn_prefetch(claim, upcoming, want_for(quality), move |id, want| {
+        let wants = wants_for(pref);
+        self.spawn_prefetch(claim, upcoming, pref, move |id, _| {
             if let Some(track) = downloads::pinned_track(id)? {
                 return Ok(track);
             }
-            resolve_track(&agent, &dev, &mut_, &storefront, id, want, |song_id| {
+            resolve_track_fallbacks(&agent, &dev, &mut_, &storefront, id, &wants, |song_id| {
                 account.as_ref()?.fairplay()?.hls_url(song_id)
             })
         })
@@ -1697,6 +1851,9 @@ mod tests {
     const END: u64 = 130_000;
     const LOSSLESS: Want = Want::Alac { hi_res: false };
     const HIRES: Want = Want::Alac { hi_res: true };
+    const HIGH_PREF: PlaybackPref = PlaybackPref::new(QualityPref::High, false);
+    const LOSSLESS_PREF: PlaybackPref = PlaybackPref::new(QualityPref::Lossless, false);
+    const HIRES_PREF: PlaybackPref = PlaybackPref::new(QualityPref::HiResLossless, false);
 
     fn playback() -> NativePlayback {
         NativePlayback::with_account(None)
@@ -1748,7 +1905,7 @@ mod tests {
         t
     }
 
-    fn cached(pb: &NativePlayback) -> Vec<(String, Want)> {
+    fn cached(pb: &NativePlayback) -> Vec<(String, PlaybackPref)> {
         let mut keys: Vec<_> = lock(&pb.resolved).tracks.keys().cloned().collect();
         keys.sort_by(|a, b| a.0.cmp(&b.0));
         keys
@@ -1801,6 +1958,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn atmos_falls_back_through_preferred_stereo_quality_then_aac() {
+        let playback = NativePlayback::with_account(None);
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let seen = tried.clone();
+        let pref = PlaybackPref::new(QualityPref::HiResLossless, true);
+        let result = playback.play_resolving(&song(), pref, 130_000, move |_, _, want, _| {
+            lock(&seen).push(want);
+            match want {
+                Want::Aac => Ok(resolved_track()),
+                _ => Err(Error::Engine("missing".into())),
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            *lock(&tried),
+            vec![Want::Atmos, Want::Alac { hi_res: true }, Want::Aac]
+        );
+    }
+
+    #[test]
+    fn atmos_falls_back_directly_to_aac_when_stereo_quality_is_high() {
+        let playback = NativePlayback::with_account(None);
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let seen = tried.clone();
+        let pref = PlaybackPref::new(QualityPref::High, true);
+        let result = playback.play_resolving(&song(), pref, 130_000, move |_, _, want, _| {
+            lock(&seen).push(want);
+            match want {
+                Want::Aac => Ok(resolved_track()),
+                _ => Err(Error::Engine("no atmos".into())),
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(*lock(&tried), vec![Want::Atmos, Want::Aac]);
+    }
+
+    #[test]
+    fn unauthorized_or_missing_atmos_does_not_retry() {
+        for err in [
+            Error::Unauthorized,
+            stream_err(lyra_stream::Error::SongUnavailable("removed".into())),
+        ] {
+            let playback = NativePlayback::with_account(None);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = calls.clone();
+            let pref = PlaybackPref::new(QualityPref::Lossless, true);
+            let err_is_auth = matches!(err, Error::Unauthorized);
+            let result = playback.play_resolving(&song(), pref, 130_000, move |_, _, want, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(want, Want::Atmos);
+                if err_is_auth {
+                    Err(Error::Unauthorized)
+                } else {
+                    Err(Error::SongUnavailable)
+                }
+            });
+            if err_is_auth {
+                assert!(matches!(result, Err(Error::Unauthorized)));
+            } else {
+                assert!(matches!(result, Err(Error::SongUnavailable)));
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
     fn signed_out_playback() -> (NativePlayback, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "lyra-player-test-{}-{:?}",
@@ -1832,16 +2055,15 @@ mod tests {
             wait_finished(&self.alive);
         }
     }
-
     fn gated_resolve() -> (
-        impl Fn(&str, Want) -> Result<StreamTrack> + Send + 'static,
+        impl Fn(&str, PlaybackPref) -> Result<StreamTrack> + Send + 'static,
         Gate,
     ) {
         let (started_tx, started) = mpsc::channel();
         let (release, release_rx) = mpsc::channel::<()>();
         let alive = Arc::new(());
         let held = alive.clone();
-        let resolve = move |_: &str, _: Want| {
+        let resolve = move |_: &str, _: PlaybackPref| {
             let _held = &held;
             let _ = started_tx.send(());
             let _ = release_rx.recv();
@@ -1867,9 +2089,9 @@ mod tests {
         thread::spawn(move || {
             let _ = done_tx.send(p.play_resolving(
                 &song(),
-                QualityPref::High,
+                HIGH_PREF,
                 start_ms,
-                move |_, id, want, _| resolve(id, want),
+                move |_, id, _, _| resolve(id, HIGH_PREF),
             ));
         });
         gate.started.recv_timeout(PROMPT).expect("resolve started");
@@ -1881,7 +2103,7 @@ mod tests {
         let pb = Arc::new(playback());
         let p = pb.clone();
         // Opening past the end exercises the handoff without FairPlay or PipeWire.
-        let result = pb.play_resolving(&song(), QualityPref::High, 130_000, move |_, _, _, _| {
+        let result = pb.play_resolving(&song(), HIGH_PREF, 130_000, move |_, _, _, _| {
             assert_eq!(p.status().unwrap().state, PlayerState::Loading);
             p.pause().unwrap();
             assert_eq!(p.status().unwrap().state, PlayerState::Paused);
@@ -1912,7 +2134,7 @@ mod tests {
                 id: "i.upload".into(),
                 ..song()
             };
-            player.play_resolving(&upload, QualityPref::High, 0, move |_, id, _, _| {
+            player.play_resolving(&upload, HIGH_PREF, 0, move |_, id, _, _| {
                 let mut track = resolved_track();
                 track.song.id = id.to_owned();
                 track.variant = Selected::File { url: url.clone() };
@@ -1948,7 +2170,7 @@ mod tests {
         let pb = playback();
         let fail = |_: &Resolver, _: &str, _: Want, _: &AtomicBool| Err(Error::Engine("x".into()));
         assert!(
-            pb.play_resolving(&Track::default(), QualityPref::High, 0, fail)
+            pb.play_resolving(&Track::default(), HIGH_PREF, 0, fail)
                 .is_err()
         );
         assert_eq!(pb.status().unwrap().state, PlayerState::Idle);
@@ -1959,16 +2181,11 @@ mod tests {
         let pb = playback();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
-        let res = pb.play_resolving(
-            &song(),
-            QualityPref::HiResLossless,
-            END,
-            move |_, _, w, _| {
-                seen.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(w, HIRES);
-                Err(Error::Unauthorized)
-            },
-        );
+        let res = pb.play_resolving(&song(), HIRES_PREF, END, move |_, _, w, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(w, HIRES);
+            Err(Error::Unauthorized)
+        });
         assert!(matches!(res, Err(Error::Unauthorized)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -1976,7 +2193,7 @@ mod tests {
     #[test]
     fn missing_catalog_song_does_not_retry_as_aac() {
         let pb = playback();
-        let res = pb.play_resolving(&song(), QualityPref::Lossless, 0, |_, _, want, _| {
+        let res = pb.play_resolving(&song(), LOSSLESS_PREF, 0, |_, _, want, _| {
             assert_ne!(want, Want::Aac);
             Err(stream_err(lyra_stream::Error::SongUnavailable("x".into())))
         });
@@ -1988,26 +2205,21 @@ mod tests {
         let pb = playback();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
-        let res = pb.play_resolving(
-            &song(),
-            QualityPref::HiResLossless,
-            END,
-            move |_, _, w, _| {
-                seen.fetch_add(1, Ordering::SeqCst);
-                if w == Want::Aac {
-                    Ok(resolved_track())
-                } else {
-                    Err(Error::Engine("no lossless version".into()))
-                }
-            },
-        );
+        let res = pb.play_resolving(&song(), HIRES_PREF, END, move |_, _, w, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            if w == Want::Aac {
+                Ok(resolved_track())
+            } else {
+                Err(Error::Engine("no lossless version".into()))
+            }
+        });
         assert!(res.is_ok() && calls.load(Ordering::SeqCst) == 2);
     }
 
     #[test]
     fn signed_out_account_points_to_apple_id_sign_in() {
         let (pb, dir) = signed_out_playback();
-        let res = pb.play_resolving(&song(), QualityPref::High, 0, ok_track);
+        let res = pb.play_resolving(&song(), HIGH_PREF, 0, ok_track);
         let _ = std::fs::remove_dir_all(&dir);
         match res {
             Err(Error::Other(msg)) => assert!(msg.contains("Apple ID in Settings"), "{msg}"),
@@ -2021,6 +2233,21 @@ mod tests {
         assert_eq!(want_for(QualityPref::High), Want::Aac);
         assert_eq!(want_for(QualityPref::Lossless), LOSSLESS);
         assert_eq!(want_for(QualityPref::HiResLossless), HIRES);
+        assert_eq!(wants_for(HIGH_PREF), vec![Want::Aac]);
+        assert_eq!(wants_for(LOSSLESS_PREF), vec![LOSSLESS, Want::Aac]);
+        assert_eq!(wants_for(HIRES_PREF), vec![HIRES, Want::Aac]);
+        assert_eq!(
+            wants_for(PlaybackPref::new(QualityPref::High, true)),
+            vec![Want::Atmos, Want::Aac]
+        );
+        assert_eq!(
+            wants_for(PlaybackPref::new(QualityPref::Lossless, true)),
+            vec![Want::Atmos, LOSSLESS, Want::Aac]
+        );
+        assert_eq!(
+            wants_for(PlaybackPref::new(QualityPref::HiResLossless, true)),
+            vec![Want::Atmos, HIRES, Want::Aac]
+        );
     }
 
     #[test]
@@ -2059,7 +2286,7 @@ mod tests {
         let quality = track_quality(&track);
         let mut state = PlaybackState::Opening(Opening {
             id: "1".into(),
-            renditions: Renditions::new(HIRES, HIRES, track),
+            renditions: Renditions::new(HIRES_PREF, HIRES, track),
             offset: Duration::from_secs(42),
             quality,
             duration: Duration::from_secs(120),
@@ -2080,22 +2307,22 @@ mod tests {
     fn previous_and_repeat_reuse_both_prefetched_and_fresh_tracks() {
         let pb = playback();
         let tracks = queue(&["a", "b"]);
-        let pref = ("a".into(), Want::Aac);
+        let pref = ("a".into(), HIGH_PREF);
         lock(&pb.resolved).tracks.insert(pref, resolved_track());
-        pb.play(&tracks[0], QualityPref::High, END).unwrap();
+        pb.play(&tracks[0], HIGH_PREF, END).unwrap();
         assert!(cached(&pb).is_empty());
-        pb.play_resolving(&tracks[1], QualityPref::High, END, ok_track)
+        pb.play_resolving(&tracks[1], HIGH_PREF, END, ok_track)
             .unwrap();
-        pb.prefetch_with(&[], Want::Aac, |_, _| unreachable!())
+        pb.prefetch_with(&[], HIGH_PREF, |_, _| unreachable!())
             .unwrap();
         for i in [0, 0, 1] {
             let no_net = |_: &Resolver, _: &str, _: Want, _: &AtomicBool| panic!("unexpected");
-            pb.play_resolving(&tracks[i], QualityPref::High, END, no_net)
+            pb.play_resolving(&tracks[i], HIGH_PREF, END, no_net)
                 .unwrap();
         }
         let (_, hit) = pb
             .resolver()
-            .resolve("a", HIRES, || Ok(resolved_track()))
+            .resolve("a", HIRES_PREF, || Ok(resolved_track()))
             .unwrap();
         assert!(!hit, "another quality needs its own lookup");
     }
@@ -2104,7 +2331,7 @@ mod tests {
     fn recent_tracks_expire_before_the_first_url_and_never_extend_the_fallback_ttl() {
         let mut recent = Recent::default();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
-        let key = ("a".to_owned(), Want::Aac);
+        let key = ("a".to_owned(), HIGH_PREF);
         let mut track = resolved_track();
         let at = |s| now + Duration::from_secs(s);
         recent.insert(key.clone(), &track, now);
@@ -2126,7 +2353,7 @@ mod tests {
     fn recent_tracks_evict_the_least_recently_used_and_skip_pins() {
         let mut recent = Recent::default();
         let now = SystemTime::now();
-        let key = |i: usize| (i.to_string(), Want::Aac);
+        let key = |i: usize| (i.to_string(), HIGH_PREF);
         let mut track = resolved_track();
         for i in 0..8 {
             recent.insert(key(i), &track, now);
@@ -2145,7 +2372,7 @@ mod tests {
         let seed = || {
             let r = pb.resolver();
             assert!(
-                !r.resolve("a", Want::Aac, || Ok(resolved_track()))
+                !r.resolve("a", HIGH_PREF, || Ok(resolved_track()))
                     .unwrap()
                     .1
             );
@@ -2155,14 +2382,14 @@ mod tests {
         pb.drm_sign_out().unwrap();
         assert!(old.recent().is_err());
         let old = seed();
-        let res = old.resolve("b", Want::Aac, || {
+        let res = old.resolve("b", HIGH_PREF, || {
             pb.set_credentials(&creds("new"))?;
             Ok(resolved_track())
         });
         assert!(matches!(res, Err(Error::Unauthorized)));
         let new = seed();
         assert!(
-            !new.resolve("b", Want::Aac, || Ok(resolved_track()))
+            !new.resolve("b", HIGH_PREF, || Ok(resolved_track()))
                 .unwrap()
                 .1
         );
@@ -2176,11 +2403,11 @@ mod tests {
             let pb = playback();
             let resolver = pb.resolver();
             let (track, _) = resolver
-                .resolve("a", HIRES, || Ok(resolved_track()))
+                .resolve("a", HIRES_PREF, || Ok(resolved_track()))
                 .unwrap();
             let mut attempts = 0;
-            let lookup = move |r: &Resolver, id: &str, q: Want, _: &AtomicBool| {
-                assert_eq!((id, q), ("a", HIRES));
+            let lookup = move |r: &Resolver, id: &str, q: PlaybackPref, _: &AtomicBool| {
+                assert_eq!((id, q), ("a", HIRES_PREF));
                 assert!(
                     r.recent()?
                         .get(&(id.into(), q), SystemTime::now())
@@ -2192,7 +2419,7 @@ mod tests {
             };
             let result = open_with_refresh(
                 "a",
-                Renditions::new(HIRES, HIRES, track),
+                Renditions::new(HIRES_PREF, HIRES, track),
                 Some(resolver),
                 None,
                 || false,
@@ -2208,7 +2435,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(attempts, if status == 500 { 1 } else { 2 });
-            let hit = lock(&pb.recent).get(&("a".into(), HIRES), SystemTime::now());
+            let hit = lock(&pb.recent).get(&("a".into(), HIRES_PREF), SystemTime::now());
             match status {
                 410 => assert!(result.is_err() && hit.is_none()),
                 500 => assert!(result.is_err() && hit.is_some()),
@@ -2225,9 +2452,8 @@ mod tests {
         let pb = playback();
         lock(&pb.resolved)
             .tracks
-            .insert(("1".into(), LOSSLESS), resolved_track());
-        pb.play(&queue(&["1"])[0], QualityPref::Lossless, END)
-            .unwrap();
+            .insert(("1".into(), LOSSLESS_PREF), resolved_track());
+        pb.play(&queue(&["1"])[0], LOSSLESS_PREF, END).unwrap();
         assert_st(&pb, PlayerState::Ended, 120);
         pb.pause().unwrap();
         pb.seek(120_000).unwrap();
@@ -2253,7 +2479,7 @@ mod tests {
         let pb = Arc::new(playback());
         let (slow, old_play) = slow_play(&pb, 0);
         let p = pb.clone();
-        let newer = within(move || p.play_resolving(&song(), QualityPref::High, END, ok_track));
+        let newer = within(move || p.play_resolving(&song(), HIGH_PREF, END, ok_track));
         assert!(matches!(newer, Some(Ok(_))));
         assert_eq!(pb.status().unwrap().state, PlayerState::Ended);
         assert!(matches!(old_play.recv_timeout(PROMPT), Ok(Ok(_))));
@@ -2310,19 +2536,19 @@ mod tests {
     fn a_skip_can_use_the_first_track_while_the_second_is_resolving() {
         let pb = playback();
         let (slow, gate) = gated_resolve();
-        pb.prefetch_with(&queue(&["a", "b"]), Want::Aac, move |id, want| {
+        pb.prefetch_with(&queue(&["a", "b"]), HIGH_PREF, move |id, pref| {
             if id == "a" {
                 Ok(resolved_track())
             } else {
-                slow(id, want)
+                slow(id, pref)
             }
         })
         .unwrap();
         gate.started.recv_timeout(PROMPT).unwrap();
-        let k = ("a".into(), Want::Aac);
+        let k = ("a".into(), HIGH_PREF);
         assert!(lock(&pb.resolved).tracks.remove(&k).is_some());
         gate.finish();
-        assert_eq!(cached(&pb), [("b".into(), Want::Aac)]);
+        assert_eq!(cached(&pb), [("b".into(), HIGH_PREF)]);
     }
 
     #[test]
@@ -2331,11 +2557,11 @@ mod tests {
             next: Some("a".into()),
             ..Default::default()
         };
-        let next = |c: &Prefetched, g| prebuffer::next_to_buffer(c, Want::Aac, g);
+        let next = |c: &Prefetched, g| prebuffer::next_to_buffer(c, HIGH_PREF, g);
         assert!(next(&cache, None).is_none());
         cache
             .tracks
-            .insert(("a".into(), Want::Aac), resolved_track());
+            .insert(("a".into(), HIGH_PREF), resolved_track());
         let (generation, id, _) = next(&cache, None).unwrap();
         assert_eq!(id, "a");
         assert!(next(&cache, Some(generation)).is_none());
@@ -2343,7 +2569,7 @@ mod tests {
         cache.next = Some("b".into());
         cache
             .tracks
-            .insert(("b".into(), Want::Aac), resolved_track());
+            .insert(("b".into(), HIGH_PREF), resolved_track());
         assert_eq!(next(&cache, Some(generation)).unwrap().1, "b");
     }
 
@@ -2364,7 +2590,7 @@ mod tests {
         let resolver = playback().resolver();
         *lock(&resolver.resolved) = Prefetched {
             next: Some(next.song.id.clone()),
-            tracks: [((next.song.id.clone(), Want::Aac), next)].into(),
+            tracks: [((next.song.id.clone(), HIGH_PREF), next)].into(),
             ..Default::default()
         };
         let task = Prebuffer {
@@ -2373,7 +2599,7 @@ mod tests {
             live: Arc::new(Mutex::new(Live {
                 want: Want::Aac,
                 quality: track_quality(&upload),
-                renditions: Renditions::new(Want::Aac, Want::Aac, upload),
+                renditions: Renditions::new(HIGH_PREF, Want::Aac, upload),
                 download: None,
             })),
             decoded: decoder.handoff(),
@@ -2384,7 +2610,7 @@ mod tests {
         assert!(task.prepare_next(&mut attempted) && attempted.is_none());
         decoder.next_block().unwrap().unwrap();
         assert!(!task.prepare_next(&mut attempted));
-        let mut head = prebuffer::take_head(&task.resolver.resolved, "1", Want::Aac).unwrap();
+        let mut head = prebuffer::take_head(&task.resolver.resolved, "1", HIGH_PREF).unwrap();
         wait_until("local file head ready", || head.init_ready());
         let mut bytes = [0; 8];
         head.download.read_exact(&mut bytes).unwrap();
@@ -2403,16 +2629,16 @@ mod tests {
         let prefetched = Mutex::new(Prefetched {
             head: Some(prebuffer::Head {
                 id: "1".into(),
-                desired: Want::Aac,
+                desired: HIGH_PREF,
                 want: Want::Aac,
-                renditions: Renditions::new(Want::Aac, Want::Aac, track.clone()),
+                renditions: Renditions::new(HIGH_PREF, Want::Aac, track.clone()),
                 track,
                 download: dl,
                 warmup: Some(Cancel::keys(keys.clone())),
             }),
             ..Default::default()
         });
-        let head = prebuffer::take_head(&prefetched, "1", Want::Aac).unwrap();
+        let head = prebuffer::take_head(&prefetched, "1", HIGH_PREF).unwrap();
         wait_until("init range buffered", || head.init_ready());
         assert!(!keys.is_cancelled());
         drop(head);
@@ -2423,9 +2649,9 @@ mod tests {
     fn late_prefetch_claim_cannot_change_the_next_track() {
         let pb = playback();
         let old = pb.claim_prefetch();
-        let ok = |_: &str, _: Want| Ok(resolved_track());
-        pb.prefetch_with(&queue(&["new"]), Want::Aac, ok).unwrap();
-        pb.spawn_prefetch(old, &queue(&["old"]), Want::Aac, |_, _| unreachable!())
+        let ok = |_: &str, _: PlaybackPref| Ok(resolved_track());
+        pb.prefetch_with(&queue(&["new"]), HIGH_PREF, ok).unwrap();
+        pb.spawn_prefetch(old, &queue(&["old"]), HIGH_PREF, |_, _| unreachable!())
             .unwrap();
         assert_eq!(lock(&pb.resolved).next.as_deref(), Some("new"));
     }
@@ -2434,7 +2660,7 @@ mod tests {
     fn prefetch_finishing_after_sign_out_leaves_the_cache_empty() {
         let pb = playback();
         let (resolve, gate) = gated_resolve();
-        pb.prefetch_with(&queue(&["a"]), Want::Aac, resolve)
+        pb.prefetch_with(&queue(&["a"]), HIGH_PREF, resolve)
             .unwrap();
         gate.started.recv_timeout(PROMPT).unwrap();
         pb.forget_resolved();
@@ -2447,7 +2673,7 @@ mod tests {
         let pb = playback();
         pb.set_credentials(&creds("old account")).unwrap();
         let (resolve, gate) = gated_resolve();
-        pb.prefetch_with(&queue(&["a"]), Want::Aac, resolve)
+        pb.prefetch_with(&queue(&["a"]), HIGH_PREF, resolve)
             .unwrap();
         gate.started.recv_timeout(PROMPT).unwrap();
         pb.set_credentials(&creds("new account")).unwrap();
@@ -2460,27 +2686,27 @@ mod tests {
         let pb = playback();
         let c = creds("mut");
         pb.set_credentials(&c).unwrap();
-        let k = ("a".into(), Want::Aac);
+        let k = ("a".into(), HIGH_PREF);
         lock(&pb.resolved).tracks.insert(k, resolved_track());
         pb.set_credentials(&c).unwrap();
-        assert_eq!(cached(&pb), [("a".to_owned(), Want::Aac)]);
+        assert_eq!(cached(&pb), [("a".to_owned(), HIGH_PREF)]);
     }
 
     #[test]
     fn newer_prefetch_wins_over_an_older_one() {
         let pb = playback();
         let (slow, gate) = gated_resolve();
-        pb.prefetch_with(&queue(&["a"]), Want::Aac, slow).unwrap();
+        pb.prefetch_with(&queue(&["a"]), HIGH_PREF, slow).unwrap();
         gate.started.recv_timeout(PROMPT).unwrap();
         let new_alive = Arc::new(());
         let held = new_alive.clone();
-        pb.prefetch_with(&queue(&["b"]), LOSSLESS, move |_, _| {
+        pb.prefetch_with(&queue(&["b"]), LOSSLESS_PREF, move |_, _| {
             let _held = &held;
             Ok(resolved_track())
         })
         .unwrap();
         wait_finished(&new_alive);
-        let newer = [("b".to_owned(), LOSSLESS)];
+        let newer = [("b".to_owned(), LOSSLESS_PREF)];
         assert_eq!(cached(&pb), newer);
         gate.finish();
         assert_eq!(cached(&pb), newer);
@@ -2501,12 +2727,13 @@ mod tests {
             ..Output::default()
         };
         release.send(()).unwrap();
-        apply_devices(check.wait(|| false).as_deref(), &mut output);
+        check.wait(|| false).apply(&mut output);
         assert!(output.target.is_none());
 
         output.target = Some("sink.dac".into());
-        let unknown = DeviceCheck::spawn(None, || None).wait(|| false);
-        apply_devices(unknown.as_deref(), &mut output);
+        DeviceCheck::spawn(None, || None)
+            .wait(|| false)
+            .apply(&mut output);
         assert_eq!(output.target.as_deref(), Some("sink.dac"));
     }
 
@@ -2535,6 +2762,8 @@ mod tests {
             is_default,
             kind,
             available,
+            channels: 2,
+            surround_rear_51: true,
         };
         let raw = vec![
             sink("sink.speakers", "Speaker", K::Speaker, true, true),
@@ -2570,7 +2799,7 @@ mod tests {
             bitrate_kbps: 256,
         });
         let aac_copy = aac_track.clone();
-        pb.play_resolving(&song(), QualityPref::Lossless, END, move |_, _, w, _| {
+        pb.play_resolving(&song(), LOSSLESS_PREF, END, move |_, _, w, _| {
             seen.fetch_add(1, Ordering::SeqCst);
             if w == Want::Aac {
                 Ok(aac_copy.clone())
@@ -2581,9 +2810,9 @@ mod tests {
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let no_net = |_: &Resolver, _: &str, _: Want, _: &AtomicBool| panic!("should hit cache");
-        pb.play_resolving(&song(), QualityPref::Lossless, END, no_net)
+        pb.play_resolving(&song(), LOSSLESS_PREF, END, no_net)
             .unwrap();
-        assert_eq!(actual_want(&aac_track, LOSSLESS), Want::Aac);
+        assert_eq!(track_want(&aac_track, LOSSLESS_PREF), Want::Aac);
     }
 
     #[test]
@@ -2613,5 +2842,131 @@ mod tests {
         assert!(waiter.join().unwrap().is_none());
         assert!(t_cancel.elapsed() < Duration::from_millis(200));
         let _ = release.send(());
+    }
+
+    #[test]
+    fn checked_devices_selects_atmos_layout_and_surround_positions_for_active_sink() {
+        let mk = |name: &str,
+                  kind: lyra_audio::DeviceKind,
+                  channels: u8,
+                  surround_rear_51: bool,
+                  is_default: bool| {
+            lyra_audio::OutputDevice {
+                node_name: name.into(),
+                description: name.into(),
+                is_default,
+                kind,
+                available: true,
+                channels,
+                surround_rear_51,
+            }
+        };
+        let checked = CheckedDevices(Some(vec![
+            mk(
+                "sink.stereo",
+                lyra_audio::DeviceKind::Speaker,
+                2,
+                true,
+                true,
+            ),
+            mk(
+                "sink.headphones",
+                lyra_audio::DeviceKind::Headphones,
+                2,
+                true,
+                false,
+            ),
+            mk(
+                "sink.bluetooth",
+                lyra_audio::DeviceKind::Bluetooth,
+                2,
+                true,
+                false,
+            ),
+            mk("sink.usb", lyra_audio::DeviceKind::Usb, 2, true, false),
+            mk(
+                "sink.avr51",
+                lyra_audio::DeviceKind::Display,
+                6,
+                false,
+                false,
+            ),
+            mk(
+                "sink.avr71",
+                lyra_audio::DeviceKind::Display,
+                8,
+                true,
+                false,
+            ),
+        ]));
+        // Auto: binaural on headphones, Bluetooth & USB DACs, stereo on speakers, discrete on 5.1/7.1.
+        assert_eq!(
+            checked.atmos_layout(None, SpatialMode::Auto),
+            ChannelLayout::Stereo
+        );
+        assert_eq!(
+            checked.atmos_layout(Some("sink.headphones"), SpatialMode::Auto),
+            ChannelLayout::Binaural
+        );
+        assert_eq!(
+            checked.atmos_layout(Some("sink.bluetooth"), SpatialMode::Auto),
+            ChannelLayout::Binaural
+        );
+        assert_eq!(
+            checked.atmos_layout(Some("sink.usb"), SpatialMode::Auto),
+            ChannelLayout::Binaural
+        );
+        assert_eq!(
+            checked.atmos_layout(Some("sink.avr51"), SpatialMode::Auto),
+            ChannelLayout::Surround51
+        );
+        assert_eq!(
+            checked.atmos_layout(Some("sink.avr71"), SpatialMode::Auto),
+            ChannelLayout::Surround71
+        );
+        assert_eq!(
+            checked.atmos_layout(Some("sink.gone"), SpatialMode::Auto),
+            ChannelLayout::Stereo
+        );
+        // On forces binaural on 2ch speakers, but keeps discrete surround on 5.1/7.1.
+        assert_eq!(
+            checked.atmos_layout(None, SpatialMode::On),
+            ChannelLayout::Binaural
+        );
+        assert_eq!(
+            checked.atmos_layout(Some("sink.avr51"), SpatialMode::On),
+            ChannelLayout::Surround51
+        );
+        // Off uses plain stereo downmix even on headphones.
+        assert_eq!(
+            checked.atmos_layout(Some("sink.headphones"), SpatialMode::Off),
+            ChannelLayout::Stereo
+        );
+        // Unknown device list honors SpatialMode::On.
+        assert_eq!(
+            CheckedDevices(None).atmos_layout(None, SpatialMode::On),
+            ChannelLayout::Binaural
+        );
+        assert_eq!(
+            CheckedDevices(None).atmos_layout(None, SpatialMode::Auto),
+            ChannelLayout::Stereo
+        );
+
+        let mut out = Output {
+            target: Some("sink.avr51".into()),
+            ..Output::default()
+        };
+        checked.apply(&mut out);
+        assert_eq!(out.target.as_deref(), Some("sink.avr51"));
+        assert!(!out.surround_rear_51);
+
+        let mut out_missing = Output {
+            target: Some("sink.gone".into()),
+            surround_rear_51: false,
+            ..Output::default()
+        };
+        checked.apply(&mut out_missing);
+        assert!(out_missing.target.is_none());
+        assert!(out_missing.surround_rear_51);
     }
 }

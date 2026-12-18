@@ -1,6 +1,6 @@
 //! Settings page: Apple Music account, audio quality, playback, appearance, and desktop integration.
 
-use lyra_core::QualityPref;
+use lyra_core::{QualityPref, SpatialMode};
 use rune::{Color, El, col, el, row, secret_input, text_input};
 
 use super::pages::page_header;
@@ -496,21 +496,65 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
             list = list.child(el().w_full().px(10.0).child(kit::divider_subtle(t)));
         }
     }
-    kit::surface_card("quality", t)
+    let mut c = kit::surface_card("quality", t)
         .child(card_head(
             "Audio quality",
             "Streaming format for playback. Changing this restarts the current track at the same position.",
             t,
         ))
         .child(list)
-        .child_opt(s.quality.as_ref().map(|q| {
-            row()
-                .gap(8.0)
-                .center_y()
-                .pt(2.0)
-                .child(kit::label("Now streaming:", theme::SMALL, t.text3))
-                .child(kit::stream_readout("q-now", q, t.text2))
-        }))
+        .child(kit::divider_subtle(t))
+        .child(toggle_row(
+            "dolby-atmos-switch",
+            "Dolby Atmos",
+            "Play Dolby Atmos when available. Tracks without Atmos use the quality above, and multichannel outputs receive surround audio.",
+            s.dolby_atmos,
+            t,
+            Lyra::toggle_dolby_atmos,
+        ));
+    if s.dolby_atmos {
+        let spatial = segmented_choice(
+            "spatial-audio",
+            s.spatial_audio,
+            [
+                (SpatialMode::Auto, "Auto"),
+                (SpatialMode::On, "On"),
+                (SpatialMode::Off, "Off"),
+            ],
+            180.0,
+            t,
+            |s, mode, _| s.set_spatial_audio(mode),
+        );
+        c = c
+            .child(kit::divider_subtle(t).key("spatial-audio-sep"))
+            .child(
+                row()
+                    .key("spatial-audio-row")
+                    .w_full()
+                    .center_y()
+                    .gap(14.0)
+                    .child(
+                        flex_col()
+                            .gap(2.0)
+                            .child(kit::label("Headphone Spatial Audio", theme::BODY, t.text))
+                            .child(kit::label_wrap(
+                                "Virtual 7.1.4 binaural HRTF on 2-channel outputs. Auto enables it on headphones, Bluetooth, and USB DACs.",
+                                theme::SMALL,
+                                t.text3,
+                            )),
+                    )
+                    .child(spatial),
+            );
+    }
+    c.child_opt(s.quality.as_ref().map(|q| {
+        row()
+            .key("q-now-row")
+            .gap(8.0)
+            .center_y()
+            .pt(2.0)
+            .child(kit::label("Now streaming:", theme::SMALL, t.text3))
+            .child(kit::stream_readout("q-now", q, t.text2))
+    }))
 }
 
 fn account_card(s: &Lyra, w: f32, t: Theme) -> El {

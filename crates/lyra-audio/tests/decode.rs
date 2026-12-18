@@ -11,7 +11,8 @@ fn verify(rate: u32, bits: u32) {
         decoder.format(),
         Format {
             codec: "alac",
-            rate
+            rate,
+            channels: 2,
         }
     );
     let mut i = 0;

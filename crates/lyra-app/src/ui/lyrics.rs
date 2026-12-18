@@ -1088,17 +1088,18 @@ mod tests {
             lines,
         };
         let style = theme::LYRIC;
-        let t0 = std::time::Instant::now();
         let first = line_heights(&ly, style, 420.0, 24.0);
-        let cold = t0.elapsed();
-        let t1 = std::time::Instant::now();
         for _ in 0..30 {
-            assert_eq!(line_heights(&ly, style, 420.0, 24.0), first);
+            let cached = line_heights(&ly, style, 420.0, 24.0);
+            assert!(
+                Arc::ptr_eq(&cached, &first),
+                "identical column measurement must reuse the cached Arc<[f32]>"
+            );
         }
-        let warm = t1.elapsed();
+        let resized = line_heights(&ly, style, 480.0, 24.0);
         assert!(
-            warm < cold || warm.as_millis() < 40,
-            "cached {warm:?}, cold {cold:?}"
+            !Arc::ptr_eq(&resized, &first),
+            "different width must compute a separate column layout"
         );
     }
 

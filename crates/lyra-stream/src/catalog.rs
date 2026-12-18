@@ -29,6 +29,10 @@ impl Song {
         self.has_trait("hi-res-lossless")
     }
 
+    pub fn atmos(&self) -> bool {
+        self.has_trait("atmos") || self.has_trait("spatial") || self.has_trait("dolby-atmos")
+    }
+
     fn has_trait(&self, name: &str) -> bool {
         self.audio_traits.iter().any(|t| t == name)
     }
@@ -221,6 +225,10 @@ mod tests {
         assert!(with(&["lossless"]).lossless() && !with(&["lossless"]).hi_res());
         assert!(with(&["hi-res-lossless"]).lossless() && with(&["hi-res-lossless"]).hi_res());
         assert!(!with(&["lossy-stereo", "atmos"]).lossless());
+        assert!(with(&["lossy-stereo", "atmos"]).atmos());
+        assert!(with(&["spatial"]).atmos());
+        assert!(with(&["dolby-atmos"]).atmos());
+        assert!(!with(&["lossless"]).atmos());
         assert!(!with(&[]).lossless());
     }
 

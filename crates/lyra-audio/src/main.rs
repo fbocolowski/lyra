@@ -1,4 +1,4 @@
-use lyra_audio::{Decoder, Output, Player};
+use lyra_audio::{ChannelLayout, Decoder, Output, Player};
 use lyra_stream::stream::Want;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -6,15 +6,17 @@ use std::time::Instant;
 const HELP: &str = "\
 lyra-audio --list-outputs
 lyra-audio [--check [--dump PCM] | --exclusive | --strict-rate] [--target NODE] FILE...
-lyra-audio [--check | --exclusive | --strict-rate] [--target NODE] [--standard | --aac] [--start SECS] --apple SONG_ID
+lyra-audio [--check | --exclusive | --strict-rate] [--target NODE] [--standard | --aac | --atmos [--binaural]] [--start SECS] --apple SONG_ID
 
 --list-outputs list PipeWire outputs (NODE names for --target)
 --check        decode without opening a sound device
---dump PCM     with --check, also write the PCM as raw S32LE stereo
+--dump PCM     with --check, also write the PCM as raw S32LE
 --strict-rate  disable PipeWire resampling and fail if the graph clock differs
 --apple        stream an Apple Music song (needs Lyra's saved sign-in; quit Lyra first)
 --standard     cap Apple Music at 48 kHz instead of 192 kHz
---aac          stream Apple Music's 256 kbps AAC instead of ALAC";
+--aac          stream Apple Music's 256 kbps AAC instead of ALAC
+--atmos        stream Apple Music's Dolby Atmos (E-AC-3 JOC) rendition
+--binaural     with --atmos, force 7.1.4 binaural HRTF rendering for headphones";
 
 fn main() {
     let code = run().map_or_else(
@@ -52,6 +54,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut apple = None;
     let mut hi_res = true;
     let mut aac = false;
+    let mut atmos = false;
+    let mut binaural = false;
     let mut start = 0.0;
     let mut dump = None;
     let mut args = std::env::args_os().skip(1);
@@ -68,6 +72,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some("--strict-rate") => output.strict_rate = true,
             Some("--standard") => hi_res = false,
             Some("--aac") => aac = true,
+            Some("--atmos") => atmos = true,
+            Some("--binaural") => binaural = true,
             Some("--target") => output.target = Some(value(&mut args, "PipeWire target")?),
             Some("--apple") => apple = Some(value(&mut args, "song id")?),
             Some("--dump") => dump = Some(PathBuf::from(value(&mut args, "dump path")?)),
@@ -86,17 +92,51 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if (paths.is_empty() == apple.is_none())
         || (check && (output.exclusive || output.strict_rate || output.target.is_some()))
         || (dump.is_some() && !check)
-        || (aac && (apple.is_none() || !hi_res))
+        || (aac && (apple.is_none() || !hi_res || atmos))
+        || (atmos && (apple.is_none() || !hi_res))
+        || (binaural && !atmos)
     {
         return Err("expected audio files or --apple, and compatible options, see --help".into());
     }
     if let Some(id) = apple {
-        let want = if aac {
+        let want = if atmos {
+            Want::Atmos
+        } else if aac {
             Want::Aac
         } else {
             Want::Alac { hi_res }
         };
-        if let Some(decoder) = open_apple(&id, want, start)? {
+        let spatial = if binaural {
+            lyra_core::SpatialMode::On
+        } else {
+            lyra_core::SpatialMode::Auto
+        };
+        let layout = if atmos && !check {
+            match lyra_audio::output_devices() {
+                Ok(devices) => {
+                    let sink = output
+                        .target
+                        .as_deref()
+                        .and_then(|t| devices.iter().find(|d| d.node_name == t && d.available))
+                        .or_else(|| devices.iter().find(|d| d.is_default && d.available));
+                    if let Some(sink) = sink {
+                        output.surround_rear_51 = sink.surround_rear_51;
+                        ChannelLayout::from_sink(sink.channels, sink.kind, spatial)
+                    } else if binaural {
+                        ChannelLayout::Binaural
+                    } else {
+                        ChannelLayout::Stereo
+                    }
+                }
+                Err(_) if binaural => ChannelLayout::Binaural,
+                Err(_) => ChannelLayout::Stereo,
+            }
+        } else if atmos && binaural {
+            ChannelLayout::Binaural
+        } else {
+            ChannelLayout::Stereo
+        };
+        if let Some(decoder) = open_apple(&id, want, layout, start)? {
             play(decoder, check, dump, &output)?;
         }
         return Ok(());
@@ -127,7 +167,7 @@ fn play(
             if frames == 0 {
                 eprintln!("first PCM after {} ms", started.elapsed().as_millis());
             }
-            frames += block.len() / 2;
+            frames += block.len() / usize::from(format.channels);
             bytes.clear();
             bytes.extend(block.iter().flat_map(|s| s.to_le_bytes()));
             for &byte in &bytes {
@@ -145,15 +185,15 @@ fn play(
         }
         eprintln!("decoded in {:.2} s", started.elapsed().as_secs_f64());
         println!(
-            "{} {} Hz, {frames} frames decoded, PCM FNV-1a {hash:016x}",
-            format.codec, format.rate
+            "{} {} Hz {} ch, {frames} frames decoded, PCM FNV-1a {hash:016x}",
+            format.codec, format.rate, format.channels
         );
         return Ok(());
     }
     let player = Player::open_decoder(decoder, output.clone())?;
     println!(
-        "{} {} Hz → PipeWire S32LE stereo",
-        format.codec, format.rate
+        "{} {} Hz → PipeWire S32LE {} ch",
+        format.codec, format.rate, format.channels
     );
     println!("{} frames submitted", player.wait()?);
     Ok(())
@@ -164,6 +204,7 @@ fn play(
 fn open_apple(
     id: &str,
     want: Want,
+    layout: ChannelLayout,
     start: f64,
 ) -> Result<Option<Decoder>, Box<dyn std::error::Error>> {
     let paths =
@@ -235,5 +276,5 @@ fn open_apple(
         init.channels,
         stream.discard_frames()
     );
-    Ok(Some(Decoder::apple(stream)?))
+    Ok(Some(Decoder::apple_with_layout(stream, layout)?))
 }

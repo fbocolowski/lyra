@@ -795,6 +795,8 @@ fn parse_moov(body: &[u8]) -> Result<Init> {
     let entry = track.entry;
     let (sample_rate, channels, bits) = if &entry.codec == b"alac" {
         alac_format(&entry.config)?
+    } else if &entry.codec == b"ec-3" {
+        ec3_format(&entry.config, track.timescale, entry.channels)?
     } else {
         aac_format(&entry.config, entry.channels)?
     };
@@ -834,6 +836,50 @@ fn alac_format(cookie: &[u8]) -> Result<(u32, u8, u8)> {
 const AAC_RATES: [u32; 13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
+
+/// ETSI TS 102 366 Table 4.1 (`fscod`) sampling frequencies for E-AC-3.
+const EC3_RATES: [u32; 3] = [48_000, 44_100, 32_000];
+/// ETSI TS 102 366 Table 4.3 (`acmod`) full-bandwidth channel counts.
+const EC3_ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+
+/// Average E-AC-3 bitrate in kbps from a `dec3` (`EC3SpecificBox`) payload, if present.
+pub fn ec3_bitrate_kbps(dec3: &[u8]) -> Option<u32> {
+    if dec3.len() < 2 {
+        return None;
+    }
+    let data_rate = u32::from(u16::from_be_bytes([dec3[0], dec3[1]]) >> 3);
+    (data_rate != 0).then_some(data_rate)
+}
+
+/// (rate, channels, 16) from an E-AC-3 `dec3` box (ETSI TS 102 366 Annex F),
+/// falling back to `timescale` and `entry_channels` when `dec3` is absent.
+fn ec3_format(dec3: &[u8], timescale: u32, entry_channels: u16) -> Result<(u32, u8, u8)> {
+    if dec3.len() < 5 {
+        let channels = u8::try_from(entry_channels.max(2)).unwrap_or(2);
+        if (32_000..=48_000).contains(&timescale) {
+            return Ok((timescale, channels, 16));
+        }
+        return Err(bad("E-AC-3 sample entry lacks a valid dec3 box"));
+    }
+    let mut bits = Bits::new(dec3);
+    let _data_rate = bits.take(13)?;
+    let _num_ind_sub = bits.take(3)?;
+    let fscod = bits.take(2)? as usize;
+    let _bsid = bits.take(5)?;
+    let _reserved = bits.take(1)?;
+    let _asvc = bits.take(1)?;
+    let _bsmod = bits.take(3)?;
+    let acmod = bits.take(3)? as usize;
+    let lfeon = bits.take(1)? as u8;
+    let rate = EC3_RATES.get(fscod).copied().unwrap_or(timescale);
+    let channels = EC3_ACMOD_CHANNELS[acmod] + lfeon;
+    if !(32_000..=48_000).contains(&rate) || channels == 0 || channels > 8 {
+        return Err(bad(format!(
+            "invalid E-AC-3 dec3 config ({channels} channels, {rate} Hz)"
+        )));
+    }
+    Ok((rate, channels, 16))
+}
 
 /// (rate, channels, 16) from an AAC-LC AudioSpecificConfig. Channel
 /// configuration 0 (a program config element) or a reserved one falls back to
@@ -991,13 +1037,13 @@ fn parse_stsd(body: &[u8]) -> Result<SampleEntry> {
 
 fn unsupported_codec(codec: [u8; 4]) -> Error {
     Error::Unavailable(format!(
-        "codec '{}' (only ALAC and AAC are supported)",
+        "codec '{}' (only ALAC, AAC, and E-AC-3 are supported)",
         fourcc(codec)
     ))
 }
 
 fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
-    if !matches!(&typ, b"enca" | b"alac" | b"mp4a") {
+    if !matches!(&typ, b"enca" | b"alac" | b"mp4a" | b"ec-3") {
         return Err(unsupported_codec(typ));
     }
     let mut c = Cur::new(body);
@@ -1012,7 +1058,8 @@ fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
         2 => c.skip(36)?,
         v => return Err(bad(format!("unknown audio sample entry version {v}"))),
     }
-    let [sinf_box, alac_box, esds_box] = find_children(c.rest(), [*b"sinf", *b"alac", *b"esds"])?;
+    let [sinf_box, alac_box, esds_box, dec3_box] =
+        find_children(c.rest(), [*b"sinf", *b"alac", *b"esds", *b"dec3"])?;
 
     let (mut codec, mut tenc) = (typ, None);
     if &typ == b"enca" {
@@ -1050,6 +1097,7 @@ fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
             cookie.to_vec()
         }
         b"mp4a" => parse_esds(require_box(esds_box, b"esds", "AAC sample entry")?)?,
+        b"ec-3" => dec3_box.map(<[u8]>::to_vec).unwrap_or_default(),
         _ => return Err(unsupported_codec(codec)),
     };
     Ok(SampleEntry {

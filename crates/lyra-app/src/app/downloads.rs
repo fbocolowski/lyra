@@ -151,7 +151,7 @@ impl Lyra {
             progress,
             pending: pending.clone(),
         });
-        let quality = self.pref;
+        let quality = self.playback_pref();
         self.show_toast("Downloading music. View progress in Downloaded.");
         self.spawn(
             "download music",

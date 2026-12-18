@@ -1,12 +1,12 @@
 //! Resolve the pinned rendition with the same catalog credentials as streaming.
 
 use lyra_core::{
-    Artwork, QualityPref, Result,
+    Artwork, PlaybackPref, Result,
     downloads::{Collection, Progress},
 };
 use lyra_stream::{downloads::Store, stream::Track};
 
-use super::{NativePlayback, RESTORE_WAIT, stream_err, want_for};
+use super::{NativePlayback, RESTORE_WAIT, stream_err, wants_for};
 
 pub use lyra_stream::cache as media_cache;
 
@@ -24,14 +24,14 @@ impl NativePlayback {
     pub fn download(
         &self,
         collection: Collection,
-        quality: QualityPref,
+        pref: PlaybackPref,
         image: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         progress: impl FnMut(Progress),
     ) -> Result<()> {
         let store = Store::system().map_err(stream_err)?;
         let account = self.account_opt();
         let credentials = self.tokens();
-        let want = want_for(quality);
+        let wants = wants_for(pref);
         store
             .pin(
                 &self.agent,
@@ -40,13 +40,13 @@ impl NativePlayback {
                     let (dev, user, storefront) = credentials
                         .as_ref()
                         .map_err(|_| lyra_stream::Error::Status(401))?;
-                    Track::resolve_with_playlists_fallback(
+                    Track::resolve_with_playlists_fallbacks(
                         &self.agent,
                         dev,
                         user,
                         storefront,
                         id,
-                        want,
+                        &wants,
                         |id| {
                             account
                                 .as_ref()?

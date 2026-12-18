@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lyra_core::{EqualizerSettings, QualityPref};
+use lyra_core::{EqualizerSettings, QualityPref, SpatialMode};
 use rune::Tx;
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +80,10 @@ pub struct Saved {
     pub autoplay: bool,
     pub listening_history: bool,
     pub quality: QualityPref,
+    /// Prefer Dolby Atmos (`ec-3`) when a track offers it, falling back to [`Self::quality`].
+    pub dolby_atmos: bool,
+    /// Binaural 7.1.4 HRTF rendering for Dolby Atmos on 2-channel outputs.
+    pub spatial_audio: SpatialMode,
     pub sidebar_open: bool,
     pub media_cache_gib: u32,
     pub reduce_motion: bool,
@@ -128,6 +132,8 @@ impl Default for Saved {
             autoplay: true,
             listening_history: true,
             quality: QualityPref::HiResLossless,
+            dolby_atmos: false,
+            spatial_audio: SpatialMode::Auto,
             sidebar_open: true,
             media_cache_gib: 2,
             reduce_motion: false,
@@ -170,6 +176,8 @@ impl Lyra {
             autoplay: self.autoplay,
             listening_history: self.listening_history,
             quality: self.pref,
+            dolby_atmos: self.dolby_atmos,
+            spatial_audio: self.spatial_audio,
             sidebar_open: self.sidebar_open,
             media_cache_gib: self.media_cache_gib,
             reduce_motion: self.reduce_motion,
@@ -274,6 +282,8 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         listening_history: field!(listening_history),
         volume: field!(volume).clamp(0.0, 1.0),
         quality: field!(quality),
+        dolby_atmos: field!(dolby_atmos),
+        spatial_audio: field!(spatial_audio),
         sidebar_open: field!(sidebar_open),
         media_cache_gib: field!(media_cache_gib).min(10),
         reduce_motion: field!(reduce_motion),
@@ -399,6 +409,28 @@ mod tests {
         assert_eq!(back.library_sort.songs, crate::sort::SongSort::Artist);
         assert!(back.library_sort.songs_desc);
         assert_eq!(back.library_sort.albums, crate::sort::AlbumSort::Title);
+    }
+
+    #[test]
+    fn dolby_atmos_defaults_off_and_round_trips() {
+        assert!(!saved_from_value(&serde_json::json!({})).dolby_atmos);
+        assert!(!saved_from_value(&serde_json::json!({"dolby_atmos": "yes"})).dolby_atmos);
+        assert_eq!(
+            saved_from_value(&serde_json::json!({})).spatial_audio,
+            SpatialMode::Auto
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"spatial_audio": "invalid"})).spatial_audio,
+            SpatialMode::Auto
+        );
+        let saved = Saved {
+            dolby_atmos: true,
+            spatial_audio: SpatialMode::On,
+            ..Saved::default()
+        };
+        let back = saved_from_value(&serde_json::to_value(saved).unwrap());
+        assert!(back.dolby_atmos);
+        assert_eq!(back.spatial_audio, SpatialMode::On);
     }
 
     #[test]

@@ -398,77 +398,161 @@ fn bar_now(s: &Lyra, t: Theme) -> El {
                 false,
                 t,
             ))
-            .child(kit::label_trunc(
-                now_subtitle(s, tr),
-                theme::CARD_SUB,
-                t.text2,
-            )),
+            .child(bar_subtitle(s, tr, t)),
     )
 }
 
-fn now_subtitle(s: &Lyra, tr: &Track) -> String {
-    if let Some(session) = s.queue.station() {
-        format!("Station · {}", session.station.name)
-    } else {
-        format!("{} — {}", tr.artist, tr.album)
-    }
+fn station_subtitle(s: &Lyra) -> Option<String> {
+    s.queue
+        .station()
+        .map(|session| format!("Station · {}", session.station.name))
 }
 
-/// The Now Playing subtitle: artist and album names as links to their pages.
-fn fs_subtitle(s: &Lyra, tr: &Track, font: rune::tok::TextStyle, width: f32) -> El {
-    if s.queue.station().is_some() {
-        return row().key("fs-subtitle").w(width).min_w(0.0).child(
-            text(now_subtitle(s, tr))
-                .font(font)
-                .color(Color::WHITE.alpha(0.68))
-                .min_w(0.0)
-                .truncate(),
-        );
+fn bar_subtitle(s: &Lyra, tr: &Track, t: Theme) -> El {
+    if let Some(label) = station_subtitle(s) {
+        return text(label)
+            .font(theme::CARD_SUB)
+            .color(t.text2)
+            .w_full()
+            .truncate();
     }
-    let link = |key: &str, label: &str, page: Option<Page>| {
-        let t = text(label)
-            .font(font)
-            .color(Color::WHITE.alpha(0.68))
-            .shrink()
+    let link = |key: &str, label: &str, enabled: bool, want_artist: bool| {
+        let shrink_factor = if want_artist { 1.0 } else { 1000.0 };
+        let txt = text(label)
+            .font(theme::CARD_SUB)
+            .color(t.text2)
+            .shrink_by(shrink_factor)
             .min_w(0.0)
             .truncate();
-        match page {
-            Some(page) => row()
+        if enabled {
+            let track = tr.clone();
+            row()
                 .key(key)
-                .shrink()
+                .shrink_by(shrink_factor)
                 .min_w(0.0)
                 .role("link")
                 .label(label)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .hover_group()
-                .on_press(move |s: &mut Lyra| s.go(page.clone()))
-                .child(t.group_color(Color::WHITE)),
-            None => t,
+                .on_press(move |s: &mut Lyra| {
+                    if want_artist {
+                        s.open_track_artist(&track);
+                    } else {
+                        s.open_track_album(&track);
+                    }
+                })
+                .child(txt.group_color(t.text))
+        } else {
+            txt
         }
     };
-    row()
+    let mut sub = row()
+        .key("bar-subtitle")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y();
+    if !tr.artist.is_empty() {
+        sub = sub.child(link(
+            "bar-artist-link",
+            &tr.artist,
+            s.can_open_track_artist(tr),
+            true,
+        ));
+    }
+    if !tr.artist.is_empty() && !tr.album.is_empty() {
+        sub = sub.child(text("·").font(theme::CARD_SUB).color(t.text3).shrink());
+    }
+    if !tr.album.is_empty() {
+        sub = sub.child(link(
+            "bar-album-link",
+            &tr.album,
+            s.can_open_track_album(tr),
+            false,
+        ));
+    }
+    sub
+}
+
+/// The Now Playing subtitle: the artist and album names as links to their pages. Tapping
+/// either opens the page, which leaves full screen. A name without a catalog id stays plain
+/// text, and a station keeps its "Station · name" line.
+fn fs_subtitle(s: &Lyra, tr: &Track, font: rune::tok::TextStyle) -> El {
+    if let Some(label) = station_subtitle(s) {
+        return row().key("fs-subtitle").w_full().min_w(0.0).child(
+            text(label)
+                .font(font)
+                .color(Color::WHITE.alpha(0.68))
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    // A link rests at the subtitle's colour and turns full white while hovered or focused,
+    // as menu rows do. `hover_brightness` can't do this: it scales RGB, and white is already
+    // at the top.
+    let link = |key: &str, label: &str, enabled: bool, want_artist: bool| {
+        let shrink_factor = if want_artist { 1.0 } else { 1000.0 };
+        let t = text(label)
+            .font(font)
+            .color(Color::WHITE.alpha(0.68))
+            .shrink_by(shrink_factor)
+            .min_w(0.0)
+            .truncate();
+        if enabled {
+            let track = tr.clone();
+            row()
+                .key(key)
+                .shrink_by(shrink_factor)
+                .min_w(0.0)
+                .role("link")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover_group()
+                .on_press(move |s: &mut Lyra| {
+                    if want_artist {
+                        s.open_track_artist(&track);
+                    } else {
+                        s.open_track_album(&track);
+                    }
+                })
+                .child(t.group_color(Color::WHITE))
+        } else {
+            t
+        }
+    };
+    let mut sub = row()
         .key("fs-subtitle")
-        .w(width)
+        .w_full()
         .min_w(0.0)
         .gap(6.0)
-        .center_y()
-        .child(link(
+        .center_y();
+    if !tr.artist.is_empty() {
+        sub = sub.child(link(
             "fs-artist-link",
             &tr.artist,
-            tr.artist_id.clone().map(Page::Artist),
-        ))
-        .child(
-            text("—")
+            s.can_open_track_artist(tr),
+            true,
+        ));
+    }
+    if !tr.artist.is_empty() && !tr.album.is_empty() {
+        sub = sub.child(
+            text("·")
                 .font(font)
                 .color(Color::WHITE.alpha(0.42))
                 .shrink(),
-        )
-        .child(link(
+        );
+    }
+    if !tr.album.is_empty() {
+        sub = sub.child(link(
             "fs-album-link",
             &tr.album,
-            tr.album_id.clone().map(Page::Album),
-        ))
+            s.can_open_track_album(tr),
+            false,
+        ));
+    }
+    sub
 }
 
 fn station_hold(s: &Lyra, station: &lyra_core::Station, side: f32, t: Theme) -> El {
@@ -1158,7 +1242,7 @@ fn fs_art(s: &Lyra, tr: &Track, side: f32, compact: bool, reduced: bool, t: Them
         .motion(theme::GLIDE)
 }
 
-fn fs_meta(s: &Lyra, tr: &Track, width: f32, compact: bool, t: Theme) -> El {
+fn fs_meta(s: &Lyra, tr: &Track, compact: bool, t: Theme) -> El {
     let (sub_font, gap, qual_pt) = if compact {
         (theme::BODY, 3.0, 2.0)
     } else {
@@ -1177,7 +1261,7 @@ fn fs_meta(s: &Lyra, tr: &Track, width: f32, compact: bool, t: Theme) -> El {
             true,
             t,
         ))
-        .child(fs_subtitle(s, tr, sub_font, width))
+        .child(fs_subtitle(s, tr, sub_font))
         .child_opt(s.quality.as_ref().map(|q| {
             el().pt(qual_pt).child(kit::stream_readout(
                 "fs-quality",
@@ -1280,7 +1364,7 @@ pub fn fullscreen(
             .gap(14.0)
             .center_y()
             .child(fs_art(s, tr, art_side, true, reduced, t))
-            .child(fs_meta(s, tr, content_w, true, t).grow(1.0).shrink());
+            .child(fs_meta(s, tr, true, t).grow(1.0).shrink());
 
         let controls_h = if compact_h { 126.0 } else { 134.0 };
         let panel_h = (h - (TOP + 6.0) - art_side - controls_h - gap * 2.0 - 20.0).max(160.0);
@@ -1322,7 +1406,7 @@ pub fn fullscreen(
         .gap(18.0)
         .items_center()
         .child(fs_art(s, tr, art_side, false, reduced, t))
-        .child(fs_meta(s, tr, left_w, false, t).w(left_w))
+        .child(fs_meta(s, tr, false, t).w(left_w))
         .child(fs_progress_block(s, left_w, 5.0))
         .child(fs_transport(s))
         .child(fs_volume(s, 180.0));
@@ -1827,5 +1911,77 @@ mod tests {
         assert!(rt.find("fs-top").is_some());
         assert!(rt.find("q-t1-0").is_some());
         assert!(rt.find("q-t4-3").is_some());
+    }
+
+    #[test]
+    fn bar_artist_and_album_links_open_pages_without_em_dash_or_fullscreen() {
+        let mut s = fullscreen_player();
+        s.fullscreen = false;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains('—'))),
+            "playbar subtitle has no em-dash"
+        );
+        rt.click("bar-artist-link");
+        rt.frame(0.1);
+        assert!(!rt.state.fullscreen);
+        assert_eq!(rt.state.page, Page::Artist("artist-2".into()));
+
+        rt.click("bar-album-link");
+        rt.frame(0.1);
+        assert!(!rt.state.fullscreen);
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+    }
+
+    #[test]
+    fn fullscreen_subtitle_uses_middle_dot_not_em_dash() {
+        let mut rt = Runtime::new(
+            fullscreen_player(),
+            crate::ui::view,
+            (1440.0, 900.0),
+            Env::default(),
+        );
+        rt.frame(0.0);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains('—'))),
+            "fullscreen subtitle has no em-dash"
+        );
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some("·")),
+            "fullscreen subtitle separates artist and album with a middle dot"
+        );
+    }
+
+    #[test]
+    fn bar_artist_link_resolves_catalog_track_missing_artist_id() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        // Mock catalog track 170000000000 belongs to artist-0 / album-0, but simulate a
+        // library playlist track whose artist_id and album_id were omitted by Apple.
+        s.now = Some(Track {
+            id: "170000000000".into(),
+            title: "Signal".into(),
+            artist: "Neon Tides".into(),
+            album: "Midnight Arcade".into(),
+            artist_id: None,
+            album_id: None,
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("bar-artist-link").is_some());
+        rt.click("bar-artist-link");
+        rt.frame(0.1);
+        assert!(!rt.state.fullscreen);
+        assert_eq!(rt.state.page, Page::Artist("artist-0".into()));
+        assert_eq!(
+            rt.state.now.as_ref().and_then(|t| t.artist_id.as_deref()),
+            Some("artist-0")
+        );
     }
 }

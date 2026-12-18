@@ -8,6 +8,8 @@ pub const EQ_BANDS_HZ: [f64; 10] = [
 const Q: f64 = std::f64::consts::SQRT_2;
 /// Gains are clamped to ±24 dB; non-finite values count as 0 dB.
 const MAX_DB: f32 = 24.0;
+/// Maximum interleaved channels processed by one equalizer instance (up to 7.1).
+const MAX_CHANNELS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Equalizer {
@@ -38,8 +40,9 @@ struct Biquad {
     b2: f64,
     neg_a1: f64,
     neg_a2: f64,
-    /// Transposed direct form II state stored as `[z0_lr, z1_lr]` for L/R pairing.
-    state: [[f64; 2]; 2],
+    /// Transposed direct form II state stored as `[z0, z1]` across up to 8 channels
+    /// so L/R states are contiguous for the stereo fast path.
+    state: [[f64; MAX_CHANNELS]; 2],
 }
 
 impl Biquad {
@@ -57,25 +60,30 @@ impl Biquad {
             b2: (1.0 - alpha * a) / a0,
             neg_a1: 2.0 * cos / a0,
             neg_a2: -(1.0 - alpha / a) / a0,
-            state: [[0.0; 2]; 2],
+            state: [[0.0; MAX_CHANNELS]; 2],
         }
     }
 
     #[inline(always)]
     fn step_stereo(&mut self, [x0, x1]: [f64; 2]) -> [f64; 2] {
-        let [[z00, z01], [z10, z11]] = self.state;
+        let (z00, z01) = (self.state[0][0], self.state[0][1]);
+        let (z10, z11) = (self.state[1][0], self.state[1][1]);
         let (y0, y1) = (self.b0 * x0 + z00, self.b0 * x1 + z01);
-        self.state = [
-            [
-                self.b1 * x0 + self.neg_a1 * y0 + z10,
-                self.b1 * x1 + self.neg_a1 * y1 + z11,
-            ],
-            [
-                self.b2 * x0 + self.neg_a2 * y0,
-                self.b2 * x1 + self.neg_a2 * y1,
-            ],
-        ];
+        self.state[0][0] = self.b1 * x0 + self.neg_a1 * y0 + z10;
+        self.state[0][1] = self.b1 * x1 + self.neg_a1 * y1 + z11;
+        self.state[1][0] = self.b2 * x0 + self.neg_a2 * y0;
+        self.state[1][1] = self.b2 * x1 + self.neg_a2 * y1;
         [y0, y1]
+    }
+
+    #[inline(always)]
+    fn step_channel(&mut self, channel: usize, x: f64) -> f64 {
+        let z0 = self.state[0][channel];
+        let z1 = self.state[1][channel];
+        let y = self.b0 * x + z0;
+        self.state[0][channel] = self.b1 * x + self.neg_a1 * y + z1;
+        self.state[1][channel] = self.b2 * x + self.neg_a2 * y;
+        y
     }
 }
 
@@ -119,7 +127,7 @@ impl EqFilter {
             self.active_len = 0;
             return;
         };
-        let mut prev_state = [[[0.0; 2]; 2]; 10];
+        let mut prev_state = [[[0.0; MAX_CHANNELS]; 2]; 10];
         if self.enabled {
             for slot in 0..self.active_len {
                 prev_state[usize::from(self.band_index[slot])] = self.active_bands[slot].state;
@@ -129,6 +137,7 @@ impl EqFilter {
         let mut count = 0usize;
         for (i, (&freq, &gain)) in EQ_BANDS_HZ.iter().zip(&eq.bands_db).enumerate() {
             let gain = db(gain);
+            // Skip 0 dB bands and bands at or above Nyquist (low sample rates).
             if gain != 0.0 && freq * 2.0 < f64::from(self.rate) {
                 self.active_bands[count] = Biquad {
                     state: prev_state[i],
@@ -162,11 +171,29 @@ impl EqFilter {
     /// Filters interleaved stereo full-scale i32 samples in place, clipping
     /// at full scale. A bypassed filter does not touch the samples.
     pub fn process(&mut self, samples: &mut [i32]) {
-        if !self.enabled {
+        self.process_channels(samples, 2);
+    }
+
+    /// Filters interleaved full-scale i32 samples with `channels` (1..=8) per
+    /// frame in place, clipping at full scale.
+    pub fn process_channels(&mut self, samples: &mut [i32], channels: usize) {
+        if !self.enabled || channels == 0 || channels > MAX_CHANNELS {
             return;
         }
-        for frame in samples.as_chunks_mut::<2>().0 {
-            *frame = self.filter_frame(*frame);
+        if channels == 2 {
+            for frame in samples.as_chunks_mut::<2>().0 {
+                *frame = self.filter_frame(*frame);
+            }
+            return;
+        }
+        for frame in samples.chunks_exact_mut(channels) {
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                let mut x = f64::from(*sample) * self.preamp;
+                for band in &mut self.active_bands[..self.active_len] {
+                    x = band.step_channel(channel, x);
+                }
+                *sample = round_i32(x);
+            }
         }
     }
 

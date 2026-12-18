@@ -8,7 +8,7 @@ use crate::{
     catalog::{self, Song},
     cbcs,
     fmp4::{self, Init},
-    hls::{self, AacVariant, AlacVariant, CbcsMedia},
+    hls::{self, AacVariant, AlacVariant, AtmosVariant, CbcsMedia},
     library,
     media::Source,
     meter::{Meter, Window},
@@ -28,6 +28,8 @@ use std::{
 /// Which rendition of a song to stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Want {
+    /// Dolby Atmos (E-AC-3 JOC, typically 768 kbps / 48 kHz).
+    Atmos,
     /// Lossless. `hi_res` false caps the variant at 48 kHz.
     Alac { hi_res: bool },
     /// Stereo AAC-LC, 256 kbps on Apple Music.
@@ -36,14 +38,16 @@ pub enum Want {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Codec {
+    Atmos,
     Alac,
     Aac,
 }
 
 impl Codec {
-    /// "alac" / "aac".
+    /// "atmos" / "alac" / "aac".
     pub fn as_str(self) -> &'static str {
         match self {
+            Codec::Atmos => "atmos",
             Codec::Alac => "alac",
             Codec::Aac => "aac",
         }
@@ -52,6 +56,7 @@ impl Codec {
     /// The fMP4 sample entry format ('frma' original format when encrypted).
     pub fn fourcc(self) -> [u8; 4] {
         match self {
+            Codec::Atmos => *b"ec-3",
             Codec::Alac => *b"alac",
             Codec::Aac => *b"mp4a",
         }
@@ -61,6 +66,7 @@ impl Codec {
 /// What Apple serves for a song. A plain file’s codec is known once it is probed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Selected {
+    Atmos(AtmosVariant),
     Alac(AlacVariant),
     Aac(AacVariant),
     File { url: String },
@@ -69,6 +75,7 @@ pub enum Selected {
 impl Selected {
     pub fn url(&self) -> &str {
         match self {
+            Selected::Atmos(v) => &v.url,
             Selected::Alac(v) => &v.url,
             Selected::Aac(v) => &v.url,
             Selected::File { url } => url,
@@ -77,6 +84,7 @@ impl Selected {
 
     pub fn codec(&self) -> Option<Codec> {
         match self {
+            Selected::Atmos(_) => Some(Codec::Atmos),
             Selected::Alac(_) => Some(Codec::Alac),
             Selected::Aac(_) => Some(Codec::Aac),
             Selected::File { .. } => None,
@@ -200,8 +208,7 @@ impl Track {
             media_user_token,
             storefront,
             id,
-            want,
-            false,
+            &[want],
             device_hls,
         )
         .map(|(track, _, _)| track)
@@ -218,10 +225,38 @@ impl Track {
         want: Want,
         device_hls: impl FnOnce(&str) -> Option<String>,
     ) -> Result<(Track, Want)> {
+        let wants = [want, Want::Aac];
+        let wants = if want == Want::Aac {
+            &wants[..1]
+        } else {
+            &wants[..]
+        };
+        Self::resolve_with_fallbacks(
+            agent,
+            developer_token,
+            media_user_token,
+            storefront,
+            id,
+            wants,
+            device_hls,
+        )
+    }
+
+    /// Like [`Self::resolve_with_device_hls`], trying `wants` in preference order in one pass
+    /// without re-fetching the catalog or master playlist. Returns `(track, actual_want)`.
+    pub fn resolve_with_fallbacks(
+        agent: &ureq::Agent,
+        developer_token: &str,
+        media_user_token: &str,
+        storefront: &str,
+        id: &str,
+        wants: &[Want],
+        device_hls: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<(Track, Want)> {
         if library::is_library_id(id) {
             return Ok((
                 library::resolve(agent, developer_token, media_user_token, id)?,
-                want,
+                wants.first().copied().unwrap_or(Want::Aac),
             ));
         }
         Self::resolve_catalog(
@@ -230,8 +265,7 @@ impl Track {
             media_user_token,
             storefront,
             id,
-            want,
-            true,
+            wants,
             device_hls,
         )
         .map(|(track, _, actual)| (track, actual))
@@ -252,8 +286,7 @@ impl Track {
             media_user_token,
             storefront,
             id,
-            want,
-            false,
+            &[want],
             device_hls,
         )
         .map(|(track, master, _)| (track, master))
@@ -269,14 +302,40 @@ impl Track {
         want: Want,
         device_hls: impl FnOnce(&str) -> Option<String>,
     ) -> Result<(Track, hls::Master, Want)> {
+        let wants = [want, Want::Aac];
+        let wants = if want == Want::Aac {
+            &wants[..1]
+        } else {
+            &wants[..]
+        };
+        Self::resolve_with_playlists_fallbacks(
+            agent,
+            developer_token,
+            media_user_token,
+            storefront,
+            id,
+            wants,
+            device_hls,
+        )
+    }
+
+    /// Like [`Self::resolve_with_playlists`], trying `wants` in preference order in one pass.
+    pub fn resolve_with_playlists_fallbacks(
+        agent: &ureq::Agent,
+        developer_token: &str,
+        media_user_token: &str,
+        storefront: &str,
+        id: &str,
+        wants: &[Want],
+        device_hls: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<(Track, hls::Master, Want)> {
         Self::resolve_catalog(
             agent,
             developer_token,
             media_user_token,
             storefront,
             id,
-            want,
-            true,
+            wants,
             device_hls,
         )
     }
@@ -288,50 +347,75 @@ impl Track {
         media_user_token: &str,
         storefront: &str,
         id: &str,
-        want: Want,
-        fallback_to_aac: bool,
+        wants: &[Want],
         device_hls: impl FnOnce(&str) -> Option<String>,
     ) -> Result<(Track, hls::Master, Want)> {
+        let Some(&first_want) = wants.first() else {
+            return Err(Error::Unavailable("no rendition requested".into()));
+        };
         let song = catalog::song(agent, developer_token, media_user_token, storefront, id)?;
-        let mut effective_want = want;
-        if matches!(effective_want, Want::Alac { .. }) && !song.lossless() {
-            if fallback_to_aac {
-                effective_want = Want::Aac;
-            } else {
-                return Err(Error::Unavailable(
-                    "this song has no lossless version".into(),
-                ));
-            }
+        let eligible: Vec<Want> = wants
+            .iter()
+            .copied()
+            .filter(|w| match w {
+                Want::Atmos => song.atmos(),
+                Want::Alac { .. } => song.lossless(),
+                Want::Aac => true,
+            })
+            .collect();
+        if eligible.is_empty() {
+            return Err(Error::Unavailable(match first_want {
+                Want::Atmos => "this song has no Dolby Atmos version".into(),
+                Want::Alac { .. } => "this song has no lossless version".into(),
+                Want::Aac => "this song has no stereo AAC version".into(),
+            }));
         }
-        let (mut aac, mut variant, mut master) = (None, None, None);
+        let pick_best = |master: &hls::Master| {
+            eligible
+                .iter()
+                .enumerate()
+                .find_map(|(rank, &w)| select_variant(master, w).map(|var| (rank, w, var)))
+        };
+        let (mut aac, mut chosen, mut master) = (None, None, None);
         if let Some(master_url) = song.enhanced_hls.as_deref() {
             let m = hls::fetch_master(agent, master_url)?;
             aac = m.select_aac();
-            variant = select_variant(&m, effective_want);
+            chosen = pick_best(&m);
             master = Some(m);
         }
-        let needs_device = match (effective_want, variant.as_ref()) {
-            (Want::Alac { hi_res: true }, Some(Selected::Alac(v))) => {
+        let needs_device = match chosen.as_ref() {
+            None => true,
+            Some((rank, _, _)) if *rank > 0 => true,
+            Some((_, Want::Alac { hi_res: true }, Selected::Alac(v))) => {
                 song.hi_res() && v.rate <= 48_000
             }
-            (_, None) => true,
             _ => false,
         };
         if needs_device && let Some(dev_url) = device_hls(&song.id) {
             match hls::fetch_master(agent, &dev_url) {
                 Ok(dev_master) => {
                     aac = aac.or_else(|| dev_master.select_aac());
-                    if let Some(dev_var) = select_variant(&dev_master, effective_want)
-                        && is_better_variant(&dev_var, variant.as_ref())
-                    {
-                        log::info!(
-                            "upgraded {} via device HLS master ({:?} → {:?})",
-                            song.id,
-                            variant.as_ref().and_then(Selected::codec),
-                            dev_var.codec()
-                        );
-                        variant = Some(dev_var);
-                        master = Some(dev_master);
+                    if let Some((dev_rank, dev_want, dev_var)) = pick_best(&dev_master) {
+                        let upgrade = match chosen.as_ref() {
+                            None => true,
+                            Some((cur_rank, _, _)) if dev_rank < *cur_rank => true,
+                            Some((cur_rank, _, cur_var)) if dev_rank == *cur_rank => {
+                                is_better_variant(&dev_var, Some(cur_var))
+                            }
+                            _ => false,
+                        };
+                        if upgrade {
+                            log::info!(
+                                "upgraded {} via device HLS master ({:?} → {:?})",
+                                song.id,
+                                chosen.as_ref().and_then(|(_, _, v)| v.codec()),
+                                dev_var.codec()
+                            );
+                            chosen = Some((dev_rank, dev_want, dev_var));
+                            master = Some(dev_master);
+                        } else if master.is_none() {
+                            master = Some(dev_master);
+                        }
                     } else if master.is_none() {
                         master = Some(dev_master);
                     }
@@ -342,22 +426,15 @@ impl Track {
                 ),
             }
         }
-        if variant.is_none()
-            && fallback_to_aac
-            && matches!(effective_want, Want::Alac { .. })
-            && let Some(aac_var) = aac.take()
-        {
-            effective_want = Want::Aac;
-            variant = Some(Selected::Aac(aac_var));
-        }
-        let (variant, master) = variant.zip(master).ok_or_else(|| {
-            Error::Unavailable(match effective_want {
+        let ((_, effective_want, variant), master) = chosen.zip(master).ok_or_else(|| {
+            Error::Unavailable(match eligible[0] {
+                Want::Atmos => "no Dolby Atmos variant in the master playlist".into(),
                 Want::Alac { .. } => "no ALAC variant in the master playlist".into(),
                 Want::Aac => "no stereo AAC variant in the master playlist".into(),
             })
         })?;
         let media = hls::fetch_media(agent, variant.url())?;
-        let aac = aac.filter(|_| variant.codec() == Some(Codec::Alac));
+        let aac = aac.filter(|_| matches!(variant.codec(), Some(Codec::Alac | Codec::Atmos)));
         Ok((
             Track {
                 song,
@@ -435,6 +512,12 @@ impl Track {
     pub fn format(&self) -> Option<TrackFormat> {
         let nonzero = |v: u32| (v != 0).then_some(v);
         Some(match &self.variant {
+            Selected::Atmos(v) => TrackFormat {
+                codec: Codec::Atmos,
+                sample_rate: Some(48_000),
+                bits: None,
+                bitrate_kbps: nonzero(v.bitrate_kbps),
+            },
             Selected::Alac(v) => TrackFormat {
                 codec: Codec::Alac,
                 sample_rate: nonzero(v.rate),
@@ -979,9 +1062,14 @@ impl<D: SampleDecryptor> AudioStream<D> {
                 .ok_or_else(|| Error::Playlist("no init byte range to seek with".into()))?;
             warm_track_key(&decryptor, &media, &adam_id);
             // Unless an AAC seek lands within one access unit (<= 1024 / 8000 s) of the
-            // segment start, the target segment cannot change after init arrives: overlap
-            // segment download with init fetch to save one RTT.
-            let can_overlap = codec == Codec::Alac || start_secs - segment_start >= 1024.0 / 8000.0;
+            // segment start, or the stream is Atmos (1536-frame MDCT preroll), the target
+            // segment cannot change after init arrives: overlap segment download with init
+            // fetch to save one RTT.
+            let can_overlap = match codec {
+                Codec::Alac => true,
+                Codec::Aac => start_secs - segment_start >= 1024.0 / 8000.0,
+                Codec::Atmos => false,
+            };
             let overlapped = can_overlap
                 .then(|| {
                     let at = media.ranges[segment].0;
@@ -993,10 +1081,16 @@ impl<D: SampleDecryptor> AudioStream<D> {
             let (at, download) = match overlapped {
                 Some(pair) => pair,
                 None => {
-                    // The overlap for the first AAC access unit of a segment lives
-                    // in the preceding segment. Fetch it for seeks near the boundary.
-                    if codec == Codec::Aac
-                        && start_secs - segment_start < 1024.0 / f64::from(init.sample_rate)
+                    // The overlap for the first MDCT access unit of a segment lives
+                    // in the preceding segment (1024 frames for AAC, 1536 for E-AC-3).
+                    // Fetch it for seeks near the boundary.
+                    let preroll_frames = match codec {
+                        Codec::Aac => Some(1024.0),
+                        Codec::Atmos => Some(1536.0),
+                        Codec::Alac => None,
+                    };
+                    if let Some(frames) = preroll_frames
+                        && start_secs - segment_start < frames / f64::from(init.sample_rate)
                     {
                         segment -= 1;
                         segment_start -= media.durations[segment];
@@ -1019,7 +1113,8 @@ impl<D: SampleDecryptor> AudioStream<D> {
             )));
         }
         let skip = ((start_secs - segment_start).max(0.0) * f64::from(init.timescale)) as u64;
-        let priming = if codec == Codec::Aac && segment == 0 {
+        let uses_mdct = matches!(codec, Codec::Aac | Codec::Atmos);
+        let priming = if uses_mdct && segment == 0 {
             init.priming
         } else {
             0
@@ -1028,7 +1123,7 @@ impl<D: SampleDecryptor> AudioStream<D> {
             skip: skip.saturating_add(priming),
             base: None,
             started: false,
-            preroll: codec == Codec::Aac,
+            preroll: uses_mdct,
             dropped: None,
             discard_frames: 0,
             sample_rate: init.sample_rate,
@@ -1228,6 +1323,7 @@ fn warm_track_key<D: SampleDecryptor>(decryptor: &D, media: &CbcsMedia, adam_id:
 
 fn select_variant(master: &hls::Master, want: Want) -> Option<Selected> {
     match want {
+        Want::Atmos => master.select_atmos().map(Selected::Atmos),
         Want::Alac { hi_res } => master.select_alac(hi_res).map(Selected::Alac),
         Want::Aac => master.select_aac().map(Selected::Aac),
     }
@@ -1236,6 +1332,7 @@ fn select_variant(master: &hls::Master, want: Want) -> Option<Selected> {
 fn is_better_variant(candidate: &Selected, current: Option<&Selected>) -> bool {
     match (candidate, current) {
         (_, None) => true,
+        (Selected::Atmos(c), Some(Selected::Atmos(cur))) => c.bitrate_kbps > cur.bitrate_kbps,
         (Selected::Alac(c), Some(Selected::Alac(cur))) => (c.rate, c.bits) > (cur.rate, cur.bits),
         (Selected::Aac(c), Some(Selected::Aac(cur))) => c.bitrate_kbps > cur.bitrate_kbps,
         _ => false,

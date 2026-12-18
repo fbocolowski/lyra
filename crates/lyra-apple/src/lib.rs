@@ -71,7 +71,7 @@ const JSON_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 const ALBUM_INCLUDE: &str = "tracks,artists,library";
 const ALBUM_SONG_INCLUDE: &str = "artists,composers,library";
 const PLAYLIST_INCLUDE: &str = "tracks,library";
-const PLAYLIST_SONG_INCLUDE: &str = "library";
+const PLAYLIST_SONG_INCLUDE: &str = "albums,artists,library";
 const MAX_PAGES: usize = 40;
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_CAP: Duration = Duration::from_secs(30);
@@ -1366,6 +1366,12 @@ impl Catalog for AppleMusic {
         let page: ApiPage<RawResource> = self.get_catalog_typed(
             &format!("/v1/catalog/{sf}/artists/{id}"),
             &[
+                // `views=full-albums` is a short newest-first slice and, for composers,
+                // other people's recordings. The albums relationship is the discography.
+                // The other view names are Artists.Views on Get a Catalog Artist.
+                // `include[songs]` on the artist endpoint only allows `library` (asking for
+                // `albums,artists` here returns HTTP 400); `map::into_artist` inherits
+                // `artist_id` onto `top_songs`.
                 ("include", "albums"),
                 ("include[songs]", "library"),
                 ("limit[albums]", "100"),
@@ -2498,10 +2504,24 @@ mod tests {
 
     #[test]
     fn catalog_reads_ask_for_the_library_relationship() {
-        assert!(ALBUM_INCLUDE.split(',').any(|p| p == "library"));
-        assert!(ALBUM_SONG_INCLUDE.split(',').any(|p| p == "library"));
-        assert!(PLAYLIST_INCLUDE.split(',').any(|p| p == "library"));
-        assert_eq!(PLAYLIST_SONG_INCLUDE, "library");
+        assert!(ALBUM_INCLUDE.split(',').any(|part| part == "library"));
+        assert!(ALBUM_SONG_INCLUDE.split(',').any(|part| part == "library"));
+        assert!(PLAYLIST_INCLUDE.split(',').any(|part| part == "library"));
+        assert!(
+            PLAYLIST_SONG_INCLUDE
+                .split(',')
+                .any(|part| part == "library")
+        );
+        assert!(
+            PLAYLIST_SONG_INCLUDE
+                .split(',')
+                .any(|part| part == "artists")
+        );
+        assert!(
+            PLAYLIST_SONG_INCLUDE
+                .split(',')
+                .any(|part| part == "albums")
+        );
     }
 
     #[test]

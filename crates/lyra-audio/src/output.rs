@@ -27,13 +27,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const STRIDE: usize = 2 * size_of::<i32>();
 const TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_NAME: &str = "lyra.audio";
 const HOLD_TIMEOUT: Duration = Duration::from_millis(250);
 /// Ring buffer capacity in seconds: absorbs FairPlay key opens, fMP4 fragment
 /// decryption bursts, and transient CDN jitter while keeping startup instant.
 const BUFFER_SECONDS: usize = 4;
+const MAX_CHANNELS: usize = 8;
 
 const ERR_NONE: u8 = 0;
 const ERR_FORMAT: u8 = 1;
@@ -49,10 +49,10 @@ impl<T> Drop for ResetOnDrop<'_, T> {
     }
 }
 
-fn write_chunk(data: &mut spa::buffer::Data, chunk_size: u32) {
+fn write_chunk(data: &mut spa::buffer::Data, stride: usize, chunk_size: u32) {
     let chunk = data.chunk_mut();
     *chunk.offset_mut() = 0;
-    *chunk.stride_mut() = STRIDE as i32;
+    *chunk.stride_mut() = stride as i32;
     *chunk.size_mut() = chunk_size;
 }
 
@@ -92,23 +92,37 @@ fn latency_frames(rate: u32) -> u32 {
 }
 
 pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) -> Result<()> {
-    // Samples of a new rate that arrived with the switch to it (see `Fed::Rate`).
+    // Samples of a new rate or channel layout that arrived with the switch to it (see `Fed::Format`).
     let mut carry = Vec::new();
     let mut first = true;
     loop {
-        let rate = decoder.format().rate;
-        let (fed, result) = play_at_rate(decoder, carry, first, output.clone(), controls, rate);
+        let format = decoder.format();
+        let (fed, result) = play_at_format(
+            decoder,
+            carry,
+            first,
+            output.clone(),
+            controls,
+            format.rate,
+            format.channels,
+        );
         match fed? {
             Fed::End => return result,
-            // A handoff brought another rate: drain this stream, then open one at the new rate.
-            Fed::Rate(next, samples) => {
+            // A handoff brought another rate or channel count: drain this stream, then open one at the new format.
+            Fed::Format(next, samples) => {
                 result?;
                 if controls.stopped.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let next_rate = next.format().rate;
-                log::info!("lyra-audio: reopening the output at {next_rate} Hz (was {rate} Hz)");
-                controls.next_segment(next_rate);
+                let next_format = next.format();
+                log::info!(
+                    "lyra-audio: reopening the output at {} Hz {} ch (was {} Hz {} ch)",
+                    next_format.rate,
+                    next_format.channels,
+                    format.rate,
+                    format.channels
+                );
+                controls.next_segment(next_format.rate);
                 decoder = next;
                 carry = samples;
                 first = false;
@@ -121,8 +135,8 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
 enum Fed {
     /// The track ended, or playback stopped.
     End,
-    /// The decoder moved to another rate. Its first block at that rate comes along.
-    Rate(Decoder, Vec<[i32; 2]>),
+    /// The decoder moved to another rate or channel count. Its first block comes along.
+    Format(Decoder, Vec<i32>),
 }
 
 fn error_message(code: u8) -> Option<&'static str> {
@@ -135,18 +149,20 @@ fn error_message(code: u8) -> Option<&'static str> {
     }
 }
 
-/// Plays `decoder` at `rate` until the track ends or a handoff changes the rate.
-fn play_at_rate(
+/// Plays `decoder` at `(rate, channels)` until the track ends or a handoff changes format.
+fn play_at_format(
     decoder: Decoder,
-    carry: Vec<[i32; 2]>,
+    carry: Vec<i32>,
     first: bool,
     output: Output,
     controls: &Controls,
     rate: u32,
+    channels: u8,
 ) -> (Result<Fed>, Result<()>) {
-    // Four seconds of stereo frames, independent of track duration. Using stereo
-    // frames as the element type guarantees frame alignment on every transfer.
-    let (writer, reader) = RingBuffer::<[i32; 2]>::new(rate as usize * BUFFER_SECONDS);
+    let ch = usize::from(channels).max(1);
+    // Four seconds of interleaved frames, independent of track duration. Capacity is an
+    // exact multiple of `ch`, and both sides transfer whole frames, preserving alignment.
+    let (writer, reader) = RingBuffer::<i32>::new(rate as usize * BUFFER_SECONDS * ch);
     let sync = FeedSync::new(!carry.is_empty());
     thread::scope(|scope| {
         let feed_sync = sync.clone();
@@ -157,7 +173,9 @@ fn play_at_rate(
             .spawn_scoped(scope, move || {
                 *lock(&controls.decode_thread) = Some(thread::current());
                 let _guard = ResetOnDrop(&controls.decode_thread);
-                let result = feed(decoder, writer, controls, carry, first, rate, &feed_sync);
+                let result = feed(
+                    decoder, writer, controls, carry, first, rate, channels, &feed_sync,
+                );
                 feed_sync.done.store(true, Ordering::Release);
                 feed_sync.signal_ready(controls);
                 result
@@ -169,7 +187,7 @@ fn play_at_rate(
             drop(reader);
             Ok(())
         } else {
-            render(rate, output, reader, sync, controls)
+            render(rate, channels, output, reader, sync, controls)
         };
         // The consumer is gone. Wake a full-ring producer immediately on skip.
         worker.thread().unpark();
@@ -185,36 +203,34 @@ fn prefill_frames(rate: u32) -> usize {
         .max(1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn feed(
     mut decoder: Decoder,
-    mut writer: Producer<[i32; 2]>,
+    mut writer: Producer<i32>,
     controls: &Controls,
-    carry: Vec<[i32; 2]>,
+    carry: Vec<i32>,
     first: bool,
     rate: u32,
+    channels: u8,
     sync: &FeedSync,
 ) -> Result<Fed> {
+    let ch = usize::from(channels).max(1);
     let mut any = !first;
     let mut prefill = Prefill {
         left: prefill_frames(rate),
         sent_any: !carry.is_empty(),
         sync,
     };
-    if !push(&mut writer, &carry, controls, &mut prefill) {
+    if !push(&mut writer, &carry, ch, controls, &mut prefill) {
         return Ok(Fed::End);
     }
     while let Some(block) = decoder.next_pcm()? {
         any = true;
-        if block.rate != rate {
-            let samples = block.samples.as_chunks::<2>().0.to_vec();
-            return Ok(Fed::Rate(decoder, samples));
+        if block.rate != rate || block.channels != channels {
+            let samples = block.samples.to_vec();
+            return Ok(Fed::Format(decoder, samples));
         }
-        if !push(
-            &mut writer,
-            block.samples.as_chunks::<2>().0,
-            controls,
-            &mut prefill,
-        ) {
+        if !push(&mut writer, block.samples, ch, controls, &mut prefill) {
             return Ok(Fed::End);
         }
     }
@@ -234,27 +250,34 @@ struct Prefill<'a> {
 
 /// Pushes every frame, waiting for room. False once playback stopped.
 fn push(
-    writer: &mut Producer<[i32; 2]>,
-    mut remaining: &[[i32; 2]],
+    writer: &mut Producer<i32>,
+    samples: &[i32],
+    channels: usize,
     controls: &Controls,
     prefill: &mut Prefill<'_>,
 ) -> bool {
+    let mut remaining = &samples[..samples.len() - samples.len() % channels];
     while !remaining.is_empty() {
         if controls.stopped.load(Ordering::Acquire) || writer.is_abandoned() {
             return false;
         }
-        let before = remaining.len();
-        (_, remaining) = writer.push_partial_slice(remaining);
-        let written = before - remaining.len();
-        if written > 0 {
-            if !prefill.sent_any {
-                prefill.sent_any = true;
-                prefill.sync.has_audio.store(true, Ordering::Release);
-            }
-            if prefill.left > 0 {
-                prefill.left = prefill.left.saturating_sub(written);
-                if prefill.left == 0 {
-                    prefill.sync.signal_ready(controls);
+        let fit = (writer.slots() / channels) * channels;
+        let take = fit.min(remaining.len());
+        if take > 0 {
+            let (pushed, _) = writer.push_partial_slice(&remaining[..take]);
+            let n = pushed.len();
+            remaining = &remaining[n..];
+            let written_frames = n / channels;
+            if written_frames > 0 {
+                if !prefill.sent_any {
+                    prefill.sent_any = true;
+                    prefill.sync.has_audio.store(true, Ordering::Release);
+                }
+                if prefill.left > 0 {
+                    prefill.left = prefill.left.saturating_sub(written_frames);
+                    if prefill.left == 0 {
+                        prefill.sync.signal_ready(controls);
+                    }
                 }
             }
         }
@@ -326,8 +349,9 @@ impl RenderState {
 
 /// Owned exclusively by the RT `process` callback listener.
 struct RtState {
-    reader: Option<Consumer<[i32; 2]>>,
-    returned: Rc<Cell<Option<Consumer<[i32; 2]>>>>,
+    reader: Option<Consumer<i32>>,
+    returned: Rc<Cell<Option<Consumer<i32>>>>,
+    channels: usize,
     eq_rx: Consumer<Option<Equalizer>>,
     eq: EqFilter,
     shared: Arc<RenderState>,
@@ -418,15 +442,16 @@ impl Routes {
 
 fn render(
     rate: u32,
+    channels: u8,
     output: Output,
-    mut reader: Consumer<[i32; 2]>,
+    mut reader: Consumer<i32>,
     sync: Arc<FeedSync>,
     controls: &Controls,
 ) -> Result<()> {
     let mut current = output.clone();
     loop {
         let Some((description, remaining)) =
-            render_stream(rate, current, reader, sync.clone(), controls)?
+            render_stream(rate, channels, current, reader, sync.clone(), controls)?
         else {
             return Ok(());
         };
@@ -457,7 +482,7 @@ fn render(
     }
 }
 
-type Interrupted = (String, Consumer<[i32; 2]>);
+type Interrupted = (String, Consumer<i32>);
 
 fn connect_pipewire() -> Result<(
     pw::main_loop::MainLoopRc,
@@ -479,11 +504,14 @@ fn connect_pipewire() -> Result<(
 
 fn render_stream(
     rate: u32,
+    channels: u8,
     output: Output,
-    reader: Consumer<[i32; 2]>,
+    reader: Consumer<i32>,
     sync: Arc<FeedSync>,
     controls: &Controls,
 ) -> Result<Option<Interrupted>> {
+    let ch = usize::from(channels).max(1);
+    let stride = ch * size_of::<i32>();
     let (mainloop, _context, core, ctrl_core) = match connect_pipewire() {
         Ok(pw) => pw,
         Err(err) => {
@@ -513,11 +541,15 @@ fn render_stream(
         "media.role" => "Music",
         "node.rate" => format!("1/{rate}"),
         "node.latency" => format!("{}/{rate}", latency_frames(rate)),
-        "stream.dont-remix" => "true",
         // The player owns the stream volume; a session manager must not
         // restore an older one over it.
         "state.restore-props" => "false",
     };
+    // Preserve bit-exact stereo routing; allow PipeWire to downmix surround streams
+    // gracefully if the user switches to a stereo sink mid-track.
+    if channels == 2 {
+        props.insert("stream.dont-remix", "true");
+    }
     if strict_rate {
         props.insert("resample.disable", "true");
     }
@@ -565,7 +597,7 @@ fn render_stream(
                 let mut fmt = AudioInfoRaw::new();
                 if fmt.parse(pod).is_err()
                     || fmt.rate() != rate
-                    || fmt.channels() != 2
+                    || fmt.channels() != u32::from(channels)
                     || fmt.format() != AudioFormat::S32LE
                 {
                     s.set_error(ERR_FORMAT);
@@ -581,6 +613,7 @@ fn render_stream(
     let rt_state = RtState {
         reader: Some(reader),
         returned: returned.clone(),
+        channels: ch,
         eq_rx,
         eq,
         shared: shared.clone(),
@@ -615,13 +648,13 @@ fn render_stream(
                 s.set_error(ERR_UNMAPPED);
                 return;
             };
-            let capacity = dst.len() / STRIDE;
+            let capacity = dst.len() / stride;
             let n = if requested == 0 {
                 capacity
             } else {
                 requested.min(capacity)
             };
-            let chunk_size = (n * STRIDE) as u32;
+            let chunk_size = (n * stride) as u32;
             // Apply any queued live EQ updates before writing samples.
             let mut latest_eq = None;
             while let Ok(next_eq) = rt.eq_rx.pop() {
@@ -633,29 +666,30 @@ fn render_stream(
             if s.hold.load(Ordering::Acquire) {
                 // Pausing: PipeWire drops the buffers still queued when the
                 // stream goes inactive, so let those be silence.
-                dst[..n * STRIDE].fill(0);
-                write_chunk(data, chunk_size);
+                dst[..n * stride].fill(0);
+                write_chunk(data, stride, chunk_size);
                 s.held.fetch_add(1, Ordering::Release);
                 return;
             }
             let reader = rt.reader.as_mut().expect("reader lives until disconnect");
-            let available = reader.slots();
+            let available = reader.slots() / rt.channels;
             let finished = s.sync.done.load(Ordering::Acquire);
             if available < n && !finished {
                 // Transient decoder/network stall: output silence without consuming
                 // a partial quantum so we do not glitch mid-buffer or abort the track.
-                dst[..n * STRIDE].fill(0);
-                write_chunk(data, chunk_size);
+                dst[..n * stride].fill(0);
+                write_chunk(data, stride, chunk_size);
                 s.underruns.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let written_frames = render_pcm(reader, &mut rt.eq, &mut dst[..n * STRIDE]);
+            let written_frames =
+                render_pcm(reader, rt.channels, &mut rt.eq, &mut dst[..n * stride]);
             // PipeWire can defer a short final chunk by a whole graph cycle.
             // Complete the last quantum with silence, outside the source frames.
-            dst[written_frames * STRIDE..n * STRIDE].fill(0);
-            write_chunk(data, chunk_size);
+            dst[written_frames * stride..n * stride].fill(0);
+            write_chunk(data, stride, chunk_size);
             s.frames.fetch_add(written_frames as u64, Ordering::Release);
-            if s.sync.done.load(Ordering::Acquire) && reader.is_empty() {
+            if s.sync.done.load(Ordering::Acquire) && reader.slots() < rt.channels {
                 s.ended.store(true, Ordering::Release);
             }
         })
@@ -706,7 +740,7 @@ fn render_stream(
         })
         .register();
 
-    let bytes = format_pod(rate)?;
+    let bytes = format_pod(rate, channels, output.surround_rear_51)?;
     let pod =
         Pod::from_bytes(&bytes).ok_or_else(|| Error::Output("invalid audio format".into()))?;
     stream.connect(spa::utils::Direction::Output, None, flags, &mut [pod])?;
@@ -744,7 +778,7 @@ fn render_stream(
         if let Some(node) = &node {
             let want = controls.volume();
             if volume_applied != Some(want) {
-                let bytes = volume::props_pod(crate::volume_gain(want))?;
+                let bytes = volume::props_pod(crate::volume_gain(want), ch)?;
                 let pod = Pod::from_bytes(&bytes)
                     .ok_or_else(|| Error::Output("invalid volume".into()))?;
                 node.set_param(spa::param::ParamType::Props, 0, pod);
@@ -833,35 +867,109 @@ fn render_stream(
     }
 }
 
-fn render_pcm(reader: &mut Consumer<[i32; 2]>, eq: &mut EqFilter, dst: &mut [u8]) -> usize {
-    let count = reader.slots().min(dst.len() / STRIDE);
-    let Ok(chunk) = reader.read_chunk(count) else {
+fn render_pcm(
+    reader: &mut Consumer<i32>,
+    channels: usize,
+    eq: &mut EqFilter,
+    dst: &mut [u8],
+) -> usize {
+    let stride = channels * size_of::<i32>();
+    let count = (reader.slots() / channels).min(dst.len() / stride);
+    let Ok(chunk) = reader.read_chunk(count * channels) else {
         return 0;
     };
     let (first, second) = chunk.as_slices();
-    let (head, tail) = dst[..count * STRIDE].split_at_mut(first.len() * STRIDE);
-    for (frames, output) in [(first, head), (second, tail)] {
-        let slots = output.as_chunks_mut::<STRIDE>().0;
-        if eq.is_bypassed() {
-            for (&[l, r], slot) in frames.iter().zip(slots) {
-                *slot = (u64::from(l as u32) | (u64::from(r as u32) << 32)).to_le_bytes();
+    let eq_active = !eq.is_bypassed();
+    if channels == 2 && first.len().is_multiple_of(2) {
+        let (head, tail) = dst[..count * stride].split_at_mut((first.len() / 2) * stride);
+        for (samples, output) in [(first, head), (second, tail)] {
+            let frames = samples.as_chunks::<2>().0;
+            let slots = output.as_chunks_mut::<8>().0;
+            if eq_active {
+                eq.process_to_le_bytes(frames, slots);
+            } else {
+                for (&[l, r], slot) in frames.iter().zip(slots) {
+                    *slot = (u64::from(l as u32) | (u64::from(r as u32) << 32)).to_le_bytes();
+                }
             }
+        }
+    } else {
+        debug_assert!(channels <= MAX_CHANNELS);
+        let mut out_offset = 0;
+        let mut scratch = [0i32; MAX_CHANNELS];
+        let mut write_frame = |frame: &[i32]| {
+            scratch[..channels].copy_from_slice(frame);
+            if eq_active {
+                eq.process_channels(&mut scratch[..channels], channels);
+            }
+            for &sample in &scratch[..channels] {
+                dst[out_offset..out_offset + 4].copy_from_slice(&sample.to_le_bytes());
+                out_offset += 4;
+            }
+        };
+        let first_whole = first.len() - first.len() % channels;
+        for frame in first[..first_whole].chunks_exact(channels) {
+            write_frame(frame);
+        }
+        let rem = first.len() - first_whole;
+        let second_start = if rem > 0 {
+            let need = channels - rem;
+            let mut joined = [0i32; MAX_CHANNELS];
+            joined[..rem].copy_from_slice(&first[first_whole..]);
+            joined[rem..channels].copy_from_slice(&second[..need]);
+            write_frame(&joined[..channels]);
+            need
         } else {
-            eq.process_to_le_bytes(frames, slots);
+            0
+        };
+        for frame in second[second_start..].chunks_exact(channels) {
+            write_frame(frame);
         }
     }
     chunk.commit_all();
     count
 }
 
-fn format_pod(rate: u32) -> Result<Vec<u8>> {
+fn format_pod(rate: u32, channels: u8, surround_rear_51: bool) -> Result<Vec<u8>> {
     let mut info = AudioInfoRaw::new();
     info.set_format(AudioFormat::S32LE);
     info.set_rate(rate);
-    info.set_channels(2);
+    info.set_channels(u32::from(channels));
     let mut position = [0; spa::param::audio::MAX_CHANNELS];
-    position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
-    position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+    match channels {
+        2 => {
+            position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+            position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+        }
+        6 => {
+            position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+            position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+            position[2] = spa::sys::SPA_AUDIO_CHANNEL_FC;
+            position[3] = spa::sys::SPA_AUDIO_CHANNEL_LFE;
+            if surround_rear_51 {
+                position[4] = spa::sys::SPA_AUDIO_CHANNEL_RL;
+                position[5] = spa::sys::SPA_AUDIO_CHANNEL_RR;
+            } else {
+                position[4] = spa::sys::SPA_AUDIO_CHANNEL_SL;
+                position[5] = spa::sys::SPA_AUDIO_CHANNEL_SR;
+            }
+        }
+        8 => {
+            position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+            position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+            position[2] = spa::sys::SPA_AUDIO_CHANNEL_FC;
+            position[3] = spa::sys::SPA_AUDIO_CHANNEL_LFE;
+            position[4] = spa::sys::SPA_AUDIO_CHANNEL_RL;
+            position[5] = spa::sys::SPA_AUDIO_CHANNEL_RR;
+            position[6] = spa::sys::SPA_AUDIO_CHANNEL_SL;
+            position[7] = spa::sys::SPA_AUDIO_CHANNEL_SR;
+        }
+        _ => {
+            return Err(Error::Output(format!(
+                "unsupported channel count {channels}"
+            )));
+        }
+    }
     info.set_position(position);
     let value = Value::Object(spa::pod::Object {
         type_: spa::sys::SPA_TYPE_OBJECT_Format,
@@ -879,7 +987,7 @@ mod tests {
 
     #[test]
     fn prefill_signals_once_even_when_a_block_is_larger_than_the_ring() {
-        let (mut writer, mut reader) = RingBuffer::new(4);
+        let (mut writer, mut reader) = RingBuffer::new(4 * 2);
         let controls = Controls::new(&Output::default());
         let sync = FeedSync::new(false);
         let mut prefill = Prefill {
@@ -887,36 +995,45 @@ mod tests {
             sent_any: false,
             sync: &sync,
         };
-        assert!(push(&mut writer, &[[1; 2]; 2], &controls, &mut prefill));
+        assert!(push(&mut writer, &[1, 1, 1, 1], 2, &controls, &mut prefill));
         assert!(sync.has_audio.load(Ordering::Acquire));
         assert!(!sync.prefill_ready.load(Ordering::Acquire));
         thread::scope(|scope| {
-            let worker = scope.spawn(|| push(&mut writer, &[[2; 2]; 5], &controls, &mut prefill));
+            let worker = scope.spawn(|| {
+                push(
+                    &mut writer,
+                    &[2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+                    2,
+                    &controls,
+                    &mut prefill,
+                )
+            });
             let deadline = Instant::now() + Duration::from_secs(2);
             while !sync.prefill_ready.load(Ordering::Acquire) {
                 assert!(Instant::now() < deadline, "prefill did not signal");
                 thread::park_timeout(Duration::from_millis(5));
             }
-            reader.read_chunk(4).unwrap().commit_all();
+            reader.read_chunk(4 * 2).unwrap().commit_all();
             worker.thread().unpark();
             assert!(worker.join().unwrap());
         });
-        assert_eq!(reader.slots(), 3);
+        assert_eq!(reader.slots(), 3 * 2);
         assert!(sync.prefill_ready.load(Ordering::Acquire));
     }
 
     #[test]
     fn render_pcm_preserves_channel_order_through_ring_wrap() {
+        const STRIDE: usize = 2 * size_of::<i32>();
         let input = [[i32::MIN, 11], [27, i32::MAX], [0, -57], [-81, 1]];
         let settings = Equalizer {
             preamp_db: -3.0,
             bands_db: [6.0; 10],
         };
         for active in [false, true] {
-            let (mut writer, mut reader) = RingBuffer::new(5);
-            writer.push_entire_slice(&[[0; 2]; 2]).unwrap();
-            reader.read_chunk(2).unwrap().commit_all();
-            writer.push_entire_slice(&input).unwrap();
+            let (mut writer, mut reader) = RingBuffer::new(5 * 2);
+            writer.push_entire_slice(&[0; 4]).unwrap();
+            reader.read_chunk(4).unwrap().commit_all();
+            writer.push_entire_slice(input.as_flattened()).unwrap();
 
             let mut eq = EqFilter::new(192_000);
             eq.set(active.then_some(&settings));
@@ -926,7 +1043,7 @@ mod tests {
             reference.process(expected.as_flattened_mut());
             let mut output = [0xaa; 5 * STRIDE];
 
-            assert_eq!(render_pcm(&mut reader, &mut eq, &mut output), 4);
+            assert_eq!(render_pcm(&mut reader, 2, &mut eq, &mut output), 4);
             let expected: Vec<_> = expected
                 .as_flattened()
                 .iter()
@@ -939,13 +1056,53 @@ mod tests {
     }
 
     #[test]
+    fn render_pcm_preserves_six_channel_order_through_ring_wrap() {
+        const CH: usize = 6;
+        const STRIDE: usize = CH * size_of::<i32>();
+        let input: [[i32; CH]; 3] = [
+            [10, -20, 30, -40, 50, -60],
+            [i32::MAX, i32::MIN, 1, -1, 2, -2],
+            [100, 200, 300, 400, 500, 600],
+        ];
+        let settings = Equalizer {
+            preamp_db: -2.0,
+            bands_db: [4.0; 10],
+        };
+        for active in [false, true] {
+            let (mut writer, mut reader) = RingBuffer::new(4 * CH);
+            writer.push_entire_slice(&[0; 2 * CH]).unwrap();
+            reader.read_chunk(2 * CH).unwrap().commit_all();
+            writer.push_entire_slice(input.as_flattened()).unwrap();
+
+            let mut eq = EqFilter::new(48_000);
+            eq.set(active.then_some(&settings));
+            let mut reference = EqFilter::new(48_000);
+            reference.set(active.then_some(&settings));
+            let mut expected = input;
+            reference.process_channels(expected.as_flattened_mut(), CH);
+            let mut output = [0xaa; 4 * STRIDE];
+
+            assert_eq!(render_pcm(&mut reader, CH, &mut eq, &mut output), 3);
+            let expected: Vec<_> = expected
+                .as_flattened()
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect();
+            assert_eq!(output[..3 * STRIDE], expected);
+            assert_eq!(output[3 * STRIDE..], [0xaa; STRIDE]);
+            assert!(reader.is_empty());
+        }
+    }
+
+    #[test]
     #[ignore = "release microbenchmark"]
     fn render_throughput() {
+        const STRIDE: usize = 2 * size_of::<i32>();
         const FRAMES: usize = 4096;
         const ITERATIONS: usize = 2_000;
         let input = [[123_456, -654_321]; FRAMES];
         let mut dst = [0; FRAMES * STRIDE];
-        let (mut writer, mut reader) = RingBuffer::new(FRAMES + 31);
+        let (mut writer, mut reader) = RingBuffer::new((FRAMES + 31) * 2);
         let mut eq = EqFilter::new(192_000);
         for active in [false, true] {
             let settings = Equalizer {
@@ -968,9 +1125,9 @@ mod tests {
                 let start = cpu_ns();
                 for _ in 0..ITERATIONS {
                     writer
-                        .push_entire_slice(std::hint::black_box(&input))
+                        .push_entire_slice(std::hint::black_box(input.as_flattened()))
                         .unwrap();
-                    let n = render_pcm(&mut reader, &mut eq, &mut dst);
+                    let n = render_pcm(&mut reader, 2, &mut eq, &mut dst);
                     assert_eq!(n, FRAMES);
                     std::hint::black_box(&dst);
                 }

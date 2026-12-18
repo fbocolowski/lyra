@@ -41,6 +41,28 @@ const RECENTLY_PLAYED_PATH: &str = "/v1/me/recent/played";
 const RECENTLY_PLAYED_TYPES: &str =
     "albums,library-albums,playlists,library-playlists,stations,artists";
 const MAX_HOME_REC_PAGES: usize = 4;
+/// Home ("Listen Now") recommendation query matching Apple Music's web client so the feed
+/// includes the leading "Top Picks for You" (`MusicNotesHeroShelf`) group alongside
+/// library-aware shelves.
+const HOME_REC_QUERY: &[(&str, &str)] = &[
+    ("name", "listen-now"),
+    ("platform", "web"),
+    ("format[resources]", "map"),
+    ("timezone", "+00:00"),
+    (
+        "displayFilter[kind]",
+        "MusicCircleCoverShelf,MusicCoverGrid,MusicCoverShelf,MusicNotesHeroShelf",
+    ),
+    (
+        "types",
+        "albums,artists,library-albums,library-playlists,music-videos,playlists,songs,stations",
+    ),
+    ("with", "library"),
+    ("include[albums]", "artists"),
+    ("include[library-playlists]", "catalog"),
+    ("include[personal-recommendation]", "primary-content"),
+    ("omit[resource]", "autos"),
+];
 const MAX_REC_CONTENTS_PAGES: usize = 2;
 const MAX_REC_EXPAND_REQUESTS: usize = 12;
 const MAX_RECENTLY_PLAYED_PAGES: usize = 2;
@@ -779,6 +801,10 @@ impl AppleMusic {
 
     /// Loads, deduplicates, and expands `/v1/me/recommendations`, caching the result
     /// briefly so Home → Made for You reuses the exact same recommendation tree.
+    ///
+    /// Queries Apple's `name=listen-now` Home feed first so "Top Picks for You"
+    /// (`MusicNotesHeroShelf`) is included, falling back to plain `/v1/me/recommendations`
+    /// on non-auth errors or empty responses.
     fn load_recommendations(&self) -> lyra_core::Result<Vec<serde_json::Value>> {
         let epoch = lock_cache(&self.inner.cache).recommendations_epoch;
         let sf = self.storefront()?;
@@ -786,11 +812,27 @@ impl AppleMusic {
         if let Some(cached) = self.cached_recommendations(&sf, &tag) {
             return Ok(cached);
         }
-        let mut recs = self.collect_catalog_max(
+        let mut recs = match self.collect_catalog_max(
             "/v1/me/recommendations",
-            &[("limit", "10")],
+            HOME_REC_QUERY,
             MAX_HOME_REC_PAGES,
-        )?;
+        ) {
+            Ok(recs) if !recs.is_empty() => recs,
+            Err(lyra_core::Error::SessionExpired) => return Err(lyra_core::Error::SessionExpired),
+            Ok(_) => self.collect_catalog_max(
+                "/v1/me/recommendations",
+                &[("limit", "10")],
+                MAX_HOME_REC_PAGES,
+            )?,
+            Err(err) => {
+                log::warn!("listen-now recommendations unavailable, falling back: {err}");
+                self.collect_catalog_max(
+                    "/v1/me/recommendations",
+                    &[("limit", "10")],
+                    MAX_HOME_REC_PAGES,
+                )?
+            }
+        };
         map::dedupe_recommendations(&mut recs);
         self.expand_recommendations_parallel(&mut recs)?;
         if !recs.is_empty() {
@@ -894,17 +936,24 @@ impl AppleMusic {
             (recs, recent.join().unwrap_or(Ok(None)))
         });
         let mut rec_err = None;
-        let mut shelves = match recs {
-            Ok(recs) => map::map_recommendation_list(&recs),
+        let (mut shelves, top_picks_id) = match recs {
+            Ok(recs) => (
+                map::map_recommendation_list(&recs),
+                map::top_picks_recommendation_id(&recs),
+            ),
             Err(lyra_core::Error::SessionExpired) => return Err(lyra_core::Error::SessionExpired),
             Err(err) => {
                 log::warn!("home recommendations unavailable: {err}");
                 rec_err = Some(err);
-                Vec::new()
+                (Vec::new(), None)
             }
         };
 
-        merge_home_shelves(&mut shelves, recent?);
+        merge_home_shelves_with_top_picks(&mut shelves, recent?, top_picks_id.as_deref());
+        if log::log_enabled!(log::Level::Debug) {
+            let titles: Vec<&str> = shelves.iter().map(|s| s.title.as_str()).collect();
+            log::debug!("home shelves ({}): {:?}", shelves.len(), titles);
+        }
 
         if shelves.is_empty() {
             if let Some(err) = rec_err {
@@ -1823,9 +1872,21 @@ fn recommendation_needs_expand(rec: &serde_json::Value) -> bool {
     if has_next("contents") || has_next("recommendations") {
         return true;
     }
-    rec.pointer("/relationships/recommendations/data")
+    let nested_recs = rec
+        .pointer("/relationships/recommendations/data")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|children| children.iter().any(recommendation_needs_expand))
+        .is_some_and(|children| children.iter().any(recommendation_needs_expand));
+    if nested_recs {
+        return true;
+    }
+    rec.pointer("/relationships/contents/data")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .filter(|item| map::is_personal_recommendation(item))
+                .any(recommendation_needs_expand)
+        })
 }
 
 #[cfg(test)]
@@ -1880,23 +1941,32 @@ fn expand_recommendation_with_urls(
     if *budget == 0 {
         return Ok(());
     }
-    if let Some(nested) = rec
-        .pointer_mut("/relationships/recommendations/data")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for child in nested {
-            if *budget == 0 {
-                break;
+    for pointer in [
+        "/relationships/recommendations/data",
+        "/relationships/contents/data",
+    ] {
+        let only_recs = pointer == "/relationships/contents/data";
+        if let Some(nested) = rec
+            .pointer_mut(pointer)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for child in nested {
+                if *budget == 0 {
+                    break;
+                }
+                if only_recs && !map::is_personal_recommendation(child) {
+                    continue;
+                }
+                expand_recommendation_with_urls(
+                    child,
+                    depth + 1,
+                    max_pages,
+                    budget,
+                    to_absolute,
+                    allow,
+                    fetch,
+                )?;
             }
-            expand_recommendation_with_urls(
-                child,
-                depth + 1,
-                max_pages,
-                budget,
-                to_absolute,
-                allow,
-                fetch,
-            )?;
         }
     }
     Ok(())
@@ -1963,24 +2033,33 @@ fn expand_recommendation_atomic(
     if expired.load(Ordering::Relaxed) || budget.load(Ordering::Relaxed) == 0 {
         return Ok(());
     }
-    if let Some(nested) = rec
-        .pointer_mut("/relationships/recommendations/data")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for child in nested {
-            if expired.load(Ordering::Relaxed) || budget.load(Ordering::Relaxed) == 0 {
-                break;
+    for pointer in [
+        "/relationships/recommendations/data",
+        "/relationships/contents/data",
+    ] {
+        let only_recs = pointer == "/relationships/contents/data";
+        if let Some(nested) = rec
+            .pointer_mut(pointer)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for child in nested {
+                if expired.load(Ordering::Relaxed) || budget.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                if only_recs && !map::is_personal_recommendation(child) {
+                    continue;
+                }
+                expand_recommendation_atomic(
+                    child,
+                    depth + 1,
+                    max_pages,
+                    budget,
+                    expired,
+                    to_absolute,
+                    allow,
+                    fetch,
+                )?;
             }
-            expand_recommendation_atomic(
-                child,
-                depth + 1,
-                max_pages,
-                budget,
-                expired,
-                to_absolute,
-                allow,
-                fetch,
-            )?;
         }
     }
     Ok(())
@@ -2005,7 +2084,16 @@ fn relationship_next(rec: &serde_json::Value, rel: &str) -> Option<String> {
 /// off Home: Lyra shows it with Made for You.
 /// The live Recently Played list replaces the feed's copy in place, which can
 /// lag by minutes. Without the live list, the feed's copy stays.
+#[cfg(test)]
 fn merge_home_shelves(shelves: &mut Vec<Shelf>, recent: Option<Shelf>) {
+    merge_home_shelves_with_top_picks(shelves, recent, None);
+}
+
+fn merge_home_shelves_with_top_picks(
+    shelves: &mut Vec<Shelf>,
+    recent: Option<Shelf>,
+    top_picks_id: Option<&str>,
+) {
     shelves.retain(|sh| !sh.title.trim().eq_ignore_ascii_case("heavy rotation"));
     if let Some(recent_shelf) = recent {
         if let Some(existing) = shelves
@@ -2016,10 +2104,12 @@ fn merge_home_shelves(shelves: &mut Vec<Shelf>, recent: Option<Shelf>) {
             return;
         }
         let pos = if shelves.first().is_some_and(|sh| {
-            sh.title
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("top picks")
+            top_picks_id.is_some_and(|id| sh.id == id)
+                || sh
+                    .title
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("top picks")
         }) {
             1
         } else {
@@ -2099,9 +2189,66 @@ fn next_link(page: &serde_json::Value) -> Option<String> {
 }
 
 fn take_data_array(page: &mut serde_json::Value) -> Vec<serde_json::Value> {
-    match page.get_mut("data").map(serde_json::Value::take) {
+    let resources = page.get_mut("resources").map(serde_json::Value::take);
+    let mut items = match page.get_mut("data").map(serde_json::Value::take) {
         Some(serde_json::Value::Array(items)) => items,
         _ => Vec::new(),
+    };
+    if let Some(serde_json::Value::Object(map)) = resources.as_ref() {
+        for item in &mut items {
+            hydrate_resource(item, map, 0);
+        }
+    }
+    items
+}
+
+/// Resolves JSON:API `{id, type}` resource stubs from a top-level `resources[type][id]` map
+/// (as returned by amp-api `format[resources]=map` responses), preserving stub `meta`.
+fn hydrate_resource(
+    value: &mut serde_json::Value,
+    resources: &serde_json::Map<String, serde_json::Value>,
+    depth: u8,
+) {
+    if depth > 5 {
+        return;
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if !obj.contains_key("attributes")
+        && let (Some(id), Some(kind)) = (
+            obj.get("id").and_then(serde_json::Value::as_str),
+            obj.get("type").and_then(serde_json::Value::as_str),
+        )
+        && let Some(full) = resources
+            .get(kind)
+            .and_then(|bucket| bucket.get(id))
+            .and_then(serde_json::Value::as_object)
+    {
+        let stub_meta = obj.get("meta").cloned();
+        for (k, v) in full {
+            if !obj.contains_key(k) {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(meta) = stub_meta {
+            obj.entry("meta".to_string()).or_insert(meta);
+        }
+    }
+    if let Some(rels) = obj
+        .get_mut("relationships")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for rel in rels.values_mut() {
+            if let Some(data) = rel
+                .get_mut("data")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for child in data {
+                    hydrate_resource(child, resources, depth + 1);
+                }
+            }
+        }
     }
 }
 
@@ -3340,5 +3487,136 @@ mod network_and_cache_tests {
             2,
             "stalled first attempt must time out and retry"
         );
+    }
+
+    #[test]
+    fn home_requests_listen_now_hydrates_resources_and_keeps_top_picks_first() {
+        let sf_json = fixture("storefront.json");
+        let listen_now_json = serde_json::json!({
+            "data": [
+                { "id": "rec-top", "type": "personal-recommendation" },
+                { "id": "rec-mfy", "type": "personal-recommendation" }
+            ],
+            "resources": {
+                "personal-recommendation": {
+                    "rec-top": {
+                        "id": "rec-top",
+                        "type": "personal-recommendation",
+                        "attributes": {
+                            "title": { "stringForDisplay": "Ausgewählt für dich" },
+                            "display": { "kind": "MusicNotesHeroShelf" }
+                        },
+                        "relationships": {
+                            "contents": {
+                                "data": [
+                                    { "id": "100", "type": "albums" },
+                                    { "id": "pl.mix", "type": "playlists" }
+                                ]
+                            }
+                        }
+                    },
+                    "rec-mfy": {
+                        "id": "rec-mfy",
+                        "type": "personal-recommendation",
+                        "attributes": {
+                            "title": { "stringForDisplay": "Made for You" }
+                        },
+                        "relationships": {
+                            "contents": {
+                                "data": [{ "id": "pl.mix", "type": "playlists" }]
+                            }
+                        }
+                    }
+                },
+                "albums": {
+                    "100": {
+                        "id": "100",
+                        "type": "albums",
+                        "attributes": { "name": "Discovery", "artistName": "Daft Punk" }
+                    }
+                },
+                "playlists": {
+                    "pl.mix": {
+                        "id": "pl.mix",
+                        "type": "playlists",
+                        "attributes": { "name": "Favorites Mix", "curatorName": "Apple Music" }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let recent_json = serde_json::json!({
+            "data": [{
+                "id": "200",
+                "type": "albums",
+                "attributes": { "name": "Cross", "artistName": "Justice" }
+            }]
+        })
+        .to_string();
+        let seen_listen_now = Arc::new(AtomicBool::new(false));
+        let seen_listen_now_bg = Arc::clone(&seen_listen_now);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.starts_with("/v1/me/recommendations") {
+                if path.contains("name=listen-now") && path.contains("MusicNotesHeroShelf") {
+                    seen_listen_now_bg.store(true, Ordering::SeqCst);
+                }
+                Some((200, listen_now_json.clone()))
+            } else if path.starts_with("/v1/me/recent/played") {
+                Some((200, recent_json.clone()))
+            } else {
+                Some((200, r#"{"data":[]}"#.into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let shelves = client.home().unwrap();
+        assert!(
+            seen_listen_now.load(Ordering::SeqCst),
+            "home() must query /v1/me/recommendations with name=listen-now and MusicNotesHeroShelf"
+        );
+        let titles: Vec<_> = shelves.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Ausgewählt für dich", "Recently Played", "Made for You"],
+            "localized MusicNotesHeroShelf must stay ahead of Recently Played"
+        );
+        assert_eq!(shelves[0].items.len(), 2);
+    }
+
+    #[test]
+    fn home_falls_back_to_plain_recommendations_when_listen_now_fails() {
+        let sf_json = fixture("storefront.json");
+        let plain_json = fixture("recommendations_made_for_you.json");
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.starts_with("/v1/me/recommendations") {
+                if path.contains("name=listen-now") {
+                    Some((400, "{}".into()))
+                } else {
+                    Some((200, plain_json.clone()))
+                }
+            } else {
+                Some((200, r#"{"data":[]}"#.into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let shelves = client.home().unwrap();
+        assert!(shelves.iter().any(|s| s.title == "Made for You"));
+        assert_eq!(server.count_matching("/v1/me/recommendations"), 2);
+
+        // 401 must expire the session immediately without falling back.
+        let expired_server = FakeAmp::start(|_, path, _| {
+            if path.starts_with("/v1/me/recommendations") {
+                Some((401, "{}".into()))
+            } else {
+                Some((200, r#"{"data":[]}"#.into()))
+            }
+        });
+        let expired_client = test_client(&expired_server.base, "us");
+        let err = expired_client.home().unwrap_err();
+        assert!(matches!(err, lyra_core::Error::SessionExpired));
+        assert_eq!(expired_server.count_matching("/v1/me/recommendations"), 1);
     }
 }

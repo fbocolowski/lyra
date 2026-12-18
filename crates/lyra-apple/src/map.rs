@@ -112,6 +112,24 @@ pub(crate) fn map_recommendation_list(recs: &[Value]) -> Vec<Shelf> {
     shelves
 }
 
+pub(crate) fn is_personal_recommendation(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("personal-recommendation")
+}
+
+/// Returns the recommendation id of the leading "Top Picks for You" shelf when Apple marks
+/// it as a `MusicNotesHeroShelf` (works regardless of storefront language).
+pub(crate) fn top_picks_recommendation_id(recs: &[Value]) -> Option<String> {
+    let first = recs.first()?;
+    let is_notes_hero = first
+        .pointer("/attributes/display/kind")
+        .and_then(Value::as_str)
+        == Some("MusicNotesHeroShelf");
+    if is_notes_hero {
+        return Some(recommendation_id(first, 0));
+    }
+    None
+}
+
 fn push_recommendation(
     rec: &Value,
     shelves: &mut Vec<Shelf>,
@@ -128,12 +146,27 @@ fn push_recommendation(
     }
     let own_title = recommendation_title(rec);
     let is_group = rec["attributes"]["isGroupRecommendation"].as_bool() == Some(true);
-    let nested = rec["relationships"]["recommendations"]["data"]
+    let contents = rec["relationships"]["contents"]["data"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let nested_recs = rec["relationships"]["recommendations"]["data"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let mut items = map_item_list(&rec["relationships"]["contents"]["data"]);
+    // `name=listen-now` group recommendations can place nested `personal-recommendation`
+    // children inside `relationships.contents.data` as well as `relationships.recommendations.data`.
+    let mut items = Vec::new();
+    let mut nested: Vec<&Value> = Vec::with_capacity(nested_recs.len());
+    for entry in contents {
+        if is_personal_recommendation(entry) {
+            nested.push(entry);
+        } else if let Some(item) = map_item(entry) {
+            items.push(item);
+        }
+    }
+    nested.extend(nested_recs.iter());
 
     if !nested.is_empty() {
         let children_untitled = nested
@@ -168,7 +201,15 @@ fn collect_recommendation_items(rec: &Value, out: &mut Vec<Item>, depth: u8) {
     if depth > 4 {
         return;
     }
-    out.extend(map_item_list(&rec["relationships"]["contents"]["data"]));
+    if let Some(contents) = rec["relationships"]["contents"]["data"].as_array() {
+        for entry in contents {
+            if is_personal_recommendation(entry) {
+                collect_recommendation_items(entry, out, depth + 1);
+            } else if let Some(item) = map_item(entry) {
+                out.push(item);
+            }
+        }
+    }
     if let Some(nested) = rec["relationships"]["recommendations"]["data"].as_array() {
         for child in nested {
             collect_recommendation_items(child, out, depth + 1);
@@ -179,6 +220,19 @@ fn collect_recommendation_items(rec: &Value, out: &mut Vec<Item>, depth: u8) {
 pub(crate) fn recommendation_title(rec: &Value) -> Option<String> {
     display_str(&rec["attributes"]["title"]["stringForDisplay"])
         .or_else(|| display_str(&rec["attributes"]["title"]))
+        .or_else(|| {
+            let prefix = display_str(&rec["attributes"]["titleWithoutName"]["stringForDisplay"])
+                .or_else(|| display_str(&rec["attributes"]["titleWithoutName"]))?;
+            let primary_name = rec
+                .pointer("/relationships/primary-content/data/0/attributes/name")
+                .and_then(display_str);
+            Some(match primary_name {
+                Some(name) if !prefix.to_lowercase().contains(&name.to_lowercase()) => {
+                    format!("{prefix} {name}")
+                }
+                _ => prefix,
+            })
+        })
         .or_else(|| display_str(&rec["attributes"]["reason"]["stringForDisplay"]))
         .or_else(|| display_str(&rec["attributes"]["reason"]))
 }
@@ -1567,5 +1621,82 @@ mod tests {
         let shelves = map_recommendation_list(&[dup.clone(), dup]);
         assert_eq!(shelves.len(), 1);
         assert_eq!(shelves[0].id, "rec-dup");
+    }
+
+    #[test]
+    fn listen_now_group_contents_and_title_without_name_are_mapped() {
+        let raw = serde_json::json!({
+            "data": [
+                {
+                    "id": "rec-top-picks",
+                    "type": "personal-recommendation",
+                    "attributes": {
+                        "title": { "stringForDisplay": "Top Picks for You" },
+                        "isGroupRecommendation": true,
+                        "display": { "kind": "MusicNotesHeroShelf" }
+                    },
+                    "relationships": {
+                        "contents": {
+                            "data": [
+                                {
+                                    "id": "rec-inner-1",
+                                    "type": "personal-recommendation",
+                                    "attributes": { "reason": { "stringForDisplay": "New Release" } },
+                                    "relationships": {
+                                        "contents": {
+                                            "data": [{
+                                                "id": "101",
+                                                "type": "albums",
+                                                "attributes": { "name": "Homework", "artistName": "Daft Punk" }
+                                            }]
+                                        }
+                                    }
+                                },
+                                {
+                                    "id": "pl.top",
+                                    "type": "playlists",
+                                    "attributes": { "name": "New Music Mix", "curatorName": "Apple Music" }
+                                }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "id": "rec-more-like",
+                    "type": "personal-recommendation",
+                    "attributes": {
+                        "titleWithoutName": { "stringForDisplay": "More Like" }
+                    },
+                    "relationships": {
+                        "primary-content": {
+                            "data": [{
+                                "id": "5468295",
+                                "type": "artists",
+                                "attributes": { "name": "Daft Punk" }
+                            }]
+                        },
+                        "contents": {
+                            "data": [{
+                                "id": "202",
+                                "type": "albums",
+                                "attributes": { "name": "Cross", "artistName": "Justice" }
+                            }]
+                        }
+                    }
+                }
+            ]
+        });
+        let recs = raw["data"].as_array().unwrap();
+        assert_eq!(
+            top_picks_recommendation_id(recs).as_deref(),
+            Some("rec-top-picks")
+        );
+        let shelves = map_recommendations(&raw);
+        assert_eq!(shelves.len(), 2);
+        assert_eq!(shelves[0].title, "Top Picks for You");
+        assert_eq!(shelves[0].items.len(), 2);
+        assert!(matches!(&shelves[0].items[0], Item::Playlist(p) if p.id == "pl.top"));
+        assert!(matches!(&shelves[0].items[1], Item::Album(a) if a.id == "101"));
+        assert_eq!(shelves[1].title, "More Like Daft Punk");
     }
 }

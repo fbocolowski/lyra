@@ -81,6 +81,10 @@ fn walk(
     {
         for item in items {
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "personal-recommendation" {
+                walk(item, made, out, seen_ids, seen_titles, depth + 1);
+                continue;
+            }
             if !matches!(kind, "playlists" | "library-playlists") {
                 continue;
             }
@@ -397,5 +401,37 @@ mod tests {
         let mixes = made_for_you_playlists(&recs, &[]);
         let ids: Vec<_> = mixes.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["pl.heavy", "pl.pm-de", "pl.essentials"]);
+    }
+
+    #[test]
+    fn made_for_you_walks_nested_recommendations_inside_contents() {
+        let recs = vec![json!({
+            "id": "rec-mfy-group",
+            "type": "personal-recommendation",
+            "attributes": {
+                "title": { "stringForDisplay": "Made for You" },
+                "isGroupRecommendation": true
+            },
+            "relationships": {
+                "contents": {
+                    "data": [{
+                        "id": "rec-mfy-child",
+                        "type": "personal-recommendation",
+                        "relationships": {
+                            "contents": {
+                                "data": [{
+                                    "id": "pl.chill",
+                                    "type": "playlists",
+                                    "attributes": { "name": "Chill Mix" }
+                                }]
+                            }
+                        }
+                    }]
+                }
+            }
+        })];
+        let mixes = made_for_you_playlists(&recs, &[]);
+        assert_eq!(mixes.len(), 1);
+        assert_eq!(mixes[0].id, "pl.chill");
     }
 }

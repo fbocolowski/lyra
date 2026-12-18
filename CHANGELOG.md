@@ -7,6 +7,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-18
+
+### Added
+- Drag a song by its handle to reorder it within Playing Next or AutoPlay without interrupting playback.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

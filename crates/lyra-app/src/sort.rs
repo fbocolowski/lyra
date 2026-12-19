@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use lyra_core::{Album, Artist, Track};
+use lyra_core::{Album, Artist, Playlist, Track};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +85,62 @@ impl ArtistSort {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistSort {
+    #[default]
+    Manual,
+    Title,
+    Artist,
+    Album,
+    Duration,
+    DateAdded,
+}
+
+impl PlaylistSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaylistSort::Manual => "Playlist Order",
+            PlaylistSort::Title => "Title",
+            PlaylistSort::Artist => "Artist",
+            PlaylistSort::Album => "Album",
+            PlaylistSort::Duration => "Duration",
+            PlaylistSort::DateAdded => "Date Added",
+        }
+    }
+
+    pub fn starts_descending(self) -> bool {
+        matches!(self, PlaylistSort::DateAdded)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistsSort {
+    #[default]
+    Default,
+    Title,
+    Curator,
+}
+
+impl PlaylistsSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaylistsSort::Default => "Default",
+            PlaylistsSort::Title => "Title",
+            PlaylistsSort::Curator => "Curator",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistsViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
 /// Persisted library sort. Missing fields (and a missing object in older prefs) stay
 /// at these defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +152,11 @@ pub struct LibrarySort {
     pub albums_desc: bool,
     pub songs_desc: bool,
     pub artists_desc: bool,
+    pub playlist_tracks: PlaylistSort,
+    pub playlist_tracks_desc: bool,
+    pub playlists: PlaylistsSort,
+    pub playlists_desc: bool,
+    pub playlists_view: PlaylistsViewMode,
 }
 
 #[cfg(test)]
@@ -169,6 +230,67 @@ pub fn prepare_artist_indices(
 ) -> Vec<usize> {
     let mut indices = filter_indices(artists, query, |q, a| q.matches_any(&[&a.name]));
     sort_artist_indices(&mut indices, artists, sort, desc);
+    indices
+}
+
+/// Returns filtered and sorted indices into a playlist's `tracks` without cloning any `Track`.
+///
+/// Filters case- and diacritic-insensitively across `title`, `artist`, and `album`.
+/// [`PlaylistSort::Manual`] preserves playlist order (reversed when `desc` is true);
+/// all other sorts reuse Music-style leading-article-ignoring comparisons.
+pub fn prepare_playlist_track_indices(
+    tracks: &[Track],
+    sort: PlaylistSort,
+    desc: bool,
+    query: &str,
+) -> Vec<usize> {
+    let mut indices = filter_indices(tracks, query, |q, t| {
+        q.matches_any(&[&t.title, &t.artist, &t.album])
+    });
+    match sort {
+        PlaylistSort::Manual => {
+            if desc {
+                indices.reverse();
+            }
+        }
+        PlaylistSort::Title => sort_track_indices(&mut indices, tracks, SongSort::Title, desc),
+        PlaylistSort::Artist => sort_track_indices(&mut indices, tracks, SongSort::Artist, desc),
+        PlaylistSort::Album => sort_track_indices(&mut indices, tracks, SongSort::Album, desc),
+        PlaylistSort::Duration => {
+            sort_track_indices(&mut indices, tracks, SongSort::Duration, desc)
+        }
+        PlaylistSort::DateAdded => {
+            sort_track_indices(&mut indices, tracks, SongSort::DateAdded, desc)
+        }
+    }
+    indices
+}
+
+/// Returns filtered and sorted indices into `playlists` without cloning any `Playlist`.
+pub fn prepare_playlist_indices(
+    playlists: &[Playlist],
+    sort: PlaylistsSort,
+    desc: bool,
+    query: &str,
+) -> Vec<usize> {
+    let mut indices = filter_indices(playlists, query, |q, p| {
+        q.matches_any(&[&p.title, &p.curator])
+    });
+    match sort {
+        PlaylistsSort::Default => {
+            if desc {
+                indices.reverse();
+            }
+        }
+        PlaylistsSort::Title => sort_by_text(&mut indices, playlists, desc, |p| &p.title, None),
+        PlaylistsSort::Curator => sort_by_text(
+            &mut indices,
+            playlists,
+            desc,
+            |p| &p.curator,
+            Some(|p| &p.title),
+        ),
+    }
     indices
 }
 
@@ -276,6 +398,13 @@ pub struct LibraryViewCache {
     albums: Option<MemoSlot<AlbumSort>>,
     songs: Option<MemoSlot<SongSort>>,
     artists: Option<MemoSlot<ArtistSort>>,
+    playlists: Option<MemoSlot<PlaylistsSort>>,
+    playlist_tracks: Option<PlaylistTracksSlot>,
+}
+
+struct PlaylistTracksSlot {
+    playlist_id: String,
+    slot: Option<MemoSlot<PlaylistSort>>,
 }
 
 struct MemoSlot<S> {
@@ -361,6 +490,52 @@ impl LibraryViewCache {
             |x| &x.id,
             (s, d, q),
             || prepare_artist_indices(a, s, d, q),
+        )
+    }
+
+    pub fn playlists(
+        &mut self,
+        p: &[Playlist],
+        s: PlaylistsSort,
+        d: bool,
+        q: &str,
+    ) -> Arc<[usize]> {
+        MemoSlot::get_or_build(
+            &mut self.playlists,
+            p,
+            |x| &x.id,
+            (s, d, q),
+            || prepare_playlist_indices(p, s, d, q),
+        )
+    }
+
+    pub fn playlist_tracks(
+        &mut self,
+        playlist_id: &str,
+        t: &[Track],
+        s: PlaylistSort,
+        d: bool,
+        q: &str,
+    ) -> Arc<[usize]> {
+        if self
+            .playlist_tracks
+            .as_ref()
+            .is_some_and(|cached| cached.playlist_id != playlist_id)
+        {
+            self.playlist_tracks = None;
+        }
+        let entry = self
+            .playlist_tracks
+            .get_or_insert_with(|| PlaylistTracksSlot {
+                playlist_id: playlist_id.to_string(),
+                slot: None,
+            });
+        MemoSlot::get_or_build(
+            &mut entry.slot,
+            t,
+            |x| &x.id,
+            (s, d, q),
+            || prepare_playlist_track_indices(t, s, d, q),
         )
     }
 }
@@ -828,5 +1003,186 @@ mod tests {
         cache.clear();
         let e = cache.albums(&albums, AlbumSort::Title, false, "");
         assert_eq!(&*e, &[0, 1]);
+    }
+
+    #[test]
+    fn playlist_track_sort_and_filter_covers_manual_all_sorts_and_diacritics() {
+        let tracks = vec![
+            Track {
+                id: "t0".into(),
+                ..track(
+                    "The Zephyr",
+                    "Édith Piaf",
+                    "Chansons",
+                    180_000,
+                    Some("2022-01-10T00:00:00Z"),
+                )
+            },
+            Track {
+                id: "t1".into(),
+                ..track("Alpha", "Björk", "Naïve", 320_000, None)
+            },
+            Track {
+                id: "t2".into(),
+                ..track(
+                    "A Beacon",
+                    "Aurelie",
+                    "The Glow",
+                    120_000,
+                    Some("2025-05-01T00:00:00Z"),
+                )
+            },
+        ];
+
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Manual, false, ""),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Manual, true, ""),
+            vec![2, 1, 0]
+        );
+        // Leading articles ignored: Alpha < Beacon < Zephyr
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Title, false, ""),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Title, true, ""),
+            vec![0, 2, 1]
+        );
+        // Artist: Aurelie < Björk < Édith Piaf
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Artist, false, ""),
+            vec![2, 1, 0]
+        );
+        // Album: Chansons < The Glow < Naïve
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Album, false, ""),
+            vec![0, 2, 1]
+        );
+        // Duration asc / desc
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Duration, false, ""),
+            vec![2, 0, 1]
+        );
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Duration, true, ""),
+            vec![1, 0, 2]
+        );
+        // DateAdded: starts_descending, missing dates stay last in both directions
+        assert!(PlaylistSort::DateAdded.starts_descending());
+        assert!(!PlaylistSort::Manual.starts_descending());
+        assert!(!PlaylistSort::Title.starts_descending());
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::DateAdded, true, ""),
+            vec![2, 0, 1]
+        );
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::DateAdded, false, ""),
+            vec![0, 2, 1]
+        );
+
+        // Diacritic- and case-insensitive filtering across title, artist, album
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Manual, false, "EDITH"),
+            vec![0]
+        );
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Manual, false, "naive"),
+            vec![1]
+        );
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Manual, false, "bjork"),
+            vec![1]
+        );
+        assert_eq!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Manual, false, "glow"),
+            vec![2]
+        );
+        assert!(
+            prepare_playlist_track_indices(&tracks, PlaylistSort::Manual, false, "no-such-song")
+                .is_empty()
+        );
+
+        // Cache reuses for same playlist and invalidates when playlist_id changes
+        let mut cache = LibraryViewCache::default();
+        let first = cache.playlist_tracks("pl.a", &tracks, PlaylistSort::Title, false, "");
+        let second = cache.playlist_tracks("pl.a", &tracks, PlaylistSort::Title, false, "");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(&*first, &[1, 2, 0]);
+        let other = cache.playlist_tracks("pl.b", &tracks, PlaylistSort::Title, false, "");
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(&*other, &[1, 2, 0]);
+    }
+
+    #[test]
+    fn playlists_sort_and_filter_covers_default_title_curator_and_cache() {
+        let playlists = vec![
+            Playlist {
+                id: "p1".into(),
+                title: "The Late Shift".into(),
+                curator: "Édith".into(),
+                ..Playlist::default()
+            },
+            Playlist {
+                id: "p2".into(),
+                title: "Ambient Study".into(),
+                curator: "Apple Music".into(),
+                ..Playlist::default()
+            },
+            Playlist {
+                id: "p3".into(),
+                title: "Midnight Run".into(),
+                curator: "Björk".into(),
+                ..Playlist::default()
+            },
+        ];
+
+        assert_eq!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Default, false, ""),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Default, true, ""),
+            vec![2, 1, 0]
+        );
+        // Title ignoring leading article: Ambient Study < The Late Shift < Midnight Run
+        assert_eq!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Title, false, ""),
+            vec![1, 0, 2]
+        );
+        // Curator: Apple Music < Björk < Édith
+        assert_eq!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Curator, false, ""),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Curator, true, ""),
+            vec![0, 2, 1]
+        );
+        // Filter by title or curator (case/diacritic-insensitive)
+        assert_eq!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Default, false, "edith"),
+            vec![0]
+        );
+        assert_eq!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Default, false, "AMBIENT"),
+            vec![1]
+        );
+        assert_eq!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Default, false, "bjork"),
+            vec![2]
+        );
+        assert!(
+            prepare_playlist_indices(&playlists, PlaylistsSort::Default, false, "missing")
+                .is_empty()
+        );
+
+        let mut cache = LibraryViewCache::default();
+        let a = cache.playlists(&playlists, PlaylistsSort::Title, false, "");
+        let b = cache.playlists(&playlists, PlaylistsSort::Title, false, "");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(&*a, &[1, 0, 2]);
     }
 }

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::f32::consts::PI;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use lyra_core::{Album, Availability, Item, Track};
 use rune::{
@@ -12,6 +13,7 @@ use rune::{
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
 use crate::queue::Start;
+use crate::sort::PlaylistSort;
 use crate::theme::{self, Theme, fmt_time, fmt_total, parse_hex};
 use crate::ui::artist;
 use crate::ui::browse;
@@ -1373,14 +1375,48 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
                 move |s, start| s.play_playlist(&pid, start),
                 move |s| s.add_playlist_to_library(&pid_add),
             );
-            let foot = collection_footer("playlist-footer", p.tracks.len(), total, None, t);
-            track_scroller(
+            let sort = s.library_sort.playlist_tracks;
+            let desc = s.library_sort.playlist_tracks_desc;
+            let query = s.playlist_filter.text.as_str();
+            let filtered = !query.trim().is_empty();
+            let indices = s
+                .lib_view_cache
+                .borrow_mut()
+                .playlist_tracks(id, &p.tracks, sort, desc, query);
+            let tools = playlist_tools(s, indices.len(), p.tracks.len(), filtered, t);
+            let foot = if filtered && indices.is_empty() {
+                None
+            } else if filtered {
+                let shown_ms: u64 = indices
+                    .iter()
+                    .filter_map(|&idx| p.tracks.get(idx))
+                    .map(|tr| tr.duration_ms)
+                    .sum();
+                Some(collection_footer(
+                    "playlist-footer",
+                    indices.len(),
+                    shown_ms,
+                    None,
+                    t,
+                ))
+            } else {
+                Some(collection_footer(
+                    "playlist-footer",
+                    p.tracks.len(),
+                    total,
+                    None,
+                    t,
+                ))
+            };
+            playlist_track_scroller(
                 s,
+                id,
                 h,
-                Some(foot),
-                None,
+                tools,
+                foot,
                 &p.tracks,
-                true,
+                indices,
+                filtered,
                 album_col_width(w),
                 art_tint(p.artwork.as_ref()),
                 lead,
@@ -1392,6 +1428,290 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
         Some(Load::Failed(e)) => scroller(failed("playlist-failed", e, t), lead, pad, trail),
         _ => scroller(hero_loading(s, w, t), lead, pad, trail),
     }
+}
+
+fn playlist_tools(s: &Lyra, shown: usize, total: usize, filtered: bool, t: Theme) -> El {
+    let query = s.playlist_filter.text.as_str();
+    let input = kit::search_input(
+        "playlist-filter-input",
+        &s.playlist_filter,
+        theme::SMALL,
+        "Filter songs",
+        "Filter songs...",
+        t.text3,
+        t,
+        |s: &mut Lyra| &mut s.playlist_filter,
+    )
+    .on_input_change(|_s: &mut Lyra, _tx: &mut rune::Tx| {});
+    let clear = (!query.is_empty()).then(|| {
+        icon_btn(
+            "playlist-filter-clear",
+            &icons::CLOSE,
+            11.0,
+            t.text3,
+            "Clear filter",
+            t,
+        )
+        .on_press(|s: &mut Lyra| s.clear_playlist_filter())
+    });
+    let filter_box = kit::search_box(
+        "playlist-filter",
+        32.0,
+        10.0,
+        8.0,
+        8.0,
+        t.surface,
+        (t.hair, t.sep),
+        13.0,
+        t.text3,
+        input,
+        clear,
+    )
+    .w(240.0)
+    .max_w(280.0);
+
+    let badge = filtered.then(|| {
+        row()
+            .key("playlist-filter-count")
+            .h(32.0)
+            .px(10.0)
+            .center_y()
+            .radius(8.0)
+            .fill(t.surface)
+            .border(t.hair, t.sep)
+            .role("status")
+            .child(kit::label(
+                format!("Showing {shown} of {total}"),
+                theme::SMALL,
+                t.text2,
+            ))
+    });
+
+    row()
+        .key("playlist-tools")
+        .w_full()
+        .pb(12.0)
+        .flex_wrap()
+        .gap(8.0)
+        .items_start()
+        .child(filter_box)
+        .child(playlist_sort_menu(s, t))
+        .child_opt(badge)
+}
+
+fn playlist_sort_menu(s: &Lyra, t: Theme) -> El {
+    let active = s.library_sort.playlist_tracks;
+    let desc = s.library_sort.playlist_tracks_desc;
+    let arrow = if desc { "↓" } else { "↑" };
+    let label = active.label();
+    let button = row()
+        .key("playlist-sort-btn")
+        .h(32.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.0)
+        .fill(t.surface)
+        .border(t.hair, t.sep)
+        .role("button")
+        .label(format!("Sort By: {label}"))
+        .focusable(true)
+        .hover(t.hover)
+        .on_press(|s: &mut Lyra| s.toggle_playlist_sort_menu())
+        .child(kit::label(
+            format!("Sort By: {label} {arrow}"),
+            theme::SMALL,
+            t.text,
+        ))
+        .child(ic(&icons::CHEVRON_DOWN, 12.0, t.text3));
+
+    const OPTIONS: [(&str, PlaylistSort); 6] = [
+        ("playlist-sort-manual", PlaylistSort::Manual),
+        ("playlist-sort-title", PlaylistSort::Title),
+        ("playlist-sort-artist", PlaylistSort::Artist),
+        ("playlist-sort-album", PlaylistSort::Album),
+        ("playlist-sort-duration", PlaylistSort::Duration),
+        ("playlist-sort-date-added", PlaylistSort::DateAdded),
+    ];
+
+    col()
+        .key("playlist-sort-block")
+        .gap(6.0)
+        .child(button)
+        .child_opt(s.playlist_sort_open.then(|| {
+            let mut menu = col()
+                .key("playlist-sort-menu")
+                .min_w(188.0)
+                .padding(4.0)
+                .radius(8.0)
+                .fill(t.surface)
+                .border(t.hair, t.sep)
+                .on_escape(|s: &mut Lyra, _| s.playlist_sort_open = false);
+            for (key, sort) in OPTIONS {
+                let is_active = active == sort;
+                menu = menu.child(
+                    row()
+                        .key(key)
+                        .w_full()
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .role("button")
+                        .label(sort.label())
+                        .focusable(true)
+                        .hover(t.hover)
+                        .on_press(move |s: &mut Lyra| s.set_playlist_track_sort(sort))
+                        .child(
+                            kit::label(
+                                sort.label(),
+                                if is_active {
+                                    theme::SMALL_STRONG
+                                } else {
+                                    theme::SMALL
+                                },
+                                if is_active { t.accent_text } else { t.text },
+                            )
+                            .grow(1.0),
+                        )
+                        .child_opt(is_active.then(|| ic(&icons::CHECK, 12.0, t.accent_text))),
+                );
+            }
+            menu
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn playlist_track_scroller(
+    s: &Lyra,
+    playlist_id: &str,
+    head: El,
+    tools: El,
+    footer: Option<El>,
+    tracks: &[Track],
+    indices: Arc<[usize]>,
+    filtered: bool,
+    album_col_w: Option<f32>,
+    tint: Option<Color>,
+    lead: f32,
+    pad: f32,
+    trail: f32,
+    t: Theme,
+) -> El {
+    let empty_filter = filtered && !tracks.is_empty() && indices.is_empty();
+    let list_body = if empty_filter {
+        kit::empty_state(
+            "playlist-filter-empty",
+            &icons::SEARCH,
+            "No songs match your filter",
+            "Try a different search term or clear the filter.",
+            t,
+        )
+        .child(
+            kit::secondary_btn("playlist-filter-empty-clear", None, "Clear filter", t)
+                .on_press(|s: &mut Lyra| s.clear_playlist_filter()),
+        )
+    } else {
+        let pid: Arc<str> = Arc::from(playlist_id);
+        let key_pid = Arc::clone(&pid);
+        let row_pid = Arc::clone(&pid);
+        let key_indices = Arc::clone(&indices);
+        let row_indices = Arc::clone(&indices);
+        let order_ver = s.track_order.get(playlist_id).map(|v| v.as_slice());
+        let version = (
+            s.page.key(),
+            s.library_sort.playlist_tracks as u8,
+            s.library_sort.playlist_tracks_desc,
+            s.playlist_filter.text.as_str(),
+            tracks.as_ptr() as usize,
+            tracks.len(),
+            tracks.first().map(|tr| tr.id.as_str()),
+            tracks.last().map(|tr| tr.id.as_str()),
+            indices.as_ptr() as usize,
+            indices.len(),
+            order_ver,
+        );
+        col()
+            .key("tracks")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows_key_with(
+                indices.len(),
+                48.0,
+                move |s: &Lyra, i, emit| {
+                    let tr = s
+                        .playlists
+                        .get(&*key_pid)
+                        .and_then(Load::ready)
+                        .and_then(|p| p.tracks.get(*key_indices.get(i)?));
+                    match tr {
+                        Some(tr) => kit::emit_indexed_key("", &tr.id, i, emit),
+                        None => kit::emit_indexed_key("missing-", "", i, emit),
+                    }
+                },
+                move |s: &Lyra, i| {
+                    let Some(tr) = s
+                        .playlists
+                        .get(&*row_pid)
+                        .and_then(Load::ready)
+                        .and_then(|p| p.tracks.get(*row_indices.get(i)?))
+                    else {
+                        return el();
+                    };
+                    let play_pid = Arc::clone(&row_pid);
+                    let play_indices = Arc::clone(&row_indices);
+                    song_row(
+                        s,
+                        tr,
+                        i,
+                        true,
+                        album_col_w,
+                        true,
+                        Some(&row_pid),
+                        t,
+                        move |s: &mut Lyra| s.play_playlist_filtered(&play_pid, &play_indices, i),
+                    )
+                },
+            )
+            .virtual_rows_version(version)
+            .virtual_overscan(1.0, 0.5)
+            .virtual_fill(VirtualFill::Lazy)
+    };
+
+    let inner = col()
+        .key("scroll-body")
+        .w_full()
+        .pl(lead + pad)
+        .pr(trail)
+        .pt(TOP + 8.0)
+        .pb(BOTTOM_CLEAR)
+        .gap(0.0)
+        .child(head)
+        .child(tools)
+        .child(if !empty_filter && album_col_w.is_some() {
+            tracklist_head(album_col_w, t)
+        } else {
+            kit::divider(t)
+        })
+        .child(list_body)
+        .child_opt(footer);
+
+    col()
+        .key("scroll")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .key("scroll-wrap")
+                .w_full()
+                .child(header_tint(tint, t))
+                .child(inner),
+        )
 }
 
 fn summarize_playlist_tracks(tracks: &[Track]) -> (u64, lyra_core::AudioTraits) {
@@ -1634,5 +1954,138 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.state.now.is_none(), "clicking album should not play");
         assert_eq!(rt.state.page, Page::Album("album-0".into()));
+    }
+
+    #[test]
+    fn playlist_page_sort_and_filter_updates_rows_disables_reorder_and_plays_exact_track() {
+        use rune::{Env, Runtime, TextEdit};
+
+        let tracks = vec![
+            Track {
+                id: "trk-z".into(),
+                title: "The Zephyr".into(),
+                artist: "Édith Piaf".into(),
+                album: "Chansons".into(),
+                duration_ms: 210_000,
+                ..Default::default()
+            },
+            Track {
+                id: "trk-a".into(),
+                title: "Alpha Signal".into(),
+                artist: "Björk".into(),
+                album: "Naïve".into(),
+                duration_ms: 150_000,
+                ..Default::default()
+            },
+            Track {
+                id: "trk-m".into(),
+                title: "Midnight Run".into(),
+                artist: "Aurelie".into(),
+                album: "The Glow".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+        ];
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.playlists.insert(
+            "p.mix".into(),
+            Load::Ready(lyra_core::Playlist {
+                id: "p.mix".into(),
+                title: "Night Drive".into(),
+                curator: "You".into(),
+                is_library: true,
+                tracks,
+                ..Default::default()
+            }),
+        );
+        app.go(Page::Playlist("p.mix".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        // Initial Manual order: reorder enabled, grips present, tracks in playlist order
+        assert!(rt.find("playlist-tools").is_some());
+        assert!(rt.find("playlist-filter").is_some());
+        assert!(rt.find("playlist-sort-btn").is_some());
+        assert!(rt.state.can_reorder("p.mix"));
+        assert!(rt.find("grip-p.mix-0").is_some());
+        assert!(rt.find("trk-z-0").is_some());
+        assert!(rt.find("trk-a-1").is_some());
+        assert!(rt.find("trk-m-2").is_some());
+
+        // Sort by Title via dropdown: Alpha Signal -> Midnight Run -> The Zephyr
+        rt.click("playlist-sort-btn");
+        rt.frame(0.05);
+        assert!(rt.find("playlist-sort-menu").is_some());
+        rt.click("playlist-sort-title");
+        rt.frame(0.05);
+        assert_eq!(rt.state.library_sort.playlist_tracks, PlaylistSort::Title);
+        assert!(!rt.state.playlist_sort_open);
+        assert!(!rt.state.can_reorder("p.mix"));
+        assert!(rt.find("grip-p.mix-0").is_none());
+        assert!(rt.find("trk-a-0").is_some());
+        assert!(rt.find("trk-m-1").is_some());
+        assert!(rt.find("trk-z-2").is_some());
+
+        // Clicking row 1 (Midnight Run) in the sorted view plays Midnight Run
+        rt.click("trk-m-1");
+        rt.frame(0.05);
+        assert_eq!(rt.state.now.as_ref().map(|t| t.id.as_str()), Some("trk-m"));
+
+        // Filter to "naive" (matches Alpha Signal via diacritic-folded album):
+        rt.update(|s, _| s.playlist_filter = TextEdit::new("naive"));
+        rt.frame(0.05);
+        assert!(rt.find("playlist-filter-count").is_some());
+        assert!(rt.find("playlist-filter-clear").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Showing 1 of 3"))
+        );
+        assert!(rt.find("trk-a-0").is_some());
+        assert!(rt.find("trk-m-1").is_none());
+        assert!(!rt.state.can_reorder("p.mix"));
+
+        // Clicking the filtered row plays Alpha Signal
+        rt.click("trk-a-0");
+        rt.frame(0.05);
+        assert_eq!(rt.state.now.as_ref().map(|t| t.id.as_str()), Some("trk-a"));
+
+        // Inline clear button restores all tracks
+        rt.click("playlist-filter-clear");
+        rt.frame(0.05);
+        assert!(rt.state.playlist_filter.text.is_empty());
+        assert!(rt.find("playlist-filter-count").is_none());
+        assert!(rt.find("trk-m-1").is_some());
+
+        // Non-matching filter shows empty state with Clear filter button
+        rt.update(|s, _| s.playlist_filter = TextEdit::new("zzznomatch"));
+        rt.frame(0.05);
+        assert!(rt.find("playlist-filter-empty").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("No songs match your filter"))
+        );
+        rt.click("playlist-filter-empty-clear");
+        rt.frame(0.05);
+        assert!(rt.state.playlist_filter.text.is_empty());
+        assert!(rt.find("playlist-filter-empty").is_none());
+        assert!(rt.find("trk-a-0").is_some());
+
+        // Hero Play still works seamlessly
+        rt.click("hero-play");
+        rt.frame(0.05);
+        assert_eq!(rt.state.now.as_ref().map(|t| t.id.as_str()), Some("trk-z"));
+
+        // Return sort to Manual asc -> reorder re-enabled
+        rt.click("playlist-sort-btn");
+        rt.frame(0.05);
+        rt.click("playlist-sort-manual");
+        rt.frame(0.05);
+        assert!(rt.state.can_reorder("p.mix"));
+        assert!(rt.find("grip-p.mix-0").is_some());
     }
 }

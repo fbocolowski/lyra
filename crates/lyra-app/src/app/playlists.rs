@@ -3,6 +3,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use lyra_core::{Playlist, Track};
+use rune::TextEdit;
+
+use crate::queue::Start;
+use crate::sort::{PlaylistSort, PlaylistsSort, PlaylistsViewMode};
 
 use super::{Load, Lyra};
 
@@ -97,15 +101,87 @@ fn shift_id(ids: &mut Vec<String>, id: &str, delta: i32) -> bool {
 }
 
 impl Lyra {
-    // ── Playlist order ──────────────────────────────────────────────────────
+    // ── Playlist order, sort, filter & view ─────────────────────────────────
+
+    /// True when the inside-playlist view is currently filtered or sorted away from
+    /// natural manual playlist order.
+    pub fn is_playlist_view_transformed(&self) -> bool {
+        !self.playlist_filter.text.trim().is_empty()
+            || self.library_sort.playlist_tracks != PlaylistSort::Manual
+            || self.library_sort.playlist_tracks_desc
+    }
 
     /// Whether Lyra lets you reorder playlist `id`: your own library playlists, not Apple's
     /// catalogue playlists or Favourite Songs, which Apple keeps in its own order.
+    /// Disabled while filtering or sorting inside a playlist so drag-reorder cannot corrupt order.
     pub fn can_reorder(&self, id: &str) -> bool {
+        if self.is_playlist_view_transformed() {
+            return false;
+        }
         self.playlists
             .get(id)
             .and_then(Load::ready)
             .is_some_and(|p| p.is_library && !is_favorite_songs(p) && p.tracks.len() > 1)
+    }
+
+    pub fn toggle_playlist_sort_menu(&mut self) {
+        self.playlist_sort_open = !self.playlist_sort_open;
+    }
+
+    pub fn set_playlist_track_sort(&mut self, sort: PlaylistSort) {
+        if self.library_sort.playlist_tracks == sort {
+            self.library_sort.playlist_tracks_desc = !self.library_sort.playlist_tracks_desc;
+        } else {
+            self.library_sort.playlist_tracks = sort;
+            self.library_sort.playlist_tracks_desc = sort.starts_descending();
+        }
+        self.playlist_sort_open = false;
+        self.row_drag = None;
+        self.save_soon();
+    }
+
+    pub fn clear_playlist_filter(&mut self) {
+        self.playlist_filter = TextEdit::new("");
+    }
+
+    pub fn set_playlists_sort(&mut self, sort: PlaylistsSort) {
+        if self.library_sort.playlists == sort {
+            self.library_sort.playlists_desc = !self.library_sort.playlists_desc;
+        } else {
+            self.library_sort.playlists = sort;
+            self.library_sort.playlists_desc = false;
+        }
+        self.sort_menu = None;
+        self.save_soon();
+    }
+
+    pub fn set_playlists_view(&mut self, mode: PlaylistsViewMode) {
+        if self.library_sort.playlists_view != mode {
+            self.library_sort.playlists_view = mode;
+            self.save_soon();
+        }
+    }
+
+    /// Plays a playlist using the currently visible (sorted/filtered) track indices,
+    /// starting at `start_pos` within `shown_indices`.
+    pub fn play_playlist_filtered(&mut self, id: &str, shown_indices: &[usize], start_pos: usize) {
+        let Some(p) = self.playlists.get(id).and_then(Load::ready) else {
+            return;
+        };
+        let mut tracks = Vec::with_capacity(shown_indices.len());
+        let mut target = None;
+        for (pos, &idx) in shown_indices.iter().enumerate() {
+            if let Some(tr) = p.tracks.get(idx) {
+                if pos == start_pos {
+                    target = Some(tracks.len());
+                }
+                tracks.push(tr.clone());
+            }
+        }
+        let Some(start) = target else {
+            return;
+        };
+        self.play_tracks(tracks, Start::Track(start));
     }
 
     pub fn has_custom_order(&self, id: &str) -> bool {
@@ -128,6 +204,7 @@ impl Lyra {
         p.tracks.insert(to, t);
         let order = p.tracks.iter().map(|t| t.id.clone()).collect();
         self.track_order.insert(id.to_string(), order);
+        self.lib_view_cache.get_mut().clear();
         self.save_soon();
     }
 
@@ -135,6 +212,7 @@ impl Lyra {
     pub fn reset_track_order(&mut self, id: &str) {
         if self.track_order.remove(id).is_some() {
             self.playlists.remove(id);
+            self.lib_view_cache.get_mut().clear();
             self.load_playlist(id);
             self.save_soon();
         }
@@ -426,5 +504,73 @@ mod tests {
         ]);
         assert!(s.is_playlist_pinned("b"));
         assert_eq!(ids(&s), ["b", "c", "a", "d"]);
+    }
+
+    #[test]
+    fn reorder_disabled_when_filtered_or_sorted_and_filter_resets_on_playlist_change() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        let mine = Playlist {
+            id: "p.mine".into(),
+            title: "Mine".into(),
+            is_library: true,
+            tracks: vec![track("1", "Zebra"), track("2", "Alpha"), track("3", "Beta")],
+            ..Default::default()
+        };
+        s.playlists.insert(mine.id.clone(), Load::Ready(mine));
+        s.go(crate::app::Page::Playlist("p.mine".into()));
+
+        assert!(s.can_reorder("p.mine"));
+
+        // Non-empty filter disables reorder
+        s.playlist_filter = TextEdit::new("alpha");
+        assert!(!s.can_reorder("p.mine"));
+        s.clear_playlist_filter();
+        assert!(s.can_reorder("p.mine"));
+
+        // Non-manual sort disables reorder
+        s.set_playlist_track_sort(PlaylistSort::Title);
+        assert!(!s.can_reorder("p.mine"));
+        assert!(!s.library_sort.playlist_tracks_desc);
+        // Clicking active sort flips direction
+        s.set_playlist_track_sort(PlaylistSort::Title);
+        assert!(s.library_sort.playlist_tracks_desc);
+        assert!(!s.can_reorder("p.mine"));
+
+        // DateAdded starts descending
+        s.set_playlist_track_sort(PlaylistSort::DateAdded);
+        assert_eq!(s.library_sort.playlist_tracks, PlaylistSort::DateAdded);
+        assert!(s.library_sort.playlist_tracks_desc);
+        assert!(!s.can_reorder("p.mine"));
+
+        // Returning to Manual asc re-enables reorder; Manual desc disables reorder
+        s.set_playlist_track_sort(PlaylistSort::Manual);
+        assert!(!s.library_sort.playlist_tracks_desc);
+        assert!(s.can_reorder("p.mine"));
+        s.set_playlist_track_sort(PlaylistSort::Manual);
+        assert!(s.library_sort.playlist_tracks_desc);
+        assert!(!s.can_reorder("p.mine"));
+        s.set_playlist_track_sort(PlaylistSort::Manual);
+        assert!(s.can_reorder("p.mine"));
+
+        // play_playlist_filtered plays exact shown track and queues shown order
+        s.play_playlist_filtered("p.mine", &[1, 2], 1);
+        assert_eq!(s.now.as_ref().map(|t| t.id.as_str()), Some("3"));
+
+        // Navigating to a different playlist resets playlist_filter
+        s.playlist_filter = TextEdit::new("alpha");
+        s.go(crate::app::Page::Playlist("p.mine".into()));
+        assert_eq!(s.playlist_filter.text, "alpha");
+        s.go(crate::app::Page::Playlist("p.other".into()));
+        assert!(s.playlist_filter.text.is_empty());
+
+        // Playlists page sort & view setters
+        s.set_playlists_sort(PlaylistsSort::Title);
+        assert_eq!(s.library_sort.playlists, PlaylistsSort::Title);
+        assert!(!s.library_sort.playlists_desc);
+        s.set_playlists_sort(PlaylistsSort::Title);
+        assert!(s.library_sort.playlists_desc);
+        s.set_playlists_view(PlaylistsViewMode::List);
+        assert_eq!(s.library_sort.playlists_view, PlaylistsViewMode::List);
     }
 }

@@ -662,4 +662,54 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert!(back.offline_mode);
     }
+
+    #[test]
+    fn playlist_sort_and_view_mode_default_and_round_trip_with_old_prefs() {
+        use crate::sort::{LibrarySort, PlaylistSort, PlaylistsSort, PlaylistsViewMode};
+
+        // Old prefs JSON that only stored albums/songs/artists sort fields deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "volume": 0.7,
+            "library_sort": {
+                "albums": "artist",
+                "songs": "duration",
+                "artists": "name",
+                "albums_desc": false,
+                "songs_desc": true,
+                "artists_desc": false
+            }
+        });
+        let legacy = saved_from_value(&legacy_json);
+        assert_eq!(legacy.library_sort.playlist_tracks, PlaylistSort::Manual);
+        assert!(!legacy.library_sort.playlist_tracks_desc);
+        assert_eq!(legacy.library_sort.playlists, PlaylistsSort::Default);
+        assert!(!legacy.library_sort.playlists_desc);
+        assert_eq!(legacy.library_sort.playlists_view, PlaylistsViewMode::Grid);
+        assert_eq!(legacy.library_sort.songs, crate::sort::SongSort::Duration);
+        assert!(legacy.library_sort.songs_desc);
+
+        // Bare prefs JSON without library_sort at all also uses defaults.
+        let bare: Saved = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.library_sort.playlist_tracks, PlaylistSort::Manual);
+        assert_eq!(bare.library_sort.playlists, PlaylistsSort::Default);
+        assert_eq!(bare.library_sort.playlists_view, PlaylistsViewMode::Grid);
+
+        // Round-trip non-default PlaylistSort, PlaylistsSort, and PlaylistsViewMode.
+        let stored = Saved {
+            library_sort: LibrarySort {
+                playlist_tracks: PlaylistSort::DateAdded,
+                playlist_tracks_desc: true,
+                playlists: PlaylistsSort::Curator,
+                playlists_desc: true,
+                playlists_view: PlaylistsViewMode::List,
+                ..LibrarySort::default()
+            },
+            ..Saved::default()
+        };
+        let json = serde_json::to_string(&stored).unwrap();
+        let back: Saved = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.library_sort, stored.library_sort);
+        let from_val = saved_from_value(&serde_json::to_value(&stored).unwrap());
+        assert_eq!(from_val.library_sort, stored.library_sort);
+    }
 }

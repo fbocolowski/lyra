@@ -228,6 +228,16 @@ stroke!(
     "mini-square",
     "M5 5.5C5 4.7 5.7 4 6.5 4H17.5C18.3 4 19 4.7 19 5.5V18.5C19 19.3 18.3 20 17.5 20H6.5C5.7 20 5 19.3 5 18.5ZM5 15H19"
 );
+stroke!(
+    VIEW_GRID,
+    "view-grid",
+    "M4.5 4.5H10V10H4.5ZM14 4.5H19.5V10H14ZM4.5 14H10V19.5H4.5ZM14 14H19.5V19.5H14Z"
+);
+stroke!(
+    VIEW_LIST,
+    "view-list",
+    "M4 6.5H5.5M9 6.5H20M4 12H5.5M9 12H20M4 17.5H5.5M9 17.5H20"
+);
 
 #[cfg(test)]
 #[path = "icons_tests.rs"]

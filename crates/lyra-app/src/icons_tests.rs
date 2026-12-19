@@ -8,10 +8,10 @@ use super::{
     AIRPLAY, ALBUM, ARTIST, BACK, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK, CLOSE, DOLBY, EXPAND,
     FORWARD, HOME, LOCK, LYRICS, MADE, MIC, MINI_SQUARE, MINI_STRIP, MORE, NEXT, NOTE, PAUSE, PIN,
     PLAY, PLAYLIST, PLUS, PREV, QUEUE, RADIO, REPEAT, REPEAT_ONE, SEARCH, SETTINGS, SHUFFLE,
-    SIDEBAR, SLIDERS, STAR, VOLUME, VOLUME_LOW, WAVE,
+    SIDEBAR, SLIDERS, STAR, VIEW_GRID, VIEW_LIST, VOLUME, VOLUME_LOW, WAVE,
 };
 
-fn all() -> [&'static rune::Icon; 41] {
+fn all() -> [&'static rune::Icon; 43] {
     [
         &AIRPLAY,
         &PLAY,
@@ -54,6 +54,8 @@ fn all() -> [&'static rune::Icon; 41] {
         &PIN,
         &MINI_STRIP,
         &MINI_SQUARE,
+        &VIEW_GRID,
+        &VIEW_LIST,
     ]
 }
 

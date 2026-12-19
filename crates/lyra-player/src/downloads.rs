@@ -407,6 +407,7 @@ mod tests {
             duration: Duration::from_secs(1),
             current_meta: TrackMeta::default(),
             settings: Arc::default(),
+            loudness_cache: Arc::new(Mutex::new(crate::loudness_cache::LoudnessCache::in_memory())),
             bridge: None,
         };
         let promoted = prebuf

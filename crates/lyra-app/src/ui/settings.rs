@@ -271,43 +271,166 @@ fn segmented_choice<T: Copy + Eq + Send + Sync + 'static>(
         .child(segs)
 }
 
-fn appearance_card(s: &Lyra, t: Theme) -> El {
-    let segmented = segmented_choice(
-        "theme",
-        s.appearance,
-        [
-            (Appearance::System, "System"),
-            (Appearance::Light, "Light"),
-            (Appearance::Dark, "Dark"),
-        ],
-        210.0,
-        t,
-        |s, a, tx| {
-            s.appearance = a;
-            tx.set_color_scheme(a.to_color_scheme());
-            tx.color_motion(theme::SNAP);
-        },
-    );
-    let logos = segmented_choice(
-        "sidebar-logo",
-        s.sidebar_logo,
-        [
-            (SidebarLogo::AppleMusic, "Apple Music"),
-            (SidebarLogo::Lyra, "Lyra"),
-            (SidebarLogo::None, "None"),
-        ],
-        264.0,
-        t,
-        |s, logo, _| s.sidebar_logo = logo,
-    );
-    let mut colors = row().gap(5.0).center_y();
+fn compact_secondary_btn(key: &str, title: &str, t: Theme) -> El {
+    row()
+        .key(key)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .justify_center()
+        .radius(6.0)
+        .fill(t.control)
+        .border(t.hair, t.sep)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.hover)
+        .press(t.press)
+        .press_scale(0.97)
+        .motion(theme::SNAP)
+        .child(kit::label(title, theme::SMALL_STRONG, t.text))
+}
+
+fn palette_preview_dot(left: Color, right: Color, t: Theme) -> El {
+    row()
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .border(1.0, t.sep)
+        .a11y_hidden()
+        .child(el().size(8.0, 16.0).fill(left))
+        .child(el().size(8.0, 16.0).fill(right))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn palette_chip(
+    key: String,
+    name: &str,
+    left: Color,
+    right: Color,
+    active: bool,
+    t: Theme,
+    on_press: impl Fn(&mut Lyra, &mut rune::Tx) + Send + Sync + 'static,
+) -> El {
+    row()
+        .key(key)
+        .h(30.0)
+        .px(10.0)
+        .gap(7.0)
+        .center_y()
+        .radius(15.0)
+        .fill(if active {
+            t.accent.alpha(0.16)
+        } else {
+            t.surface_alt
+        })
+        .border(
+            if active { 1.5 } else { t.hair },
+            if active { t.accent_text } else { t.sep },
+        )
+        .hover(if active { Color::TRANSPARENT } else { t.hover })
+        .press(t.press)
+        .press_scale(0.98)
+        .motion(theme::SNAP)
+        .role("radio")
+        .label(name)
+        .checked(active)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(on_press)
+        .child(palette_preview_dot(left, right, t))
+        .child(kit::label(
+            name,
+            if active {
+                theme::SMALL_STRONG
+            } else {
+                theme::SMALL
+            },
+            if active { t.text } else { t.text2 },
+        ))
+        .child_opt(active.then(|| kit::ic(&icons::CHECK, 11.0, t.accent_text)))
+}
+
+fn theme_palette_section(s: &Lyra, t: Theme) -> El {
+    let default_active = s.active_custom_theme().is_none();
+    let header = row()
+        .w_full()
+        .flex_wrap()
+        .gap(10.0)
+        .center_y()
+        .child(
+            flex_col()
+                .gap(2.0)
+                .child(kit::label("Theme palette", theme::BODY, t.text))
+                .child(kit::label_wrap(
+                    "Built-in palettes and custom JSON files in ~/.config/lyra/themes.",
+                    theme::SMALL,
+                    t.text3,
+                )),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    compact_secondary_btn("theme-new-template", "New Template", t)
+                        .on_press(|s: &mut Lyra| s.create_sample_theme()),
+                )
+                .child(
+                    compact_secondary_btn("theme-reload", "Reload", t)
+                        .on_press(|s: &mut Lyra| s.reload_custom_themes()),
+                ),
+        );
+
+    let mut chips = row()
+        .key("theme-palette-grid")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .role("radiogroup")
+        .label("Theme palette")
+        .child(palette_chip(
+            "theme-palette-default".into(),
+            "Default",
+            Color::srgb(0x1E1E1E),
+            Color::srgb(0xFFFFFF),
+            default_active,
+            t,
+            |s, tx| s.select_custom_theme(None, tx),
+        ));
+
+    for palette in &s.available_themes {
+        let on = s.custom_theme.as_deref() == Some(palette.id.as_str());
+        let id = palette.id.clone();
+        chips = chips.child(palette_chip(
+            format!("theme-palette-{}", palette.id),
+            &palette.name,
+            Color::srgb(palette.bg),
+            Color::srgb(palette.surface),
+            on,
+            t,
+            move |s, tx| s.select_custom_theme(Some(id.clone()), tx),
+        ));
+    }
+
+    col()
+        .key("theme-palette-section")
+        .w_full()
+        .gap(10.0)
+        .child(header)
+        .child(chips)
+}
+
+fn accent_color_section(s: &Lyra, t: Theme) -> El {
+    let mut colors = row().gap(5.0).flex_wrap().center_y();
     for (color, name) in theme::Accent::OPTIONS {
         let on = s.accent == color;
         let dot = el()
             .size(22.0, 22.0)
             .radius(11.0)
             .center()
-            .fill(color.colors(t.dark).0)
+            .fill(color.colors_on(t.dark, t.bg, t.surface).0)
             .child_opt(on.then(|| kit::ic(&icons::CHECK, 13.0, Color::WHITE)));
         colors = colors.child(
             el().key(format!("accent-{name}"))
@@ -330,19 +453,164 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
                 )
                 .child(dot)
                 .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
-                    s.accent = color;
-                    tx.color_motion(theme::SNAP);
-                    s.save_soon();
+                    s.select_preset_accent(color, tx);
                 }),
         );
     }
+
+    let custom_active = matches!(s.accent, theme::Accent::Custom(_));
+    let preview_rgb = theme::parse_accent_hex(&s.accent_hex_input.text).or(match s.accent {
+        theme::Accent::Custom(rgb) => Some(rgb),
+        _ => None,
+    });
+    let swatch_fill = preview_rgb
+        .map(|rgb| {
+            theme::Accent::custom(rgb)
+                .colors_on(t.dark, t.bg, t.surface)
+                .0
+        })
+        .unwrap_or(t.control);
+    let mut swatch_dot = el()
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .center()
+        .fill(swatch_fill)
+        .child_opt(custom_active.then(|| kit::ic(&icons::CHECK, 13.0, Color::WHITE)));
+    if preview_rgb.is_none() {
+        swatch_dot = swatch_dot.border(t.hair, t.sep);
+    }
+    let swatch = el()
+        .key("accent-custom-swatch")
+        .size(30.0, 30.0)
+        .center()
+        .radius(15.0)
+        .role("radio")
+        .label("Custom accent color")
+        .checked(custom_active)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.hover)
+        .border(
+            1.5,
+            if custom_active {
+                t.accent_text
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(swatch_dot)
+        .on_press(|s: &mut Lyra, tx: &mut rune::Tx| {
+            if !s.accent_hex_input.text.trim().is_empty() {
+                s.apply_custom_accent_hex(tx);
+            }
+        });
+
+    let has_error = s.accent_hex_error.is_some();
+    let hex_field = row()
+        .key("accent-hex-box")
+        .w(116.0)
+        .h(30.0)
+        .px(10.0)
+        .center_y()
+        .radius(7.0)
+        .fill(t.surface_alt)
+        .border(
+            if has_error { 1.0 } else { t.hair },
+            if has_error { t.red } else { t.sep },
+        )
+        .child(
+            text_input(&s.accent_hex_input, theme::NUM)
+                .key("accent-hex-input")
+                .label("Custom accent hex")
+                .single_line()
+                .placeholder("#RRGGBB", t.text3)
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .on_edit(|s: &mut Lyra| &mut s.accent_hex_input)
+                .on_input_change(|s: &mut Lyra, _| s.accent_hex_error = None)
+                .on_submit(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_accent_hex(tx)),
+        );
+
+    let custom_row = row()
+        .key("accent-custom-row")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .child(kit::label("Custom hex", theme::SMALL, t.text3).grow(1.0))
+        .child(swatch)
+        .child(hex_field)
+        .child(
+            compact_secondary_btn("accent-hex-apply", "Apply", t)
+                .h(30.0)
+                .px(12.0)
+                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_accent_hex(tx)),
+        );
+
+    col()
+        .key("accent-section")
+        .w_full()
+        .gap(8.0)
+        .child(setting_row("Accent color", colors, t))
+        .child(custom_row)
+        .child_opt(
+            s.accent_hex_error
+                .as_deref()
+                .map(|msg| kit::label_wrap(msg, theme::SMALL, t.red).key("accent-hex-error")),
+        )
+}
+
+fn appearance_card(s: &Lyra, t: Theme) -> El {
+    let active_custom = s.active_custom_theme();
+    let segmented = segmented_choice(
+        "theme",
+        s.appearance,
+        [
+            (Appearance::System, "System"),
+            (Appearance::Light, "Light"),
+            (Appearance::Dark, "Dark"),
+        ],
+        210.0,
+        t,
+        Lyra::select_appearance,
+    )
+    .opacity(if active_custom.is_some() { 0.65 } else { 1.0 });
+    let theme_row = col()
+        .w_full()
+        .gap(4.0)
+        .child(setting_row("Theme", segmented, t))
+        .child_opt(active_custom.map(|p| {
+            kit::label_wrap(
+                format!(
+                    "Using {} palette · choose System, Light, or Dark to return to default.",
+                    p.name
+                ),
+                theme::SMALL,
+                t.text3,
+            )
+            .key("theme-custom-note")
+        }));
+    let logos = segmented_choice(
+        "sidebar-logo",
+        s.sidebar_logo,
+        [
+            (SidebarLogo::AppleMusic, "Apple Music"),
+            (SidebarLogo::Lyra, "Lyra"),
+            (SidebarLogo::None, "None"),
+        ],
+        264.0,
+        t,
+        |s, logo, _| s.sidebar_logo = logo,
+    );
     card_sections(
         "appearance",
         "Appearance",
-        "Choose light, dark, or match the system appearance.",
+        "Choose light, dark, a theme palette, or a custom accent color.",
         [
-            setting_row("Theme", segmented, t),
-            setting_row("Accent color", colors, t),
+            theme_row,
+            theme_palette_section(s, t),
+            accent_color_section(s, t),
             setting_row("Sidebar logo", logos, t),
             toggle_row(
                 "rm-switch",
@@ -913,5 +1181,90 @@ mod tests {
         assert!(rt.state.query.text.is_empty());
         rt.click("toggle-sidebar");
         assert!(!rt.state.sidebar_open);
+    }
+
+    #[test]
+    fn custom_theme_palette_and_accent_hex_controls_update_state_cleanly() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2200.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        assert_eq!(rt.state.custom_theme, None);
+        assert!(rt.find("theme-palette-default").is_some());
+        assert!(rt.find("theme-palette-nord").is_some());
+        assert!(rt.find("theme-custom-note").is_none());
+
+        // Select built-in Nord dark theme.
+        rt.click("theme-palette-nord");
+        rt.frame(0.3);
+        assert_eq!(rt.state.custom_theme.as_deref(), Some("nord"));
+        assert!(rt.find("theme-custom-note").is_some());
+        let resolved_nord = rt.state.active_theme(false, 1.0);
+        assert!(resolved_nord.dark);
+        assert_eq!(resolved_nord.bg, Color::srgb(0x2E3440));
+
+        // Switch to built-in Catppuccin Latte light theme.
+        rt.click("theme-palette-catppuccin-latte");
+        rt.frame(0.3);
+        assert_eq!(rt.state.custom_theme.as_deref(), Some("catppuccin-latte"));
+        assert!(!rt.state.active_theme(true, 1.0).dark);
+
+        // Selecting standard Light/Dark/System clears custom_theme back to None.
+        rt.click("theme-Dark");
+        rt.frame(0.3);
+        assert_eq!(rt.state.custom_theme, None);
+        assert_eq!(rt.state.appearance, Appearance::Dark);
+        assert!(rt.find("theme-custom-note").is_none());
+
+        // Invalid accent hex displays inline error and leaves accent untouched.
+        rt.update(|s, _| s.accent_hex_input = TextEdit::new("#zzzzzz"));
+        rt.frame(0.2);
+        rt.click("accent-hex-apply");
+        rt.frame(0.2);
+        assert_eq!(rt.state.accent, theme::Accent::Red);
+        assert!(rt.state.accent_hex_error.is_some());
+        assert!(rt.find("accent-hex-error").is_some());
+
+        // Valid custom accent hex applies Accent::Custom and clears the error.
+        rt.update(|s, _| s.accent_hex_input = TextEdit::new("#3b82f6"));
+        rt.frame(0.2);
+        rt.click("accent-hex-apply");
+        rt.frame(0.3);
+        assert_eq!(rt.state.accent, theme::Accent::Custom(0x3B82F6));
+        assert!(rt.state.accent_hex_error.is_none());
+        assert_eq!(rt.state.accent_hex_input.text, "#3B82F6");
+        assert!(rt.find("accent-hex-error").is_none());
+
+        // Clicking a preset dot switches back cleanly.
+        rt.click("accent-Green");
+        rt.frame(0.2);
+        assert_eq!(rt.state.accent, theme::Accent::Green);
+
+        // Creating a sample theme in a temp dir reloads it and lets the UI select it.
+        let dir = tempfile::tempdir().unwrap();
+        rt.update(|s, _| s.create_sample_theme_in(dir.path()));
+        rt.frame(0.3);
+        assert!(rt.find("theme-palette-user:my-theme").is_some());
+        rt.click("theme-palette-user:my-theme");
+        rt.frame(0.3);
+        assert_eq!(rt.state.custom_theme.as_deref(), Some("user:my-theme"));
+
+        // Narrow window layout renders without panics or overflow.
+        let mut narrow_app = Lyra::new(Backend::mock(), Saved::default());
+        narrow_app.sync = true;
+        narrow_app.boot();
+        narrow_app.go(Page::Settings);
+        narrow_app.custom_theme = Some("catppuccin-mocha".into());
+        narrow_app.accent = theme::Accent::Custom(0xCBA6F7);
+        let mut narrow_rt =
+            Runtime::new(narrow_app, crate::ui::view, (580.0, 2200.0), Env::default());
+        narrow_rt.frame(0.0);
+        narrow_rt.frame(0.5);
+        assert!(narrow_rt.find("theme-palette-catppuccin-mocha").is_some());
+        assert!(narrow_rt.find("accent-hex-apply").is_some());
     }
 }

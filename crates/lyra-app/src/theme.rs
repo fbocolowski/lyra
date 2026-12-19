@@ -1,11 +1,21 @@
 //! Lyra's visual system: neutral macOS-style dark & light themes, selectable accents,
 //! restrained typography, and artwork palettes used only for full-screen Now Playing.
 
+use std::fmt;
+
 use lyra_core::Artwork;
 use rune::tok::TextStyle;
 use rune::{Color, Spring, oklch};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+use crate::custom_theme::CustomTheme;
+
+const RGB_MASK: u32 = 0x00FF_FFFF;
+const WCAG_AA_TEXT: f32 = 4.5;
+const WCAG_AA_TARGET: f32 = 4.55;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Accent {
     #[default]
     Red,
@@ -14,6 +24,8 @@ pub enum Accent {
     Blue,
     Purple,
     Pink,
+    /// User-supplied sRGB hex color (`0x00RRGGBB`), derived into WCAG-safe tokens in OKLCH.
+    Custom(u32),
 }
 
 impl Accent {
@@ -26,21 +38,333 @@ impl Accent {
         (Self::Pink, "Pink"),
     ];
 
+    pub const fn custom(rgb: u32) -> Self {
+        Self::Custom(rgb & RGB_MASK)
+    }
+
     // Solid controls use white glyphs. Text needs a lighter shade on dark surfaces.
     pub fn colors(self, dark: bool) -> (Color, Color) {
-        let (fill, light_text, dark_text) = match self {
-            Self::Red => (if dark { 0xFA2D48 } else { 0xE8243E }, 0xC91430, 0xFF7183),
-            Self::Orange => (0xC55305, 0xA34200, 0xFFA456),
-            Self::Green => (0x148354, 0x096943, 0x53D99A),
-            Self::Blue => (0x1470DB, 0x075BBF, 0x69AEFF),
-            Self::Purple => (0x8451D4, 0x6C35B9, 0xBE98FF),
-            Self::Pink => (0xCE317F, 0xAC1F68, 0xFF83BC),
+        let (bg, surface) = if dark {
+            (Color::srgb(0x1E1E1E), Color::srgb(0x272729))
+        } else {
+            (Color::srgb(0xFFFFFF), Color::srgb(0xF5F5F7))
         };
-        (
-            Color::srgb(fill),
-            Color::srgb(if dark { dark_text } else { light_text }),
-        )
+        self.colors_on(dark, bg, surface)
     }
+
+    /// Derives `(fill, accent_text)` guaranteed to be legible on solid controls (white foreground)
+    /// and over the active theme's `bg` and `surface` colors.
+    pub fn colors_on(self, dark: bool, bg: Color, surface: Color) -> (Color, Color) {
+        match self {
+            Self::Custom(rgb) => custom_accent_colors(rgb & RGB_MASK, dark, bg, surface),
+            preset => {
+                let (fill, light_text, dark_text) = match preset {
+                    Self::Red => (if dark { 0xFA2D48 } else { 0xE8243E }, 0xC91430, 0xFF7183),
+                    Self::Orange => (0xC55305, 0xA34200, 0xFFA456),
+                    Self::Green => (0x148354, 0x096943, 0x53D99A),
+                    Self::Blue => (0x1470DB, 0x075BBF, 0x69AEFF),
+                    Self::Purple => (0x8451D4, 0x6C35B9, 0xBE98FF),
+                    Self::Pink => (0xCE317F, 0xAC1F68, 0xFF83BC),
+                    Self::Custom(_) => unreachable!(),
+                };
+                let fill = Color::srgb(fill);
+                let raw_text = Color::srgb(if dark { dark_text } else { light_text });
+                let accent_text = if min_contrast(raw_text, bg, surface) >= WCAG_AA_TEXT {
+                    raw_text
+                } else {
+                    let [l0, c0, h0] = to_oklch(raw_text);
+                    clamp_accent_text_oklch(l0, c0, h0, dark, bg, surface)
+                };
+                (fill, accent_text)
+            }
+        }
+    }
+}
+
+impl Serialize for Accent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Red => serializer.serialize_str("Red"),
+            Self::Orange => serializer.serialize_str("Orange"),
+            Self::Green => serializer.serialize_str("Green"),
+            Self::Blue => serializer.serialize_str("Blue"),
+            Self::Purple => serializer.serialize_str("Purple"),
+            Self::Pink => serializer.serialize_str("Pink"),
+            Self::Custom(rgb) => serializer.serialize_str(&format_accent_hex(rgb)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Accent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AccentVisitor;
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum CustomPayload {
+            Number(u64),
+            Text(String),
+        }
+
+        impl<'de> Visitor<'de> for AccentVisitor {
+            type Value = Accent;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an accent preset name, hex color string, or {\"Custom\": rgb}")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "Red" => Ok(Accent::Red),
+                    "Orange" => Ok(Accent::Orange),
+                    "Green" => Ok(Accent::Green),
+                    "Blue" => Ok(Accent::Blue),
+                    "Purple" => Ok(Accent::Purple),
+                    "Pink" => Ok(Accent::Pink),
+                    other => parse_accent_hex(other)
+                        .map(Accent::custom)
+                        .ok_or_else(|| E::custom(format!("invalid accent '{other}'"))),
+                }
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut rgb = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "Custom" {
+                        return Err(de::Error::unknown_field(&key, &["Custom"]));
+                    }
+                    if rgb.is_some() {
+                        return Err(de::Error::duplicate_field("Custom"));
+                    }
+                    let parsed = match map.next_value::<CustomPayload>()? {
+                        CustomPayload::Number(n) if n <= u32::MAX as u64 => n as u32 & RGB_MASK,
+                        CustomPayload::Number(n) => {
+                            return Err(de::Error::custom(format!("rgb value out of range: {n}")));
+                        }
+                        CustomPayload::Text(s) => parse_accent_hex(&s).ok_or_else(|| {
+                            de::Error::custom(format!("invalid accent hex '{s}'"))
+                        })?,
+                    };
+                    rgb = Some(parsed);
+                }
+                rgb.map(Accent::custom)
+                    .ok_or_else(|| de::Error::missing_field("Custom"))
+            }
+        }
+
+        deserializer.deserialize_any(AccentVisitor)
+    }
+}
+
+/// Parses `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` (ignoring surrounding whitespace) into `0x00RRGGBB`.
+pub fn parse_accent_hex(input: &str) -> Option<u32> {
+    let trimmed = input.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok().map(|v| v & RGB_MASK),
+        3 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let r = (v >> 8) & 0xF;
+            let g = (v >> 4) & 0xF;
+            let b = v & 0xF;
+            Some(((r * 0x11) << 16) | ((g * 0x11) << 8) | (b * 0x11))
+        }
+        _ => None,
+    }
+}
+
+/// Formats `0x00RRGGBB` as uppercase `#RRGGBB`.
+pub fn format_accent_hex(rgb: u32) -> String {
+    format!("#{:06X}", rgb & RGB_MASK)
+}
+
+/// WCAG 2.1 contrast ratio of `fg` (composited in sRGB if translucent) over opaque `bg`.
+pub fn contrast_ratio(fg: Color, bg: Color) -> f32 {
+    fn enc(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+    fn dec(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let a = fg.a.clamp(0.0, 1.0);
+    let mix = |f: f32, b: f32| dec(enc(f) * a + enc(b) * (1.0 - a));
+    let painted = Color {
+        r: mix(fg.r, bg.r),
+        g: mix(fg.g, bg.g),
+        b: mix(fg.b, bg.b),
+        a: 1.0,
+    };
+    let (hi, lo) = {
+        let (x, y) = (painted.luminance(), bg.luminance());
+        if x > y { (x, y) } else { (y, x) }
+    };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn min_contrast(fg: Color, bg: Color, surface: Color) -> f32 {
+    contrast_ratio(fg, bg).min(contrast_ratio(fg, surface))
+}
+
+pub(crate) fn to_oklch(c: Color) -> [f32; 3] {
+    let [l, a, b, _] = c.to_oklab();
+    let chroma = (a * a + b * b).sqrt();
+    let hue = if chroma > 1e-4 {
+        b.atan2(a).to_degrees()
+    } else {
+        0.0
+    };
+    [l, chroma, hue]
+}
+
+fn oklch_to_linear_srgb(l: f32, c: f32, h_deg: f32) -> [f32; 3] {
+    let rad = h_deg.to_radians();
+    let a = c * rad.cos();
+    let b = c * rad.sin();
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = l - 0.105_561_35 * a - 0.063_854_17 * b;
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+    [
+        4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_93 * s3,
+        -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_4 * s3,
+        -0.004_196_086_4 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3,
+    ]
+}
+
+fn in_srgb_gamut(rgb: [f32; 3]) -> bool {
+    const EPS: f32 = 1e-4;
+    rgb.into_iter().all(|v| (-EPS..=1.0 + EPS).contains(&v))
+}
+
+/// Evaluates OKLCH while shrinking chroma into the sRGB gamut so lightness clamps preserve hue.
+pub(crate) fn oklch_gamut(l: f32, c: f32, h_deg: f32) -> Color {
+    let l = l.clamp(0.0, 1.0);
+    let c = c.max(0.0);
+    if c <= 1e-4 || l <= 1e-4 || l >= 1.0 - 1e-4 {
+        return oklch(l, 0.0, 0.0);
+    }
+    if in_srgb_gamut(oklch_to_linear_srgb(l, c, h_deg)) {
+        return oklch(l, c, h_deg);
+    }
+    let (mut lo, mut hi) = (0.0f32, c);
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if in_srgb_gamut(oklch_to_linear_srgb(l, mid, h_deg)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    oklch(l, lo, h_deg)
+}
+
+fn custom_accent_colors(rgb: u32, dark: bool, bg: Color, surface: Color) -> (Color, Color) {
+    let base = Color::srgb(rgb);
+    let [l0, c0, h0] = to_oklch(base);
+
+    // Solid button fill: keep enough lightness that black/very dark inputs stay visible on dark
+    // surfaces, and darken light/yellow/cyan inputs in OKLCH so white labels stay >= 4.5:1.
+    let min_fill_l = if dark { 0.36 } else { 0.26 };
+    let fill_start = l0.max(min_fill_l);
+    let fill_candidate = oklch_gamut(fill_start, c0, h0);
+    let fill = if contrast_ratio(Color::WHITE, fill_candidate) >= WCAG_AA_TEXT {
+        fill_candidate
+    } else {
+        let (mut lo, mut hi) = (0.0f32, fill_start);
+        for _ in 0..22 {
+            let mid = 0.5 * (lo + hi);
+            if contrast_ratio(Color::WHITE, oklch_gamut(mid, c0, h0)) >= WCAG_AA_TARGET {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        oklch_gamut(lo, c0, h0)
+    };
+
+    let accent_text = clamp_accent_text_oklch(l0, c0, h0, dark, bg, surface);
+    (fill, accent_text)
+}
+
+fn clamp_accent_text_oklch(
+    l0: f32,
+    c0: f32,
+    h0: f32,
+    dark: bool,
+    bg: Color,
+    surface: Color,
+) -> Color {
+    if dark {
+        let start = l0.clamp(0.62, 0.90);
+        let candidate = oklch_gamut(start, c0, h0);
+        if min_contrast(candidate, bg, surface) >= WCAG_AA_TEXT {
+            return candidate;
+        }
+        let (mut lo, mut hi) = (start, 1.0f32);
+        for _ in 0..22 {
+            let mid = 0.5 * (lo + hi);
+            if min_contrast(oklch_gamut(mid, c0, h0), bg, surface) >= WCAG_AA_TARGET {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        oklch_gamut(hi, c0, h0)
+    } else {
+        let start = l0.clamp(0.24, 0.62);
+        let candidate = oklch_gamut(start, c0, h0);
+        if min_contrast(candidate, bg, surface) >= WCAG_AA_TEXT {
+            return candidate;
+        }
+        let (mut lo, mut hi) = (0.0f32, start);
+        for _ in 0..22 {
+            let mid = 0.5 * (lo + hi);
+            if min_contrast(oklch_gamut(mid, c0, h0), bg, surface) >= WCAG_AA_TARGET {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        oklch_gamut(lo, c0, h0)
+    }
+}
+
+fn derive_readable_text(
+    text: Color,
+    bg: Color,
+    surface: Color,
+    base_alpha: f32,
+    min_ratio: f32,
+) -> Color {
+    let base = text.alpha(base_alpha);
+    if min_contrast(base, bg, surface) >= min_ratio {
+        return base;
+    }
+    let (mut lo, mut hi) = (base_alpha, 1.0f32);
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if min_contrast(text.alpha(mid), bg, surface) >= min_ratio + 0.05 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    text.alpha(hi)
 }
 
 /// All surface, border, text and accent tokens for the current appearance (dark or light).
@@ -176,6 +500,79 @@ impl Theme {
                 brighten: pick!(1.06, 1.04),
                 sel: ink.alpha(pick!(0.12, 0.075)),
                 hover: ink.alpha(pick!(0.07, 0.045)),
+            },
+        }
+    }
+
+    /// Resolves a built-in or user JSON [`CustomTheme`] into a complete [`Theme`], deriving
+    /// contrast-checked accent and muted text tokens against the palette's own `bg` and `surface`.
+    pub fn resolve_custom(palette: &CustomTheme, scale: f32, color: Accent) -> Self {
+        let dark = palette.dark;
+        let hair = (1.0 / scale.max(1.0)).min(1.0);
+        let bg = Color::srgb(palette.bg & RGB_MASK);
+        let surface = Color::srgb(palette.surface & RGB_MASK);
+        let surface_alt = Color::srgb(palette.surface_alt & RGB_MASK);
+        let text = Color::srgb(palette.text & RGB_MASK);
+        let ink = text;
+        macro_rules! pick {
+            ($d:expr, $l:expr) => {
+                if dark { $d } else { $l }
+            };
+        }
+        let text2 = palette
+            .text2
+            .map(|rgb| Color::srgb(rgb & RGB_MASK))
+            .unwrap_or_else(|| derive_readable_text(text, bg, surface, pick!(0.72, 0.76), 5.5));
+        let text3 = palette
+            .text3
+            .map(|rgb| Color::srgb(rgb & RGB_MASK))
+            .unwrap_or_else(|| {
+                derive_readable_text(text, bg, surface, pick!(0.56, 0.60), WCAG_AA_TEXT)
+            });
+        let (accent, accent_text) = color.colors_on(dark, bg, surface);
+        let panel_base = Color::srgb(palette.glass_panel.unwrap_or(palette.surface) & RGB_MASK);
+        let bar_base = Color::srgb(palette.glass_bar.unwrap_or(palette.bg) & RGB_MASK);
+        Self {
+            dark,
+            hair,
+            bg,
+            surface,
+            surface_alt,
+            sidebar_sel: ink.alpha(pick!(0.12, 0.085)),
+            row_alt: ink.alpha(pick!(0.032, 0.028)),
+            hover: ink.alpha(pick!(0.065, 0.05)),
+            press: ink.alpha(pick!(0.11, 0.085)),
+            sep: ink.alpha(0.11),
+            sep_subtle: ink.alpha(pick!(0.075, 0.07)),
+            art_border: ink.alpha(pick!(0.11, 0.10)),
+            badge_border: ink.alpha(0.26),
+            text,
+            text2,
+            text3,
+            control: ink.alpha(pick!(0.12, 0.08)),
+            track: ink.alpha(pick!(0.17, 0.13)),
+            accent,
+            accent_text,
+            shadow: Color::BLACK.alpha(pick!(0.44, 0.16)),
+            shadow_soft: Color::BLACK.alpha(pick!(0.24, 0.08)),
+            green: Color::srgb(palette.green.unwrap_or(pick!(0x30D158, 0x248A3D)) & RGB_MASK),
+            amber: Color::srgb(palette.amber.unwrap_or(pick!(0xFFD60A, 0xB25000)) & RGB_MASK),
+            red: Color::srgb(palette.red.unwrap_or(pick!(0xFF453A, 0xD70015)) & RGB_MASK),
+            glass: Glass {
+                solid: false,
+                panel: panel_base.alpha(pick!(0.68, 0.68)),
+                bar: bar_base.alpha(pick!(0.82, 0.84)),
+                button: panel_base.alpha(pick!(0.74, 0.78)),
+                opaque: panel_base,
+                rim_top: Color::WHITE.alpha(pick!(0.16, 0.90)),
+                rim_bottom: ink.alpha(pick!(0.04, 0.075)),
+                sheen: Color::WHITE.alpha(pick!(0.07, 0.65)),
+                contact: Color::BLACK.alpha(pick!(0.32, 0.10)),
+                ambient: Color::BLACK.alpha(pick!(0.34, 0.13)),
+                saturate: pick!(1.65, 1.75),
+                brighten: pick!(1.05, 1.03),
+                sel: ink.alpha(pick!(0.13, 0.08)),
+                hover: ink.alpha(pick!(0.075, 0.05)),
             },
         }
     }
@@ -330,10 +727,10 @@ mod tests {
             for dark in [true, false] {
                 let t = Theme::resolve(dark, 1.0, color);
                 assert!(
-                    contrast(t.accent_text, t.surface) >= 4.5,
+                    contrast_ratio(t.accent_text, t.surface) >= 4.5,
                     "{name} dark={dark}"
                 );
-                assert!(contrast(Color::WHITE, t.accent) >= 3.0, "{name}");
+                assert!(contrast_ratio(Color::WHITE, t.accent) >= 3.0, "{name}");
             }
         }
     }
@@ -348,55 +745,134 @@ mod tests {
         assert!(light.text.luminance() < 0.05);
         assert!((light.hair - 0.5).abs() < 1e-4);
         assert!(
-            contrast(dark.text3, dark.glass.opaque) >= 4.5,
+            contrast_ratio(dark.text3, dark.glass.opaque) >= 4.5,
             "dark tertiary {}",
-            contrast(dark.text3, dark.glass.opaque)
+            contrast_ratio(dark.text3, dark.glass.opaque)
         );
         assert!(
-            contrast(dark.text3, dark.surface) >= 4.5,
+            contrast_ratio(dark.text3, dark.surface) >= 4.5,
             "dark tertiary on surface"
         );
         assert!(
-            contrast(light.text3, Color::WHITE) >= 4.5,
+            contrast_ratio(light.text3, Color::WHITE) >= 4.5,
             "light tertiary {}",
-            contrast(light.text3, Color::WHITE)
+            contrast_ratio(light.text3, Color::WHITE)
         );
         assert!(
-            contrast(light.text3, light.surface_alt) >= 4.5,
+            contrast_ratio(light.text3, light.surface_alt) >= 4.5,
             "light tertiary on alt"
         );
-        assert!(contrast(dark.text2, dark.glass.opaque) > contrast(dark.text3, dark.glass.opaque));
-        assert!(contrast(light.text2, Color::WHITE) > contrast(light.text3, Color::WHITE));
+        assert!(
+            contrast_ratio(dark.text2, dark.glass.opaque)
+                > contrast_ratio(dark.text3, dark.glass.opaque)
+        );
+        assert!(
+            contrast_ratio(light.text2, Color::WHITE) > contrast_ratio(light.text3, Color::WHITE)
+        );
     }
 
-    /// WCAG contrast of `fg` drawn with straight alpha over an opaque `bg`, blended in sRGB
-    /// the way a painted pixel is measured.
-    fn contrast(fg: Color, bg: Color) -> f32 {
-        fn enc(c: f32) -> f32 {
-            if c <= 0.0031308 {
-                12.92 * c
-            } else {
-                1.055 * c.powf(1.0 / 2.4) - 0.055
+    #[test]
+    fn parse_accent_hex_handles_valid_and_invalid_inputs() {
+        assert_eq!(parse_accent_hex("#ff00aa"), Some(0xFF00AA));
+        assert_eq!(parse_accent_hex("ff00aa"), Some(0xFF00AA));
+        assert_eq!(parse_accent_hex("  #FF00AA  "), Some(0xFF00AA));
+        assert_eq!(parse_accent_hex("#f0a"), Some(0xFF00AA));
+        assert_eq!(parse_accent_hex("f0a"), Some(0xFF00AA));
+        assert_eq!(parse_accent_hex("#000"), Some(0x000000));
+        assert_eq!(parse_accent_hex("#fff"), Some(0xFFFFFF));
+
+        for bad in [
+            "",
+            "   ",
+            "#",
+            "#zzzzzz",
+            "##ff00aa",
+            "#12345",
+            "#1234567",
+            "+12345",
+            "Red",
+            "rgb(1,2,3)",
+        ] {
+            assert_eq!(parse_accent_hex(bad), None, "should reject '{bad}'");
+        }
+    }
+
+    #[test]
+    fn custom_accent_meets_wcag_contrast_for_extreme_colors() {
+        let extremes = [
+            0x000000, 0x111111, 0x123456, 0xFF2D55, 0xFFFF00, 0x00FFFF, 0xF5F5F7, 0xFFFFFF,
+        ];
+        for rgb in extremes {
+            for dark in [true, false] {
+                let t = Theme::resolve(dark, 1.0, Accent::Custom(rgb));
+                let fill_ratio = contrast_ratio(Color::WHITE, t.accent);
+                let text_bg = contrast_ratio(t.accent_text, t.bg);
+                let text_surface = contrast_ratio(t.accent_text, t.surface);
+                assert!(
+                    fill_ratio >= 4.5,
+                    "#{rgb:06X} dark={dark} fill contrast {fill_ratio:.2} < 4.5"
+                );
+                assert!(
+                    text_bg >= 4.5,
+                    "#{rgb:06X} dark={dark} accent_text vs bg {text_bg:.2} < 4.5"
+                );
+                assert!(
+                    text_surface >= 4.5,
+                    "#{rgb:06X} dark={dark} accent_text vs surface {text_surface:.2} < 4.5"
+                );
             }
         }
-        fn dec(c: f32) -> f32 {
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
+    }
+
+    #[test]
+    fn accent_serde_is_backwards_compatible_and_supports_custom_hex() {
+        for (preset, name) in Accent::OPTIONS {
+            let json = serde_json::to_string(&preset).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            let back: Accent = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, preset);
         }
-        let mix = |f: f32, b: f32| dec(enc(f) * fg.a + enc(b) * (1.0 - fg.a));
-        let painted = Color {
-            r: mix(fg.r, bg.r),
-            g: mix(fg.g, bg.g),
-            b: mix(fg.b, bg.b),
-            a: 1.0,
-        };
-        let (hi, lo) = {
-            let (a, b) = (painted.luminance(), bg.luminance());
-            if a > b { (a, b) } else { (b, a) }
-        };
-        (hi + 0.05) / (lo + 0.05)
+
+        let custom = Accent::Custom(0xFF12_AB34);
+        let json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(json, "\"#12AB34\"");
+        let back: Accent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, Accent::Custom(0x12AB34));
+
+        assert_eq!(
+            serde_json::from_str::<Accent>("\"12ab34\"").unwrap(),
+            Accent::Custom(0x12AB34)
+        );
+        assert_eq!(
+            serde_json::from_str::<Accent>("\"#f0a\"").unwrap(),
+            Accent::Custom(0xFF00AA)
+        );
+        assert_eq!(
+            serde_json::from_str::<Accent>(r#"{"Custom": 1193046}"#).unwrap(),
+            Accent::Custom(0x123456)
+        );
+        assert_eq!(
+            serde_json::from_str::<Accent>(r#"{"Custom": 4279383126}"#).unwrap(),
+            Accent::Custom(0x123456)
+        );
+        assert_eq!(
+            serde_json::from_str::<Accent>(r##"{"Custom": "#3b82f6"}"##).unwrap(),
+            Accent::Custom(0x3B82F6)
+        );
+
+        for invalid in [
+            "\"unknown\"",
+            "\"#zzzzzz\"",
+            "\"\"",
+            r#"{"Other": 123}"#,
+            r#"{"Custom": -1}"#,
+            r#"{"Custom": "not-hex"}"#,
+            r#"{"Custom": "xyz"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Accent>(invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 }

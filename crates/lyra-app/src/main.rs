@@ -7,6 +7,7 @@ mod account;
 mod app;
 mod art;
 mod backend;
+mod custom_theme;
 mod discord;
 mod icons;
 mod keep_awake;
@@ -85,9 +86,14 @@ fn main() {
     } else {
         Titlebar::new(ui::TOP)
     };
+    let initial_scheme = if headless {
+        saved.appearance.to_color_scheme()
+    } else {
+        custom_theme::initial_color_scheme(&saved)
+    };
     let mut app = App::new(spec)
         .titlebar(titlebar)
-        .color_scheme(saved.appearance.to_color_scheme())
+        .color_scheme(initial_scheme)
         .on_placement(on_placement)
         .on_focus(on_focus)
         // Covers handle.quit(), tx.quit() and the last window closing before _exit.

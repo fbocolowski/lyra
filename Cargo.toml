@@ -45,7 +45,7 @@ thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
 # Blocking HTTP keeps the libraries runtime-free: Rune runs work on rune::task::spawn threads.
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "socks-proxy"] }
 url = "2"
 dirs = "6"
 zbus = "5"

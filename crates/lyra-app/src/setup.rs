@@ -3,6 +3,7 @@
 //! byte progress for the setup screen, and each is checked against its SHA-256 before it
 //! is used. The player's "available" flag only describes build support, so the runtime
 //! is checked here before a sign-in form is offered.
+use lyra_core::proxy::EnvProxyOutcome;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -79,12 +80,60 @@ impl Progress {
     }
 }
 
+pub(crate) fn parse_ureq_proxy(url: &str, no_proxy: &[String]) -> Option<ureq::Proxy> {
+    let base = ureq::Proxy::new(url).ok()?;
+    if no_proxy.is_empty() {
+        return Some(base);
+    }
+    let mut builder = ureq::Proxy::builder(base.protocol())
+        .host(base.host())
+        .port(base.port())
+        .resolve_target(base.resolve_target());
+    if let Some(user) = base.username() {
+        builder = builder.username(user);
+        if let Some(pass) = base.password() {
+            builder = builder.password(pass);
+        }
+    } else if let Some(pass) = base.password() {
+        builder = builder.username("").password(pass);
+    }
+    for entry in no_proxy {
+        builder = builder.no_proxy(entry);
+    }
+    builder.build().ok()
+}
+
+pub(crate) fn resolve_proxy_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> EnvProxyOutcome<ureq::Proxy> {
+    lyra_core::proxy::resolve_with(get_env, parse_ureq_proxy)
+}
+
+fn env_proxy_outcome() -> &'static EnvProxyOutcome<ureq::Proxy> {
+    static OUTCOME: OnceLock<EnvProxyOutcome<ureq::Proxy>> = OnceLock::new();
+    OUTCOME.get_or_init(|| {
+        let outcome = resolve_proxy_with(|key| std::env::var(key).ok());
+        if let EnvProxyOutcome::Invalid { source_var } = &outcome {
+            log::warn!("ignoring invalid proxy URL in {source_var}");
+        }
+        outcome
+    })
+}
+
+pub(crate) fn env_proxy() -> Option<ureq::Proxy> {
+    env_proxy_outcome()
+        .as_resolved()
+        .map(|resolved| resolved.proxy.clone())
+}
+
 pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
+            .proxy(env_proxy())
             .https_only(true)
-            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_resolve(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .timeout_per_read(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
@@ -178,6 +227,26 @@ fn run_parallel<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizeProbe {
+    Ok,
+    Skipped,
+    Unreachable,
+}
+
+enum DownloadError {
+    Transport(String),
+    Status(u16),
+    Copy(CopyError),
+    Fs,
+}
+
+impl DownloadError {
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
 /// Downloads every library not already in place and verified, then installs the stubs.
 pub fn install(progress: &Progress) -> Result<(), String> {
     if let Some(cfg) = dirs::config_dir() {
@@ -188,27 +257,8 @@ pub fn install(progress: &Progress) -> Result<(), String> {
     let todo: Vec<(&str, &str)> = entries()
         .filter(|(hash, name)| sha256_file(&dest.join(name)).as_deref() != Some(*hash))
         .collect();
-    let agent = agent();
-    sizes(agent, &todo, progress);
-    let failed = Mutex::new(Vec::new());
-    run_parallel(&todo, |&(hash, name)| {
-        if !progress.cancelled.load(Ordering::Acquire)
-            && !fetch_one(agent, &dest, name, hash, progress)
-        {
-            failed.lock().unwrap_or_else(|e| e.into_inner()).push(name);
-        }
-    });
-    if progress.cancelled.load(Ordering::Acquire) {
-        return Err("Setup was cancelled.".into());
-    }
-    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-    if !failed.is_empty() {
-        log::warn!("FairPlay libraries failed: {}", failed.join(", "));
-        return Err(
-            "Some files could not be downloaded or verified. Check your connection and try again."
-                .into(),
-        );
-    }
+    let srcs: Vec<&str> = sources().collect();
+    fetch_libraries(agent(), &srcs, &dest, &todo, progress, env_proxy_outcome())?;
     install_stubs()?;
     if installed() {
         Ok(())
@@ -217,46 +267,206 @@ pub fn install(progress: &Progress) -> Result<(), String> {
     }
 }
 
-/// Asks the first source for every file's size, so the bar can show bytes from the start.
-fn sizes(agent: &ureq::Agent, todo: &[(&str, &str)], progress: &Progress) {
-    let Some(source) = sources().next() else {
-        return;
+fn fetch_libraries<'a>(
+    agent: &ureq::Agent,
+    sources: &[&str],
+    dest: &Path,
+    todo: &[(&str, &'a str)],
+    progress: &Progress,
+    proxy_outcome: &EnvProxyOutcome<ureq::Proxy>,
+) -> Result<(), String> {
+    if todo.is_empty() {
+        return Ok(());
+    }
+    if progress.cancelled.load(Ordering::Acquire) {
+        return Err("Setup was cancelled.".into());
+    }
+    let probe = sizes(agent, sources, todo, progress);
+    if progress.cancelled.load(Ordering::Acquire) {
+        return Err("Setup was cancelled.".into());
+    }
+
+    let failed: Mutex<Vec<&'a str>> = Mutex::new(Vec::new());
+    let had_transport_error = AtomicBool::new(false);
+    let consecutive_transport = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+
+    let run_one = |hash: &str, name: &'a str, abort_on_first_transport: bool| {
+        if progress.cancelled.load(Ordering::Acquire) || aborted.load(Ordering::Acquire) {
+            return;
+        }
+        match fetch_one(agent, sources, dest, name, hash, progress) {
+            Ok(()) => {
+                consecutive_transport.store(0, Ordering::Release);
+            }
+            Err(DownloadError::Copy(CopyError::Cancelled)) => {}
+            Err(err) => {
+                if err.is_transport() {
+                    had_transport_error.store(true, Ordering::Release);
+                    let streak = consecutive_transport.fetch_add(1, Ordering::AcqRel) + 1;
+                    if abort_on_first_transport || streak >= WORKERS.min(todo.len()) {
+                        aborted.store(true, Ordering::Release);
+                    }
+                }
+                failed.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+            }
+        }
     };
-    run_parallel(todo, |&(_, name)| {
-        let len = agent
+
+    if probe == SizeProbe::Unreachable {
+        // Sizes already failed at the transport layer: probe one GET before fanning out
+        // across all libraries so an unreachable network or broken proxy fails fast.
+        let (hash, name) = todo[0];
+        run_one(hash, name, true);
+        if !aborted.load(Ordering::Acquire) && !progress.cancelled.load(Ordering::Acquire) {
+            run_parallel(&todo[1..], |&(hash, name)| run_one(hash, name, false));
+        }
+    } else {
+        run_parallel(todo, |&(hash, name)| run_one(hash, name, false));
+    }
+
+    if progress.cancelled.load(Ordering::Acquire) {
+        return Err("Setup was cancelled.".into());
+    }
+    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !failed.is_empty() {
+        log::warn!("FairPlay libraries failed: {}", failed.join(", "));
+        return Err(failure_message(
+            sources,
+            proxy_outcome,
+            had_transport_error.load(Ordering::Acquire),
+        ));
+    }
+    Ok(())
+}
+
+fn failure_message(
+    sources: &[&str],
+    proxy_outcome: &EnvProxyOutcome<ureq::Proxy>,
+    had_transport_error: bool,
+) -> String {
+    if had_transport_error {
+        match proxy_outcome {
+            EnvProxyOutcome::Proxy(resolved)
+                if proxy_applies_to_sources(sources, &resolved.proxy) =>
+            {
+                return format!(
+                    "Could not download FairPlay libraries via {}. Check your proxy settings or connection and try again.",
+                    resolved.source_var
+                );
+            }
+            EnvProxyOutcome::Invalid { source_var } => {
+                return format!(
+                    "Could not download FairPlay libraries. {source_var} has an invalid or unsupported proxy URL."
+                );
+            }
+            EnvProxyOutcome::Proxy(_) | EnvProxyOutcome::None => {}
+        }
+    }
+    "Some files could not be downloaded or verified. Check your connection and try again.".into()
+}
+
+fn proxy_applies_to_sources(sources: &[&str], proxy: &ureq::Proxy) -> bool {
+    if sources.is_empty() {
+        return true;
+    }
+    sources.iter().any(|src| {
+        src.parse::<ureq::http::Uri>()
+            .map(|uri| !proxy.is_no_proxy(&uri))
+            .unwrap_or(true)
+    })
+}
+
+fn cap_timeout(configured: Option<Duration>, cap: Duration) -> Option<Duration> {
+    Some(configured.map_or(cap, |d| d.min(cap)))
+}
+
+/// Asks the first source for every file's size, so the bar can show bytes from the start.
+fn sizes(
+    agent: &ureq::Agent,
+    sources: &[&str],
+    todo: &[(&str, &str)],
+    progress: &Progress,
+) -> SizeProbe {
+    let Some(&source) = sources.first() else {
+        return SizeProbe::Skipped;
+    };
+    if todo.is_empty() || progress.cancelled.load(Ordering::Acquire) {
+        return SizeProbe::Skipped;
+    }
+    let timeouts = agent.config().timeouts();
+    let resolve_cap = cap_timeout(timeouts.resolve, Duration::from_secs(5));
+    let connect_cap = cap_timeout(timeouts.connect, Duration::from_secs(5));
+    let recv_cap = cap_timeout(timeouts.recv_response, Duration::from_secs(8));
+    let probe = |name: &str| -> Result<Option<u64>, ()> {
+        match agent
             .head(format!("{source}/{name}"))
+            .config()
+            .timeout_resolve(resolve_cap)
+            .timeout_connect(connect_cap)
+            .timeout_recv_response(recv_cap)
+            .build()
             .call()
-            .ok()
-            .filter(|r| r.status() == 200)
-            .and_then(|r| r.body().content_length())
-            .filter(|len| *len <= MAX_BYTES);
-        // Unknown sizes are added when their download starts.
-        if let Some(len) = len {
+        {
+            Ok(r) => Ok((r.status() == 200)
+                .then(|| r.body().content_length())
+                .flatten()
+                .filter(|len| *len <= MAX_BYTES)),
+            Err(_) => Err(()),
+        }
+    };
+
+    match probe(todo[0].1) {
+        Ok(Some(len)) => {
             progress.total.fetch_add(len, Ordering::AcqRel);
         }
+        Ok(None) => return SizeProbe::Skipped,
+        Err(()) => return SizeProbe::Unreachable,
+    }
+
+    let aborted = AtomicBool::new(false);
+    run_parallel(&todo[1..], |&(_, name)| {
+        if progress.cancelled.load(Ordering::Acquire) || aborted.load(Ordering::Acquire) {
+            return;
+        }
+        match probe(name) {
+            Ok(Some(len)) => {
+                progress.total.fetch_add(len, Ordering::AcqRel);
+            }
+            Ok(None) => {}
+            Err(()) => {
+                aborted.store(true, Ordering::Release);
+            }
+        }
     });
+    SizeProbe::Ok
 }
 
 /// Downloads `name` from the first source that serves it with the right hash.
 fn fetch_one(
     agent: &ureq::Agent,
+    sources: &[&str],
     dest: &Path,
     name: &str,
     hash: &str,
     progress: &Progress,
-) -> bool {
+) -> Result<(), DownloadError> {
     let target = dest.join(name);
     let mut counted_total = false;
-    for source in sources() {
+    let mut last_err = DownloadError::Transport("no download sources configured".into());
+    for source in sources {
+        if progress.cancelled.load(Ordering::Acquire) {
+            return Err(DownloadError::Copy(CopyError::Cancelled));
+        }
         let mut kept = 0u64;
         let Ok(mut part) = tempfile::Builder::new()
             .prefix(".fairplay-")
             .suffix(".part")
             .tempfile_in(dest)
         else {
-            return false;
+            return Err(DownloadError::Fs);
         };
-        let ok = download(
+        let result = download(
             agent,
             &format!("{source}/{name}"),
             part.as_file_mut(),
@@ -265,26 +475,50 @@ fn fetch_one(
             &mut kept,
             &mut counted_total,
         );
-        if ok {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = part
-                    .as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o644));
+        match result {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = part
+                        .as_file()
+                        .set_permissions(fs::Permissions::from_mode(0o644));
+                }
+                if part.persist(&target).is_ok() {
+                    return Ok(());
+                }
+                progress.done.fetch_sub(kept, Ordering::AcqRel);
+                log::warn!("{name} from {source} could not be saved");
+                last_err = DownloadError::Fs;
             }
-            if part.persist(&target).is_ok() {
-                return true;
+            Err(err) => {
+                // This copy does not count: take its bytes back off the bar.
+                progress.done.fetch_sub(kept, Ordering::AcqRel);
+                match &err {
+                    DownloadError::Transport(reason) => {
+                        log::warn!("{name} from {source} failed: {reason}");
+                    }
+                    DownloadError::Status(code) => {
+                        log::warn!("{name} from {source} returned HTTP {code}");
+                    }
+                    DownloadError::Copy(CopyError::Checksum) => {
+                        log::warn!("{name} from {source} did not match its checksum");
+                    }
+                    DownloadError::Copy(CopyError::Cancelled) => {
+                        return Err(err);
+                    }
+                    DownloadError::Copy(_) | DownloadError::Fs => {
+                        log::warn!("{name} from {source} failed during download");
+                    }
+                }
+                last_err = err;
             }
         }
-        // This copy does not count: take its bytes back off the bar.
-        progress.done.fetch_sub(kept, Ordering::AcqRel);
-        log::warn!("{name} from {source} failed or did not match its checksum");
         if progress.cancelled.load(Ordering::Acquire) {
-            break;
+            return Err(DownloadError::Copy(CopyError::Cancelled));
         }
     }
-    false
+    Err(last_err)
 }
 
 fn download(
@@ -295,12 +529,13 @@ fn download(
     progress: &Progress,
     kept: &mut u64,
     counted_total: &mut bool,
-) -> bool {
-    let Ok(mut response) = agent.get(url).call() else {
-        return false;
-    };
+) -> Result<(), DownloadError> {
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|err| DownloadError::Transport(err.to_string()))?;
     if response.status() != 200 {
-        return false;
+        return Err(DownloadError::Status(response.status().as_u16()));
     }
     if !*counted_total
         && progress.total.load(Ordering::Acquire) == 0
@@ -310,7 +545,8 @@ fn download(
         *counted_total = true;
     }
     let mut body = response.body_mut().as_reader();
-    stream_verified(&mut body, file, hash, MAX_BYTES, progress, true, kept).is_ok()
+    stream_verified(&mut body, file, hash, MAX_BYTES, progress, true, kept)
+        .map_err(DownloadError::Copy)
 }
 
 /// The libandroid/libOpenSLES/libdl stubs ship beside the helper script, which copies
@@ -344,7 +580,73 @@ pub type Shared = Arc<Progress>;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
     use super::*;
+
+    fn env_from<'a>(pairs: &[(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+        move |key| map.get(key).map(|v| (*v).to_string())
+    }
+
+    fn sha256_bytes(data: &[u8]) -> String {
+        hex(&Sha256::digest(data))
+    }
+
+    fn serve_http_requests(mut stream: TcpStream, payload: &[u8]) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut line = String::new();
+        {
+            let mut reader = BufReader::new(&stream);
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            loop {
+                let mut hdr = String::new();
+                match reader.read_line(&mut hdr) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        if line.starts_with("HEAD ") {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        } else if line.starts_with("GET ") {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(payload);
+        } else {
+            let _ =
+                stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+        }
+    }
+
+    fn test_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .proxy(proxy)
+            .https_only(false)
+            .timeout_resolve(Some(Duration::from_secs(3)))
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_recv_response(Some(Duration::from_secs(5)))
+            .timeout_per_read(Some(Duration::from_secs(5)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    }
+
     #[test]
     fn require_every_runtime_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -383,5 +685,419 @@ mod tests {
         p.total.store(200, Ordering::Release);
         p.done.store(50, Ordering::Release);
         assert_eq!(p.fraction(), Some(0.25));
+    }
+
+    #[test]
+    fn ureq_proxy_prefers_https_proxy_over_socks_all_proxy_and_honors_no_proxy() {
+        let outcome = resolve_proxy_with(env_from(&[
+            ("HTTP_PROXY", "http://127.0.0.1:2080"),
+            ("HTTPS_PROXY", "http://127.0.0.1:2080"),
+            ("ALL_PROXY", "socks://127.0.0.1:2080"),
+            ("NO_PROXY", "localhost, 127.0.0.1, .internal.local"),
+        ]));
+        let resolved = outcome.as_resolved().expect("expected HTTP proxy");
+        assert_eq!(resolved.source_var, "HTTPS_PROXY");
+        assert_eq!(resolved.proxy.protocol(), ureq::ProxyProtocol::Http);
+        assert_eq!(resolved.proxy.host(), "127.0.0.1");
+        assert_eq!(resolved.proxy.port(), 2080);
+        assert!(
+            resolved
+                .proxy
+                .is_no_proxy(&"https://127.0.0.1/a".parse().unwrap())
+        );
+        assert!(
+            resolved
+                .proxy
+                .is_no_proxy(&"https://localhost/a".parse().unwrap())
+        );
+        assert!(
+            resolved
+                .proxy
+                .is_no_proxy(&"https://pkg.internal.local/a".parse().unwrap())
+        );
+        assert!(
+            !resolved
+                .proxy
+                .is_no_proxy(&"https://raw.githubusercontent.com/a".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn ureq_proxy_normalizes_socks_and_preserves_credentials_and_ipv6() {
+        let socks = resolve_proxy_with(env_from(&[("ALL_PROXY", "socks://127.0.0.1:2080")]));
+        let socks = socks.as_resolved().expect("expected SOCKS5h proxy");
+        assert_eq!(socks.source_var, "ALL_PROXY");
+        assert_eq!(socks.proxy.protocol(), ureq::ProxyProtocol::Socks5h);
+        assert!(!socks.proxy.resolve_target());
+        assert_eq!(socks.proxy.host(), "127.0.0.1");
+        assert_eq!(socks.proxy.port(), 2080);
+
+        let auth = resolve_proxy_with(env_from(&[
+            ("ALL_PROXY", "socks5://alice:p%40ss@127.0.0.1:2080"),
+            ("NO_PROXY", "localhost"),
+        ]));
+        let auth = auth
+            .as_resolved()
+            .expect("expected authenticated SOCKS5 proxy");
+        assert_eq!(auth.proxy.protocol(), ureq::ProxyProtocol::Socks5);
+        assert!(auth.proxy.resolve_target());
+        assert_eq!(auth.proxy.username(), Some("alice"));
+        assert_eq!(auth.proxy.password(), Some("p@ss"));
+        assert!(
+            auth.proxy
+                .is_no_proxy(&"https://localhost/".parse().unwrap())
+        );
+
+        let v6 = resolve_proxy_with(env_from(&[
+            ("HTTPS_PROXY", "http://[::1]:2080"),
+            ("NO_PROXY", "::1"),
+        ]));
+        let v6 = v6.as_resolved().expect("expected IPv6 HTTP proxy");
+        assert_eq!(v6.proxy.host(), "[::1]");
+        assert_eq!(v6.proxy.port(), 2080);
+        assert!(v6.proxy.is_no_proxy(&"https://[::1]/".parse().unwrap()));
+    }
+
+    #[test]
+    fn setup_downloads_via_http_proxy_when_all_proxy_is_socks() {
+        let payload = b"fairplay-library-bytes-http-proxy".to_vec();
+        let expected_hash = sha256_bytes(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let connect_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&connect_hits);
+        let payload_bg = payload.clone();
+
+        let server = std::thread::spawn(move || {
+            // Serve HEAD (sizes) and GET (download) over HTTP CONNECT tunnels.
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut connect_line = String::new();
+                {
+                    let mut reader = BufReader::new(&stream);
+                    reader.read_line(&mut connect_line).unwrap();
+                    assert!(
+                        connect_line.starts_with("CONNECT fairplay.invalid:80 HTTP/1.1"),
+                        "unexpected proxy line: {connect_line:?}"
+                    );
+                    loop {
+                        let mut hdr = String::new();
+                        reader.read_line(&mut hdr).unwrap();
+                        if hdr == "\r\n" || hdr == "\n" {
+                            break;
+                        }
+                    }
+                }
+                hits_bg.fetch_add(1, Ordering::AcqRel);
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .unwrap();
+                serve_http_requests(stream, &payload_bg);
+            }
+        });
+
+        let http_proxy = format!("http://{proxy_addr}");
+        let outcome = resolve_proxy_with(env_from(&[
+            ("HTTP_PROXY", http_proxy.as_str()),
+            ("HTTPS_PROXY", http_proxy.as_str()),
+            // Dead SOCKS port proves HTTP/HTTPS proxy was chosen over ALL_PROXY.
+            ("ALL_PROXY", "socks://127.0.0.1:1"),
+        ]));
+        let agent = test_agent(outcome.as_resolved().map(|r| r.proxy.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let todo = [(expected_hash.as_str(), "libc.so")];
+
+        fetch_libraries(
+            &agent,
+            &["http://fairplay.invalid/libs"],
+            dir.path(),
+            &todo,
+            &progress,
+            &outcome,
+        )
+        .expect("setup should download cleanly via HTTPS_PROXY");
+
+        server.join().unwrap();
+        assert_eq!(connect_hits.load(Ordering::Acquire), 2);
+        assert_eq!(std::fs::read(dir.path().join("libc.so")).unwrap(), payload);
+        assert_eq!(progress.done.load(Ordering::Acquire), payload.len() as u64);
+    }
+
+    #[test]
+    fn setup_downloads_via_socks_all_proxy_only() {
+        let payload = b"fairplay-library-bytes-socks5h-proxy".to_vec();
+        let expected_hash = sha256_bytes(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let saw_domain_atyp = Arc::new(AtomicBool::new(false));
+        let domain_bg = Arc::clone(&saw_domain_atyp);
+        let payload_bg = payload.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                // SOCKS5 greeting: [ver=5, nmethods=1, no-auth=0]
+                let mut greeting = [0u8; 3];
+                stream.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                stream.write_all(&[5, 0]).unwrap();
+
+                // SOCKS5 CONNECT header: [ver=5, cmd=1, rsv=0, atyp]
+                let mut hdr = [0u8; 4];
+                stream.read_exact(&mut hdr).unwrap();
+                assert_eq!(&hdr[..3], &[5, 1, 0]);
+                assert_eq!(hdr[3], 3, "socks:// must use ATYP=3 domain resolution");
+                let mut len = [0u8; 1];
+                stream.read_exact(&mut len).unwrap();
+                let mut host = vec![0u8; len[0] as usize];
+                stream.read_exact(&mut host).unwrap();
+                assert_eq!(host, b"fairplay.invalid");
+                let mut port = [0u8; 2];
+                stream.read_exact(&mut port).unwrap();
+                assert_eq!(u16::from_be_bytes(port), 80);
+                domain_bg.store(true, Ordering::Release);
+
+                stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                serve_http_requests(stream, &payload_bg);
+            }
+        });
+
+        let socks_proxy = format!("socks://{proxy_addr}");
+        let outcome = resolve_proxy_with(env_from(&[("ALL_PROXY", socks_proxy.as_str())]));
+        let agent = test_agent(outcome.as_resolved().map(|r| r.proxy.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let todo = [(expected_hash.as_str(), "libc.so")];
+
+        fetch_libraries(
+            &agent,
+            &["http://fairplay.invalid/libs"],
+            dir.path(),
+            &todo,
+            &progress,
+            &outcome,
+        )
+        .expect("setup should download cleanly via ALL_PROXY=socks://");
+
+        server.join().unwrap();
+        assert!(saw_domain_atyp.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(dir.path().join("libc.so")).unwrap(), payload);
+    }
+
+    #[test]
+    fn setup_honors_no_proxy_bypass_end_to_end() {
+        let payload = b"direct-no-proxy-bytes".to_vec();
+        let expected_hash = sha256_bytes(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let payload_bg = payload.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                serve_http_requests(stream, &payload_bg);
+            }
+        });
+
+        // Dead proxy port, but NO_PROXY includes 127.0.0.1 so requests go direct.
+        let outcome = resolve_proxy_with(env_from(&[
+            ("HTTPS_PROXY", "http://127.0.0.1:1"),
+            ("NO_PROXY", "localhost, 127.0.0.1"),
+        ]));
+        let agent = test_agent(outcome.as_resolved().map(|r| r.proxy.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let source = format!("http://{server_addr}/libs");
+        let todo = [(expected_hash.as_str(), "libc.so")];
+
+        fetch_libraries(
+            &agent,
+            &[source.as_str()],
+            dir.path(),
+            &todo,
+            &progress,
+            &outcome,
+        )
+        .expect("NO_PROXY should bypass the broken proxy");
+
+        server.join().unwrap();
+        assert_eq!(std::fs::read(dir.path().join("libc.so")).unwrap(), payload);
+    }
+
+    #[test]
+    fn setup_fails_fast_with_actionable_proxy_error_instead_of_hanging() {
+        // Reserve an ephemeral port and immediately close it so connections are refused.
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let socks_proxy = format!("socks://127.0.0.1:{dead_port}");
+        let outcome = resolve_proxy_with(env_from(&[("ALL_PROXY", socks_proxy.as_str())]));
+        let agent = test_agent(outcome.as_resolved().map(|r| r.proxy.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let todo: Vec<(&str, &str)> = entries().collect();
+        assert!(todo.len() >= 20);
+
+        let started = Instant::now();
+        let err = fetch_libraries(
+            &agent,
+            &["http://fairplay.invalid/libs"],
+            dir.path(),
+            &todo,
+            &progress,
+            &outcome,
+        )
+        .expect_err("broken proxy must fail");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "setup took too long to fail: {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("ALL_PROXY"), "expected ALL_PROXY in: {err}");
+        assert!(
+            err.to_ascii_lowercase().contains("proxy"),
+            "expected proxy guidance in: {err}"
+        );
+    }
+
+    #[test]
+    fn setup_reports_invalid_proxy_env_var_on_network_failure() {
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let outcome = resolve_proxy_with(env_from(&[("ALL_PROXY", "ftp://127.0.0.1:2080")]));
+        assert_eq!(
+            outcome,
+            EnvProxyOutcome::Invalid {
+                source_var: "ALL_PROXY"
+            }
+        );
+        let agent = test_agent(None);
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let source = format!("http://127.0.0.1:{dead_port}/libs");
+        let todo = [(
+            "421be2eaae5cd2c730048b4b8ea176d4287e21b126ead4075a52a9b9cc41e51e",
+            "libc.so",
+        )];
+
+        let err = fetch_libraries(
+            &agent,
+            &[source.as_str()],
+            dir.path(),
+            &todo,
+            &progress,
+            &outcome,
+        )
+        .expect_err("unreachable source should fail");
+
+        assert!(err.contains("ALL_PROXY"), "expected ALL_PROXY in: {err}");
+        assert!(
+            err.contains("invalid or unsupported proxy URL"),
+            "expected invalid proxy hint in: {err}"
+        );
+    }
+
+    #[test]
+    fn setup_aborts_after_first_probe_when_proxy_stalls_silently() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let stop_bg = Arc::clone(&stop);
+
+        // Silent SOCKS proxy: accepts TCP connections and never replies, simulating a stall.
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted_bg.fetch_add(1, Ordering::AcqRel);
+                        held.push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+
+        let socks_proxy = format!("socks://{proxy_addr}");
+        let outcome = resolve_proxy_with(env_from(&[("ALL_PROXY", socks_proxy.as_str())]));
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(outcome.as_resolved().map(|r| r.proxy.clone()))
+            .https_only(false)
+            .timeout_resolve(Some(Duration::from_millis(200)))
+            .timeout_connect(Some(Duration::from_millis(200)))
+            .timeout_recv_response(Some(Duration::from_millis(200)))
+            .timeout_per_read(Some(Duration::from_millis(200)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let todo: Vec<(&str, &str)> = entries().collect();
+        assert!(todo.len() >= 20);
+
+        let started = Instant::now();
+        let err = fetch_libraries(
+            &agent,
+            &["http://fairplay.invalid/libs"],
+            dir.path(),
+            &todo,
+            &progress,
+            &outcome,
+        )
+        .expect_err("stalled proxy must fail instead of hanging");
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "setup should fail fast on a stalled proxy, elapsed={:?}",
+            started.elapsed()
+        );
+        // Only 1 HEAD probe + 1 GET probe instead of 44 sequential timeouts across 22 libraries.
+        assert_eq!(accepted.load(Ordering::Acquire), 2);
+        assert!(err.contains("ALL_PROXY"), "expected ALL_PROXY in: {err}");
+    }
+
+    #[test]
+    fn setup_respects_cancellation_before_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        progress.cancelled.store(true, Ordering::Release);
+        let todo = [(
+            "421be2eaae5cd2c730048b4b8ea176d4287e21b126ead4075a52a9b9cc41e51e",
+            "libc.so",
+        )];
+        let err = fetch_libraries(
+            &test_agent(None),
+            &["http://fairplay.invalid/libs"],
+            dir.path(),
+            &todo,
+            &progress,
+            &EnvProxyOutcome::None,
+        )
+        .expect_err("cancelled install must return Err");
+        assert_eq!(err, "Setup was cancelled.");
     }
 }

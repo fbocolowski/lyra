@@ -64,8 +64,13 @@ pub fn view(s: &Lyra, t: Theme) -> El {
             )
             .child(
                 secondary_btn("setup-later", None, "Not now", t)
-                    .on_press(|s: &mut Lyra| s.settings.setup_dismissed = true),
+                    .on_press(|s: &mut Lyra| s.dismiss_setup()),
             )
+    } else if s.settings.installing {
+        row().child(
+            secondary_btn("setup-later", None, "Not now", t)
+                .on_press(|s: &mut Lyra| s.dismiss_setup()),
+        )
     } else {
         row()
     };
@@ -92,10 +97,14 @@ pub fn view(s: &Lyra, t: Theme) -> El {
         )
         .child(el().h(6.0))
         .child(bar)
-        .child(kit::label(
-            status.as_ref(),
-            theme::NUM,
-            if failed.is_some() { t.red } else { t.text2 },
-        ))
+        .child(
+            kit::label(
+                status.as_ref(),
+                theme::NUM,
+                if failed.is_some() { t.red } else { t.text2 },
+            )
+            .max_w(440.0)
+            .wrap(),
+        )
         .child(actions)
 }

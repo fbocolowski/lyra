@@ -808,6 +808,7 @@ impl Lyra {
             });
         }) {
             log::warn!("could not start {name}: {e}");
+            self.fail_inflight(&format!("Could not start {name}: {e}"));
         }
     }
 
@@ -827,6 +828,10 @@ impl Lyra {
         fail_slot(&mut self.results, msg);
         fail_slot(&mut self.settings.lossless, msg);
         self.settings.lossless_request = None;
+        if self.settings.installing {
+            self.settings.installing = false;
+            self.settings.drm = DrmUi::Failed(msg.to_string());
+        }
         self.lastfm.busy = false;
         self.lastfm.flushing = false;
         if let Some(d) = &mut self.duplicates {

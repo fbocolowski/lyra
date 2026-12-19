@@ -1,4 +1,4 @@
-//! Smart Playlists UI: sidebar section, dynamic playlist page, and rule-builder modal sheet.
+//! Smart Playlists UI: dynamic playlist page and rule-builder modal sheet.
 
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use rune::{
     Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, VirtualFill, col, el, row, text, text_input,
 };
 
-use crate::app::{Load, Lyra, Page, RulePicker, SmartPlaylistEditor, SmartRuleDraft};
+use crate::app::{Load, Lyra, RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 use crate::icons;
 use crate::queue::Start;
 use crate::smart_playlist::{MatchMode, RuleField, SmartPlaylist, SmartSort};
@@ -16,131 +16,6 @@ use crate::theme::{self, Theme, fmt_total};
 
 use super::kit::{self, ChildOpt, accent_btn, ic, icon_btn, secondary_btn};
 use super::pages;
-
-// ── Sidebar section ──────────────────────────────────────────────────────────
-
-/// Sidebar `"Smart Playlists"` section with a compact `"+ New"` button and each smart playlist row.
-pub fn sidebar_section(s: &Lyra, t: Theme) -> El {
-    let header = row()
-        .key("sec-smart-pl")
-        .w_full()
-        .pt(16.0)
-        .pb(4.0)
-        .pl(9.0)
-        .pr(4.0)
-        .center_y()
-        .gap(6.0)
-        .child(ic(&icons::SLIDERS, 13.0, t.text3))
-        .child(
-            text("Smart Playlists")
-                .font(theme::SIDEBAR_SECTION)
-                .color(t.text3)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        )
-        .child(
-            row()
-                .key("new-smart-playlist")
-                .h(22.0)
-                .px(6.0)
-                .gap(3.0)
-                .center_y()
-                .radius(6.0)
-                .role("button")
-                .label("New Smart Playlist")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .hover(t.hover)
-                .press(t.press)
-                .on_press(|s: &mut Lyra, tx: &mut Tx| {
-                    s.open_new_smart_playlist_editor();
-                    tx.focus("sp-name-input", true);
-                })
-                .child(ic(&icons::PLUS, 11.0, t.accent_text))
-                .child(text("New").font(theme::TINY).color(t.accent_text)),
-        );
-
-    let mut block = col()
-        .key("sec-smart-pl-block")
-        .w_full()
-        .gap(1.0)
-        .child(header);
-
-    if s.smart_playlists.is_empty() {
-        block = block.child(
-            el().key("smart-pl-empty")
-                .w_full()
-                .px(10.0)
-                .py(4.0)
-                .child(text("No smart playlists").font(theme::TINY).color(t.text3)),
-        );
-    } else {
-        for sp in &s.smart_playlists {
-            block = block.child(sidebar_row(s, sp, t));
-        }
-    }
-    block
-}
-
-fn sidebar_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
-    let on = matches!(&s.page, Page::SmartPlaylist(cur) if cur == &sp.id);
-    let id = sp.id.clone();
-    let badge = el()
-        .size(18.0, 18.0)
-        .radius(4.0)
-        .clip_rounded(4.0)
-        .fill(if on {
-            t.accent
-        } else {
-            t.accent.alpha(if t.dark { 0.24 } else { 0.14 })
-        })
-        .center()
-        .child(ic(
-            &icons::SLIDERS,
-            10.5,
-            if on { Color::WHITE } else { t.accent_text },
-        ));
-
-    let r = row()
-        .key(format!("smart-pl-{}", sp.id))
-        .w_full()
-        .h(30.0)
-        .px(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(8.0)
-        .continuous_corners()
-        .role("tab")
-        .label(&sp.name)
-        .checked(on)
-        .focusable(true)
-        .hover(if on {
-            Color::TRANSPARENT
-        } else {
-            t.glass.hover
-        })
-        .press(t.press)
-        .on_press(move |s: &mut Lyra| {
-            s.sidebar_overlay = false;
-            s.go(Page::SmartPlaylist(id.clone()));
-        })
-        .child(el().a11y_hidden().child(badge))
-        .child(
-            text(&sp.name)
-                .key("label")
-                .font(if on {
-                    theme::SIDEBAR_ITEM_ON
-                } else {
-                    theme::SIDEBAR_ITEM
-                })
-                .color(t.text)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        );
-    if on { r.fill(t.glass.sel) } else { r }
-}
 
 // ── Smart Playlist Page ──────────────────────────────────────────────────────
 
@@ -1078,8 +953,9 @@ mod tests {
     fn sidebar_shows_starter_smart_playlists_and_clicking_opens_matching_tracks() {
         let mut rt = mock_runtime();
 
-        // Sidebar lists all four starter presets and the "+ New" button.
-        assert!(rt.find("sec-smart-pl").is_some());
+        // Sidebar lists all four starter presets inside the unified Playlists section.
+        assert!(rt.find("sec-pl").is_some());
+        assert!(rt.find("sec-smart-pl").is_none());
         assert!(rt.find("new-smart-playlist").is_some());
         assert!(rt.find("smart-pl-smart-recent-30").is_some());
         assert!(rt.find("smart-pl-smart-lossless").is_some());

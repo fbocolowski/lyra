@@ -104,9 +104,11 @@ fn open_menu(s: &mut Lyra, tx: &mut Tx, id: &str, anchor: String) {
     tx.focus("pl-menu-pin", true);
 }
 
-/// Quiet right-aligned circular `+` button shared by sidebar sections (`Smart Playlists`, `Playlists`).
-fn section_add_btn(
+/// Quiet right-aligned circular action button in the `Playlists` sidebar header.
+fn section_action_btn(
     key: &str,
+    icon: &'static rune::Icon,
+    icon_size: f32,
     title: &str,
     t: Theme,
     on_press: impl Fn(&mut Lyra, &mut Tx) + 'static,
@@ -125,7 +127,7 @@ fn section_add_btn(
         .press_scale(0.92)
         .motion(theme::SNAP)
         .on_press(on_press)
-        .child(ic(&icons::PLUS, 12.5, t.text3).group_color(t.text))
+        .child(ic(icon, icon_size, t.text3).group_color(t.text))
 }
 
 fn smart_playlist_icon(sp: &SmartPlaylist) -> &'static rune::Icon {
@@ -149,47 +151,6 @@ fn smart_playlist_icon(sp: &SmartPlaylist) -> &'static rune::Icon {
         return &icons::STAR;
     }
     &icons::SLIDERS
-}
-
-/// Sidebar `"Smart Playlists"` section aligned with `Library` and `Playlists` header grammar
-/// and `22×22` `radius(5)` frosted icon tiles.
-pub fn smart_section(s: &Lyra, t: Theme) -> El {
-    let header = section_header_with_action(
-        "sec-smart-pl",
-        "Smart Playlists",
-        12.0,
-        Some(section_add_btn(
-            "new-smart-playlist",
-            "New Smart Playlist",
-            t,
-            |s: &mut Lyra, tx: &mut Tx| {
-                s.open_new_smart_playlist_editor();
-                tx.focus("sp-name-input", true);
-            },
-        )),
-        t,
-    );
-
-    let mut block = col()
-        .key("sec-smart-pl-block")
-        .w_full()
-        .gap(1.0)
-        .child(header);
-
-    if s.smart_playlists.is_empty() {
-        block = block.child(
-            el().key("smart-pl-empty")
-                .w_full()
-                .px(6.0)
-                .py(4.0)
-                .child(text("No smart playlists").font(theme::TINY).color(t.text3)),
-        );
-    } else {
-        for sp in &s.smart_playlists {
-            block = block.child(smart_playlist_row(s, sp, t));
-        }
-    }
-    block
 }
 
 fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
@@ -256,12 +217,17 @@ fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
     apply_active_row(r, on, t)
 }
 
-/// Sidebar Pins and Playlists sections computed from a single pass over `ordered_playlists`.
+/// Sidebar Pins and unified Playlists sections (including Smart Playlists, matching Apple Music).
 pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
-    if s.lib_playlists.ready().is_none() {
+    let has_library = s.lib_playlists.ready().is_some();
+    if !has_library && s.smart_playlists.is_empty() {
         return (None, None);
     }
-    let ordered = s.ordered_playlists();
+    let ordered = if has_library {
+        s.ordered_playlists()
+    } else {
+        Vec::new()
+    };
     let mut pinned_rows = Vec::new();
     let mut rest_rows = Vec::with_capacity(ordered.len());
     for p in ordered {
@@ -290,25 +256,39 @@ pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
     for (i, p) in rest_rows.iter().enumerate() {
         list = list.child(playlist_row(s, p, i, rest_rows.len(), t));
     }
+    for sp in &s.smart_playlists {
+        list = list.child(smart_playlist_row(s, sp, t));
+    }
     (pins, Some(list))
 }
 
 fn playlists_header(t: Theme) -> El {
-    section_header_with_action(
-        "sec-pl",
-        "Playlists",
-        12.0,
-        Some(section_add_btn(
+    let actions = row()
+        .gap(2.0)
+        .center_y()
+        .child(section_action_btn(
+            "new-smart-playlist",
+            &icons::SLIDERS,
+            12.0,
+            "New Smart Playlist",
+            t,
+            |s: &mut Lyra, tx: &mut Tx| {
+                s.open_new_smart_playlist_editor();
+                tx.focus("sp-name-input", true);
+            },
+        ))
+        .child(section_action_btn(
             "playlist-add",
+            &icons::PLUS,
+            12.5,
             "New Playlist",
             t,
             |s: &mut Lyra, tx: &mut Tx| {
                 s.open_new_playlist(Vec::new());
                 tx.focus("new-playlist-name", true);
             },
-        )),
-        t,
-    )
+        ));
+    section_header_with_action("sec-pl", "Playlists", 12.0, Some(actions), t)
 }
 
 fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> El {

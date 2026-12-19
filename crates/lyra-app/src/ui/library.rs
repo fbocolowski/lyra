@@ -1046,11 +1046,11 @@ fn empty_filter(t: Theme) -> El {
 
 pub fn hero_library(in_library: bool, t: Theme, on_add: impl Fn(&mut Lyra) + 'static) -> El {
     if in_library {
-        kit::hero_secondary_btn("hero-library", Some(&icons::CHECK), "In Library", t)
+        kit::secondary_btn("hero-library", Some(&icons::CHECK), "In Library", t)
             .role("status")
             .label("In Library")
     } else {
-        kit::hero_secondary_btn("hero-add", Some(&icons::PLUS), "Add", t)
+        kit::secondary_btn("hero-add", Some(&icons::PLUS), "Add", t)
             .label("Add to Library")
             .on_press(on_add)
     }

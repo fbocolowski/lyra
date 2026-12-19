@@ -18,7 +18,8 @@ use crate::theme::{self, Theme, fmt_time, fmt_total, parse_hex};
 use crate::ui::artist;
 use crate::ui::browse;
 use crate::ui::kit::{
-    self, ChildOpt, ItemRef, artwork, ic, icon_btn, item_card_ref, pin_fill, rise, section_title,
+    self, ChildOpt, ItemRef, accent_btn, artwork, ic, icon_btn, item_card_ref, pin_fill, rise,
+    section_title,
 };
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::{BOTTOM_CLEAR, INSET, TOP};
@@ -722,30 +723,24 @@ fn hero(
         .gap(10.0)
         .center_y()
         .child(
-            kit::hero_primary_btn("hero-play", Some(&icons::PLAY), "Play", t)
+            accent_btn("hero-play", Some(&icons::PLAY), "Play", t)
                 .min_w(btn_min_w)
                 .on_press(move |s: &mut Lyra| play(s, Start::Play)),
         )
         .child(
-            kit::hero_tinted_btn("hero-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
+            accent_btn("hero-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
                 .min_w(btn_min_w)
                 .on_press(move |s: &mut Lyra| on_play(s, Start::Shuffle)),
         )
         .child(super::library::hero_library(h.in_library, t, on_add))
-        .child(
-            menu::more_button(
-                format!("hero-more-{}", h.id),
-                "More",
-                36.0,
-                h.menu,
-                t.text2,
-                t,
-            )
-            .radius(10.0)
-            .continuous_corners()
-            .fill(t.control)
-            .border(t.hair, t.sep),
-        );
+        .child(menu::more_button(
+            format!("hero-more-{}", h.id),
+            "More",
+            34.0,
+            h.menu,
+            t.text2,
+            t,
+        ));
 
     let mut info = col()
         .key("hero-info")

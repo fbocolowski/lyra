@@ -249,19 +249,9 @@ fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
     let has = s.now.is_some();
     let ink = if has { t.text } else { t.text3 };
     let (gap, nav_sz, nav_box, pw, ph, pr, pg) = if compact {
-        (4.0, 13.5, 24.0, 32.0, 32.0, 16.0, 16.0)
+        (4.0, 14.0, 24.0, 28.0, 26.0, 7.0, 18.0)
     } else {
-        (18.0, 16.5, 32.0, 38.0, 38.0, 19.0, 20.0)
-    };
-    let pill_fill = if t.dark {
-        Color::WHITE.alpha(if compact { 0.13 } else { 0.16 })
-    } else {
-        Color::BLACK.alpha(if compact { 0.07 } else { 0.09 })
-    };
-    let pill_hover = if t.dark {
-        Color::WHITE.alpha(if compact { 0.20 } else { 0.24 })
-    } else {
-        Color::BLACK.alpha(if compact { 0.12 } else { 0.14 })
+        (18.0, 17.0, 32.0, 38.0, 34.0, 10.0, 22.0)
     };
     let play_btn = play_pause_btn(
         "mini-play-pause",
@@ -271,11 +261,9 @@ fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
         pr,
         pg,
         ink,
-        pill_hover,
+        t.glass.hover,
         t.press,
-    )
-    .fill(pill_fill)
-    .border(t.hair, t.sep);
+    );
     let r = row()
         .key("mini-transport")
         .gap(gap)

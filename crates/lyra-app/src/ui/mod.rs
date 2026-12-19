@@ -771,7 +771,6 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
     for (k, lbl, i, p) in LIBRARY_NAV {
         list = list.child(nav_row(s, k, lbl, i, p, t));
     }
-    list = list.child(playlists::smart_section(s, t));
     let (pins, rest) = playlists::sections(s, t);
     let inner = col()
         .key("sidebar-inner")
@@ -1058,20 +1057,21 @@ mod tests {
         rt.frame(0.2);
 
         assert!(rt.find("sec-lib").is_some());
-        assert!(rt.find("sec-smart-pl").is_some());
+        assert!(rt.find("sec-smart-pl").is_none());
         assert!(rt.find("sec-pl").is_some());
         assert!(rt.find("new-smart-playlist").is_some());
         assert!(rt.find("playlist-add").is_some());
         assert!(rt.find("sidebar-foot-sep").is_some());
 
-        // Smart Playlists & Playlists add buttons share identical circular 22×22 geometry.
+        // New Smart Playlist & New Playlist buttons sit side-by-side in the Playlists header
+        // with identical circular 22×22 geometry.
         let smart_add = rt.presented("new-smart-playlist").unwrap().0;
         let pl_add = rt.presented("playlist-add").unwrap().0;
         assert!((smart_add[2] - 22.0).abs() < 0.5 && (smart_add[3] - 22.0).abs() < 0.5);
         assert!((pl_add[2] - 22.0).abs() < 0.5 && (pl_add[3] - 22.0).abs() < 0.5);
         assert!(
-            (smart_add[0] - pl_add[0]).abs() < 0.5,
-            "section + buttons should share the same right-aligned x column: {smart_add:?} vs {pl_add:?}"
+            (smart_add[1] - pl_add[1]).abs() < 0.5,
+            "Playlists header action buttons should share the same vertical y alignment: {smart_add:?} vs {pl_add:?}"
         );
 
         // Optical column alignment: Browse, Library, Smart Playlists, Playlists, and Settings labels

@@ -352,54 +352,6 @@ pub fn secondary_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme)
     )
 }
 
-/// Primary hero CTA (`Play`): 36 pt height, 10 pt continuous corners, solid accent with subtle elevation.
-pub fn hero_primary_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
-    accent_btn(key, i, title, t)
-        .h(36.0)
-        .px(20.0)
-        .radius(10.0)
-        .continuous_corners()
-        .box_shadow(Shadow::core_animation(
-            0.0,
-            2.0,
-            10.0,
-            t.accent.alpha(if t.dark { 0.32 } else { 0.24 }),
-        ))
-        .box_shadow(Shadow::core_animation(
-            0.0,
-            0.5,
-            1.5,
-            Color::BLACK.alpha(if t.dark { 0.28 } else { 0.10 }),
-        ))
-}
-
-/// Accent-tinted secondary hero CTA (`Shuffle`): clear visual subordination beneath `Play`.
-pub fn hero_tinted_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
-    pill_btn(
-        key,
-        i,
-        title,
-        18.0,
-        t.accent.alpha(if t.dark { 0.15 } else { 0.11 }),
-        t.accent_text,
-        t.accent.alpha(if t.dark { 0.23 } else { 0.17 }),
-        t.accent.alpha(if t.dark { 0.30 } else { 0.23 }),
-        Some((t.hair, t.accent.alpha(if t.dark { 0.28 } else { 0.22 }))),
-    )
-    .h(36.0)
-    .radius(10.0)
-    .continuous_corners()
-}
-
-/// Neutral secondary hero CTA (`+ Add` / `In Library`): matches the 36 pt / 10 pt hero row rhythm.
-pub fn hero_secondary_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
-    secondary_btn(key, i, title, t)
-        .h(36.0)
-        .px(16.0)
-        .radius(10.0)
-        .continuous_corners()
-}
-
 /// Unified 32 pt toolbar action button (`Find Duplicates`, etc.): calm surface, 8 pt corners.
 pub fn toolbar_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
     row()

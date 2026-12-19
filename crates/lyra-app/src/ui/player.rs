@@ -773,43 +773,17 @@ fn bar_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> El 
     let ink = if has_media { t.text } else { t.text3 };
     let repeat = s.repeat();
     let (rep_icon, rep_label) = repeat_meta(repeat);
-    let play_btn = if has_media {
-        let (hover_c, press_c) = if t.dark {
-            (Color::BLACK.alpha(0.10), Color::BLACK.alpha(0.18))
-        } else {
-            (Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.24))
-        };
-        play_pause_btn(
-            "play-pause",
-            playing,
-            32.0,
-            32.0,
-            16.0,
-            16.0,
-            t.bg,
-            hover_c,
-            press_c,
-        )
-        .fill(t.text)
-        .shadow(
-            1.0,
-            4.0,
-            Color::BLACK.alpha(if t.dark { 0.30 } else { 0.16 }),
-        )
-    } else {
-        play_pause_btn(
-            "play-pause",
-            playing,
-            32.0,
-            32.0,
-            16.0,
-            16.0,
-            t.text3,
-            t.glass.hover,
-            t.press,
-        )
-        .fill(t.control)
-    };
+    let play_btn = play_pause_btn(
+        "play-pause",
+        playing,
+        34.0,
+        30.0,
+        8.0,
+        21.0,
+        ink,
+        t.glass.hover,
+        t.press,
+    );
     row()
         .key("transport")
         .gap(if compact { 6.0 } else { 10.0 })

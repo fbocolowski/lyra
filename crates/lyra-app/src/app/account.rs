@@ -643,6 +643,7 @@ impl Lyra {
     /// library in, once, when no library session is stored.
     fn maybe_auto_link(&mut self) {
         if self.be.mock
+            || self.offline_mode
             || !self.settings.restored
             || self.settings.auto_link_tried
             || self.settings.creds.signed_in()
@@ -699,9 +700,10 @@ impl Lyra {
 
     pub(super) fn restore_account(&mut self) {
         let epoch = self.settings.account_epoch;
+        let offline = self.offline_mode;
         self.spawn(
             "restore account",
-            |be| {
+            move |be| {
                 let stored = if be.mock {
                     None
                 } else {
@@ -709,6 +711,7 @@ impl Lyra {
                 };
                 let creds = match stored {
                     Some(c) => c,
+                    None if offline => Credentials::default(),
                     None => Credentials {
                         developer_token: be.developer_token().unwrap_or_default(),
                         ..Default::default()
@@ -730,6 +733,9 @@ impl Lyra {
                 s.settings.creds = creds;
                 s.configure_history();
                 s.settings.restored = true;
+                if s.offline_mode {
+                    return true;
+                }
                 // Signed out still needs the developer token applied before charts load.
                 if s.be.mock {
                     s.reload_for_account();

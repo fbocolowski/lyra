@@ -23,6 +23,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 unsafe extern "C" {
@@ -121,9 +122,24 @@ static LOADED: OnceLock<(Android, &'static Apple)> = OnceLock::new();
 static CLIENT: OnceLock<Client> = OnceLock::new();
 /// Serializes starts, so two never build a session at once.
 static STARTING: Mutex<()> = Mutex::new(());
+/// Offline-only mode passed to `drm_init` or toggled at runtime.
+static OFFLINE_ONLY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn client() -> Option<&'static Client> {
     CLIENT.get()
+}
+
+pub(crate) fn set_offline_mode(offline: bool) {
+    OFFLINE_ONLY.store(offline, Ordering::Release);
+    if let Some(client) = client() {
+        client.set_offline_mode(offline);
+    }
+}
+
+pub(crate) fn reset_key_contexts() {
+    if let Some(client) = client() {
+        client.reset_key_contexts();
+    }
 }
 
 /// Runs an `Api` entry point, turning a panic into `failed`: a panic must not unwind into C.
@@ -160,9 +176,15 @@ pub fn api() -> ffi::Api {
     }
 }
 
-/// Nothing to set up: the session state lives in this module's statics.
+/// Records `offline_only` from `DrmConfig`; the session state lives in this module's statics.
 unsafe extern "C" fn drm_init(config: *const DrmConfig) -> c_int {
-    if config.is_null() { -1 } else { 0 }
+    if config.is_null() {
+        return -1;
+    }
+    // SAFETY: caller passed a valid non-null `DrmConfig`.
+    let offline = unsafe { (*config).offline_only != 0 };
+    OFFLINE_ONLY.store(offline, Ordering::Release);
+    0
 }
 
 /// The session cannot be torn down: libhybris and Apple's libraries stay loaded.
@@ -240,14 +262,18 @@ unsafe extern "C" fn hybris_fairplay_init(
             return -1;
         };
         let device_info = device_info.map(CStr::to_string_lossy).unwrap_or_default();
+        let offline_only = OFFLINE_ONLY.load(Ordering::Acquire);
         let config = client::Config {
             base_dir: path(base_dir),
             device_info: &device_info,
+            offline_only,
         };
         match Client::start(apple, &config, account) {
             Ok(client) => {
                 let _ = CLIENT.set(client);
-                renew_tokens_later();
+                if !offline_only {
+                    renew_tokens_later();
+                }
                 0
             }
             Err(why) => {

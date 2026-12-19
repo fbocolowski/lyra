@@ -96,6 +96,8 @@ pub struct Saved {
     pub spatial_audio: SpatialMode,
     pub sidebar_open: bool,
     pub media_cache_gib: u32,
+    /// Play exclusively from pinned downloads, skip network requests, and preserve FairPlay keys.
+    pub offline_mode: bool,
     pub reduce_motion: bool,
     /// Opaque chrome instead of Liquid Glass (also follows the system setting).
     pub reduce_transparency: bool,
@@ -156,6 +158,7 @@ impl Default for Saved {
             spatial_audio: SpatialMode::Auto,
             sidebar_open: true,
             media_cache_gib: 2,
+            offline_mode: false,
             reduce_motion: false,
             reduce_transparency: false,
             appearance: Appearance::Dark,
@@ -205,6 +208,7 @@ impl Lyra {
             spatial_audio: self.spatial_audio,
             sidebar_open: self.sidebar_open,
             media_cache_gib: self.media_cache_gib,
+            offline_mode: self.offline_mode,
             reduce_motion: self.reduce_motion,
             reduce_transparency: self.reduce_transparency,
             appearance: self.appearance,
@@ -316,6 +320,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         spatial_audio: field!(spatial_audio),
         sidebar_open: field!(sidebar_open),
         media_cache_gib: field!(media_cache_gib).min(10),
+        offline_mode: field!(offline_mode),
         reduce_motion: field!(reduce_motion),
         reduce_transparency: field!(reduce_transparency),
         appearance: field!(appearance),
@@ -641,5 +646,20 @@ mod tests {
         let bare: Saved = serde_json::from_str(r#"{"volume":0.6}"#).unwrap();
         assert_eq!(bare.loudness_norm, LoudnessSettings::default());
         assert_eq!(bare.sing_along, SingAlongSettings::default());
+    }
+
+    #[test]
+    fn offline_mode_defaults_off_and_round_trips() {
+        assert!(!saved_from_value(&serde_json::json!({})).offline_mode);
+        assert!(!saved_from_value(&serde_json::json!({"offline_mode": "yes"})).offline_mode);
+        let bare: Saved = serde_json::from_str("{}").unwrap();
+        assert!(!bare.offline_mode);
+        let saved = Saved {
+            offline_mode: true,
+            ..Saved::default()
+        };
+        assert!(saved_from_value(&serde_json::to_value(&saved).unwrap()).offline_mode);
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert!(back.offline_mode);
     }
 }

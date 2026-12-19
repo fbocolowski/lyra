@@ -1043,11 +1043,13 @@ impl Lyra {
         let template = art.url_template.clone();
         let url = art.url(px);
         let fetch_template = template.clone();
+        let offline = self.offline_mode;
         let check_downloads = !self.be.mock
-            && !matches!(&self.downloads.collections, Load::Ready(items) if items.is_empty());
+            && (offline
+                || !matches!(&self.downloads.collections, Load::Ready(items) if items.is_empty()));
         self.spawn(
             "artwork",
-            move |be| crate::art::fetch(be, &fetch_template, &url, px, check_downloads),
+            move |be| crate::art::fetch(be, &fetch_template, &url, px, check_downloads, offline),
             move |s, decoded| {
                 s.art.finish(template, px, decoded);
                 true

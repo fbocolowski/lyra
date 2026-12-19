@@ -87,6 +87,9 @@ pub fn last_error() -> *const c_char {
 pub struct Config<'a> {
     pub base_dir: &'a Path,
     pub device_info: &'a str,
+    /// When true, avoid network lease/token calls at startup and attempt cached key lookups
+    /// from `mpl_db/kvs.sqlitedb` without blocking on lease recovery.
+    pub offline_only: bool,
 }
 
 /// The running session. One per process, never torn down.
@@ -101,6 +104,10 @@ pub struct Client {
     base_dir: PathBuf,
     /// The subscription allows downloads: playlists come from a purchase request.
     download_method: AtomicBool,
+    /// Offline Mode: skip network lease refreshes and try cached `kvs.sqlitedb` keys directly.
+    offline_mode: AtomicBool,
+    /// Whether `SVPlaybackLeaseManager::requestLease` has been run online at least once.
+    lease_requested: AtomicBool,
     /// The shared prefetch key context (adam "0").
     prefetch: Mutex<Option<usize>>,
     /// Serializes calls into Apple's FairPlay code: key opens, decrypts, playlist requests
@@ -178,6 +185,7 @@ impl Client {
         let presentation = presentation(apple, &req_ctx)?;
         PRESENTATION.store(presentation.obj, Ordering::Release);
 
+        let offline_only = cfg.offline_only && account.is_none();
         let mut client = Client {
             apple,
             req_ctx,
@@ -186,6 +194,8 @@ impl Client {
             foothill: ptr::null_mut(),
             base_dir: cfg.base_dir.to_path_buf(),
             download_method: AtomicBool::new(false),
+            offline_mode: AtomicBool::new(offline_only),
+            lease_requested: AtomicBool::new(!offline_only),
             prefetch: Mutex::new(None),
             calls: Mutex::new(()),
             epoch: AtomicU32::new(0),
@@ -198,7 +208,7 @@ impl Client {
             client.run_login(user, password)?;
         }
 
-        client.lease = client.start_lease()?;
+        client.lease = client.start_lease(offline_only)?;
         client.foothill = call("FairPlay session", || {
             // SAFETY: no arguments.
             unsafe { (apple.foothill_instance)() }
@@ -213,8 +223,15 @@ impl Client {
         // and a slow token service no longer holds up the start.
         if !signing_in && client.has_saved_tokens() {
             client.tokens_saved.store(true, Ordering::Relaxed);
-            log::info!("FairPlay: starting on the saved tokens");
+            log::info!(
+                "FairPlay: starting on the saved tokens{}",
+                if offline_only { " (offline mode)" } else { "" }
+            );
             return Ok(client);
+        }
+        if offline_only {
+            set_last_error("No saved Apple Music session is available for offline playback.");
+            return Err(last_error_string());
         }
         let tokens = match client.fetch_tokens(true) {
             Ok(t) => t,
@@ -363,8 +380,8 @@ impl Client {
         .unwrap_or((-1, "unknown".to_owned()))
     }
 
-    /// The playback lease: built, set to renew itself, and requested.
-    fn start_lease(&self) -> Result<P, String> {
+    /// The playback lease: built, set to renew itself (unless starting offline), and requested.
+    fn start_lease(&self, offline_only: bool) -> Result<P, String> {
         let a = self.apple;
         static LEASE_ENDED: CallableVTable = CallableVTable::new(on_lease_ended as *const c_void);
         static PLAYBACK_FAILED: CallableVTable =
@@ -373,16 +390,40 @@ impl Client {
         let failed = StdFunction::leaked(&PLAYBACK_FAILED);
         let lease = Box::into_raw(Box::new([0u64; 2])).cast::<c_void>();
         let yes: u8 = 1;
+        let auto: u8 = u8::from(!offline_only);
         call("playback lease", || {
             // SAFETY: a 16-byte lease object that lives for the process; the functions are
             // copied by the constructor and stay alive anyway.
             unsafe {
                 (a.lease_new)(lease, ended, failed);
-                (a.lease_refresh_automatically)(lease, &yes);
-                (a.lease_request)(lease, &yes);
+                (a.lease_refresh_automatically)(lease, &auto);
+                if !offline_only {
+                    (a.lease_request)(lease, &yes);
+                }
             }
         })?;
         Ok(lease)
+    }
+
+    /// Toggles offline mode on the live client. Lock-free: leaving offline mode after an
+    /// offline start marks the lease for renewal on the next online FFI request.
+    pub fn set_offline_mode(&self, offline: bool) {
+        let was = self.offline_mode.swap(offline, Ordering::AcqRel);
+        if was && !offline && !self.lease_requested.swap(true, Ordering::AcqRel) {
+            recovery::lease_ended_again();
+        }
+    }
+
+    /// Drops Apple's in-memory FootHill key contexts and advances the epoch so stale keys
+    /// loaded from a preserved `kvs.sqlitedb` are re-authorized cleanly online.
+    pub fn reset_key_contexts(&self) {
+        let _calls = lock(&self.calls);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.prefetch) = None;
+        let _ = call("reset key contexts", || {
+            // SAFETY: `self.foothill` lives for the process.
+            unsafe { (self.apple.foothill_reset)(self.foothill) };
+        });
     }
 
     /// Whether FairPlay's subscription status lets this account play downloaded content.
@@ -686,14 +727,17 @@ impl Client {
 
     /// Opens a key context; the handle and the epoch it belongs to.
     pub fn open_key(&self, adam: &CStr, uri: &CStr) -> Option<(usize, u32)> {
-        if !self.ready("key context") {
+        let offline = self.offline_mode.load(Ordering::Acquire);
+        if !offline && !self.ready("key context") {
             return None;
         }
         let _calls = lock(&self.calls);
         let epoch = self.epoch.load(Ordering::SeqCst);
         let ctx = self.key_context(adam, uri);
         if ctx.is_none() {
-            super::dns::invalidate_reachability();
+            if !offline {
+                super::dns::invalidate_reachability();
+            }
             log::warn!(
                 "FairPlay gave no key context for adam {} ({})",
                 adam.to_string_lossy(),
@@ -838,10 +882,12 @@ impl Client {
         let reset = call("lease refresh", || {
             // SAFETY: the lease and FootHill session live for the process.
             unsafe {
+                (a.lease_refresh_automatically)(self.lease, &yes);
                 (a.lease_request)(self.lease, &yes);
                 (a.foothill_reset)(self.foothill);
             }
         });
+        self.lease_requested.store(true, Ordering::Relaxed);
         *lock(&self.prefetch) = None;
         if reset.is_err() {
             return false;

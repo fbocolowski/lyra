@@ -352,7 +352,7 @@ impl Prebuffer {
         None
     }
 
-    fn promote_library_file(
+    pub(crate) fn promote_library_file(
         &self,
         generation: u64,
         id: &str,
@@ -362,28 +362,41 @@ impl Prebuffer {
     ) -> Option<PromotedOpened> {
         track.song.duration_ms = duration.as_millis() as u64;
         let b_cancels = Cancels::with_wake(self.cancels.wake.clone());
-        let parent_cancels = self.cancels.clone();
-        let reader_cancels = b_cancels.clone();
-        let prefetched = self.resolver.resolved.clone();
-        let reader = match self
-            .resolver
-            .clone()
-            .library_reader(&track, desired, move || {
-                parent_cancels.is_stopped()
-                    || reader_cancels.is_stopped()
-                    || lock(&prefetched).generation != generation
-            }) {
-            Ok(r) => r,
-            Err(e) => {
-                log::debug!("cannot promote library file {id}: {e}");
-                return None;
+        let downloaded = track.is_downloaded();
+        let decoder = if let Some(opened) =
+            crate::downloads::open_pinned_library_decoder(&track, Duration::ZERO)
+        {
+            match opened {
+                Ok(d) => d,
+                Err(e) => {
+                    log::debug!("cannot decode pinned library file {id}: {e}");
+                    return None;
+                }
             }
-        };
-        let decoder = match Decoder::library(reader, Duration::ZERO) {
-            Ok(d) => d,
-            Err(e) => {
-                log::debug!("cannot decode promoted library file {id}: {e}");
-                return None;
+        } else {
+            let parent_cancels = self.cancels.clone();
+            let reader_cancels = b_cancels.clone();
+            let prefetched = self.resolver.resolved.clone();
+            let reader = match self
+                .resolver
+                .clone()
+                .library_reader(&track, desired, move || {
+                    parent_cancels.is_stopped()
+                        || reader_cancels.is_stopped()
+                        || lock(&prefetched).generation != generation
+                }) {
+                Ok(r) => r,
+                Err(e) => {
+                    log::debug!("cannot promote library file {id}: {e}");
+                    return None;
+                }
+            };
+            match Decoder::library(reader, Duration::ZERO) {
+                Ok(d) => d,
+                Err(e) => {
+                    log::debug!("cannot decode promoted library file {id}: {e}");
+                    return None;
+                }
             }
         };
         let fmt = decoder.format();
@@ -400,7 +413,7 @@ impl Prebuffer {
                 spatial: false,
             },
             want,
-            downloaded: false,
+            downloaded,
             sound_check: None,
             renditions: Renditions::new(desired, want, track),
             download: None,
@@ -480,6 +493,9 @@ impl Prebuffer {
     }
 
     fn warm_file(&self, generation: u64, desired: PlaybackPref, track: Track) {
+        if track.is_downloaded() {
+            return;
+        }
         let cancels = self.cancels.clone();
         let prefetched = self.resolver.resolved.clone();
         let key = track.song.id.clone();
@@ -550,16 +566,16 @@ impl Prebuffer {
     }
 }
 
-struct PromotedOpened {
-    decoder: Decoder,
-    quality: StreamQuality,
-    want: Want,
-    downloaded: bool,
-    sound_check: Option<SoundCheck>,
-    renditions: Renditions,
-    download: Option<lyra_stream::stream::Canceller>,
-    layout: ChannelLayout,
-    cancels: Arc<Cancels>,
+pub(crate) struct PromotedOpened {
+    pub(crate) decoder: Decoder,
+    pub(crate) quality: StreamQuality,
+    pub(crate) want: Want,
+    pub(crate) downloaded: bool,
+    pub(crate) sound_check: Option<SoundCheck>,
+    pub(crate) renditions: Renditions,
+    pub(crate) download: Option<lyra_stream::stream::Canceller>,
+    pub(crate) layout: ChannelLayout,
+    pub(crate) cancels: Arc<Cancels>,
 }
 
 /// A late resolution remains eligible. Mark only a resolved queue entry as attempted.

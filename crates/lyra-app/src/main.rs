@@ -121,7 +121,8 @@ fn main() {
     }
     let code = if headless {
         app.init(move || {
-            let mut s = Lyra::new(Backend::for_launch(mock), saved);
+            let offline = saved.offline_mode;
+            let mut s = Lyra::new(Backend::for_launch(mock, offline), saved);
             s.sync = true;
             s
         })
@@ -130,7 +131,8 @@ fn main() {
     } else {
         match app
             .init(move || {
-                let mut s = Lyra::new(Backend::for_launch(mock), saved);
+                let offline = saved.offline_mode;
+                let mut s = Lyra::new(Backend::for_launch(mock, offline), saved);
                 s.sync = false;
                 s.handle = Some(handle.clone());
                 s.start_mpris(handle.clone());

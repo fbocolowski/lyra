@@ -20,6 +20,7 @@ mod playlists;
 mod radio;
 mod scrobble;
 mod settings;
+#[allow(dead_code)] // Sidebar section moved into `playlists` for unified sidebar hierarchy.
 mod smart_playlist;
 mod sound;
 
@@ -139,6 +140,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     }
 
     let sh = shell_layout(w, s.sidebar_open, s.sidebar_overlay);
+    let sidebar_lead = sidebar_leading_inset(insets.leading, chrome_lead);
     let show_inspector = s.panel != Panel::None && !(sh.overlay_mode && sh.sidebar_visible);
     let panel_w = if show_inspector {
         inspector_width(w, sh.sidebar_docked)
@@ -172,6 +174,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         .child(
             top_controls(
                 s,
+                w - sh.lead,
                 sh.lead,
                 sh.sidebar_docked,
                 sh.overlay_mode,
@@ -203,7 +206,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     if sh.sidebar_visible {
         let ver = sidebar_version(
             s,
-            insets.leading,
+            sidebar_lead,
             sh.sidebar_w,
             sh.overlay_mode,
             sh.bar_lead == 0.0,
@@ -212,7 +215,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         root = root.child(memo("sidebar", ver, || {
             sidebar(
                 s,
-                insets.leading,
+                sidebar_lead,
                 sh.sidebar_w,
                 sh.overlay_mode,
                 sh.bar_lead == 0.0,
@@ -347,14 +350,33 @@ pub fn now_palette(s: &Lyra) -> Palette {
         .unwrap_or_default()
 }
 
+/// Leading traffic-light inset for the floating sidebar.
+///
+/// Native macOS reports `insets.leading > 0.0`; native Linux reports `0.0` so the
+/// wordmark sits flush-left. Under Rune's headless `--chrome` macOS traffic-light
+/// simulator on Linux, `insets.leading` remains `0.0` while `cx.titlebar_inset()`
+/// carries the simulated traffic-light trailing edge (`chrome_lead`), so we honor
+/// `chrome_lead` there too.
+fn sidebar_leading_inset(insets_leading: f32, chrome_lead: f32) -> f32 {
+    if insets_leading > 0.0 {
+        insets_leading
+    } else if rune::is_headless() && std::env::args().any(|a| a == "--chrome") {
+        chrome_lead
+    } else {
+        0.0
+    }
+}
+
 fn top_controls(
     s: &Lyra,
+    avail_w: f32,
     lead: f32,
     docked: bool,
     overlay: bool,
     chrome_lead: f32,
     t: Theme,
 ) -> El {
+    let disabled_ink = t.text3.alpha(if t.dark { 0.36 } else { 0.38 });
     let nav_btn = |key: &str, i: &'static rune::Icon, title: &str, on: bool| {
         button_box(key, 36.0, 34.0, 0.0, title)
             .disabled(!on)
@@ -365,7 +387,7 @@ fn top_controls(
             })
             .press_scale(0.94)
             .motion(theme::SNAP)
-            .child(ic(i, 15.0, if on { t.text } else { t.text3 }))
+            .child(ic(i, 15.0, if on { t.text } else { disabled_ink }))
     };
     let nav = glass(
         row()
@@ -411,14 +433,15 @@ fn top_controls(
                 ),
             );
     }
+    let page_pad = if avail_w < 700.0 { 20.0 } else { 32.0 };
     let leading = if docked {
-        lead + 18.0
+        lead + page_pad
     } else {
         (chrome_lead + 8.0).max(INSET + 8.0)
     };
     row()
         .key("top-controls")
-        .pin(Some(leading), Some(9.0), None, None)
+        .pin(Some(leading), Some(INSET), None, None)
         .h(34.0)
         .center_y()
         .motion(theme::GLIDE)
@@ -470,6 +493,21 @@ const LIBRARY_NAV: [(&str, &str, &rune::Icon, Page); 6] = [
     ),
 ];
 
+pub(super) const SIDEBAR_SLOT: f32 = 22.0;
+
+pub(super) fn apply_active_row(r: El, on: bool, t: Theme) -> El {
+    if on {
+        let rim = if t.dark {
+            Color::WHITE.alpha(0.09)
+        } else {
+            Color::BLACK.alpha(0.075)
+        };
+        r.fill(t.glass.sel).border(t.hair, rim)
+    } else {
+        r
+    }
+}
+
 fn nav_row(
     s: &Lyra,
     key: &str,
@@ -483,8 +521,8 @@ fn nav_row(
         .key(key)
         .w_full()
         .h(32.0)
-        .px(9.0)
-        .gap(9.0)
+        .px(6.0)
+        .gap(7.0)
         .center_y()
         .radius(8.0)
         .continuous_corners()
@@ -502,7 +540,12 @@ fn nav_row(
             s.sidebar_overlay = false;
             s.go(page.clone());
         })
-        .child(ic(icon_, 15.5, t.accent_text))
+        .child(
+            el().size(SIDEBAR_SLOT, SIDEBAR_SLOT)
+                .center()
+                .a11y_hidden()
+                .child(ic(icon_, 15.5, t.accent_text)),
+        )
         .child(
             text(title)
                 .key("label")
@@ -516,31 +559,60 @@ fn nav_row(
                 .shrink()
                 .truncate(),
         );
-    if on { r.fill(t.glass.sel) } else { r }
+    apply_active_row(r, on, t)
 }
 
 pub(super) fn section_header(key: &str, title: &str, top_pad: f32, t: Theme) -> El {
-    el().key(key)
-        .w_full()
-        .pt(top_pad)
-        .pb(4.0)
-        .px(9.0)
-        .child(kit::label(title, theme::SIDEBAR_SECTION, t.text3))
+    section_header_with_action(key, title, top_pad, None, t)
+}
+
+pub(super) fn section_header_with_action(
+    key: &str,
+    title: &str,
+    top_pad: f32,
+    action: Option<El>,
+    t: Theme,
+) -> El {
+    row().key(key).w_full().pt(top_pad).pb(2.0).px(6.0).child(
+        row()
+            .w_full()
+            .h(22.0)
+            .gap(4.0)
+            .center_y()
+            .child(
+                text(title)
+                    .font(theme::SIDEBAR_SECTION)
+                    .color(t.text3)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child_opt(action),
+    )
 }
 
 const SEARCH_INSET: f32 = 10.0;
-const SEARCH_HEIGHT: f32 = 30.0;
+const SEARCH_HEIGHT: f32 = 32.0;
 const SEARCH_RADIUS: f32 = PANEL_R - SEARCH_INSET;
 
 fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
     let has_query = !s.query.text.trim().is_empty();
     let on_page = s.page == Page::Search;
-    let fill = if on_page {
-        t.glass.sel
+    let fill = if s.search_focused || on_page {
+        if t.dark {
+            Color::WHITE.alpha(0.095)
+        } else {
+            Color::BLACK.alpha(0.06)
+        }
     } else if t.dark {
-        Color::WHITE.alpha(0.07)
+        Color::BLACK.alpha(0.20)
     } else {
-        Color::BLACK.alpha(0.05)
+        Color::BLACK.alpha(0.045)
+    };
+    let border = if s.search_focused {
+        (1.5, t.accent.alpha(0.85))
+    } else {
+        (t.hair, t.sep)
     };
     let input = kit::search_input(
         if primary_key {
@@ -588,15 +660,16 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
         "sidebar-search-box",
         SEARCH_HEIGHT,
         9.0,
-        6.0,
+        7.0,
         SEARCH_RADIUS,
         fill,
-        (
-            if s.search_focused { 1.5 } else { 0.0 },
-            t.accent.alpha(0.7),
-        ),
-        13.0,
-        if on_page { t.accent_text } else { t.text2 },
+        border,
+        13.5,
+        if s.search_focused || on_page {
+            t.accent_text
+        } else {
+            t.text3
+        },
         input,
         clear,
     )
@@ -622,12 +695,17 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
         }
     });
     let search = sidebar_search(s, !overlay, t);
+    let local_lead = if leading > 0.0 {
+        (leading - INSET + 8.0).max(0.0)
+    } else {
+        0.0
+    };
     let header = if s.sidebar_logo == SidebarLogo::None {
         row()
             .key("sidebar-head")
             .w_full()
             .h(SEARCH_HEIGHT + 2.0 * SEARCH_INSET)
-            .pl(leading.max(SEARCH_INSET))
+            .pl(local_lead.max(SEARCH_INSET))
             .pr(8.0)
             .center_y()
             .gap(6.0)
@@ -639,8 +717,13 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
         } else {
             (&icons::APPLE_MUSIC_WORDMARK, "Apple Music", 4.0, 0.66)
         };
-        let inset = leading.max(14.0);
+        let inset = local_lead.max(14.0);
         let scale = ((width - inset - 42.0).max(0.0) / (mark.view - 2.0 * padding)).min(max_scale);
+        let left = if local_lead > 0.0 {
+            local_lead
+        } else {
+            inset - padding * scale
+        };
         let size = mark.view * scale;
         let wordmark = el()
             .key("sidebar-wordmark")
@@ -661,9 +744,9 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
             .child(
                 row()
                     .key("sidebar-head")
-                    .h(48.0)
+                    .h(42.0)
                     .w_full()
-                    .pl(inset - padding * scale)
+                    .pl(left)
                     .pr(8.0)
                     .center_y()
                     .window_drag()
@@ -684,11 +767,11 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
     for (k, lbl, i, p) in BROWSE_NAV {
         list = list.child(nav_row(s, k, lbl, i, p, t));
     }
-    list = list.child(section_header("sec-lib", "Library", 16.0, t));
+    list = list.child(section_header("sec-lib", "Library", 12.0, t));
     for (k, lbl, i, p) in LIBRARY_NAV {
         list = list.child(nav_row(s, k, lbl, i, p, t));
     }
-    list = list.child(smart_playlist::sidebar_section(s, t));
+    list = list.child(playlists::smart_section(s, t));
     let (pins, rest) = playlists::sections(s, t);
     let inner = col()
         .key("sidebar-inner")
@@ -704,16 +787,21 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
                 .key("sidebar-foot")
                 .w_full()
                 .px(10.0)
-                .py(8.0)
-                .border_sides([t.hair, 0.0, 0.0, 0.0], t.sep_subtle)
-                .child(nav_row(
+                .child(
+                    el().key("sidebar-foot-sep")
+                        .w_full()
+                        .h(t.hair)
+                        .fill(t.sep)
+                        .a11y_hidden(),
+                )
+                .child(el().w_full().pt(7.0).pb(8.0).child(nav_row(
                     s,
                     "nav-settings",
                     "Settings",
                     &icons::SETTINGS,
                     Page::Settings,
                     t,
-                )),
+                ))),
         );
     glass(
         el().key("sidebar")
@@ -958,5 +1046,85 @@ mod tests {
         assert!(!rt.state.fullscreen);
         assert!(rt.find("player").is_some());
         assert!(rt.drawn_above("player").is_empty());
+    }
+
+    #[test]
+    fn sidebar_rows_share_label_column_and_footer_separator() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.2);
+
+        assert!(rt.find("sec-lib").is_some());
+        assert!(rt.find("sec-smart-pl").is_some());
+        assert!(rt.find("sec-pl").is_some());
+        assert!(rt.find("new-smart-playlist").is_some());
+        assert!(rt.find("playlist-add").is_some());
+        assert!(rt.find("sidebar-foot-sep").is_some());
+
+        // Smart Playlists & Playlists add buttons share identical circular 22×22 geometry.
+        let smart_add = rt.presented("new-smart-playlist").unwrap().0;
+        let pl_add = rt.presented("playlist-add").unwrap().0;
+        assert!((smart_add[2] - 22.0).abs() < 0.5 && (smart_add[3] - 22.0).abs() < 0.5);
+        assert!((pl_add[2] - 22.0).abs() < 0.5 && (pl_add[3] - 22.0).abs() < 0.5);
+        assert!(
+            (smart_add[0] - pl_add[0]).abs() < 0.5,
+            "section + buttons should share the same right-aligned x column: {smart_add:?} vs {pl_add:?}"
+        );
+
+        // Optical column alignment: Browse, Library, Smart Playlists, Playlists, and Settings labels
+        // all start along the exact same horizontal x coordinate.
+        let label_x = |row_key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("label") && e.path.contains(row_key))
+                .unwrap_or_else(|| panic!("missing label inside {row_key}"))
+                .rect[0]
+        };
+        let home_x = label_x("nav-home");
+        for row_key in [
+            "nav-recent",
+            "smart-pl-smart-recent-30",
+            "nav-pl-pl-0",
+            "nav-settings",
+        ] {
+            let x = label_x(row_key);
+            assert!(
+                (x - home_x).abs() < 0.5,
+                "row `{row_key}` label x={x} should align optically with nav-home x={home_x}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_wordmark_honors_leading_traffic_light_inset() {
+        for size in [(1440.0, 900.0), (760.0, 1000.0)] {
+            let mut app = Lyra::new(Backend::mock(), Saved::default());
+            app.sync = true;
+            app.boot();
+            let mut rt = Runtime::new(app, view, size, Env::default());
+            rt.frame(0.0);
+
+            let linux_rect = rt.presented("sidebar-wordmark").unwrap().0;
+            assert!(
+                linux_rect[0] < 30.0,
+                "Linux leading=0 should keep wordmark flush-left at {size:?}, got {linux_rect:?}"
+            );
+
+            let mut insets = rune::ChromeInsets::default();
+            insets.leading = 76.0;
+            insets.height = TOP;
+            rt.set_chrome_insets(insets);
+            for _ in 0..30 {
+                rt.frame(0.05);
+            }
+            let mac_rect = rt.presented("sidebar-wordmark").unwrap().0;
+            assert!(
+                mac_rect[0] >= 80.0,
+                "macOS leading=76 must keep wordmark clear of traffic-light 4pt zone (>=80) at {size:?}, got {mac_rect:?}"
+            );
+        }
     }
 }

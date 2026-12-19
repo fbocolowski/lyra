@@ -9,12 +9,14 @@ use rune::{Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Tx, col, el, ro
 
 use crate::app::{Lyra, Page, PlaylistDrag, PlaylistMenu};
 use crate::icons;
+use crate::smart_playlist::{RuleField, SmartPlaylist};
 use crate::theme::{self, Theme};
 
 use super::kit::{self, ic};
-use super::section_header;
+use super::{apply_active_row, section_header, section_header_with_action};
 
-const ART: f32 = 18.0;
+const ART: f32 = 22.0;
+const ART_R: f32 = 5.0;
 const ROW_H: f32 = 30.0;
 /// Row height plus the list's 1 pt gap. Drag steps are measured in this stride.
 const STRIDE: f32 = 31.0;
@@ -102,6 +104,158 @@ fn open_menu(s: &mut Lyra, tx: &mut Tx, id: &str, anchor: String) {
     tx.focus("pl-menu-pin", true);
 }
 
+/// Quiet right-aligned circular `+` button shared by sidebar sections (`Smart Playlists`, `Playlists`).
+fn section_add_btn(
+    key: &str,
+    title: &str,
+    t: Theme,
+    on_press: impl Fn(&mut Lyra, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .center()
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_group()
+        .hover(t.glass.hover)
+        .press(t.press)
+        .press_scale(0.92)
+        .motion(theme::SNAP)
+        .on_press(on_press)
+        .child(ic(&icons::PLUS, 12.5, t.text3).group_color(t.text))
+}
+
+fn smart_playlist_icon(sp: &SmartPlaylist) -> &'static rune::Icon {
+    if sp.rules.is_empty() {
+        return &icons::SLIDERS;
+    }
+    if sp.rules.iter().all(|r| r.field == RuleField::DateAddedDays) {
+        return &icons::CLOCK;
+    }
+    if sp
+        .rules
+        .iter()
+        .all(|r| matches!(r.field, RuleField::Lossless | RuleField::HiResLossless))
+    {
+        return &icons::WAVE;
+    }
+    if sp.rules.iter().all(|r| r.field == RuleField::DolbyAtmos) {
+        return &icons::DOLBY;
+    }
+    if sp.rules.iter().all(|r| r.field == RuleField::Favorite) {
+        return &icons::STAR;
+    }
+    &icons::SLIDERS
+}
+
+/// Sidebar `"Smart Playlists"` section aligned with `Library` and `Playlists` header grammar
+/// and `22×22` `radius(5)` frosted icon tiles.
+pub fn smart_section(s: &Lyra, t: Theme) -> El {
+    let header = section_header_with_action(
+        "sec-smart-pl",
+        "Smart Playlists",
+        12.0,
+        Some(section_add_btn(
+            "new-smart-playlist",
+            "New Smart Playlist",
+            t,
+            |s: &mut Lyra, tx: &mut Tx| {
+                s.open_new_smart_playlist_editor();
+                tx.focus("sp-name-input", true);
+            },
+        )),
+        t,
+    );
+
+    let mut block = col()
+        .key("sec-smart-pl-block")
+        .w_full()
+        .gap(1.0)
+        .child(header);
+
+    if s.smart_playlists.is_empty() {
+        block = block.child(
+            el().key("smart-pl-empty")
+                .w_full()
+                .px(6.0)
+                .py(4.0)
+                .child(text("No smart playlists").font(theme::TINY).color(t.text3)),
+        );
+    } else {
+        for sp in &s.smart_playlists {
+            block = block.child(smart_playlist_row(s, sp, t));
+        }
+    }
+    block
+}
+
+fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
+    let on = matches!(&s.page, Page::SmartPlaylist(cur) if cur == &sp.id);
+    let id = sp.id.clone();
+    let tile_bg = if on {
+        t.accent
+    } else if t.dark {
+        Color::WHITE.alpha(0.075)
+    } else {
+        Color::BLACK.alpha(0.055)
+    };
+    let badge = el()
+        .size(ART, ART)
+        .radius(ART_R)
+        .continuous_corners()
+        .clip_rounded(ART_R)
+        .fill(tile_bg)
+        .border(t.hair, if on { Color::TRANSPARENT } else { t.art_border })
+        .center()
+        .child(ic(
+            smart_playlist_icon(sp),
+            12.0,
+            if on { Color::WHITE } else { t.accent_text },
+        ));
+
+    let r = row()
+        .key(format!("smart-pl-{}", sp.id))
+        .w_full()
+        .h(ROW_H)
+        .px(6.0)
+        .gap(7.0)
+        .center_y()
+        .radius(8.0)
+        .continuous_corners()
+        .role("tab")
+        .label(&sp.name)
+        .checked(on)
+        .focusable(true)
+        .hover(if on {
+            Color::TRANSPARENT
+        } else {
+            t.glass.hover
+        })
+        .press(t.press)
+        .on_press(move |s: &mut Lyra| {
+            s.sidebar_overlay = false;
+            s.go(Page::SmartPlaylist(id.clone()));
+        })
+        .child(el().a11y_hidden().child(badge))
+        .child(
+            text(&sp.name)
+                .key("label")
+                .font(if on {
+                    theme::SIDEBAR_ITEM_ON
+                } else {
+                    theme::SIDEBAR_ITEM
+                })
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    apply_active_row(r, on, t)
+}
+
 /// Sidebar Pins and Playlists sections computed from a single pass over `ordered_playlists`.
 pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
     if s.lib_playlists.ready().is_none() {
@@ -122,7 +276,7 @@ pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
             .key("sec-pins-block")
             .w_full()
             .gap(1.0)
-            .child(section_header("sec-pins", "Pins", 16.0, t));
+            .child(section_header("sec-pins", "Pins", 12.0, t));
         for (i, p) in pinned_rows.iter().enumerate() {
             list = list.child(playlist_row(s, p, i, pinned_rows.len(), t));
         }
@@ -140,39 +294,21 @@ pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
 }
 
 fn playlists_header(t: Theme) -> El {
-    row()
-        .key("sec-pl")
-        .w_full()
-        .pt(16.0)
-        .pb(4.0)
-        .pl(9.0)
-        .pr(4.0)
-        .center_y()
-        .gap(6.0)
-        .child(ic(&icons::PLAYLIST, 13.0, t.text3))
-        .child(
-            text("Playlists")
-                .font(theme::SIDEBAR_SECTION)
-                .color(t.text3)
-                .grow(1.0),
-        )
-        .child(
-            el().key("playlist-add")
-                .size(22.0, 22.0)
-                .radius(6.0)
-                .center()
-                .role("button")
-                .label("New Playlist")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .hover(t.hover)
-                .press(t.press)
-                .on_press(|s: &mut Lyra, tx: &mut Tx| {
-                    s.open_new_playlist(Vec::new());
-                    tx.focus("new-playlist-name", true);
-                })
-                .child(ic(&icons::PLUS, 13.0, t.text2)),
-        )
+    section_header_with_action(
+        "sec-pl",
+        "Playlists",
+        12.0,
+        Some(section_add_btn(
+            "playlist-add",
+            "New Playlist",
+            t,
+            |s: &mut Lyra, tx: &mut Tx| {
+                s.open_new_playlist(Vec::new());
+                tx.focus("new-playlist-name", true);
+            },
+        )),
+        t,
+    )
 }
 
 fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> El {
@@ -189,13 +325,15 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
 
     let mark = if is_favorite_songs(p) {
         el().size(ART, ART)
-            .radius(4.0)
-            .clip_rounded(4.0)
+            .radius(ART_R)
+            .continuous_corners()
+            .clip_rounded(ART_R)
             .fill(Color::srgb(0xFA2D48))
+            .border(t.hair, t.art_border)
             .center()
-            .child(ic(&FAVORITE_STAR, 11.0, Color::WHITE))
+            .child(ic(&FAVORITE_STAR, 12.5, Color::WHITE))
     } else {
-        kit::artwork(s, p.artwork.as_ref(), ART, ART, 4.0, t)
+        kit::artwork(s, p.artwork.as_ref(), ART, ART, ART_R, t)
     };
 
     let open_id = Rc::clone(&id);
@@ -203,13 +341,13 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
     let mut more = el()
         .key(more_key)
         .size(22.0, 22.0)
-        .radius(6.0)
+        .radius(11.0)
         .center()
         .role("button")
         .label(format!("More options for {}", p.title))
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .hover(t.hover)
+        .hover(t.glass.hover)
         .press(t.press)
         .on_press(move |s: &mut Lyra, tx: &mut Tx| {
             open_menu(s, tx, &open_id, more_anchor.clone());
@@ -228,8 +366,8 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
         .key(row_key)
         .w_full()
         .h(ROW_H)
-        .px(8.0)
-        .gap(8.0)
+        .px(6.0)
+        .gap(7.0)
         .center_y()
         .radius(8.0)
         .continuous_corners()
@@ -274,9 +412,7 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
                 .truncate(),
         )
         .child(more);
-    if on {
-        row = row.fill(t.glass.sel);
-    }
+    row = apply_active_row(row, on, t);
     if armed {
         row = row.offset(0.0, lift).raise().offset_motion(theme::SNAP);
     }

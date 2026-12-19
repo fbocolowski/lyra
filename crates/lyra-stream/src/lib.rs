@@ -106,13 +106,55 @@ pub(crate) fn retry<T>(what: &str, mut f: impl FnMut() -> Result<T>) -> Result<T
     }
 }
 
+fn parse_ureq_proxy(url: &str, no_proxy: &[String]) -> Option<ureq::Proxy> {
+    let base = ureq::Proxy::new(url).ok()?;
+    if no_proxy.is_empty() {
+        return Some(base);
+    }
+    let mut builder = ureq::Proxy::builder(base.protocol())
+        .host(base.host())
+        .port(base.port())
+        .resolve_target(base.resolve_target());
+    if let Some(user) = base.username() {
+        builder = builder.username(user);
+        if let Some(pass) = base.password() {
+            builder = builder.password(pass);
+        }
+    } else if let Some(pass) = base.password() {
+        builder = builder.username("").password(pass);
+    }
+    for entry in no_proxy {
+        builder = builder.no_proxy(entry);
+    }
+    builder.build().ok()
+}
+
+fn env_proxy() -> Option<ureq::Proxy> {
+    match lyra_core::proxy::resolve_env_with(parse_ureq_proxy) {
+        lyra_core::proxy::EnvProxyOutcome::Proxy(resolved) => Some(resolved.proxy),
+        lyra_core::proxy::EnvProxyOutcome::Invalid { source_var } => {
+            log::warn!("ignoring invalid proxy URL in {source_var}");
+            None
+        }
+        lyra_core::proxy::EnvProxyOutcome::None => None,
+    }
+}
+
 /// Blocking HTTPS agent shared by catalog, playlist and media downloads.
 /// No global timeout: media bodies stream for minutes. Each socket read has
 /// its own deadline so a stalled body can be retried from the last byte read.
 pub fn agent() -> ureq::Agent {
     use std::time::Duration;
+    let proxy = env_proxy();
+    let ip_family = if proxy.as_ref().is_some_and(|p| p.host().starts_with('[')) {
+        ureq::config::IpFamily::Any
+    } else {
+        ureq::config::IpFamily::Ipv4Only
+    };
     ureq::Agent::config_builder()
-        .ip_family(ureq::config::IpFamily::Ipv4Only)
+        .proxy(proxy)
+        .ip_family(ip_family)
+        .timeout_resolve(Some(Duration::from_secs(10)))
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(Duration::from_secs(12)))

@@ -19,6 +19,7 @@ pub mod downloads;
 pub mod mock;
 mod mock_art;
 pub mod play;
+pub mod proxy;
 
 /// Desktop entry basename, window class and themed icon name (packaging/lyra.desktop).
 pub const DESKTOP_ID: &str = "lyra";

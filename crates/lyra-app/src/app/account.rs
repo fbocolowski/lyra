@@ -360,24 +360,48 @@ impl Lyra {
         self.open_current_at(pos.max(0.0) as u64);
     }
 
+    /// Cancels any running first-run download and hides the setup screen; Settings still offers it.
+    pub fn dismiss_setup(&mut self) {
+        if let Some(progress) = &self.settings.install {
+            progress
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.settings.setup_dismissed = true;
+    }
+
     pub fn install_runtime(&mut self) {
-        if self.sync || self.be.mock || self.settings.installing || !self.settings.runtime_missing {
+        if self.sync
+            || self.be.mock
+            || self.settings.installing
+            || !self.settings.runtime_missing
+            || self.handle.is_none()
+        {
             return;
         }
         self.settings.installing = true;
         self.settings.drm = DrmUi::Idle;
         let progress = crate::setup::Shared::default();
         self.settings.install = Some(progress.clone());
+        let cancelled_check = progress.clone();
         self.spawn(
             "install lossless runtime",
             move |_| crate::setup::install(&progress),
-            |s, result| {
+            move |s, result| {
                 s.settings.installing = false;
                 match result {
                     Ok(()) => {
                         s.settings.install = None;
                         s.settings.runtime_missing = false;
                         s.refresh_lossless();
+                    }
+                    Err(_)
+                        if cancelled_check
+                            .cancelled
+                            .load(std::sync::atomic::Ordering::Acquire) =>
+                    {
+                        s.settings.install = None;
+                        s.settings.drm = DrmUi::Idle;
                     }
                     Err(msg) => s.settings.drm = DrmUi::Failed(msg),
                 }
@@ -1412,5 +1436,29 @@ mod tests {
         app.sign_out();
         assert!(!app.drm_restoring());
         assert!(matches!(app.settings.account, AccountUi::SignedOut));
+    }
+
+    #[test]
+    fn dismiss_setup_cancels_running_install_and_hides_first_run() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.settings.runtime_missing = true;
+        app.settings.installing = true;
+        let progress = crate::setup::Shared::default();
+        app.settings.install = Some(progress.clone());
+
+        assert!(!app.settings.setup_dismissed);
+        app.dismiss_setup();
+        assert!(app.settings.setup_dismissed);
+        assert!(progress.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fail_inflight_clears_stuck_runtime_install_state() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.settings.runtime_missing = true;
+        app.settings.installing = true;
+        app.fail_inflight("worker failed");
+        assert!(!app.settings.installing);
+        assert_eq!(app.settings.drm, DrmUi::Failed("worker failed".into()));
     }
 }

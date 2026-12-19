@@ -749,6 +749,7 @@ impl Lyra {
     }
 
     pub(super) fn reload_for_account(&mut self) {
+        self.cancel_all_queued_art();
         self.reset_recommendations();
         self.refill_recommendations();
         self.startup.clear();

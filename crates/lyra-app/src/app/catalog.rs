@@ -1253,20 +1253,85 @@ impl Lyra {
 
     // ── Artwork ─────────────────────────────────────────────────────────────
 
+    /// Drops queued background (`SMALL`) artwork fetches that no longer belong to persistent UI
+    /// chrome (Now Playing, visible sidebar playlists, or open Queue panel) when navigating away,
+    /// releasing their `Loading` slots so revisiting the page can load them again.
+    pub(super) fn cancel_stale_art(&mut self) {
+        if self.art_loader.queued_normal_count() == 0 {
+            return;
+        }
+        let mut keep: HashSet<String> = HashSet::new();
+        if let Some(tpl) = self
+            .now
+            .as_ref()
+            .and_then(|t| t.artwork.as_ref())
+            .map(|a| &a.url_template)
+            .filter(|t| !t.is_empty())
+        {
+            keep.insert(tpl.clone());
+        }
+        if self.sidebar_open && self.lib_playlists.ready().is_some() {
+            for pl in self.ordered_playlists().into_iter().take(32) {
+                if let Some(art) = pl.artwork.as_ref()
+                    && !art.url_template.is_empty()
+                {
+                    keep.insert(art.url_template.clone());
+                }
+            }
+        }
+        if self.panel == super::Panel::Queue {
+            for tr in self.queue.upcoming_refs(24) {
+                if let Some(art) = tr.artwork.as_ref()
+                    && !art.url_template.is_empty()
+                {
+                    keep.insert(art.url_template.clone());
+                }
+            }
+        }
+        let cancelled = self
+            .art_loader
+            .cancel_normal_except(|tpl| keep.contains(tpl));
+        for (tpl, px) in cancelled {
+            self.art.cancel(&tpl, px);
+        }
+    }
+
+    /// Drops every queued artwork request (e.g. on account switch) and releases their `Loading`
+    /// slots in [`crate::art::ArtCache`].
+    pub(super) fn cancel_all_queued_art(&mut self) {
+        for (tpl, px) in self.art_loader.cancel_all_queued() {
+            self.art.cancel(&tpl, px);
+        }
+    }
+
     pub(super) fn want_arts<'a>(
         &mut self,
         arts: impl IntoIterator<Item = Option<&'a lyra_core::Artwork>>,
         px: u32,
         cap: usize,
     ) {
-        let mut n = 0;
+        if cap == 0 {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut batch = Vec::with_capacity(cap.min(32));
         for art in arts.into_iter().flatten() {
-            if n >= cap {
+            if batch.len() >= cap {
                 break;
             }
-            if !art.url_template.is_empty() {
-                self.want_art(Some(art), px);
-                n += 1;
+            if !art.url_template.is_empty() && seen.insert(art.url_template.as_str()) {
+                batch.push(art.clone());
+            }
+        }
+        if self.sync {
+            for art in batch {
+                self.want_art(Some(&art), px);
+            }
+        } else {
+            // Push in reverse so the LIFO worker queue pops the first visible cards/rows first
+            // while later scroll bursts still jump ahead of offscreen items.
+            for art in batch.into_iter().rev() {
+                self.want_art(Some(&art), px);
             }
         }
     }
@@ -1275,24 +1340,50 @@ impl Lyra {
         let Some(art) = art.filter(|a| !a.url_template.is_empty()) else {
             return;
         };
+        if !self.sync && self.handle.is_none() {
+            return;
+        }
         if !self.art.claim(&art.url_template, px) {
             return;
         }
         let template = art.url_template.clone();
         let url = art.url(px);
-        let fetch_template = template.clone();
         let offline = self.offline_mode;
         let check_downloads = !self.be.mock
             && (offline
                 || !matches!(&self.downloads.collections, Load::Ready(items) if items.is_empty()));
-        self.spawn(
-            "artwork",
-            move |be| crate::art::fetch(be, &fetch_template, &url, px, check_downloads, offline),
-            move |s, decoded| {
-                s.art.finish(template, px, decoded);
-                true
-            },
-        );
+        if self.sync {
+            let decoded =
+                crate::art::fetch(&self.be, &template, &url, px, check_downloads, offline);
+            self.art.finish(template, px, decoded);
+            self.dirty = true;
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            self.art.cancel(&template, px);
+            return;
+        };
+        let req = crate::art::ArtRequest {
+            template: template.clone(),
+            url,
+            px,
+            check_downloads,
+            offline_mode: offline,
+        };
+        let outcome =
+            self.art_loader
+                .enqueue(req, Some(self.be.clone()), move |tpl, side, decoded| {
+                    handle.update_if(move |s, _| {
+                        s.art.finish(tpl, side, decoded);
+                        true
+                    });
+                });
+        for (evicted_tpl, evicted_px) in outcome.evicted {
+            self.art.cancel(&evicted_tpl, evicted_px);
+        }
+        if !outcome.accepted {
+            self.art.cancel(&template, px);
+        }
     }
 }
 

@@ -123,6 +123,7 @@ impl Lyra {
     pub fn toggle_offline_mode(&mut self) {
         self.offline_mode = !self.offline_mode;
         let offline = self.offline_mode;
+        self.art_loader.set_offline_mode(offline);
         #[cfg(feature = "real")]
         if let Some(native) = &self.be.native {
             native.set_offline_mode(offline);

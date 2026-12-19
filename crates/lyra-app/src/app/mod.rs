@@ -237,7 +237,10 @@ pub struct Lyra {
     pub album_filter: TextEdit,
     pub song_filter: TextEdit,
     pub artist_filter: TextEdit,
+    pub playlist_filter: TextEdit,
+    pub playlists_filter: TextEdit,
     pub sort_menu: Option<LibTab>,
+    pub playlist_sort_open: bool,
     pub library_sort: LibrarySort,
     pub(crate) lib_view_cache: RefCell<LibraryViewCache>,
     pub(crate) playlist_order_cache: RefCell<playlists::PlaylistOrderCache>,
@@ -485,7 +488,10 @@ impl Lyra {
             album_filter: TextEdit::new(""),
             song_filter: TextEdit::new(""),
             artist_filter: TextEdit::new(""),
+            playlist_filter: TextEdit::new(""),
+            playlists_filter: TextEdit::new(""),
             sort_menu: None,
+            playlist_sort_open: false,
             library_sort: saved.library_sort,
             lib_view_cache: RefCell::new(LibraryViewCache::default()),
             playlist_order_cache: RefCell::new(playlists::PlaylistOrderCache::default()),
@@ -840,12 +846,22 @@ impl Lyra {
         self.note_search_in_use();
         self.reveal_current = false;
         self.expanded_shelf = None;
-        self.sort_menu = None;
         let prev = std::mem::replace(&mut self.page, page.clone());
+        self.reset_page_transient(&prev, &page);
         push_history(&mut self.back, prev);
         self.fwd.clear();
         self.ensure_page(&page);
         self.save_soon();
+    }
+
+    fn reset_page_transient(&mut self, leaving: &Page, entering: &Page) {
+        self.sort_menu = None;
+        self.playlist_sort_open = false;
+        if leaving != entering
+            && (matches!(leaving, Page::Playlist(_)) || matches!(entering, Page::Playlist(_)))
+        {
+            self.playlist_filter = TextEdit::new("");
+        }
     }
 
     /// Navigate with the clicked artwork flying into the destination's hero.
@@ -858,6 +874,7 @@ impl Lyra {
         if let Some(p) = self.back.pop() {
             self.nav_seq = self.nav_seq.wrapping_add(1);
             let cur = std::mem::replace(&mut self.page, p.clone());
+            self.reset_page_transient(&cur, &p);
             self.fwd.push(cur);
             self.hero_match = None;
             self.ensure_page(&p);
@@ -868,6 +885,7 @@ impl Lyra {
         if let Some(p) = self.fwd.pop() {
             self.nav_seq = self.nav_seq.wrapping_add(1);
             let cur = std::mem::replace(&mut self.page, p.clone());
+            self.reset_page_transient(&cur, &p);
             push_history(&mut self.back, cur);
             self.hero_match = None;
             self.ensure_page(&p);

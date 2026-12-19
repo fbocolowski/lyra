@@ -6,12 +6,13 @@ use std::sync::Arc;
 use lyra_core::Track;
 use rune::{Color, El, GrowthSpec, TextEdit, VirtualFill, col, el, row, text};
 
-use crate::app::{LibTab, Load, Lyra};
+use crate::app::{LibTab, Load, Lyra, Page};
 use crate::icons;
 use crate::queue::Start;
-use crate::sort::{self, AlbumSort, ArtistSort, SongSort};
+use crate::sort::{self, AlbumSort, ArtistSort, PlaylistsSort, PlaylistsViewMode, SongSort};
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, ItemRef, button_box, ic, icon_btn};
+use crate::ui::menu::{self, MenuTarget};
 use crate::ui::pages;
 
 pub(super) fn page(s: &Lyra, tab: LibTab, w: f32, t: Theme) -> El {
@@ -31,16 +32,7 @@ pub(super) fn page(s: &Lyra, tab: LibTab, w: f32, t: Theme) -> El {
             t,
             |s, i| s.recent.ready()?.get(i).map(ItemRef::from),
         ),
-        LibTab::Playlists => collection(
-            s,
-            "Playlists",
-            "playlists",
-            &s.lib_playlists,
-            "lib-playlists",
-            w,
-            t,
-            |s, i| s.lib_playlists.ready()?.get(i).map(ItemRef::Playlist),
-        ),
+        LibTab::Playlists => playlists(s, w, t),
     }
 }
 
@@ -592,6 +584,290 @@ fn made_for_you(s: &Lyra, w: f32, t: Theme) -> El {
     shell("Made for You", subtitle.as_deref(), None, body, t)
 }
 
+fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
+    let c = s.library_sort.playlists;
+    let desc = s.library_sort.playlists_desc;
+    let view_mode = s.library_sort.playlists_view;
+    let indices = s.lib_playlists.ready().map(|all| {
+        s.lib_view_cache
+            .borrow_mut()
+            .playlists(all, c, desc, &s.playlists_filter.text)
+    });
+    let subtitle = indices
+        .as_ref()
+        .map(|shown| format!("{} playlists", shown.len()));
+    let choices = [
+        choice(
+            "sort-playlists-default",
+            "Default",
+            c == PlaylistsSort::Default,
+            |s| s.set_playlists_sort(PlaylistsSort::Default),
+        ),
+        choice(
+            "sort-playlists-title",
+            "Title",
+            c == PlaylistsSort::Title,
+            |s| s.set_playlists_sort(PlaylistsSort::Title),
+        ),
+        choice(
+            "sort-playlists-curator",
+            "Curator",
+            c == PlaylistsSort::Curator,
+            |s| s.set_playlists_sort(PlaylistsSort::Curator),
+        ),
+    ];
+    let filter = filter_field(
+        "filter-playlists",
+        &s.playlists_filter,
+        |s| &mut s.playlists_filter,
+        |s| s.playlists_filter = TextEdit::new(""),
+        t,
+    );
+    let tools = row()
+        .key("lib-tools-Playlists")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .items_start()
+        .child(filter)
+        .child(sort_menu(
+            s,
+            LibTab::Playlists,
+            &choices,
+            c.label(),
+            desc,
+            t,
+        ))
+        .child(playlists_view_toggle(view_mode, t));
+
+    let body = match (&s.lib_playlists, indices) {
+        (Load::Failed(err), _) => pages::failed("lib-failed", err, t),
+        (Load::Ready(all), _) if all.is_empty() => empty_library(&icons::PLAYLIST, t),
+        (_, Some(shown)) if shown.is_empty() => empty_filter(t),
+        (Load::Ready(all), Some(shown)) => match view_mode {
+            PlaylistsViewMode::Grid => {
+                let count = shown.len();
+                let ver = (
+                    c as u8,
+                    desc,
+                    s.playlists_filter.text.as_str(),
+                    all.as_ptr() as usize,
+                    all.len(),
+                    all.first().map(|p| p.id.as_str()),
+                    all.last().map(|p| p.id.as_str()),
+                    shown.as_ptr() as usize,
+                    count,
+                );
+                pages::virtual_card_grid("lib-playlists", count, w, ver, t, move |s, i| {
+                    s.lib_playlists
+                        .ready()?
+                        .get(*shown.get(i)?)
+                        .map(ItemRef::Playlist)
+                })
+            }
+            PlaylistsViewMode::List => playlists_list(s, all, shown, t),
+        },
+        _ => pages::loading("lib-loading", t),
+    };
+    shell("Playlists", subtitle.as_deref(), Some(tools), body, t)
+}
+
+fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
+    let seg = |key: &'static str,
+               icon: &'static rune::Icon,
+               label: &'static str,
+               target: PlaylistsViewMode| {
+        let active = mode == target;
+        let mut btn = row()
+            .key(key)
+            .h(26.0)
+            .px(9.0)
+            .gap(5.0)
+            .center()
+            .radius(6.0)
+            .role("button")
+            .label(label)
+            .checked(active)
+            .focusable(true)
+            .hover(if active { Color::TRANSPARENT } else { t.hover })
+            .press(t.press)
+            .motion(theme::SNAP)
+            .on_press(move |s: &mut Lyra| s.set_playlists_view(target))
+            .child(ic(icon, 14.0, if active { t.accent_text } else { t.text2 }));
+        if active {
+            btn = btn.fill(t.glass.sel);
+        }
+        btn
+    };
+    row()
+        .key("playlists-view-toggle")
+        .h(32.0)
+        .padding(3.0)
+        .gap(2.0)
+        .center_y()
+        .radius(8.0)
+        .fill(t.surface)
+        .border(t.hair, t.sep)
+        .child(seg(
+            "playlists-view-grid",
+            &icons::VIEW_GRID,
+            "Grid view",
+            PlaylistsViewMode::Grid,
+        ))
+        .child(seg(
+            "playlists-view-list",
+            &icons::VIEW_LIST,
+            "List view",
+            PlaylistsViewMode::List,
+        ))
+}
+
+fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, t: Theme) -> El {
+    let count = indices.len();
+    let ver = (
+        s.library_sort.playlists as u8,
+        s.library_sort.playlists_desc,
+        s.playlists_filter.text.as_str(),
+        all.as_ptr() as usize,
+        all.len(),
+        all.first().map(|p| p.id.as_str()),
+        all.last().map(|p| p.id.as_str()),
+        indices.as_ptr() as usize,
+        count,
+        s.playlists.len(),
+    );
+    let key_order = Arc::clone(&indices);
+    col()
+        .key("lib-playlists-list")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows_key_with(
+            count,
+            60.0,
+            move |s: &Lyra, i, emit| {
+                let pl = s
+                    .lib_playlists
+                    .ready()
+                    .and_then(|all| all.get(*key_order.get(i)?));
+                match pl {
+                    Some(pl) => kit::emit_indexed_key("playlists-list-row-", &pl.id, i, emit),
+                    None => kit::emit_indexed_key("playlists-list-row-missing-", "", i, emit),
+                }
+            },
+            move |s: &Lyra, i| {
+                let Some(pl) = s
+                    .lib_playlists
+                    .ready()
+                    .and_then(|all| all.get(*indices.get(i)?))
+                else {
+                    return el();
+                };
+                playlist_list_row(s, pl, i, t)
+            },
+        )
+        .virtual_rows_version(ver)
+        .virtual_overscan(1.0, 0.5)
+        .virtual_fill(VirtualFill::Lazy)
+}
+
+fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> El {
+    let mid = kit::matched_id("lib-playlists-list", &p.id);
+    let subtitle = if !p.curator.trim().is_empty() {
+        p.curator.as_str()
+    } else if p.is_library {
+        "Library Playlist"
+    } else {
+        "Playlist"
+    };
+    let track_count = if !p.tracks.is_empty() {
+        Some(p.tracks.len())
+    } else {
+        s.playlists
+            .get(&p.id)
+            .and_then(Load::ready)
+            .map(|loaded| loaded.tracks.len())
+            .filter(|&n| n > 0)
+    };
+    let count_label = track_count.map(|n| {
+        if n == 1 {
+            "1 song".to_string()
+        } else {
+            format!("{n} songs")
+        }
+    });
+    let more_key = format!("more-lib-pl-{}-{i}", p.id);
+    let sec_anchor = more_key.clone();
+    let sec_id = p.id.clone();
+    let nav_id = p.id.clone();
+    let nav_mid = mid.clone();
+
+    let mut r = row()
+        .key(format!("playlists-list-row-{}-{i}", p.id))
+        .w_full()
+        .h(60.0)
+        .px(10.0)
+        .gap(12.0)
+        .center_y()
+        .radius(8.0)
+        .hover_group()
+        .hover(t.hover)
+        .press(t.press)
+        .role("button")
+        .label(p.title.as_str())
+        .focusable(true)
+        .on_press(move |s: &mut Lyra| s.go_from(Page::Playlist(nav_id.clone()), nav_mid.clone()))
+        .on_secondary_press(move |s: &mut Lyra, _, tx: &mut rune::Tx| {
+            menu::open(
+                s,
+                tx,
+                MenuTarget::Playlist(sec_id.clone()),
+                sec_anchor.clone(),
+            );
+        })
+        .child(
+            el().pin(Some(10.0), None, Some(10.0), Some(0.0))
+                .h(t.hair)
+                .fill(t.sep_subtle)
+                .a11y_hidden(),
+        )
+        .child(
+            kit::artwork(s, p.artwork.as_ref(), 44.0, 44.0, 6.0, t)
+                .matched(mid)
+                .matched_motion(theme::FLIGHT),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(kit::label_trunc(
+                    p.title.as_str(),
+                    theme::BODY_STRONG,
+                    t.text,
+                ))
+                .child(kit::label_trunc(subtitle, theme::SMALL, t.text2)),
+        )
+        .child_opt(count_label.map(|lbl| kit::label(lbl, theme::SMALL, t.text3)))
+        .child(
+            menu::more_button(
+                more_key,
+                "Playlist options",
+                28.0,
+                MenuTarget::Playlist(p.id.clone()),
+                t.text2,
+                t,
+            )
+            .radius(6.0)
+            .group_opacity(0.0, 1.0),
+        )
+        .child(ic(&icons::CHEVRON_RIGHT, 13.0, t.text3));
+    if !i.is_multiple_of(2) {
+        r = r.fill(t.row_alt);
+    }
+    r
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collection<T>(
     s: &Lyra,
@@ -805,7 +1081,7 @@ pub fn row_mark(s: &Lyra, track: &Track, t: Theme) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Page, Saved};
+    use crate::app::Saved;
     use crate::backend::Backend;
     use lyra_core::Album;
     use rune::{Env, Runtime};
@@ -868,5 +1144,105 @@ mod tests {
             mounted_albums > 0 && mounted_albums < 60,
             "expected bounded album grid window, got {mounted_albums}"
         );
+    }
+
+    #[test]
+    fn playlists_page_toggles_grid_and_list_views_filters_sorts_and_navigates() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_playlists = Load::Ready(vec![
+            lyra_core::Playlist {
+                id: "pl-z".into(),
+                title: "Zenith Mix".into(),
+                curator: "Apple Music".into(),
+                is_library: true,
+                tracks: vec![Track {
+                    id: "t1".into(),
+                    title: "One".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: "pl-a".into(),
+                title: "After Hours".into(),
+                curator: String::new(),
+                is_library: true,
+                ..Default::default()
+            },
+        ]);
+        app.go(Page::Library(LibTab::Playlists));
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+
+        // Default is Grid view with cards mounted
+        assert_eq!(
+            rt.state.library_sort.playlists_view,
+            PlaylistsViewMode::Grid
+        );
+        assert!(rt.find("playlists-view-grid").is_some());
+        assert!(rt.find("playlists-view-list").is_some());
+        assert!(
+            rt.elements().iter().any(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("card-lib-playlists-pl-z"))
+            }),
+            "expected playlist card in grid view"
+        );
+
+        // Switch to List view
+        rt.click("playlists-view-list");
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.library_sort.playlists_view,
+            PlaylistsViewMode::List
+        );
+        assert!(rt.find("playlists-list-row-pl-z-0").is_some());
+        assert!(rt.find("playlists-list-row-pl-a-1").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Library Playlist")),
+            "expected Library Playlist fallback subtitle for empty curator"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("1 song")),
+            "expected track count label when known"
+        );
+
+        // Sort by Title puts After Hours first
+        rt.click("sort-btn-Playlists");
+        rt.frame(0.05);
+        rt.click("sort-playlists-title");
+        rt.frame(0.05);
+        assert!(rt.find("playlists-list-row-pl-a-0").is_some());
+        assert!(rt.find("playlists-list-row-pl-z-1").is_some());
+
+        // Filter to Zenith shows only Zenith Mix
+        rt.update(|s, _| s.playlists_filter = TextEdit::new("zenith"));
+        rt.frame(0.05);
+        assert!(rt.find("playlists-list-row-pl-z-0").is_some());
+        assert!(rt.find("playlists-list-row-pl-a-0").is_none());
+        assert!(rt.find("filter-playlists-clear").is_some());
+
+        // Switch back to Grid view cleanly
+        rt.click("playlists-view-grid");
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.library_sort.playlists_view,
+            PlaylistsViewMode::Grid
+        );
+        assert!(rt.find("playlists-list-row-pl-z-0").is_none());
+
+        // Switch to List view and click row to navigate to Playlist page
+        rt.click("playlists-view-list");
+        rt.frame(0.05);
+        rt.click("playlists-list-row-pl-z-0");
+        rt.frame(0.05);
+        assert_eq!(rt.state.page, Page::Playlist("pl-z".into()));
     }
 }

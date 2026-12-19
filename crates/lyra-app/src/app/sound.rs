@@ -1,6 +1,9 @@
 //! Audio quality, output device picker, equalizer, and Song "Get Info" sheet.
 
-use lyra_core::{EqualizerPreset, QualityPref, SpatialMode, Track, TransitionMode};
+use lyra_core::{
+    EqualizerPreset, LoudnessSettings, QualityPref, SingAlongSettings, SpatialMode, Track,
+    TransitionMode,
+};
 
 use super::{Load, Lyra};
 
@@ -79,12 +82,16 @@ impl Lyra {
         }
         let eq = self.equalizer.clone();
         let transition = self.transition_mode;
+        let loudness_norm = self.loudness_norm;
+        let sing_along = self.sing_along;
         let vol = (self.volume * 100.0).round() as u8;
         self.spawn(
             "restore audio",
             move |be| {
                 let _ = be.playback.set_volume(vol);
                 let _ = be.playback.set_transition_mode(transition);
+                let _ = be.playback.set_loudness_norm(loudness_norm);
+                let _ = be.playback.set_sing_along(sing_along);
                 if let Some(id) = dev.as_deref() {
                     let _ = be.playback.set_output_device(id);
                 }
@@ -93,6 +100,96 @@ impl Lyra {
                 }
             },
             |_, _| false,
+        );
+    }
+
+    pub fn toggle_loudness_norm(&mut self) {
+        self.loudness_norm.enabled = !self.loudness_norm.enabled;
+        let settings = self.loudness_norm.normalized();
+        self.loudness_norm = settings;
+        self.save_soon();
+        self.spawn(
+            "set loudness norm",
+            move |be| be.playback.set_loudness_norm(settings),
+            |_, res| {
+                if let Err(e) = res {
+                    log::warn!("loudness normalisation update failed: {e}");
+                }
+                false
+            },
+        );
+    }
+
+    pub fn set_loudness_target_lufs(&mut self, target_lufs: f32) {
+        let clamped = LoudnessSettings::clamp_target_lufs(target_lufs);
+        if (self.loudness_norm.target_lufs - clamped).abs() < 1e-4 {
+            return;
+        }
+        self.loudness_norm.target_lufs = clamped;
+        let settings = self.loudness_norm;
+        self.save_soon();
+        self.spawn(
+            "set loudness target",
+            move |be| be.playback.set_loudness_norm(settings),
+            |_, res| {
+                if let Err(e) = res {
+                    log::warn!("loudness target update failed: {e}");
+                }
+                false
+            },
+        );
+    }
+
+    pub fn toggle_sing_along(&mut self) {
+        self.sing_along.enabled = !self.sing_along.enabled;
+        let settings = self.sing_along.normalized();
+        self.sing_along = settings;
+        self.save_soon();
+        self.spawn(
+            "set sing-along",
+            move |be| be.playback.set_sing_along(settings),
+            |_, res| {
+                if let Err(e) = res {
+                    log::warn!("sing-along update failed: {e}");
+                }
+                false
+            },
+        );
+    }
+
+    pub fn set_sing_along_vocal_level_preview(&mut self, level: f32) {
+        let snapped = (SingAlongSettings::clamp_vocal_level(level) * 100.0).round() / 100.0;
+        if (self.sing_along.vocal_level - snapped).abs() < 1e-4 {
+            return;
+        }
+        self.sing_along.vocal_level = snapped;
+        let settings = self.sing_along;
+        self.spawn(
+            "preview sing-along level",
+            move |be| be.playback.set_sing_along(settings),
+            |_, res| {
+                if let Err(e) = res {
+                    log::warn!("sing-along preview failed: {e}");
+                }
+                false
+            },
+        );
+    }
+
+    pub fn set_sing_along_vocal_level(&mut self, level: f32) {
+        let snapped = (SingAlongSettings::clamp_vocal_level(level) * 100.0).round() / 100.0;
+        self.sing_along.vocal_level = snapped;
+        let settings = self.sing_along;
+        self.save_soon();
+        self.spawn(
+            "set sing-along level",
+            move |be| be.playback.set_sing_along(settings),
+            |_, res| {
+                if let Err(e) = res {
+                    log::warn!("sing-along level update failed: {e}");
+                }
+                false
+            },
         );
     }
 
@@ -593,5 +690,58 @@ mod tests {
                 preserve_albums: false,
             }
         );
+    }
+
+    #[test]
+    fn loudness_norm_and_sing_along_actions_forward_to_playback_backend() {
+        let mock_pb = std::sync::Arc::new(lyra_core::mock::MockPlayback::default());
+        let saved = Saved {
+            loudness_norm: LoudnessSettings {
+                enabled: true,
+                target_lufs: -18.0,
+            },
+            sing_along: SingAlongSettings {
+                enabled: true,
+                vocal_level: 0.25,
+            },
+            ..Saved::default()
+        };
+        let mut s = Lyra::new(Backend::with_playback(mock_pb.clone()), saved);
+        s.sync = true;
+        s.restore_audio_prefs();
+        assert_eq!(
+            mock_pb.loudness_norm(),
+            LoudnessSettings {
+                enabled: true,
+                target_lufs: -18.0,
+            }
+        );
+        assert_eq!(
+            mock_pb.sing_along(),
+            SingAlongSettings {
+                enabled: true,
+                vocal_level: 0.25,
+            }
+        );
+
+        s.set_loudness_target_lufs(-14.0);
+        assert_eq!(s.loudness_norm.target_lufs, -14.0);
+        assert_eq!(mock_pb.loudness_norm().target_lufs, -14.0);
+
+        s.toggle_loudness_norm();
+        assert!(!s.loudness_norm.enabled);
+        assert!(!mock_pb.loudness_norm().enabled);
+
+        s.set_sing_along_vocal_level_preview(0.42);
+        assert!((s.sing_along.vocal_level - 0.42).abs() < 1e-4);
+        assert!((mock_pb.sing_along().vocal_level - 0.42).abs() < 1e-4);
+
+        s.set_sing_along_vocal_level(0.0);
+        assert_eq!(s.sing_along.vocal_level, 0.0);
+        assert_eq!(mock_pb.sing_along().vocal_level, 0.0);
+
+        s.toggle_sing_along();
+        assert!(!s.sing_along.enabled);
+        assert!(!mock_pb.sing_along().enabled);
     }
 }

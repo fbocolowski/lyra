@@ -157,7 +157,7 @@ impl EqFilter {
     }
 
     #[inline(always)]
-    fn filter_frame(&mut self, frame: [i32; 2]) -> [i32; 2] {
+    pub(crate) fn filter_frame(&mut self, frame: [i32; 2]) -> [i32; 2] {
         let mut x = [
             f64::from(frame[0]) * self.preamp,
             f64::from(frame[1]) * self.preamp,

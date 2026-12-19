@@ -177,7 +177,20 @@ pub(super) fn drawer_body(
             crate::ui::lyrics::note_scroll(&hand, pos);
         });
     }
-    (title, scroll.child(body))
+    let content = scroll.child(body);
+    if panel == Panel::Lyrics {
+        return (
+            title,
+            col()
+                .key("lyrics-drawer-wrap")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(super::lyrics::drawer_controls(s, t))
+                .child(content),
+        );
+    }
+    (title, content)
 }
 
 // ── Player capsule ───────────────────────────────────────────────────────────

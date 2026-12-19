@@ -1269,6 +1269,8 @@ struct MockTransport {
     output_device: String,
     equalizer: EqualizerSettings,
     transition_mode: TransitionMode,
+    loudness_norm: LoudnessSettings,
+    sing_along: SingAlongSettings,
 }
 
 /// A clock that pretends to play.
@@ -1289,6 +1291,16 @@ impl MockPlayback {
     /// Returns the currently configured transition mode on this mock backend.
     pub fn transition_mode(&self) -> TransitionMode {
         lock(&self.t).transition_mode
+    }
+
+    /// Returns the currently configured loudness normalisation settings on this mock backend.
+    pub fn loudness_norm(&self) -> LoudnessSettings {
+        lock(&self.t).loudness_norm
+    }
+
+    /// Returns the currently configured Sing-Along vocal reduction settings on this mock backend.
+    pub fn sing_along(&self) -> SingAlongSettings {
+        lock(&self.t).sing_along
     }
 
     /// Moves the transport clock without sleeping. Paused time does not advance the playhead.
@@ -1527,6 +1539,16 @@ impl Playback for MockPlayback {
 
     fn set_transition_mode(&self, mode: TransitionMode) -> Result<()> {
         lock(&self.t).transition_mode = mode.normalized();
+        Ok(())
+    }
+
+    fn set_loudness_norm(&self, settings: LoudnessSettings) -> Result<()> {
+        lock(&self.t).loudness_norm = settings.normalized();
+        Ok(())
+    }
+
+    fn set_sing_along(&self, settings: SingAlongSettings) -> Result<()> {
+        lock(&self.t).sing_along = settings.normalized();
         Ok(())
     }
 }
@@ -1894,5 +1916,52 @@ mod tests {
         assert_eq!(pb.transition_mode(), TransitionMode::AutoMix);
         pb.stop().unwrap();
         assert_eq!(pb.status().unwrap().track_id, None);
+    }
+
+    #[test]
+    fn mock_playback_stores_loudness_norm_and_sing_along_settings() {
+        let pb = MockPlayback::default();
+        assert_eq!(pb.loudness_norm(), LoudnessSettings::default());
+        assert_eq!(pb.sing_along(), SingAlongSettings::default());
+
+        pb.set_loudness_norm(LoudnessSettings {
+            enabled: true,
+            target_lufs: -14.0,
+        })
+        .unwrap();
+        assert_eq!(
+            pb.loudness_norm(),
+            LoudnessSettings {
+                enabled: true,
+                target_lufs: -14.0,
+            }
+        );
+
+        pb.set_loudness_norm(LoudnessSettings {
+            enabled: true,
+            target_lufs: -99.0,
+        })
+        .unwrap();
+        assert_eq!(pb.loudness_norm().target_lufs, MIN_TARGET_LUFS);
+
+        pb.set_sing_along(SingAlongSettings {
+            enabled: true,
+            vocal_level: 0.25,
+        })
+        .unwrap();
+        assert_eq!(
+            pb.sing_along(),
+            SingAlongSettings {
+                enabled: true,
+                vocal_level: 0.25,
+            }
+        );
+
+        pb.set_sing_along(SingAlongSettings {
+            enabled: true,
+            vocal_level: -0.5,
+        })
+        .unwrap();
+        assert_eq!(pb.sing_along().vocal_level, 0.0);
     }
 }

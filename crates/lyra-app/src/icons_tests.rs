@@ -6,12 +6,12 @@ use rune::text::icon_coverage;
 
 use super::{
     AIRPLAY, ALBUM, ARTIST, BACK, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK, CLOSE, DOLBY, EXPAND,
-    FORWARD, HOME, LOCK, LYRICS, MADE, MINI_SQUARE, MINI_STRIP, MORE, NEXT, NOTE, PAUSE, PIN, PLAY,
-    PLAYLIST, PLUS, PREV, QUEUE, RADIO, REPEAT, REPEAT_ONE, SEARCH, SETTINGS, SHUFFLE, SIDEBAR,
-    SLIDERS, STAR, VOLUME, VOLUME_LOW, WAVE,
+    FORWARD, HOME, LOCK, LYRICS, MADE, MIC, MINI_SQUARE, MINI_STRIP, MORE, NEXT, NOTE, PAUSE, PIN,
+    PLAY, PLAYLIST, PLUS, PREV, QUEUE, RADIO, REPEAT, REPEAT_ONE, SEARCH, SETTINGS, SHUFFLE,
+    SIDEBAR, SLIDERS, STAR, VOLUME, VOLUME_LOW, WAVE,
 };
 
-fn all() -> [&'static rune::Icon; 40] {
+fn all() -> [&'static rune::Icon; 41] {
     [
         &AIRPLAY,
         &PLAY,
@@ -38,6 +38,7 @@ fn all() -> [&'static rune::Icon; 40] {
         &CHEVRON_DOWN,
         &CHEVRON_RIGHT,
         &LYRICS,
+        &MIC,
         &QUEUE,
         &VOLUME,
         &VOLUME_LOW,

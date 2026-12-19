@@ -173,6 +173,7 @@ fn init(tenc: Option<Tenc>) -> Init {
         default_sample_size: 0,
         duration: 0,
         priming: 0,
+        sound_check: None,
     }
 }
 

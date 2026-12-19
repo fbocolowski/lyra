@@ -8,22 +8,26 @@
 
 mod adapt;
 mod downloads;
+pub mod loudness_cache;
 mod prebuffer;
 mod recent;
 
 use adapt::{Live, Renditions, Supervisor};
 pub use downloads::{download_store, media_cache};
+use loudness_cache::LoudnessCache;
 use lyra_audio::{
     ChannelLayout, Decoder, Equalizer, Handoff, Output, Player, PlayerState as AudioState,
     QueueHandle,
 };
 use lyra_core::{
     AudioOutputDevice, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
-    LosslessStatus, OutputKind, Playback, PlaybackPref, PlayerState, PlayerStatus, QualityPref,
-    Result, SpatialMode, StreamQuality, Track, TransitionMode,
+    LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
+    PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode, StreamQuality, Track,
+    TransitionMode,
 };
 use lyra_fairplay::{Account, Decryptor, FairPlay, Paths};
 use lyra_stream::{
+    fmp4::SoundCheck,
     library::LibraryReader,
     meter::Meter,
     stream::{AudioStream, Canceller, Codec, Track as StreamTrack, Want, WeakCanceller},
@@ -215,12 +219,74 @@ pub(crate) struct LiveUpdate {
     pub download: Option<Canceller>,
 }
 
+/// Known loudness source for a track before online measurement finishes:
+/// (1) cached EBU R128 measurement or (2) Apple `iTunNORM` Sound Check atom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KnownLoudness {
+    pub integrated_lufs: f32,
+    pub peak: Option<f32>,
+}
+
+impl KnownLoudness {
+    pub(crate) fn from_sound_check(sc: SoundCheck) -> Self {
+        Self {
+            integrated_lufs: lyra_core::DEFAULT_TARGET_LUFS - sc.gain_db,
+            peak: sc.peak,
+        }
+    }
+
+    pub(crate) fn gain_db(self, target_lufs: f32) -> f32 {
+        lyra_audio::compute_gain_db(self.integrated_lufs, self.peak, target_lufs)
+    }
+}
+
+/// Resolves per-track loudness in priority order:
+/// 1. Cached measured EBU R128 LUFS from [`LoudnessCache`]
+/// 2. Apple `iTunNORM` Sound Check metadata from fMP4 `moov`
+/// 3. `None` (triggers online EBU R128 measurement + conservative adaptive leveling)
+pub(crate) fn resolve_known_loudness(
+    cache: &Mutex<LoudnessCache>,
+    track_id: &str,
+    sound_check: Option<SoundCheck>,
+) -> Option<KnownLoudness> {
+    if let Some((integrated_lufs, peak)) = lock(cache).get(track_id) {
+        return Some(KnownLoudness {
+            integrated_lufs,
+            peak: Some(peak),
+        });
+    }
+    sound_check.map(KnownLoudness::from_sound_check)
+}
+
+pub(crate) fn persist_cache_sync(cache: &Mutex<LoudnessCache>) {
+    let snapshot = lock(cache).prepare_save();
+    if let Some((path, bytes)) = snapshot
+        && let Err(e) = loudness_cache::write_private_atomic(&path, &bytes)
+    {
+        log::warn!("loudness cache save failed: {e}");
+    }
+}
+
+fn persist_cache_async(cache: &Mutex<LoudnessCache>) {
+    let Some((path, bytes)) = lock(cache).prepare_save() else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("lyra-loudness-save".into())
+        .spawn(move || {
+            if let Err(e) = loudness_cache::write_private_atomic(&path, &bytes) {
+                log::warn!("loudness cache save failed: {e}");
+            }
+        });
+}
+
 /// Metadata consumed by `Current::sync_transition` when PipeWire crosses into Track B.
 pub(crate) struct PromotedCurrent {
     pub id: String,
     pub meta: TrackMeta,
     pub duration: Duration,
     pub downloaded: bool,
+    pub known_loudness: Option<KnownLoudness>,
 }
 
 /// Monitor/supervisor state consumed by `Prebuffer::sync_transition` when Track B starts.
@@ -240,6 +306,7 @@ pub(crate) struct TransitionBridgeState {
     pub live_transitions: u64,
     pub queued_id: Option<String>,
     pub queued_generation: Option<u64>,
+    pub queued_known_loudness: Option<KnownLoudness>,
     pub next_cancel: Option<Arc<Cancels>>,
     pub active_cancels: Vec<Arc<Cancels>>,
     pub pending_live: VecDeque<LiveUpdate>,
@@ -298,6 +365,7 @@ impl TransitionBridge {
         }
         st.queued_id = None;
         st.queued_generation = None;
+        st.queued_known_loudness = None;
         true
     }
 
@@ -333,6 +401,10 @@ struct Current {
     /// The rendition playing, which the supervisor or seamless transitions may change.
     live: Arc<Mutex<Live>>,
     downloaded: bool,
+    /// Known loudness (cached EBU R128 or `iTunNORM`) for live `target_lufs` recalculation.
+    known_loudness: Option<KnownLoudness>,
+    /// True once the finished track's online EBU R128 measurement was saved to the cache.
+    measurement_persisted: bool,
     /// Number of seamless track transitions already applied to `Current`.
     active_transitions: u64,
     bridge: Arc<TransitionBridge>,
@@ -353,11 +425,58 @@ impl Current {
         self.bridge.cancel_all();
     }
 
+    /// Records completed and sufficiently measured online EBU R128 readings into `cache`.
+    fn record_measurements(&mut self, cache: &Mutex<LoudnessCache>, finished: bool) -> bool {
+        let completed = self.player.take_completed_measurements();
+        let active_reading = (!self.measurement_persisted)
+            .then(|| {
+                let (lufs, peak) = self.player.measured_lufs()?;
+                let secs = self.player.measured_secs();
+                Some((lufs, peak, secs))
+            })
+            .flatten();
+        if completed.is_empty() && active_reading.is_none() {
+            return false;
+        }
+        let mut changed = false;
+        let mut c = lock(cache);
+        for m in completed {
+            if c.record(m.track_id, m.integrated_lufs, m.peak) {
+                changed = true;
+            }
+        }
+        if let Some((lufs, peak, secs)) = active_reading {
+            let min_partial = if self.duration.is_zero() {
+                15.0
+            } else {
+                (self.duration.as_secs_f32() * 0.5).clamp(3.0, 15.0)
+            };
+            if (finished && secs >= 0.4) || (secs >= min_partial && !c.contains(&self.id)) {
+                if c.record(self.id.clone(), lufs, peak) {
+                    changed = true;
+                }
+                if finished {
+                    self.measurement_persisted = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Syncs `Current` if the audio engine seamlessly crossed into a queued next track.
-    fn sync_transition(&mut self) {
+    fn sync_transition(&mut self, cache: &Mutex<LoudnessCache>) {
         let seen = self.player.track_transitions();
         if seen <= self.active_transitions {
             return;
+        }
+        let completed = self.player.take_completed_measurements();
+        if !completed.is_empty() {
+            let mut c = lock(cache);
+            for m in completed {
+                c.record(m.track_id, m.integrated_lufs, m.peak);
+            }
+            drop(c);
+            persist_cache_async(cache);
         }
         self.bridge.sync_live(&self.live);
         while self.active_transitions < seen {
@@ -369,9 +488,13 @@ impl Current {
                 self.offset = Duration::ZERO;
                 self.duration = next.duration;
                 self.downloaded = next.downloaded;
+                self.known_loudness = next.known_loudness;
+                self.measurement_persisted = false;
             } else if let Some(active_id) = self.player.active_track_id() {
                 self.id = active_id;
                 self.offset = Duration::ZERO;
+                self.known_loudness = None;
+                self.measurement_persisted = false;
                 if let Some(dur) = self.player.active_duration() {
                     self.duration = dur;
                 }
@@ -532,6 +655,8 @@ pub(crate) struct Settings {
     pub equalizer: Option<Equalizer>,
     pub device: Option<String>,
     pub transition_mode: TransitionMode,
+    pub loudness_norm: LoudnessSettings,
+    pub sing_along: SingAlongSettings,
     pub end_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -542,6 +667,8 @@ impl Default for Settings {
             equalizer: None,
             device: None,
             transition_mode: TransitionMode::Gapless,
+            loudness_norm: LoudnessSettings::default(),
+            sing_along: SingAlongSettings::default(),
             end_waker: None,
         }
     }
@@ -554,15 +681,24 @@ struct Retiring {
     done: Condvar,
 }
 
-/// A player on its way out. Dropping it drops the player, then counts it as gone.
+/// A player on its way out. Dropping it records any online loudness measurement, drops
+/// the player, then counts it as gone.
 struct Retiree {
     current: Option<Current>,
+    loudness_cache: Arc<Mutex<LoudnessCache>>,
     retiring: Arc<Retiring>,
 }
 
 impl Drop for Retiree {
     fn drop(&mut self) {
-        drop(self.current.take());
+        if let Some(mut current) = self.current.take() {
+            let finished = current.player.state() == AudioState::Finished;
+            let changed = current.record_measurements(&self.loudness_cache, finished);
+            drop(current);
+            if changed {
+                persist_cache_sync(&self.loudness_cache);
+            }
+        }
         *lock(&self.retiring.count) -= 1;
         self.retiring.done.notify_all();
     }
@@ -574,6 +710,7 @@ struct Opened {
     quality: StreamQuality,
     want: Want,
     downloaded: bool,
+    sound_check: Option<SoundCheck>,
     renditions: Renditions,
     cancels: Arc<Cancels>,
     /// What a [`Supervisor`] needs. None when the track has one rendition.
@@ -601,6 +738,7 @@ pub struct NativePlayback {
     /// Notified when `Prefetched` changes or a player stops, driving the playback monitor.
     monitor_wake: Signal,
     settings: Arc<Mutex<Settings>>,
+    loudness_cache: Arc<Mutex<LoudnessCache>>,
     resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
 }
@@ -650,10 +788,15 @@ impl NativePlayback {
         if let Some(account) = &account {
             account.restore();
         }
-        Self::with_account(account)
+        Self::with_account_and_cache(account, LoudnessCache::system())
     }
 
+    #[cfg(test)]
     fn with_account(account: Option<Arc<Account>>) -> Self {
+        Self::with_account_and_cache(account, LoudnessCache::in_memory())
+    }
+
+    fn with_account_and_cache(account: Option<Arc<Account>>, cache: LoudnessCache) -> Self {
         Self {
             account: Arc::new(Mutex::new(account)),
             agent: lyra_stream::agent(),
@@ -665,6 +808,7 @@ impl NativePlayback {
             signal: Signal::default(),
             monitor_wake: Signal::default(),
             settings: Arc::default(),
+            loudness_cache: Arc::new(Mutex::new(cache)),
             resolved: Arc::default(),
             recent: Arc::default(),
         }
@@ -699,12 +843,15 @@ impl NativePlayback {
         lock(&self.settings).end_waker = Some(Arc::new(wake));
     }
 
-    fn output(&self) -> Output {
+    fn output_with_loudness(&self, known: Option<KnownLoudness>) -> Output {
         let s = lock(&self.settings);
         Output {
             target: s.device.clone(),
             volume: s.volume,
             equalizer: s.equalizer,
+            loudness_norm: s.loudness_norm,
+            loudness_gain_db: known.map(|k| k.gain_db(s.loudness_norm.target_lufs)),
+            sing_along: s.sing_along,
             ..Output::default()
         }
     }
@@ -720,6 +867,7 @@ impl NativePlayback {
         *lock(&self.retiring.count) += 1;
         let retiree = Retiree {
             current: Some(current),
+            loudness_cache: self.loudness_cache.clone(),
             retiring: self.retiring.clone(),
         };
         // If no thread can start, the closure and the player drop here instead.
@@ -805,6 +953,7 @@ impl NativePlayback {
             quality,
             want,
             downloaded,
+            sound_check,
             renditions,
             cancels,
             supervised,
@@ -816,6 +965,7 @@ impl NativePlayback {
                 return Err(e);
             }
         };
+        let known_loudness = resolve_known_loudness(&self.loudness_cache, id, sound_check);
         // Start only once every retired player is gone. New players retire only under the
         // state lock, so none can start retiring while this one starts.
         let (mut state, output) = loop {
@@ -830,7 +980,7 @@ impl NativePlayback {
                 continue;
             }
             drop(retiring);
-            let mut output = self.output();
+            let mut output = self.output_with_loudness(known_loudness);
             if output.target.is_some() || decoder.format().channels > 2 || devices.is_some() {
                 // Settings can change during startup, including default → selected.
                 // Never wait for PipeWire under the transport lock.
@@ -899,6 +1049,7 @@ impl NativePlayback {
                 duration,
                 current_meta: meta.clone(),
                 settings: self.settings.clone(),
+                loudness_cache: self.loudness_cache.clone(),
                 bridge: Some(bridge.clone()),
             },
             supervisor,
@@ -908,6 +1059,8 @@ impl NativePlayback {
             meta,
             live,
             downloaded,
+            known_loudness,
+            measurement_persisted: false,
             active_transitions: 0,
             bridge: bridge.clone(),
             cancel: CancelOnDrop { cancels, bridge },
@@ -1018,6 +1171,7 @@ impl NativePlayback {
             ChannelLayout::Stereo
         };
         let quality = stream_quality(&track, &stream, layout);
+        let sound_check = stream.init().sound_check;
         let download = stream.canceller();
         cancel.download = Some(download.downgrade());
         if superseded() {
@@ -1037,6 +1191,7 @@ impl NativePlayback {
             quality,
             want,
             downloaded,
+            sound_check,
             renditions,
             cancels,
             supervised: Some((fairplay, download, layout)),
@@ -1093,6 +1248,7 @@ impl NativePlayback {
             decoder,
             want: renditions.want,
             downloaded: false,
+            sound_check: None,
             renditions,
             cancels,
             supervised: None,
@@ -1944,7 +2100,7 @@ impl Playback for NativePlayback {
         let at = Duration::from_millis(position_ms);
         let mut state = lock(&self.state);
         if let PlaybackState::Active(c) = &mut *state {
-            c.sync_transition();
+            c.sync_transition(&self.loudness_cache);
         }
         state.signal_stop();
         let seek = self.bump_seek();
@@ -1968,10 +2124,19 @@ impl Playback for NativePlayback {
 
     fn status(&self) -> Result<PlayerStatus> {
         let mut state = lock(&self.state);
+        let mut persist = false;
         if let PlaybackState::Active(c) = &mut *state {
-            c.sync_transition();
+            c.sync_transition(&self.loudness_cache);
+            if !c.measurement_persisted && c.player.state() == AudioState::Finished {
+                persist = c.record_measurements(&self.loudness_cache, true);
+            }
         }
-        state.status_checked()
+        let status = state.status_checked();
+        drop(state);
+        if persist {
+            persist_cache_async(&self.loudness_cache);
+        }
+        status
     }
 
     fn prefetch(&self, upcoming: &[Track], pref: PlaybackPref) -> Result<()> {
@@ -2070,7 +2235,7 @@ impl Playback for NativePlayback {
         let PlaybackState::Active(c) = &mut *state else {
             return Ok(());
         };
-        c.sync_transition();
+        c.sync_transition(&self.loudness_cache);
         if c.player.is_stopped() || c.player.state() == AudioState::Finished {
             return Ok(());
         }
@@ -2100,6 +2265,35 @@ impl Playback for NativePlayback {
             }
         }
         self.monitor_wake.notify();
+        Ok(())
+    }
+
+    fn set_loudness_norm(&self, settings: LoudnessSettings) -> Result<()> {
+        let settings = settings.normalized();
+        let state = lock(&self.state);
+        lock(&self.settings).loudness_norm = settings;
+        if let PlaybackState::Active(c) = &*state {
+            let gain_db = c
+                .known_loudness
+                .map(|known| known.gain_db(settings.target_lufs));
+            c.player.set_loudness_gain_db(gain_db);
+            c.player
+                .set_loudness_norm(settings.enabled, settings.target_lufs);
+            let queued_gain = lock(&c.bridge.state)
+                .queued_known_loudness
+                .map(|known| known.gain_db(settings.target_lufs));
+            c.bridge.queue.update_queued_loudness_gain(queued_gain);
+        }
+        Ok(())
+    }
+
+    fn set_sing_along(&self, settings: SingAlongSettings) -> Result<()> {
+        let settings = settings.normalized();
+        let state = lock(&self.state);
+        lock(&self.settings).sing_along = settings;
+        if let PlaybackState::Active(c) = &*state {
+            c.player.set_sing_along(settings);
+        }
         Ok(())
     }
 }
@@ -2878,6 +3072,7 @@ mod tests {
             duration: Duration::from_millis(1),
             current_meta: TrackMeta::default(),
             settings: Arc::default(),
+            loudness_cache: Arc::default(),
             bridge: None,
         };
         let mut attempted = None;
@@ -3323,5 +3518,60 @@ mod tests {
             lock(&pb.resolved).next_meta.as_ref().map(|m| m.0.as_str()),
             Some("next-2")
         );
+    }
+
+    #[test]
+    fn loudness_norm_and_sing_along_settings_and_priority_resolution() {
+        let pb = playback();
+        assert_eq!(
+            lock(&pb.settings).loudness_norm,
+            LoudnessSettings::default()
+        );
+        assert_eq!(lock(&pb.settings).sing_along, SingAlongSettings::default());
+
+        pb.set_loudness_norm(LoudnessSettings {
+            enabled: true,
+            target_lufs: -14.0,
+        })
+        .unwrap();
+        assert_eq!(
+            lock(&pb.settings).loudness_norm,
+            LoudnessSettings {
+                enabled: true,
+                target_lufs: -14.0,
+            }
+        );
+
+        pb.set_sing_along(SingAlongSettings {
+            enabled: true,
+            vocal_level: 0.2,
+        })
+        .unwrap();
+        assert_eq!(
+            lock(&pb.settings).sing_along,
+            SingAlongSettings {
+                enabled: true,
+                vocal_level: 0.2,
+            }
+        );
+
+        // Priority: (1) cached measured LUFS > (2) iTunNORM SoundCheck > (3) None.
+        let sc = SoundCheck {
+            gain_db: -4.0, // implies -12.0 LUFS relative to -16 LUFS
+            peak: Some(0.95),
+        };
+        assert_eq!(resolve_known_loudness(&pb.loudness_cache, "t1", None), None);
+        let from_sc = resolve_known_loudness(&pb.loudness_cache, "t1", Some(sc))
+            .expect("uses iTunNORM when uncached");
+        assert!((from_sc.integrated_lufs - (-12.0)).abs() < 1e-4);
+        // At target -14 LUFS, a -12 LUFS track wants -2 dB.
+        assert!((from_sc.gain_db(-14.0) - (-2.0)).abs() < 0.01);
+
+        // Recording a cached measurement overrides iTunNORM on subsequent plays.
+        lock(&pb.loudness_cache).record("t1", -10.0, 0.99);
+        let from_cache = resolve_known_loudness(&pb.loudness_cache, "t1", Some(sc))
+            .expect("uses cached LUFS over iTunNORM");
+        assert!((from_cache.integrated_lufs - (-10.0)).abs() < 1e-4);
+        assert!((from_cache.gain_db(-16.0) - (-6.0)).abs() < 0.01);
     }
 }

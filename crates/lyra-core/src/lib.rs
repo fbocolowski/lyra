@@ -846,6 +846,104 @@ impl TransitionMode {
     }
 }
 
+/// Default integrated loudness target in LUFS (Apple Music Sound Check / streaming reference).
+pub const DEFAULT_TARGET_LUFS: f32 = -16.0;
+/// Minimum configurable loudness normalisation target in LUFS.
+pub const MIN_TARGET_LUFS: f32 = -23.0;
+/// Maximum configurable loudness normalisation target in LUFS.
+pub const MAX_TARGET_LUFS: f32 = -11.0;
+
+fn default_target_lufs() -> f32 {
+    DEFAULT_TARGET_LUFS
+}
+
+/// Sound Check / EBU R128 loudness normalisation settings.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LoudnessSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Target integrated loudness in LUFS (default -16.0, clamped to -23.0..=-11.0).
+    #[serde(default = "default_target_lufs")]
+    pub target_lufs: f32,
+}
+
+impl Default for LoudnessSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_lufs: DEFAULT_TARGET_LUFS,
+        }
+    }
+}
+
+impl LoudnessSettings {
+    /// Clamps a target loudness in LUFS into [`MIN_TARGET_LUFS..=MAX_TARGET_LUFS`],
+    /// replacing non-finite values with [`DEFAULT_TARGET_LUFS`].
+    pub fn clamp_target_lufs(lufs: f32) -> f32 {
+        if lufs.is_finite() {
+            lufs.clamp(MIN_TARGET_LUFS, MAX_TARGET_LUFS)
+        } else {
+            DEFAULT_TARGET_LUFS
+        }
+    }
+
+    /// Returns a copy with `target_lufs` sanitized and clamped into valid bounds.
+    pub fn normalized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            target_lufs: Self::clamp_target_lufs(self.target_lufs),
+        }
+    }
+}
+
+/// Default residual vocal level in Sing-Along mode (15%).
+pub const DEFAULT_VOCAL_LEVEL: f32 = 0.15;
+
+fn default_vocal_level() -> f32 {
+    DEFAULT_VOCAL_LEVEL
+}
+
+/// Real-time stereo vocal reduction ("Sing-Along") settings.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SingAlongSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Residual vocal level in 0.0..=1.0 (0.0 = maximum reduction, 1.0 = full vocals; default 0.15).
+    #[serde(default = "default_vocal_level")]
+    pub vocal_level: f32,
+}
+
+impl Default for SingAlongSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            vocal_level: DEFAULT_VOCAL_LEVEL,
+        }
+    }
+}
+
+impl SingAlongSettings {
+    /// Clamps a residual vocal level into `0.0..=1.0`, replacing non-finite values
+    /// with [`DEFAULT_VOCAL_LEVEL`].
+    pub fn clamp_vocal_level(level: f32) -> f32 {
+        if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_VOCAL_LEVEL
+        }
+    }
+
+    /// Returns a copy with `vocal_level` sanitized and clamped into valid bounds.
+    pub fn normalized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            vocal_level: Self::clamp_vocal_level(self.vocal_level),
+        }
+    }
+}
+
 /// Polled transport state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerStatus {
@@ -1285,6 +1383,14 @@ pub trait Playback: Send + Sync {
     fn set_transition_mode(&self, _mode: TransitionMode) -> Result<()> {
         Ok(())
     }
+    /// Enables, disables, or adjusts Sound Check / EBU R128 loudness normalisation.
+    fn set_loudness_norm(&self, _settings: LoudnessSettings) -> Result<()> {
+        Ok(())
+    }
+    /// Enables, disables, or adjusts real-time Sing-Along vocal reduction.
+    fn set_sing_along(&self, _settings: SingAlongSettings) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1457,5 +1563,50 @@ mod tests {
         assert_eq!(TransitionMode::Gapless.label(), "Gapless");
         assert_eq!(TransitionMode::crossfade(4.0, true).label(), "Crossfade");
         assert_eq!(TransitionMode::AutoMix.label(), "AutoMix");
+    }
+
+    #[test]
+    fn loudness_and_sing_along_settings_default_and_clamp() {
+        let def_loud = LoudnessSettings::default();
+        assert!(!def_loud.enabled);
+        assert_eq!(def_loud.target_lufs, DEFAULT_TARGET_LUFS);
+        assert_eq!(LoudnessSettings::clamp_target_lufs(-40.0), MIN_TARGET_LUFS);
+        assert_eq!(LoudnessSettings::clamp_target_lufs(0.0), MAX_TARGET_LUFS);
+        assert_eq!(
+            LoudnessSettings::clamp_target_lufs(f32::NAN),
+            DEFAULT_TARGET_LUFS
+        );
+        assert_eq!(
+            LoudnessSettings {
+                enabled: true,
+                target_lufs: -50.0,
+            }
+            .normalized(),
+            LoudnessSettings {
+                enabled: true,
+                target_lufs: MIN_TARGET_LUFS,
+            }
+        );
+
+        let def_sing = SingAlongSettings::default();
+        assert!(!def_sing.enabled);
+        assert_eq!(def_sing.vocal_level, DEFAULT_VOCAL_LEVEL);
+        assert_eq!(SingAlongSettings::clamp_vocal_level(-1.0), 0.0);
+        assert_eq!(SingAlongSettings::clamp_vocal_level(2.5), 1.0);
+        assert_eq!(
+            SingAlongSettings::clamp_vocal_level(f32::INFINITY),
+            DEFAULT_VOCAL_LEVEL
+        );
+        assert_eq!(
+            SingAlongSettings {
+                enabled: true,
+                vocal_level: 1.5,
+            }
+            .normalized(),
+            SingAlongSettings {
+                enabled: true,
+                vocal_level: 1.0,
+            }
+        );
     }
 }

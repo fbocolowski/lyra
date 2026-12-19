@@ -2213,6 +2213,7 @@ dependencies = [
 name = "lyra-player"
 version = "0.5.0"
 dependencies = [
+ "dirs",
  "env_logger",
  "log",
  "lyra-apple",
@@ -2220,6 +2221,8 @@ dependencies = [
  "lyra-core",
  "lyra-fairplay",
  "lyra-stream",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

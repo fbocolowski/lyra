@@ -1,6 +1,7 @@
 use crate::{
-    Controls, Decoder, EqFilter, Equalizer, Error, Output, QueuedTrack, Result, TrackBoundary,
-    devices, lock, mixer, volume,
+    Controls, Decoder, EqFilter, Equalizer, Error, GainNormalizer, LoudnessMeter, Output,
+    QueuedTrack, Result, SingAlongSettings, TrackBoundary, VocalReducer, devices, lock, mixer,
+    volume,
 };
 use pipewire as pw;
 use pw::{
@@ -99,6 +100,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
     let mut carry = Vec::new();
     let mut first = true;
     let mut track_frames_so_far = 0u64;
+    let mut feed_track_id = controls.active_track_id();
     loop {
         let format = decoder.format();
         let (fed, result) = play_at_format(
@@ -106,6 +108,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
             carry,
             first,
             track_frames_so_far,
+            feed_track_id.clone(),
             output.clone(),
             controls,
             format.rate,
@@ -119,6 +122,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                 decoder: next,
                 carry: samples,
                 track_frames,
+                track_id,
             } => {
                 result?;
                 if controls.stopped.load(Ordering::Acquire) {
@@ -136,6 +140,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                 decoder = next;
                 carry = samples;
                 track_frames_so_far = track_frames;
+                feed_track_id = track_id;
                 first = false;
             }
             // Track A drained cleanly and Track B begins at a different sample rate or channel layout.
@@ -156,10 +161,18 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                     format.rate,
                     format.channels
                 );
-                controls.flip_to_next_segment(next.track_id, next_format, next.duration, b_offset);
+                let next_id = next.track_id.clone();
+                controls.flip_to_next_segment(
+                    next.track_id,
+                    next_format,
+                    next.duration,
+                    b_offset,
+                    next.loudness_gain_db,
+                );
                 decoder = next.decoder;
                 carry = samples;
                 track_frames_so_far = 0;
+                feed_track_id = (!next_id.is_empty()).then_some(next_id);
                 first = false;
             }
         }
@@ -176,6 +189,7 @@ enum Fed {
         decoder: Decoder,
         carry: Vec<i32>,
         track_frames: u64,
+        track_id: Option<String>,
     },
     /// Track A ended without overlap and Track B requires a different sample rate or channel layout.
     NextTrackFormat {
@@ -202,6 +216,7 @@ fn play_at_format(
     carry: Vec<i32>,
     first: bool,
     track_frames_so_far: u64,
+    feed_track_id: Option<String>,
     output: Output,
     controls: &Controls,
     rate: u32,
@@ -228,6 +243,7 @@ fn play_at_format(
                     carry,
                     first,
                     track_frames_so_far,
+                    feed_track_id,
                     rate,
                     channels,
                     &feed_sync,
@@ -332,6 +348,7 @@ fn feed(
     carry: Vec<i32>,
     first: bool,
     mut track_frames_so_far: u64,
+    mut current_track_id: Option<String>,
     rate: u32,
     channels: u8,
     sync: &FeedSync,
@@ -341,11 +358,17 @@ fn feed(
     let min_ring_samples = rate as usize * ch;
     let mut any = !first;
     let mut segment_produced = 0u64;
+    let mut meter = LoudnessMeter::new(rate, channels);
+    let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
+    let mut next_meter_publish = meter_publish_step;
     let mut prefill = Prefill {
         left: prefill_frames(rate),
         sent_any: !carry.is_empty(),
         sync,
     };
+    if !carry.is_empty() {
+        meter.add_frames(&carry);
+    }
     if !push_counted(
         &mut writer,
         &carry,
@@ -364,6 +387,9 @@ fn feed(
         while let Some(block) = decoder.next_pcm()? {
             any = true;
             if block.rate != rate || block.channels != channels {
+                if let Some(lufs) = meter.integrated_lufs() {
+                    controls.update_measurement(lufs, meter.peak(), meter.measured_secs());
+                }
                 if !flush_deque(
                     &mut tail_a,
                     &mut writer,
@@ -379,7 +405,16 @@ fn feed(
                     decoder,
                     carry: samples,
                     track_frames: track_frames_so_far,
+                    track_id: current_track_id,
                 });
+            }
+
+            meter.add_frames(block.samples);
+            if meter.measured_frames() >= next_meter_publish {
+                next_meter_publish = meter.measured_frames() + meter_publish_step;
+                if let Some(lufs) = meter.integrated_lufs() {
+                    controls.update_measurement(lufs, meter.peak(), meter.measured_secs());
+                }
             }
 
             let block_frames = (block.samples.len() / ch) as u64;
@@ -446,7 +481,13 @@ fn feed(
             }
         }
 
-        // Track A reached EOF. Check for a prepared next track.
+        // Track A reached EOF. Finalize its online EBU R128 measurement before checking Track B.
+        if let Some(lufs) = meter.integrated_lufs() {
+            controls.update_measurement(lufs, meter.peak(), meter.measured_secs());
+        }
+        controls.record_completed_measurement(current_track_id.as_deref(), &meter);
+
+        // Check for a prepared next track.
         let Some(mut next) = controls.take_next() else {
             if !flush_deque(
                 &mut tail_a,
@@ -481,15 +522,20 @@ fn feed(
                 return Ok(Fed::End);
             }
             if next_fmt.rate == rate && next_fmt.channels == channels {
+                let next_id = next.track_id.clone();
                 controls.push_boundary(TrackBoundary {
                     at_frame: segment_produced,
                     b_offset: Duration::ZERO,
                     track_id: next.track_id,
                     format: next_fmt,
                     duration: next.duration,
+                    loudness_gain_db: next.loudness_gain_db,
                 });
                 decoder = next.decoder;
                 track_frames_so_far = 0;
+                current_track_id = (!next_id.is_empty()).then_some(next_id);
+                meter = LoudnessMeter::new(rate, channels);
+                next_meter_publish = meter_publish_step;
                 any = true;
                 continue;
             }
@@ -501,6 +547,13 @@ fn feed(
         }
 
         // Crossfade or AutoMix transition using buffered Track A tail + Track B head.
+        let (norm_enabled, gain_a_db) = controls.effective_loudness();
+        let (ov_gain_a, ov_gain_b) = if norm_enabled {
+            (gain_a_db, next.loudness_gain_db.unwrap_or(0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        let mut meter_b = LoudnessMeter::new(next_fmt.rate, next_fmt.channels);
         let tail_slice = tail_a.make_contiguous();
         let prepared = match mixer::prepare_transition(
             tail_slice,
@@ -511,6 +564,9 @@ fn feed(
             next.duration,
             next.mode,
             next.same_album,
+            ov_gain_a,
+            ov_gain_b,
+            Some(&mut meter_b),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -552,6 +608,7 @@ fn feed(
                 track_id: next.track_id.clone(),
                 format: next_fmt,
                 duration: next.duration,
+                loudness_gain_db: next.loudness_gain_db,
             });
         }
 
@@ -568,6 +625,7 @@ fn feed(
             return Ok(Fed::End);
         }
 
+        let next_id = (!next.track_id.is_empty()).then_some(next.track_id.clone());
         if same_format {
             let rem_frames = (prepared.b_remainder.len() / ch) as u64;
             if !prepared.b_remainder.is_empty()
@@ -584,6 +642,9 @@ fn feed(
             }
             decoder = next.decoder;
             track_frames_so_far = (prepared.overlap.len() / ch) as u64 + rem_frames;
+            current_track_id = next_id;
+            meter = meter_b;
+            next_meter_publish = meter.measured_frames() + meter_publish_step;
             any = true;
             continue;
         }
@@ -611,6 +672,7 @@ fn feed(
             decoder: next.decoder,
             carry: carry_b,
             track_frames: played_b_frames,
+            track_id: next_id,
         });
     }
 
@@ -735,6 +797,10 @@ struct RtState {
     reader: Option<Consumer<i32>>,
     returned: Rc<Cell<Option<Consumer<i32>>>>,
     channels: usize,
+    norm_rx: Consumer<(bool, f32)>,
+    normalizer: GainNormalizer,
+    sing_rx: Consumer<SingAlongSettings>,
+    vocal_reducer: VocalReducer,
     eq_rx: Consumer<Option<Equalizer>>,
     eq: EqFilter,
     shared: Arc<RenderState>,
@@ -959,6 +1025,15 @@ fn render_stream(
         props.insert("node.exclusive", "true");
     }
     let stream = StreamBox::new(&core, "Lyra", props)?;
+    let mut norm_seen = controls.loudness_version.load(Ordering::Acquire);
+    let (norm_enabled, norm_gain_db) = controls.effective_loudness();
+    let normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);
+    let (mut norm_tx, norm_rx) = RingBuffer::<(bool, f32)>::new(16);
+
+    let mut sing_seen = controls.sing_along_version.load(Ordering::Acquire);
+    let vocal_reducer = VocalReducer::new(rate, controls.sing_along());
+    let (mut sing_tx, sing_rx) = RingBuffer::<SingAlongSettings>::new(16);
+
     let mut eq_seen = controls.equalizer_version.load(Ordering::Acquire);
     let mut eq = EqFilter::new(rate);
     eq.set(controls.equalizer().as_ref());
@@ -997,6 +1072,10 @@ fn render_stream(
         reader: Some(reader),
         returned: returned.clone(),
         channels: ch,
+        norm_rx,
+        normalizer,
+        sing_rx,
+        vocal_reducer,
         eq_rx,
         eq,
         shared: shared.clone(),
@@ -1038,7 +1117,21 @@ fn render_stream(
                 requested.min(capacity)
             };
             let chunk_size = (n * stride) as u32;
-            // Apply any queued live EQ updates before writing samples.
+            // Apply any queued live Sound Check, Sing-Along, and EQ updates before writing samples.
+            let mut latest_norm = None;
+            while let Ok(next_norm) = rt.norm_rx.pop() {
+                latest_norm = Some(next_norm);
+            }
+            if let Some((enabled, gain_db)) = latest_norm {
+                rt.normalizer.set(enabled, gain_db);
+            }
+            let mut latest_sing = None;
+            while let Ok(next_sing) = rt.sing_rx.pop() {
+                latest_sing = Some(next_sing);
+            }
+            if let Some(next_sing) = latest_sing {
+                rt.vocal_reducer.set(next_sing);
+            }
             let mut latest_eq = None;
             while let Ok(next_eq) = rt.eq_rx.pop() {
                 latest_eq = Some(next_eq);
@@ -1065,8 +1158,14 @@ fn render_stream(
                 s.underruns.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let written_frames =
-                render_pcm(reader, rt.channels, &mut rt.eq, &mut dst[..n * stride]);
+            let written_frames = render_pcm(
+                reader,
+                rt.channels,
+                &mut rt.normalizer,
+                &mut rt.vocal_reducer,
+                &mut rt.eq,
+                &mut dst[..n * stride],
+            );
             // PipeWire can defer a short final chunk by a whole graph cycle.
             // Complete the last quantum with silence, outside the source frames.
             dst[written_frames * stride..n * stride].fill(0);
@@ -1175,6 +1274,14 @@ fn render_stream(
             ready = true;
             last_progress = Instant::now();
         }
+        let norm_ver = controls.loudness_version.load(Ordering::Acquire);
+        if norm_ver != norm_seen && norm_tx.push(controls.effective_loudness()).is_ok() {
+            norm_seen = norm_ver;
+        }
+        let sing_ver = controls.sing_along_version.load(Ordering::Acquire);
+        if sing_ver != sing_seen && sing_tx.push(controls.sing_along()).is_ok() {
+            sing_seen = sing_ver;
+        }
         let version = controls.equalizer_version.load(Ordering::Acquire);
         if version != eq_seen && eq_tx.push(controls.equalizer()).is_ok() {
             eq_seen = version;
@@ -1253,6 +1360,8 @@ fn render_stream(
 fn render_pcm(
     reader: &mut Consumer<i32>,
     channels: usize,
+    normalizer: &mut GainNormalizer,
+    vocal_reducer: &mut VocalReducer,
     eq: &mut EqFilter,
     dst: &mut [u8],
 ) -> usize {
@@ -1262,17 +1371,35 @@ fn render_pcm(
         return 0;
     };
     let (first, second) = chunk.as_slices();
+    let norm_active = !normalizer.is_bypassed();
+    let vocal_active = channels == 2 && !vocal_reducer.is_bypassed();
     let eq_active = !eq.is_bypassed();
     if channels == 2 && first.len().is_multiple_of(2) {
         let (head, tail) = dst[..count * stride].split_at_mut((first.len() / 2) * stride);
         for (samples, output) in [(first, head), (second, tail)] {
             let frames = samples.as_chunks::<2>().0;
             let slots = output.as_chunks_mut::<8>().0;
-            if eq_active {
-                eq.process_to_le_bytes(frames, slots);
+            if !norm_active && !vocal_active {
+                if eq_active {
+                    eq.process_to_le_bytes(frames, slots);
+                } else {
+                    for (&[l, r], slot) in frames.iter().zip(slots) {
+                        *slot = (u64::from(l as u32) | (u64::from(r as u32) << 32)).to_le_bytes();
+                    }
+                }
             } else {
-                for (&[l, r], slot) in frames.iter().zip(slots) {
-                    *slot = (u64::from(l as u32) | (u64::from(r as u32) << 32)).to_le_bytes();
+                for (&frame, slot) in frames.iter().zip(slots) {
+                    let mut f = frame;
+                    if norm_active {
+                        f = normalizer.process_stereo_frame(f);
+                    }
+                    if vocal_active {
+                        f = vocal_reducer.process_stereo_frame(f);
+                    }
+                    if eq_active {
+                        f = eq.filter_frame(f);
+                    }
+                    *slot = (u64::from(f[0] as u32) | (u64::from(f[1] as u32) << 32)).to_le_bytes();
                 }
             }
         }
@@ -1282,6 +1409,12 @@ fn render_pcm(
         let mut scratch = [0i32; MAX_CHANNELS];
         let mut write_frame = |frame: &[i32]| {
             scratch[..channels].copy_from_slice(frame);
+            if norm_active {
+                normalizer.process_channels(&mut scratch[..channels], channels);
+            }
+            if vocal_active {
+                vocal_reducer.process_channels(&mut scratch[..channels], channels);
+            }
             if eq_active {
                 eq.process_channels(&mut scratch[..channels], channels);
             }
@@ -1423,6 +1556,8 @@ mod tests {
             reader.read_chunk(4).unwrap().commit_all();
             writer.push_entire_slice(input.as_flattened()).unwrap();
 
+            let mut norm = GainNormalizer::new(192_000, false, 0.0);
+            let mut vr = VocalReducer::new(192_000, SingAlongSettings::default());
             let mut eq = EqFilter::new(192_000);
             eq.set(active.then_some(&settings));
             let mut reference = EqFilter::new(192_000);
@@ -1431,7 +1566,10 @@ mod tests {
             reference.process(expected.as_flattened_mut());
             let mut output = [0xaa; 5 * STRIDE];
 
-            assert_eq!(render_pcm(&mut reader, 2, &mut eq, &mut output), 4);
+            assert_eq!(
+                render_pcm(&mut reader, 2, &mut norm, &mut vr, &mut eq, &mut output),
+                4
+            );
             let expected: Vec<_> = expected
                 .as_flattened()
                 .iter()
@@ -1462,6 +1600,8 @@ mod tests {
             reader.read_chunk(2 * CH).unwrap().commit_all();
             writer.push_entire_slice(input.as_flattened()).unwrap();
 
+            let mut norm = GainNormalizer::new(48_000, false, 0.0);
+            let mut vr = VocalReducer::new(48_000, SingAlongSettings::default());
             let mut eq = EqFilter::new(48_000);
             eq.set(active.then_some(&settings));
             let mut reference = EqFilter::new(48_000);
@@ -1470,7 +1610,10 @@ mod tests {
             reference.process_channels(expected.as_flattened_mut(), CH);
             let mut output = [0xaa; 4 * STRIDE];
 
-            assert_eq!(render_pcm(&mut reader, CH, &mut eq, &mut output), 3);
+            assert_eq!(
+                render_pcm(&mut reader, CH, &mut norm, &mut vr, &mut eq, &mut output),
+                3
+            );
             let expected: Vec<_> = expected
                 .as_flattened()
                 .iter()
@@ -1491,6 +1634,8 @@ mod tests {
         let input = [[123_456, -654_321]; FRAMES];
         let mut dst = [0; FRAMES * STRIDE];
         let (mut writer, mut reader) = RingBuffer::new((FRAMES + 31) * 2);
+        let mut norm = GainNormalizer::new(192_000, false, 0.0);
+        let mut vr = VocalReducer::new(192_000, SingAlongSettings::default());
         let mut eq = EqFilter::new(192_000);
         for active in [false, true] {
             let settings = Equalizer {
@@ -1515,7 +1660,7 @@ mod tests {
                     writer
                         .push_entire_slice(std::hint::black_box(input.as_flattened()))
                         .unwrap();
-                    let n = render_pcm(&mut reader, 2, &mut eq, &mut dst);
+                    let n = render_pcm(&mut reader, 2, &mut norm, &mut vr, &mut eq, &mut dst);
                     assert_eq!(n, FRAMES);
                     std::hint::black_box(&dst);
                 }
@@ -1576,6 +1721,7 @@ mod tests {
             track_id: "track-b".into(),
             format: fmt_b,
             duration: Some(Duration::from_secs(20)),
+            loudness_gain_db: Some(-4.5),
         });
 
         let render = RenderState::new(FeedSync::new(false));
@@ -1590,7 +1736,8 @@ mod tests {
         assert_eq!(notified.load(Ordering::Acquire), 0);
 
         // Cross exact boundary at frame 48_000 + 24_000 frames into Track B:
-        // active track flips to B, position resets relative to B's start, notify fires once!
+        // active track flips to B, position resets relative to B's start, loudness gain updates, notify fires once!
+        controls.set_loudness_norm(true, -16.0);
         render.frames.store(72_000, Ordering::Release);
         render.report_progress(&controls, &mut underruns, 48_000);
         assert_eq!(controls.active_track_id().as_deref(), Some("track-b"));
@@ -1598,5 +1745,6 @@ mod tests {
         assert_eq!(controls.played(), Duration::from_millis(500));
         assert_eq!(controls.transitions.load(Ordering::Acquire), 1);
         assert_eq!(notified.load(Ordering::Acquire), 1);
+        assert_eq!(controls.effective_loudness(), (true, -4.5));
     }
 }

@@ -32,8 +32,61 @@ pub struct Tenc {
     pub kid: [u8; 16],
 }
 
+/// Apple Sound Check (`iTunNORM`) loudness metadata from an MP4 `moov` box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoundCheck {
+    /// Gain adjustment in dB relative to Apple Music's -16 LUFS reference
+    /// (clamped to `-18.0..=+12.0` dB).
+    pub gain_db: f32,
+    /// Linear sample peak amplitude (`max(pL, pR) / 32768.0`), when encoded in fields 6/7.
+    pub peak: Option<f32>,
+}
+
+/// Parses Apple's `iTunNORM` freeform tag string into [`SoundCheck`] gain and peak metadata.
+///
+/// `iTunNORM` carries 10 space-separated 8-hex-digit fields:
+/// - fields 0/1 (and fallback 2/3) encode gain as `1000 * 10^(-dB / 10)` relative to -16 LUFS;
+/// - fields 6/7 encode peak amplitude in `0..=32768` (`32768 == 1.0` full scale).
+pub fn parse_itunnorm(raw: &str) -> Option<SoundCheck> {
+    let mut fields = [0u32; 10];
+    let mut count = 0usize;
+    for tok in raw.split_ascii_whitespace() {
+        if count >= 10 || tok.is_empty() || tok.len() > 8 {
+            return None;
+        }
+        fields[count] = u32::from_str_radix(tok, 16).ok()?;
+        count += 1;
+    }
+    if count != 10 {
+        return None;
+    }
+    let primary = fields[0].max(fields[1]);
+    let val = if primary > 0 {
+        primary
+    } else {
+        fields[2].max(fields[3])
+    };
+    if val == 0 {
+        return None;
+    }
+    let gain_db = (-10.0 * (f64::from(val) / 1000.0).log10()) as f32;
+    if !gain_db.is_finite() {
+        return None;
+    }
+    let gain_db = gain_db.clamp(-18.0, 12.0);
+    let peak_raw = fields[6].max(fields[7]);
+    let peak = (peak_raw > 0).then(|| (peak_raw as f32 / 32_768.0).clamp(0.0, 4.0));
+    Some(SoundCheck { gain_db, peak })
+}
+
+/// Parses Apple's `iTunNORM` tag string and returns the Sound Check gain adjustment in dB
+/// relative to -16 LUFS (clamped to `-18.0..=+12.0` dB).
+pub fn parse_itunnorm_db(raw: &str) -> Option<f32> {
+    parse_itunnorm(raw).map(|sc| sc.gain_db)
+}
+
 /// The parsed init segment of the (single) audio track.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Init {
     pub track_id: u32,
     pub timescale: u32,
@@ -64,6 +117,9 @@ pub struct Init {
     /// non-empty edit), in timescale units: AAC encoder delay ("priming"),
     /// 2112 samples on Apple Music. 0 without an edit list.
     pub priming: u64,
+    /// Apple Sound Check (`iTunNORM`) loudness metadata from `moov -> udta -> meta -> ilst -> ----`,
+    /// when present in the init segment.
+    pub sound_check: Option<SoundCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -759,11 +815,13 @@ struct SampleEntry {
 }
 
 fn parse_moov(body: &[u8]) -> Result<Init> {
-    let (mut track, mut mvex) = (None, None);
+    let (mut track, mut mvex, mut sound_check) = (None, None, None);
     for_each_child(body, |typ, body| {
         match &typ {
             b"trak" if track.is_none() => track = parse_trak(body)?,
             b"mvex" if mvex.is_none() => mvex = Some(body),
+            b"udta" if sound_check.is_none() => sound_check = parse_sound_check_udta(body),
+            b"meta" if sound_check.is_none() => sound_check = parse_sound_check_meta(body),
             _ => {}
         }
         Ok(())
@@ -814,7 +872,92 @@ fn parse_moov(body: &[u8]) -> Result<Init> {
         default_sample_size,
         duration: track.duration,
         priming: track.priming,
+        sound_check,
     })
+}
+
+/// Non-invasive extraction of Apple's `iTunNORM` Sound Check atom from `udta`.
+/// Malformed metadata inside `udta`/`meta`/`ilst` is ignored so audio init never fails.
+fn parse_sound_check_udta(udta: &[u8]) -> Option<SoundCheck> {
+    let mut found = None;
+    let _ = for_each_child(udta, |typ, body| {
+        if found.is_none() && &typ == b"meta" {
+            found = parse_sound_check_meta(body);
+        }
+        Ok(())
+    });
+    found
+}
+
+fn parse_sound_check_meta(meta: &[u8]) -> Option<SoundCheck> {
+    // Standard ISO-BMFF `meta` is a FullBox (4-byte version/flags header before children);
+    // fall back to direct children for QuickTime-style `meta` boxes without the 4-byte header.
+    let candidates = [meta.get(4..), Some(meta)];
+    for children in candidates.into_iter().flatten() {
+        let mut found = None;
+        if for_each_child(children, |typ, body| {
+            if found.is_none() && &typ == b"ilst" {
+                found = parse_sound_check_ilst(body);
+            }
+            Ok(())
+        })
+        .is_ok()
+            && found.is_some()
+        {
+            return found;
+        }
+    }
+    None
+}
+
+fn parse_sound_check_ilst(ilst: &[u8]) -> Option<SoundCheck> {
+    let mut found = None;
+    let _ = for_each_child(ilst, |typ, body| {
+        if found.is_none() && &typ == b"----" {
+            found = parse_freeform_itunnorm(body);
+        }
+        Ok(())
+    });
+    found
+}
+
+fn parse_freeform_itunnorm(body: &[u8]) -> Option<SoundCheck> {
+    let mut mean: Option<&str> = None;
+    let mut name: Option<&str> = None;
+    let mut data: Option<&str> = None;
+    let _ = for_each_child(body, |typ, child| {
+        match &typ {
+            b"mean" => {
+                if let Some(raw) = child.get(4..)
+                    && let Ok(s) = std::str::from_utf8(raw)
+                {
+                    mean = Some(s.trim_end_matches('\0'));
+                }
+            }
+            b"name" => {
+                if let Some(raw) = child.get(4..)
+                    && let Ok(s) = std::str::from_utf8(raw)
+                {
+                    name = Some(s.trim_end_matches('\0'));
+                }
+            }
+            b"data" => {
+                // `data` atom body: 4-byte type indicator + 4-byte locale + payload.
+                if let Some(raw) = child.get(8..)
+                    && let Ok(s) = std::str::from_utf8(raw)
+                {
+                    data = Some(s.trim_end_matches('\0'));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    if mean == Some("com.apple.iTunes") && name == Some("iTunNORM") {
+        parse_itunnorm(data?)
+    } else {
+        None
+    }
 }
 
 /// (rate, channels, bits) from an ALACSpecificConfig: frameLength u32,
@@ -1373,4 +1516,136 @@ fn parse_trun(body: &[u8]) -> Result<Trun<'_>> {
         trailing_bytes: 4 * (flags & 0xc00).count_ones() as usize,
         entries: c.rest(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn full_atom(typ: &[u8; 4], ver_flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(4 + body.len());
+        payload.extend_from_slice(&ver_flags.to_be_bytes());
+        payload.extend_from_slice(body);
+        atom(typ, &payload)
+    }
+
+    fn minimal_alac_trak() -> Vec<u8> {
+        let mut tkhd = vec![0u8; 16];
+        tkhd[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let mut mdhd = vec![0u8; 16];
+        mdhd[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+        let mut hdlr = vec![0u8; 12];
+        hdlr[4..8].copy_from_slice(b"soun");
+        // 24-byte ALACSpecificConfig: 16-bit, 2 ch, 44100 Hz.
+        let mut cookie = [0u8; 24];
+        cookie[5] = 16;
+        cookie[9] = 2;
+        cookie[20..24].copy_from_slice(&44_100u32.to_be_bytes());
+        let alac_box = full_atom(b"alac", 0, &cookie);
+        let mut entry = vec![0u8; 28];
+        entry[16..18].copy_from_slice(&2u16.to_be_bytes());
+        entry.extend_from_slice(&alac_box);
+        let mut stsd = 1u32.to_be_bytes().to_vec();
+        stsd.extend_from_slice(&atom(b"alac", &entry));
+        let stbl = atom(b"stbl", &full_atom(b"stsd", 0, &stsd));
+        let minf = atom(b"minf", &stbl);
+        let mdia = atom(
+            b"mdia",
+            &[
+                full_atom(b"mdhd", 0, &mdhd),
+                full_atom(b"hdlr", 0, &hdlr),
+                minf,
+            ]
+            .concat(),
+        );
+        atom(b"trak", &[full_atom(b"tkhd", 0, &tkhd), mdia].concat())
+    }
+
+    fn itunnorm_freeform(mean: &str, name: &str, value: &str) -> Vec<u8> {
+        let mean_box = full_atom(b"mean", 0, mean.as_bytes());
+        let name_box = full_atom(b"name", 0, name.as_bytes());
+        let mut data_body = Vec::with_capacity(8 + value.len());
+        data_body.extend_from_slice(&1u32.to_be_bytes()); // UTF-8 type
+        data_body.extend_from_slice(&0u32.to_be_bytes()); // locale
+        data_body.extend_from_slice(value.as_bytes());
+        let data_box = atom(b"data", &data_body);
+        atom(b"----", &[mean_box, name_box, data_box].concat())
+    }
+
+    #[test]
+    fn parse_itunnorm_db_and_peak() {
+        // 0x03E8 == 1000 => 0.0 dB; 0x8000 == 32768 => peak 1.0
+        let unity = " 000003E8 000003E8 000009C4 000009C4 00024CA8 00024CA8 00008000 00007000 00024CA8 00024CA8";
+        let sc = parse_itunnorm(unity).expect("valid unity iTunNORM");
+        assert!(sc.gain_db.abs() < 1e-4, "gain={}", sc.gain_db);
+        assert!((sc.peak.unwrap() - 1.0).abs() < 1e-4);
+        assert!((parse_itunnorm_db(unity).unwrap()).abs() < 1e-4);
+
+        // 0x0FA0 == 4000 => -10 * log10(4) = -6.0206 dB (louder track turned down)
+        // Left=2000 (-3.01 dB), Right=4000 (-6.02 dB) -> louder channel (4000) wins.
+        let loud = "000007D0 00000FA0 00001000 00001000 00010000 00010000 00004000 00004000 00010000 00010000";
+        let sc = parse_itunnorm(loud).expect("valid loud iTunNORM");
+        assert!((sc.gain_db - (-6.0206)).abs() < 0.01, "gain={}", sc.gain_db);
+        assert!((sc.peak.unwrap() - 0.5).abs() < 1e-4);
+
+        // 0x00FA == 250 => -10 * log10(0.25) = +6.0206 dB (quiet track turned up)
+        let quiet = "000000FA 000000FA 00000271 00000271 00010000 00010000 00002000 00000000 00010000 00010000";
+        let sc = parse_itunnorm(quiet).expect("valid quiet iTunNORM");
+        assert!((sc.gain_db - 6.0206).abs() < 0.01, "gain={}", sc.gain_db);
+        assert!((sc.peak.unwrap() - 0.25).abs() < 1e-4);
+
+        // Extreme values clamp to [-18.0, +12.0] dB.
+        let extreme_loud = "00FFFFFF 00FFFFFF 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000";
+        assert_eq!(parse_itunnorm_db(extreme_loud), Some(-18.0));
+        let extreme_quiet = "00000001 00000001 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000";
+        assert_eq!(parse_itunnorm_db(extreme_quiet), Some(12.0));
+
+        // Invalid strings return None cleanly.
+        assert_eq!(parse_itunnorm_db(""), None);
+        assert_eq!(parse_itunnorm_db("000003E8 000003E8"), None);
+        assert_eq!(
+            parse_itunnorm_db(
+                "00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_itunnorm_db(
+                "ZZZZZZZZ 000003E8 000003E8 000003E8 000003E8 000003E8 00007FFF 00007FFF 000003E8 000003E8"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn moov_extracts_itunnorm_and_ignores_malformed_udta() {
+        let norm_val = " 000007D0 000007D0 00001388 00001388 00024CA8 00024CA8 00006000 00007000 00024CA8 00024CA8";
+        let other = itunnorm_freeform("com.apple.iTunes", "iTunSMPB", "00000000");
+        let norm = itunnorm_freeform("com.apple.iTunes", "iTunNORM", norm_val);
+        let ilst = atom(b"ilst", &[other, norm].concat());
+        let meta = full_atom(b"meta", 0, &ilst);
+        let udta = atom(b"udta", &meta);
+        let moov = atom(b"moov", &[minimal_alac_trak(), udta].concat());
+
+        let (_, init) = Reader::new(moov.as_slice()).expect("parse moov with iTunNORM");
+        let sc = init.sound_check.expect("SoundCheck extracted");
+        // 0x07D0 == 2000 => -10 * log10(2) = -3.0103 dB
+        assert!((sc.gain_db - (-3.0103)).abs() < 0.01, "gain={}", sc.gain_db);
+        // max(0x6000, 0x7000) / 0x8000 = 28672 / 32768 = 0.875
+        assert!((sc.peak.unwrap() - 0.875).abs() < 1e-4);
+
+        // Corrupt udta metadata must NOT break audio moov parsing.
+        let bad_udta = atom(b"udta", &[0x00, 0x00, 0x00, 0x02, b'm', b'e', b't', b'a']);
+        let moov_bad = atom(b"moov", &[minimal_alac_trak(), bad_udta].concat());
+        let (_, init_bad) = Reader::new(moov_bad.as_slice()).expect("malformed udta is non-fatal");
+        assert_eq!(init_bad.sound_check, None);
+    }
 }

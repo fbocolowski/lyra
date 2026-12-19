@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 use crate::Format;
-use crate::{Decoder, Result, automix, frames_time};
+use crate::{Decoder, LoudnessMeter, Result, automix, frames_time};
 use lyra_core::TransitionMode;
 use std::time::Duration;
 
@@ -117,6 +117,36 @@ pub fn mix_overlap(
     overlap_frames_a: usize,
     bass_swap: bool,
 ) -> MixedOverlap {
+    mix_overlap_with_gains(
+        tail_a_overlap,
+        rate_a,
+        head_b,
+        rate_b,
+        b_start_frame,
+        channels,
+        overlap_frames_a,
+        bass_swap,
+        0.0,
+        0.0,
+    )
+}
+
+/// Like [`mix_overlap`], also compensating for distinct per-track loudness normalisation gains
+/// (`gain_a_db`, `gain_b_db`) across the overlap so Track A and Track B match loudness smoothly
+/// while the RT normalizer transitions from Track A's gain to Track B's gain at the midpoint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_overlap_with_gains(
+    tail_a_overlap: &[i32],
+    rate_a: u32,
+    head_b: &[i32],
+    rate_b: u32,
+    b_start_frame: usize,
+    channels: usize,
+    overlap_frames_a: usize,
+    bass_swap: bool,
+    gain_a_db: f32,
+    gain_b_db: f32,
+) -> MixedOverlap {
     if overlap_frames_a == 0 || channels == 0 || channels > MAX_CHANNELS {
         return MixedOverlap {
             samples: Vec::new(),
@@ -150,6 +180,19 @@ pub fn mix_overlap(
     let denom = frames.max(1) as f64;
     let mut filter_a = bass_swap.then(|| BassSwapFilter::new(rate_a, BASS_SWAP_HZ));
     let mut filter_b = bass_swap.then(|| BassSwapFilter::new(rate_a, BASS_SWAP_HZ));
+    let ga_db = if gain_a_db.is_finite() {
+        f64::from(gain_a_db.clamp(-18.0, 12.0))
+    } else {
+        0.0
+    };
+    let gb_db = if gain_b_db.is_finite() {
+        f64::from(gain_b_db.clamp(-18.0, 12.0))
+    } else {
+        0.0
+    };
+    let match_loudness = (ga_db - gb_db).abs() > 0.05;
+    let flip = frames / 2;
+    let ramp_frames = ((f64::from(rate_a) * 0.025).round() as usize).max(1);
 
     for i in 0..frames {
         // Center sample `i + 0.5` in `[0, frames]` so the first frame starts right near 0
@@ -162,16 +205,30 @@ pub fn mix_overlap(
         } else {
             (ga_hi, gb_hi)
         };
+        let (norm_a, norm_b) = if match_loudness {
+            let ref_db = if i < flip {
+                ga_db
+            } else {
+                let frac = ((i - flip) as f64 / ramp_frames as f64).clamp(0.0, 1.0);
+                ga_db + (gb_db - ga_db) * frac
+            };
+            (
+                10.0_f64.powf((ga_db - ref_db).clamp(-18.0, 12.0) / 20.0),
+                10.0_f64.powf((gb_db - ref_db).clamp(-18.0, 12.0) / 20.0),
+            )
+        } else {
+            (1.0, 1.0)
+        };
 
         let a_base = i * channels;
         let b_pos = b_start_frame as f64 + (i as f64) * ratio;
 
         for c in 0..channels {
-            let sa = f64::from(tail_a_overlap[a_base + c]) / FULL_SCALE;
+            let sa = (f64::from(tail_a_overlap[a_base + c]) / FULL_SCALE) * norm_a;
             let sb = if same_rate {
-                f64::from(head_b[(b_start_frame + i) * channels + c]) / FULL_SCALE
+                (f64::from(head_b[(b_start_frame + i) * channels + c]) / FULL_SCALE) * norm_b
             } else {
-                sample_b_linear(head_b, channels, b_total_frames, b_pos, c)
+                sample_b_linear(head_b, channels, b_total_frames, b_pos, c) * norm_b
             };
             let mixed = if let (Some(fa), Some(fb)) = (filter_a.as_mut(), filter_b.as_mut()) {
                 let (la, ha) = fa.split(c, sa);
@@ -273,6 +330,9 @@ pub(crate) fn prepare_transition(
     b_duration: Option<Duration>,
     mode: TransitionMode,
     same_album: bool,
+    gain_a_db: f32,
+    gain_b_db: f32,
+    meter_b: Option<&mut LoudnessMeter>,
 ) -> Result<PreparedTransition> {
     let fmt_b = decoder_b.format();
     let ch = usize::from(channels_a).max(1);
@@ -330,6 +390,9 @@ pub(crate) fn prepare_transition(
                 as usize
                 + 4;
             let (head_b, b_eof) = predecode_head(decoder_b, need_b)?;
+            if let Some(m) = meter_b {
+                m.add_frames(&head_b);
+            }
             let head_b_frames = head_b.len() / ch;
             let effective_b_total = if b_eof {
                 Some(head_b_frames)
@@ -351,7 +414,7 @@ pub(crate) fn prepare_transition(
             };
 
             let split = tail_frames.saturating_sub(overlap_frames_a);
-            let mixed = mix_overlap(
+            let mixed = mix_overlap_with_gains(
                 &tail_a[split * ch..],
                 rate_a,
                 &head_b,
@@ -360,6 +423,8 @@ pub(crate) fn prepare_transition(
                 ch,
                 overlap_frames_a,
                 false,
+                gain_a_db,
+                gain_b_db,
             );
             let actual_overlap_frames = mixed.samples.len() / ch;
             let flip_offset = actual_overlap_frames / 2;
@@ -376,6 +441,9 @@ pub(crate) fn prepare_transition(
         TransitionMode::AutoMix => {
             let need_b = (automix::AUTOMIX_ANALYSIS_SECS * f64::from(rate_b)).ceil() as usize + 4;
             let (head_b, b_eof) = predecode_head(decoder_b, need_b)?;
+            if let Some(m) = meter_b {
+                m.add_frames(&head_b);
+            }
             let head_b_frames = head_b.len() / ch;
             let effective_b_total = if b_eof {
                 Some(head_b_frames)
@@ -397,7 +465,7 @@ pub(crate) fn prepare_transition(
             let a_prefix = tail_a[..prefix_end * ch].to_vec();
             let fade_end = (prefix_end + plan.overlap_frames_a).min(tail_frames);
             let actual_a_len = fade_end.saturating_sub(prefix_end);
-            let mixed = mix_overlap(
+            let mixed = mix_overlap_with_gains(
                 &tail_a[prefix_end * ch..fade_end * ch],
                 rate_a,
                 &head_b,
@@ -406,6 +474,8 @@ pub(crate) fn prepare_transition(
                 ch,
                 actual_a_len,
                 plan.bass_swap,
+                gain_a_db,
+                gain_b_db,
             );
             let actual_overlap_frames = mixed.samples.len() / ch;
             let flip_offset = actual_overlap_frames / 2;
@@ -483,6 +553,9 @@ pub(crate) fn stitch_decoders(
         b_duration,
         mode,
         same_album,
+        0.0,
+        0.0,
+        None,
     )?;
 
     segment_a.extend_from_slice(&prepared.a_prefix);

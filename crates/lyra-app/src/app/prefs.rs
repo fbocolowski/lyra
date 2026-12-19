@@ -6,7 +6,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lyra_core::{EqualizerSettings, QualityPref, SpatialMode, TransitionMode};
+use lyra_core::{
+    EqualizerSettings, LoudnessSettings, QualityPref, SingAlongSettings, SpatialMode,
+    TransitionMode,
+};
 use rune::Tx;
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +123,10 @@ pub struct Saved {
     pub equalizer: EqualizerSettings,
     /// Track transition mode (gapless, crossfade, or AutoMix).
     pub transition_mode: TransitionMode,
+    /// Sound Check / EBU R128 loudness normalisation settings.
+    pub loudness_norm: LoudnessSettings,
+    /// Real-time stereo vocal reduction ("Sing-Along") settings.
+    pub sing_along: SingAlongSettings,
     /// Launch directly in MiniPlayer mode.
     pub miniplayer: bool,
     /// MiniPlayer layout: square artwork (340×340) or compact strip (340×84).
@@ -160,6 +167,8 @@ impl Default for Saved {
             output_device: None,
             equalizer: EqualizerSettings::default(),
             transition_mode: TransitionMode::Gapless,
+            loudness_norm: LoudnessSettings::default(),
+            sing_along: SingAlongSettings::default(),
             miniplayer: false,
             miniplayer_style: MiniStyle::Square,
             miniplayer_on_top: false,
@@ -206,6 +215,8 @@ impl Lyra {
             output_device: self.output_device.clone(),
             equalizer: self.equalizer.clone(),
             transition_mode: self.transition_mode,
+            loudness_norm: self.loudness_norm,
+            sing_along: self.sing_along,
             miniplayer: self.mini.active,
             miniplayer_style: self.mini.style,
             miniplayer_on_top: self.mini.on_top,
@@ -314,6 +325,8 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         output_device: field!(output_device),
         equalizer: field!(equalizer),
         transition_mode: field!(transition_mode).normalized(),
+        loudness_norm: field!(loudness_norm).normalized(),
+        sing_along: field!(sing_along).normalized(),
         miniplayer: field!(miniplayer),
         miniplayer_style: field!(miniplayer_style),
         miniplayer_on_top: field!(miniplayer_on_top),
@@ -534,5 +547,62 @@ mod tests {
                 preserve_albums: true,
             }
         );
+    }
+
+    #[test]
+    fn loudness_norm_and_sing_along_prefs_default_clamp_and_round_trip() {
+        assert_eq!(
+            saved_from_value(&serde_json::json!({})).loudness_norm,
+            LoudnessSettings::default()
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({})).sing_along,
+            SingAlongSettings::default()
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({
+                "loudness_norm": {"enabled": true, "target_lufs": -40.0},
+                "sing_along": {"enabled": true, "vocal_level": 2.5},
+            }))
+            .loudness_norm,
+            LoudnessSettings {
+                enabled: true,
+                target_lufs: lyra_core::MIN_TARGET_LUFS,
+            }
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({
+                "sing_along": {"enabled": true, "vocal_level": 2.5},
+            }))
+            .sing_along,
+            SingAlongSettings {
+                enabled: true,
+                vocal_level: 1.0,
+            }
+        );
+
+        let saved = Saved {
+            loudness_norm: LoudnessSettings {
+                enabled: true,
+                target_lufs: -14.0,
+            },
+            sing_along: SingAlongSettings {
+                enabled: true,
+                vocal_level: 0.25,
+            },
+            ..Saved::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: Saved = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.loudness_norm, saved.loudness_norm);
+        assert_eq!(back.sing_along, saved.sing_along);
+        let from_val = saved_from_value(&serde_json::to_value(&saved).unwrap());
+        assert_eq!(from_val.loudness_norm, saved.loudness_norm);
+        assert_eq!(from_val.sing_along, saved.sing_along);
+
+        // Old prefs JSON lacking the new fields deserializes cleanly to defaults.
+        let bare: Saved = serde_json::from_str(r#"{"volume":0.6}"#).unwrap();
+        assert_eq!(bare.loudness_norm, LoudnessSettings::default());
+        assert_eq!(bare.sing_along, SingAlongSettings::default());
     }
 }

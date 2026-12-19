@@ -5,12 +5,15 @@ use crate::{
     Cancel, Cancels, CheckedDevices, DEVICE_CACHE_TTL, LiveUpdate, Prefetched, PromotedCurrent,
     PromotedMonitor, Resolver, Settings, TrackMeta, TransitionBridge,
     adapt::{Live, Renditions, Supervisor, bitrate},
-    lock, stream_quality, track_want,
+    lock,
+    loudness_cache::LoudnessCache,
+    persist_cache_sync, resolve_known_loudness, stream_quality, track_want,
 };
 use lyra_audio::{ChannelLayout, Decoder, Handoff, QueuedTrack};
 use lyra_core::{PlaybackPref, StreamQuality};
 use lyra_fairplay::FairPlay;
 use lyra_stream::{
+    fmp4::SoundCheck,
     meter::Meter,
     stream::{AudioStream, Codec, Download, Track, Want},
 };
@@ -83,6 +86,7 @@ pub(crate) struct Prebuffer {
     pub duration: Duration,
     pub current_meta: TrackMeta,
     pub settings: Arc<Mutex<Settings>>,
+    pub loudness_cache: Arc<Mutex<LoudnessCache>>,
     pub bridge: Option<Arc<TransitionBridge>>,
 }
 
@@ -104,6 +108,16 @@ impl Prebuffer {
             return false;
         }
         bridge.sync_live(&self.live);
+        let completed = bridge.queue.take_completed_measurements();
+        if !completed.is_empty() {
+            {
+                let mut cache = lock(&self.loudness_cache);
+                for m in completed {
+                    cache.record(m.track_id, m.integrated_lufs, m.peak);
+                }
+            }
+            persist_cache_sync(&self.loudness_cache);
+        }
         let mut switched = false;
         while *monitor_transitions < seen {
             *monitor_transitions += 1;
@@ -117,6 +131,7 @@ impl Prebuffer {
                 }
                 st.queued_id = None;
                 st.queued_generation = None;
+                st.queued_known_loudness = None;
                 st.for_monitor.pop_front()
             };
             if let Some(next) = next {
@@ -235,9 +250,13 @@ impl Prebuffer {
             return Some(Duration::from_millis(500));
         }
 
-        let (mode, target_device) = {
+        let (mode, target_device, target_lufs) = {
             let s = lock(&self.settings);
-            (s.transition_mode, s.device.clone())
+            (
+                s.transition_mode,
+                s.device.clone(),
+                s.loudness_norm.target_lufs,
+            )
         };
         let promote_window = Duration::from_secs_f32(
             (mode.effective_window_secs() + PROMOTE_EXTRA_SECS).max(PROMOTE_FLOOR_SECS),
@@ -283,6 +302,8 @@ impl Prebuffer {
 
         let mut decoder = opened.decoder;
         let handoff = decoder.handoff();
+        let known_loudness = resolve_known_loudness(&self.loudness_cache, &id, opened.sound_check);
+        let loudness_gain_db = known_loudness.map(|k| k.gain_db(target_lufs));
         let live_update = LiveUpdate {
             want: opened.want,
             quality: opened.quality.clone(),
@@ -295,6 +316,7 @@ impl Prebuffer {
             mode,
             same_album,
             duration: (!b_duration.is_zero()).then_some(b_duration),
+            loudness_gain_db,
         };
 
         {
@@ -306,6 +328,7 @@ impl Prebuffer {
             st.enqueued += 1;
             st.queued_id = Some(id.clone());
             st.queued_generation = Some(generation);
+            st.queued_known_loudness = known_loudness;
             st.next_cancel = Some(opened.cancels);
             st.pending_live.push_back(live_update);
             st.for_player.push_back(PromotedCurrent {
@@ -313,6 +336,7 @@ impl Prebuffer {
                 meta: next_meta.clone(),
                 duration: b_duration,
                 downloaded: opened.downloaded,
+                known_loudness,
             });
             st.for_monitor.push_back(PromotedMonitor {
                 id: id.clone(),
@@ -377,6 +401,7 @@ impl Prebuffer {
             },
             want,
             downloaded: false,
+            sound_check: None,
             renditions: Renditions::new(desired, want, track),
             download: None,
             layout: ChannelLayout::Stereo,
@@ -426,6 +451,7 @@ impl Prebuffer {
         };
         let downloaded = head.track.is_downloaded();
         let quality = stream_quality(&head.track, &stream, layout);
+        let sound_check = stream.init().sound_check;
         let download = stream.canceller();
         cancel.download = Some(download.downgrade());
         let decoder = match Decoder::apple_with_layout(stream, layout) {
@@ -445,6 +471,7 @@ impl Prebuffer {
             quality,
             want: head.want,
             downloaded,
+            sound_check,
             renditions: head.renditions,
             download: Some(download),
             layout,
@@ -528,6 +555,7 @@ struct PromotedOpened {
     quality: StreamQuality,
     want: Want,
     downloaded: bool,
+    sound_check: Option<SoundCheck>,
     renditions: Renditions,
     download: Option<lyra_stream::stream::Canceller>,
     layout: ChannelLayout,

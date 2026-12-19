@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use lyra_core::{LyricLine, LyricWord, Lyrics};
 use rune::text::Span;
-use rune::{Beat, Color, El, LoopSpec, Sequence, col, el, memo, row, text};
+use rune::{Beat, Color, Drag, El, LoopSpec, Phase, Sequence, Tx, col, el, memo, row, text};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::Lyra;
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::ui::kit;
+use crate::ui::kit::{self, ChildOpt, ic};
 
 pub const DRAWER_PAD_X: f32 = 20.0;
 pub const DRAWER_PAD_Y: f32 = 16.0;
@@ -32,6 +32,202 @@ pub const FS_SCROLL: &str = "fs-lyric-scroll";
 pub const GAP_MS: u64 = 5_000;
 const BG_BIG: f32 = 22.0;
 const BG_DRAWER: f32 = 13.0;
+const FS_CONTROLS_H: f32 = 42.0;
+
+// ── Sing-Along quick controls (drawer header & full-screen lyrics) ──────────
+
+fn compact_vocal_slider(
+    key: &str,
+    level: f32,
+    width: f32,
+    on_dark: bool,
+    accent: Color,
+    t: Theme,
+) -> El {
+    let clamped = level.clamp(0.0, 1.0);
+    let pct = (clamped * 100.0).round() as u32;
+    let thumb = 12.0;
+    let thumb_x = ((width - thumb) * clamped).clamp(0.0, width - thumb);
+    let track_fill = if on_dark {
+        Color::WHITE.alpha(0.22)
+    } else {
+        t.track
+    };
+    let bar_fill = if on_dark { Color::WHITE } else { accent };
+    let pct_color = if on_dark {
+        Color::WHITE.alpha(0.80)
+    } else {
+        t.text2
+    };
+    row()
+        .center_y()
+        .gap(8.0)
+        .child(
+            el().key(key)
+                .size(width, 20.0)
+                .center_y()
+                .role("slider")
+                .label("Sing-Along vocal level")
+                .range_value(f64::from(pct), 0.0, 100.0)
+                .focusable(true)
+                .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
+                    let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+                    if d.phase == Phase::Up {
+                        s.set_sing_along_vocal_level(f);
+                    } else {
+                        s.set_sing_along_vocal_level_preview(f);
+                    }
+                })
+                .child(
+                    el().size(width, 4.0)
+                        .radius(2.0)
+                        .fill(track_fill)
+                        .a11y_hidden()
+                        .child(el().size(width * clamped, 4.0).radius(2.0).fill(bar_fill)),
+                )
+                .child(
+                    el().absolute(thumb_x, (20.0 - thumb) / 2.0)
+                        .size(thumb, thumb)
+                        .radius(thumb / 2.0)
+                        .fill(Color::WHITE)
+                        .border(0.75, Color::BLACK.alpha(0.22))
+                        .shadow(1.0, 2.0, Color::BLACK.alpha(0.24))
+                        .a11y_hidden(),
+                ),
+        )
+        .child(el().w(34.0).items_end().child(kit::label(
+            format!("{pct}%"),
+            theme::NUM_TINY,
+            pct_color,
+        )))
+}
+
+/// Quick Sing-Along toggle and compact vocal-level slider for the lyrics drawer header.
+pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
+    let active = s.sing_along.enabled;
+    let pill = row()
+        .key("drawer-sing-along-toggle")
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(14.0)
+        .fill(if active { t.accent } else { t.control })
+        .hover(if active {
+            Color::WHITE.alpha(0.10)
+        } else {
+            t.hover
+        })
+        .press(t.press)
+        .press_scale(0.96)
+        .motion(theme::SNAP)
+        .role("button")
+        .label("Sing-Along")
+        .checked(active)
+        .focusable(true)
+        .on_press(Lyra::toggle_sing_along)
+        .child(ic(
+            &icons::MIC,
+            13.5,
+            if active { Color::WHITE } else { t.text2 },
+        ))
+        .child(kit::label(
+            "Sing-Along",
+            theme::SMALL_STRONG,
+            if active { Color::WHITE } else { t.text },
+        ));
+    let mut header = col()
+        .key("drawer-sing-along-bar")
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(8.0)
+        .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(pill)
+                .child(el().grow(1.0))
+                .child_opt(active.then(|| kit::label("Vocals", theme::SMALL, t.text3))),
+        );
+    if active {
+        header = header.child(
+            row()
+                .key("drawer-sing-along-level-row")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(kit::label("0%", theme::NUM_TINY, t.text3))
+                .child(compact_vocal_slider(
+                    "drawer-sing-along-slider",
+                    s.sing_along.vocal_level,
+                    132.0,
+                    false,
+                    t.accent,
+                    t,
+                )),
+        );
+    }
+    header
+}
+
+fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
+    let active = s.sing_along.enabled;
+    let dark_theme = Theme::resolve(true, 1.0, s.accent);
+    let accent = dark_theme.accent;
+    let pill = row()
+        .key("fs-sing-along-toggle")
+        .h(30.0)
+        .px(12.0)
+        .gap(6.0)
+        .center_y()
+        .radius(15.0)
+        .fill(if active {
+            accent
+        } else {
+            Color::WHITE.alpha(0.12)
+        })
+        .hover(if active {
+            Color::WHITE.alpha(0.10)
+        } else {
+            Color::WHITE.alpha(0.20)
+        })
+        .press(Color::WHITE.alpha(0.24))
+        .press_scale(0.96)
+        .motion(theme::SNAP)
+        .role("button")
+        .label("Sing-Along")
+        .checked(active)
+        .focusable(true)
+        .on_press(Lyra::toggle_sing_along)
+        .child(ic(&icons::MIC, 14.0, Color::WHITE))
+        .child(kit::label("Sing-Along", theme::SMALL_STRONG, Color::WHITE));
+    let slider_w = if w >= 380.0 { 136.0 } else { 96.0 };
+    row()
+        .key("fs-sing-along-bar")
+        .w(w)
+        .h(FS_CONTROLS_H)
+        .center_y()
+        .gap(12.0)
+        .child(pill)
+        .child_opt(active.then(|| {
+            row()
+                .key("fs-sing-along-controls")
+                .center_y()
+                .gap(8.0)
+                .child(kit::label("Vocals", theme::SMALL, Color::WHITE.alpha(0.72)))
+                .child(compact_vocal_slider(
+                    "fs-sing-along-slider",
+                    s.sing_along.vocal_level,
+                    slider_w,
+                    true,
+                    accent,
+                    dark_theme,
+                ))
+        }))
+}
 
 #[derive(Clone)]
 struct LyricsMeta {
@@ -781,6 +977,17 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
 // ── Full screen ──────────────────────────────────────────────────────────────
 
 pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
+    let body_h = (h - FS_CONTROLS_H).max(120.0);
+    let body = big_body(s, w, body_h, reduced);
+    col()
+        .key("fs-lyrics-wrap")
+        .w(w)
+        .h(h)
+        .child(fs_sing_along_bar(s, w))
+        .child(body)
+}
+
+fn big_body(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let Some(ly) = s.current_lyrics() else {
         return el()
             .key("fs-lyrics")
@@ -1193,5 +1400,65 @@ mod tests {
         let mut word_diff = base;
         word_diff.words[0].text = "Cold ".into();
         assert_ne!(base_fp, fp(word_diff));
+    }
+
+    #[test]
+    fn sing_along_controls_work_in_lyrics_drawer_and_fullscreen() {
+        use std::sync::Arc;
+
+        use lyra_core::mock::MockPlayback;
+        use rune::{Env, Runtime};
+
+        use crate::app::{Load, Panel, Saved};
+        use crate::backend::Backend;
+
+        let mock_pb = Arc::new(MockPlayback::default());
+        let mut s = Lyra::new(Backend::with_playback(mock_pb.clone()), Saved::default());
+        s.sync = true;
+        s.boot();
+        let track = lyra_core::Track {
+            id: "sing-t1".into(),
+            title: "Vocal Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        s.play_tracks(vec![track], Start::Track(0));
+        s.lyrics.insert(
+            "sing-t1".into(),
+            Load::Ready(Lyrics {
+                synced: true,
+                lines: vec![line()],
+            }),
+        );
+        s.panel = Panel::Lyrics;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        // Lyrics drawer: toggle Sing-Along on -> compact vocal slider appears.
+        assert!(rt.find("drawer-sing-along-toggle").is_some());
+        assert!(rt.find("drawer-sing-along-slider").is_none());
+        rt.click("drawer-sing-along-toggle");
+        rt.frame(0.1);
+        assert!(rt.state.sing_along.enabled);
+        assert!(mock_pb.sing_along().enabled);
+        assert!(rt.find("drawer-sing-along-slider").is_some());
+
+        // Switch to full-screen lyrics via the playbar trigger: Sing-Along toggle & slider stay in sync.
+        rt.click("bar-meta");
+        rt.frame(0.1);
+        assert!(rt.state.fullscreen);
+        assert!(rt.find("fs-sing-along-toggle").is_some());
+        assert!(rt.find("fs-sing-along-slider").is_some());
+
+        // Toggle off from full-screen lyrics -> hides slider and disables on backend.
+        rt.click("fs-sing-along-toggle");
+        rt.frame(0.1);
+        assert!(!rt.state.sing_along.enabled);
+        assert!(!mock_pb.sing_along().enabled);
+        assert!(rt.find("fs-sing-along-slider").is_none());
     }
 }

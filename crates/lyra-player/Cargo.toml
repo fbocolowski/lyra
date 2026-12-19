@@ -8,11 +8,14 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+dirs.workspace = true
 lyra-core.workspace = true
 lyra-stream.workspace = true
 lyra-fairplay.workspace = true
 lyra-audio.workspace = true
 log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 lyra-apple.workspace = true

@@ -447,6 +447,264 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
     section
 }
 
+fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
+    const OPTIONS: [(f32, &str, &str); 3] = [
+        (-16.0, "-16 LUFS", "loudness-target-16"),
+        (-14.0, "-14 LUFS", "loudness-target-14"),
+        (-18.0, "-18 LUFS", "loudness-target-18"),
+    ];
+    let idx = OPTIONS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a.0 - target_lufs)
+                .abs()
+                .total_cmp(&(b.0 - target_lufs).abs())
+        })
+        .map_or(0, |(i, _)| i);
+    let (width, seg_h, pad) = (246.0, 28.0, 2.0);
+    let each = (width - pad * 2.0) / 3.0;
+    let mut segs = row().key("loudness-target-segs");
+    for (i, (lufs, lbl, key)) in OPTIONS.into_iter().enumerate() {
+        let on = i == idx;
+        segs = segs.child(
+            el().key(key)
+                .size(each, seg_h - pad * 2.0)
+                .center()
+                .radius(5.0)
+                .hover(if on { Color::TRANSPARENT } else { t.hover })
+                .role("segment")
+                .label(lbl)
+                .checked(on)
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| s.set_loudness_target_lufs(lufs))
+                .child(kit::label(
+                    lbl,
+                    if on {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    if on { t.text } else { t.text2 },
+                )),
+        );
+    }
+    el().key("loudness-target-segmented")
+        .role("segmented")
+        .size(width, seg_h)
+        .padding(pad)
+        .radius(7.0)
+        .fill(t.surface_alt)
+        .border(t.hair, t.sep)
+        .motion(theme::SNAP)
+        .child(
+            el().key("loudness-target-indicator")
+                .size(each, seg_h - pad * 2.0)
+                .absolute(pad + idx as f32 * each, pad)
+                .radius(5.0)
+                .fill(if t.dark {
+                    Color::srgb(0x3A3A3D)
+                } else {
+                    Color::WHITE
+                })
+                .shadow(0.5, 2.0, t.shadow_soft)
+                .motion(theme::SNAP)
+                .a11y_hidden(),
+        )
+        .child(segs)
+}
+
+fn loudness_section(s: &Lyra, t: Theme) -> El {
+    let ln = s.loudness_norm;
+    let sub: Cow<'_, str> = if ln.enabled {
+        Cow::Owned(format!("On · Target {:.0} LUFS", ln.target_lufs))
+    } else {
+        Cow::Borrowed("Adjusts playback loudness so songs play at a consistent volume.")
+    };
+    let mut section = col().key("settings-loudness").w_full().gap(10.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .child(
+                flex_col()
+                    .gap(2.0)
+                    .child(kit::label("Sound Check", theme::BODY, t.text))
+                    .child(kit::label_wrap(
+                        sub.as_ref(),
+                        theme::SMALL,
+                        if ln.enabled { t.accent_text } else { t.text3 },
+                    )),
+            )
+            .child(
+                switch("settings-loudness-switch", "Sound Check", ln.enabled, t)
+                    .on_press(Lyra::toggle_loudness_norm),
+            ),
+    );
+    if ln.enabled {
+        let preset_note = if (ln.target_lufs - (-14.0)).abs() < 0.5 {
+            "Streaming (-14 LUFS) — slightly louder playback suited for noisy environments."
+        } else if (ln.target_lufs - (-18.0)).abs() < 0.5 {
+            "Quiet (-18 LUFS) — preserves extra dynamic headroom for relaxed listening."
+        } else {
+            "Apple Music (-16 LUFS) — balanced loudness matching Apple Sound Check and EBU R128."
+        };
+        section = section.child(
+            col()
+                .key("settings-loudness-details")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(t.surface_alt)
+                .border(t.hair, t.sep_subtle)
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            flex_col()
+                                .gap(1.0)
+                                .child(kit::label("Target loudness", theme::BODY, t.text))
+                                .child(kit::label(
+                                    "Apple Music (-16) · Streaming (-14) · Quiet (-18)",
+                                    theme::SMALL,
+                                    t.text3,
+                                )),
+                        )
+                        .child(loudness_target_segmented(ln.target_lufs, t)),
+                )
+                .child(kit::label_wrap(preset_note, theme::SMALL, t.text3)),
+        );
+    }
+    section
+}
+
+fn sing_along_slider(level: f32, t: Theme) -> El {
+    let clamped = level.clamp(0.0, 1.0);
+    let pct = (clamped * 100.0).round() as u32;
+    let (w, thumb): (f32, f32) = (172.0, 14.0);
+    let thumb_x = ((w - thumb) * clamped).clamp(0.0, w - thumb);
+    row()
+        .key("sing-along-level-row")
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .gap(10.0)
+        .child(
+            flex_col()
+                .gap(1.0)
+                .child(kit::label("Vocal level", theme::BODY, t.text))
+                .child(kit::label(
+                    "0% maximum reduction · 100% full vocals",
+                    theme::SMALL,
+                    t.text3,
+                )),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(kit::label("0%", theme::NUM_TINY, t.text3))
+                .child(
+                    el().key("settings-sing-along-slider")
+                        .size(w, 22.0)
+                        .center_y()
+                        .role("slider")
+                        .label("Vocal level")
+                        .range_value(f64::from(pct), 0.0, 100.0)
+                        .focusable(true)
+                        .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
+                            let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+                            if d.phase == Phase::Up {
+                                s.set_sing_along_vocal_level(f);
+                            } else {
+                                s.set_sing_along_vocal_level_preview(f);
+                            }
+                        })
+                        .child(
+                            el().size(w, 4.0)
+                                .radius(2.0)
+                                .fill(t.track)
+                                .a11y_hidden()
+                                .child(el().size(w * clamped, 4.0).radius(2.0).fill(t.accent)),
+                        )
+                        .child(
+                            el().absolute(thumb_x, (22.0 - thumb) / 2.0)
+                                .size(thumb, thumb)
+                                .radius(thumb / 2.0)
+                                .fill(if t.dark {
+                                    Color::srgb(0xE5E5EA)
+                                } else {
+                                    Color::WHITE
+                                })
+                                .border(0.75, Color::BLACK.alpha(if t.dark { 0.25 } else { 0.20 }))
+                                .shadow(1.0, 2.5, Color::BLACK.alpha(0.24))
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(kit::label("100%", theme::NUM_TINY, t.text3))
+                .child(el().w(38.0).items_end().child(kit::label(
+                    format!("{pct}%"),
+                    theme::NUM,
+                    t.text2,
+                ))),
+        )
+}
+
+fn sing_along_section(s: &Lyra, t: Theme) -> El {
+    let sa = s.sing_along;
+    let pct = (sa.vocal_level.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let sub: Cow<'_, str> = if sa.enabled {
+        Cow::Owned(format!("On · Vocal level {pct}%"))
+    } else {
+        Cow::Borrowed("Lowers center-panned vocals in real time on stereo tracks.")
+    };
+    let mut section = col().key("settings-sing-along").w_full().gap(10.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .child(
+                flex_col()
+                    .gap(2.0)
+                    .child(kit::label("Sing-Along", theme::BODY, t.text))
+                    .child(kit::label_wrap(
+                        sub.as_ref(),
+                        theme::SMALL,
+                        if sa.enabled { t.accent_text } else { t.text3 },
+                    )),
+            )
+            .child(
+                switch("settings-sing-along-switch", "Sing-Along", sa.enabled, t)
+                    .on_press(Lyra::toggle_sing_along),
+            ),
+    );
+    if sa.enabled {
+        section = section.child(
+            col()
+                .key("settings-sing-along-details")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(t.surface_alt)
+                .border(t.hair, t.sep_subtle)
+                .child(sing_along_slider(sa.vocal_level, t))
+                .child(kit::label_wrap(
+                    "Lowers center-panned vocals on stereo tracks while keeping bass and stereo instruments intact. Automatically bypasses mono and surround (5.1/7.1) audio.",
+                    theme::SMALL,
+                    t.text3,
+                )),
+        );
+    }
+    section
+}
+
 pub fn playback_card(s: &Lyra, t: Theme) -> El {
     let mut out_col =
         col()
@@ -481,12 +739,16 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
     let card = kit::surface_card("playback", t)
         .child(card_head(
             "Playback",
-            "Choose where Lyra plays, how tracks transition, and shape the sound with the equalizer.",
+            "Choose where Lyra plays, how tracks transition, and shape the sound with Sound Check, Sing-Along, and the equalizer.",
             t,
         ))
         .child(out_col)
         .child(kit::divider_subtle(t))
         .child(transitions_section(s, t))
+        .child(kit::divider_subtle(t))
+        .child(loudness_section(s, t))
+        .child(kit::divider_subtle(t))
+        .child(sing_along_section(s, t))
         .child(kit::divider_subtle(t))
         .child(
             row()
@@ -805,4 +1067,66 @@ fn eq_fader(
         .child(slider)
         .child(kit::label(lbl, theme::NUM_TINY, t.text2))
         .child(kit::label(db_str.as_ref(), theme::NUM_TINY, t.text3))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use lyra_core::mock::MockPlayback;
+    use rune::{Env, Runtime};
+
+    use crate::app::{Lyra, Page, Saved};
+    use crate::backend::Backend;
+
+    #[test]
+    fn playback_card_toggles_sound_check_and_sing_along_controls() {
+        let mock_pb = Arc::new(MockPlayback::default());
+        let mut app = Lyra::new(Backend::with_playback(mock_pb.clone()), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2400.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        // Initially disabled: switches exist, detail drawers stay collapsed.
+        assert!(rt.find("settings-loudness-switch").is_some());
+        assert!(rt.find("settings-loudness-details").is_none());
+        assert!(rt.find("settings-sing-along-switch").is_some());
+        assert!(rt.find("settings-sing-along-details").is_none());
+
+        // Enable Sound Check -> target loudness segments appear and forward to backend.
+        rt.click("settings-loudness-switch");
+        rt.frame(0.2);
+        assert!(rt.state.loudness_norm.enabled);
+        assert!(mock_pb.loudness_norm().enabled);
+        assert!(rt.find("loudness-target-16").is_some());
+        assert!(rt.find("loudness-target-14").is_some());
+        assert!(rt.find("loudness-target-18").is_some());
+
+        rt.click("loudness-target-14");
+        rt.frame(0.2);
+        assert_eq!(rt.state.loudness_norm.target_lufs, -14.0);
+        assert_eq!(mock_pb.loudness_norm().target_lufs, -14.0);
+
+        rt.click("loudness-target-18");
+        rt.frame(0.2);
+        assert_eq!(rt.state.loudness_norm.target_lufs, -18.0);
+        assert_eq!(mock_pb.loudness_norm().target_lufs, -18.0);
+
+        // Enable Sing-Along -> Vocal level slider appears and forwards to backend.
+        rt.click("settings-sing-along-switch");
+        rt.frame(0.2);
+        assert!(rt.state.sing_along.enabled);
+        assert!(mock_pb.sing_along().enabled);
+        assert!(rt.find("settings-sing-along-slider").is_some());
+
+        rt.click("settings-sing-along-switch");
+        rt.frame(0.2);
+        assert!(!rt.state.sing_along.enabled);
+        assert!(!mock_pb.sing_along().enabled);
+        assert!(rt.find("settings-sing-along-slider").is_none());
+    }
 }

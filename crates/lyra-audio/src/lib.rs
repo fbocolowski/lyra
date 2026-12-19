@@ -7,8 +7,10 @@ mod decode;
 mod devices;
 mod eac3;
 mod eq;
+pub mod loudness;
 pub mod mixer;
 mod output;
+pub mod sing_along;
 mod volume;
 
 pub use automix::{AutoMixPlan, IntroAnalysis, OutroAnalysis, TempoEstimate};
@@ -16,8 +18,10 @@ pub use decode::{Block, Decoder, Format, Handoff, PacketSource};
 pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cached};
 pub use eac3::ChannelLayout;
 pub use eq::{EQ_BANDS_HZ, EqFilter, Equalizer};
-pub use lyra_core::TransitionMode;
+pub use loudness::{GainNormalizer, LoudnessMeter, compute_gain_db};
+pub use lyra_core::{LoudnessSettings, SingAlongSettings, TransitionMode};
 pub use mixer::{BassSwapFilter, MixedOverlap, equal_power_gains, mix_overlap, soft_clip_to_i32};
+pub use sing_along::VocalReducer;
 pub use volume::volume_gain;
 
 impl<D: lyra_stream::SampleDecryptor + Send> PacketSource for lyra_stream::stream::AudioStream<D> {
@@ -147,6 +151,12 @@ pub struct Output {
     pub volume: f32,
     /// Initial equalizer. None, the default, is an exact bypass.
     pub equalizer: Option<Equalizer>,
+    /// Initial Sound Check / loudness normalisation settings.
+    pub loudness_norm: LoudnessSettings,
+    /// Initial known loudness gain in dB (from cache or `iTunNORM`) for the starting track.
+    pub loudness_gain_db: Option<f32>,
+    /// Initial Sing-Along real-time vocal reduction settings.
+    pub sing_along: SingAlongSettings,
     /// For 5.1 output: label the surround pair `RL`/`RR` instead of `SL`/`SR`
     /// to match standard Linux ALSA/PipeWire `surround51` sinks.
     pub surround_rear_51: bool,
@@ -160,6 +170,9 @@ impl Default for Output {
             strict_rate: false,
             volume: 1.0,
             equalizer: None,
+            loudness_norm: LoudnessSettings::default(),
+            loudness_gain_db: None,
+            sing_along: SingAlongSettings::default(),
             surround_rear_51: true,
         }
     }
@@ -192,6 +205,25 @@ pub struct QueuedTrack {
     pub same_album: bool,
     /// Known total duration of the next track, if available.
     pub duration: Option<Duration>,
+    /// Known Sound Check / cached loudness gain in dB for Track B, if available.
+    pub loudness_gain_db: Option<f32>,
+}
+
+/// Completed online EBU R128 loudness measurement for a track that finished decoding
+/// during seamless playback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompletedMeasurement {
+    pub track_id: String,
+    pub integrated_lufs: f32,
+    pub peak: f32,
+    pub measured_secs: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveMeasurement {
+    integrated_lufs: f32,
+    peak: f32,
+    measured_secs: f32,
 }
 
 /// Audible track transition point inside the current PipeWire format segment.
@@ -204,6 +236,8 @@ pub(crate) struct TrackBoundary {
     pub track_id: String,
     pub format: Format,
     pub duration: Option<Duration>,
+    /// Track B's known loudness gain in dB (or `None` to rely on online adaptive measurement).
+    pub loudness_gain_db: Option<f32>,
 }
 
 struct TrackClock {
@@ -232,6 +266,19 @@ struct Controls {
     volume: AtomicU32,
     equalizer: Mutex<Option<Equalizer>>,
     equalizer_version: AtomicU64,
+    loudness_norm: Mutex<LoudnessSettings>,
+    /// Known static gain in dB for the active track (from cache or `iTunNORM`), or `None` when
+    /// measuring online.
+    loudness_gain_db: Mutex<Option<f32>>,
+    /// Conservative online adaptive gain in dB used when `loudness_gain_db` is `None`.
+    adaptive_gain_db: Mutex<f32>,
+    loudness_version: AtomicU64,
+    sing_along: Mutex<SingAlongSettings>,
+    sing_along_version: AtomicU64,
+    /// Latest online EBU R128 measurement for the active track.
+    measured: Mutex<Option<LiveMeasurement>>,
+    /// Finalized measurements for tracks that completed via seamless transitions.
+    completed_measurements: Mutex<Vec<CompletedMeasurement>>,
     outcome: AtomicU8,
     failure: Mutex<Option<String>>,
     /// Active track identity, format, duration, and segment-relative clock.
@@ -271,6 +318,14 @@ impl Controls {
             volume: AtomicU32::new(volume::slider(output.volume).unwrap_or(1.0).to_bits()),
             equalizer: Mutex::new(output.equalizer),
             equalizer_version: AtomicU64::new(0),
+            loudness_norm: Mutex::new(output.loudness_norm.normalized()),
+            loudness_gain_db: Mutex::new(output.loudness_gain_db.filter(|g| g.is_finite())),
+            adaptive_gain_db: Mutex::new(0.0),
+            loudness_version: AtomicU64::new(0),
+            sing_along: Mutex::new(output.sing_along.normalized()),
+            sing_along_version: AtomicU64::new(0),
+            measured: Mutex::new(None),
+            completed_measurements: Mutex::new(Vec::new()),
             outcome: AtomicU8::new(RUNNING),
             failure: Mutex::new(None),
             clock: Mutex::new(TrackClock {
@@ -315,6 +370,7 @@ impl Controls {
             return false;
         }
         let mut flipped = false;
+        let mut next_loudness_gain = None;
         {
             let mut clock = lock(&self.clock);
             while clock
@@ -328,11 +384,15 @@ impl Controls {
                 clock.duration = b.duration;
                 clock.played_before = b.b_offset;
                 clock.segment_start_frame = b.at_frame;
+                next_loudness_gain = Some(b.loudness_gain_db);
                 self.transitions.fetch_add(1, Ordering::AcqRel);
                 flipped = true;
             }
             let next = clock.boundaries.front().map_or(u64::MAX, |b| b.at_frame);
             self.next_boundary_frame.store(next, Ordering::Release);
+        }
+        if let Some(gain_db) = next_loudness_gain {
+            self.apply_track_loudness_gain(gain_db);
         }
         flipped
     }
@@ -342,6 +402,7 @@ impl Controls {
     /// rate switch to Track B's native rate).
     pub(crate) fn next_segment(&self, rate: u32, channels: u8) {
         let mut flipped = self.advance_boundaries(self.submitted.load(Ordering::Acquire));
+        let mut next_loudness_gain = None;
         {
             let mut clock = lock(&self.clock);
             let frames = self.submitted.swap(0, Ordering::AcqRel);
@@ -356,6 +417,7 @@ impl Controls {
                 clock.played_before =
                     last.b_offset + frames_time(frames.saturating_sub(last.at_frame), old);
                 clock.segment_start_frame = 0;
+                next_loudness_gain = Some(last.loudness_gain_db);
                 self.transitions.fetch_add(count, Ordering::AcqRel);
                 flipped = true;
             } else {
@@ -366,6 +428,9 @@ impl Controls {
             self.next_boundary_frame.store(u64::MAX, Ordering::Release);
             clock.format.rate = rate;
             clock.format.channels = channels;
+        }
+        if let Some(gain_db) = next_loudness_gain {
+            self.apply_track_loudness_gain(gain_db);
         }
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
@@ -380,6 +445,7 @@ impl Controls {
         format: Format,
         duration: Option<Duration>,
         b_offset: Duration,
+        loudness_gain_db: Option<f32>,
     ) {
         {
             let mut clock = lock(&self.clock);
@@ -394,6 +460,7 @@ impl Controls {
             clock.segment_start_frame = 0;
             self.transitions.fetch_add(1, Ordering::AcqRel);
         }
+        self.apply_track_loudness_gain(loudness_gain_db);
         if !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
         }
@@ -509,6 +576,130 @@ impl Controls {
         *lock(&self.equalizer)
     }
 
+    pub(crate) fn effective_loudness(&self) -> (bool, f32) {
+        let settings = *lock(&self.loudness_norm);
+        if !settings.enabled {
+            return (false, 0.0);
+        }
+        let gain_db = match *lock(&self.loudness_gain_db) {
+            Some(db) => db,
+            None => *lock(&self.adaptive_gain_db),
+        };
+        (true, gain_db)
+    }
+
+    pub(crate) fn sing_along(&self) -> SingAlongSettings {
+        *lock(&self.sing_along)
+    }
+
+    fn apply_track_loudness_gain(&self, gain_db: Option<f32>) {
+        *lock(&self.loudness_gain_db) = gain_db.filter(|g| g.is_finite());
+        if gain_db.is_some() {
+            *lock(&self.adaptive_gain_db) = 0.0;
+        }
+        self.loudness_version.fetch_add(1, Ordering::Release);
+        self.wake();
+    }
+
+    pub(crate) fn set_loudness_gain_db(&self, gain_db: Option<f32>) {
+        self.apply_track_loudness_gain(gain_db);
+    }
+
+    pub(crate) fn set_loudness_norm(&self, enabled: bool, target_lufs: f32) {
+        let settings = LoudnessSettings {
+            enabled,
+            target_lufs,
+        }
+        .normalized();
+        *lock(&self.loudness_norm) = settings;
+        // Recompute adaptive gain immediately if no static gain is set and we already have a reading.
+        if lock(&self.loudness_gain_db).is_none()
+            && let Some(m) = *lock(&self.measured)
+        {
+            *lock(&self.adaptive_gain_db) = Self::adaptive_gain(
+                m.integrated_lufs,
+                m.peak,
+                m.measured_secs,
+                settings.target_lufs,
+            );
+        }
+        self.loudness_version.fetch_add(1, Ordering::Release);
+        self.wake();
+    }
+
+    pub(crate) fn set_sing_along(&self, settings: SingAlongSettings) {
+        *lock(&self.sing_along) = settings.normalized();
+        self.sing_along_version.fetch_add(1, Ordering::Release);
+        self.wake();
+    }
+
+    fn adaptive_gain(lufs: f32, peak: f32, secs: f32, target_lufs: f32) -> f32 {
+        let raw = loudness::compute_gain_db(lufs, Some(peak), target_lufs);
+        if secs < 3.0 {
+            // Conservative zero-boost during opening seconds so quiet intros never jump.
+            raw.min(0.0)
+        } else {
+            // Gentle boost ceiling on first uncached play until full measurement is cached.
+            raw.min(4.0)
+        }
+    }
+
+    pub(crate) fn update_measurement(&self, integrated_lufs: f32, peak: f32, measured_secs: f32) {
+        if !integrated_lufs.is_finite() || !peak.is_finite() {
+            return;
+        }
+        *lock(&self.measured) = Some(LiveMeasurement {
+            integrated_lufs,
+            peak,
+            measured_secs,
+        });
+        if lock(&self.loudness_gain_db).is_none() {
+            let settings = *lock(&self.loudness_norm);
+            let adaptive =
+                Self::adaptive_gain(integrated_lufs, peak, measured_secs, settings.target_lufs);
+            let mut slot = lock(&self.adaptive_gain_db);
+            if (*slot - adaptive).abs() > 0.15 {
+                *slot = adaptive;
+                drop(slot);
+                self.loudness_version.fetch_add(1, Ordering::Release);
+                self.wake();
+            }
+        }
+    }
+
+    pub(crate) fn record_completed_measurement(
+        &self,
+        track_id: Option<&str>,
+        meter: &LoudnessMeter,
+    ) {
+        let Some(id) = track_id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(integrated_lufs) = meter.integrated_lufs() else {
+            return;
+        };
+        let measured_secs = meter.measured_secs();
+        if measured_secs < 0.4 {
+            return;
+        }
+        lock(&self.completed_measurements).push(CompletedMeasurement {
+            track_id: id.to_owned(),
+            integrated_lufs,
+            peak: meter.peak(),
+            measured_secs,
+        });
+    }
+
+    pub(crate) fn update_queued_loudness_gain(&self, gain_db: Option<f32>) {
+        if let Some(next) = lock(&self.next_track).as_mut() {
+            next.loudness_gain_db = gain_db.filter(|g| g.is_finite());
+        }
+    }
+
+    pub(crate) fn take_completed_measurements(&self) -> Vec<CompletedMeasurement> {
+        std::mem::take(&mut *lock(&self.completed_measurements))
+    }
+
     fn finish(&self, result: &Result<()>) {
         match result {
             Ok(()) => self.outcome.store(FINISHED, Ordering::Release),
@@ -563,6 +754,14 @@ impl QueueHandle {
 
     pub fn position(&self) -> Duration {
         self.controls.played()
+    }
+
+    pub fn take_completed_measurements(&self) -> Vec<CompletedMeasurement> {
+        self.controls.take_completed_measurements()
+    }
+
+    pub fn update_queued_loudness_gain(&self, gain_db: Option<f32>) {
+        self.controls.update_queued_loudness_gain(gain_db);
     }
 }
 
@@ -742,6 +941,38 @@ impl Player {
             .equalizer_version
             .fetch_add(1, Ordering::Release);
         self.controls.wake();
+    }
+
+    /// Sets or clears the known Sound Check / cached loudness gain (in dB) for the active track.
+    /// `None` switches back to conservative online adaptive measurement.
+    pub fn set_loudness_gain_db(&self, gain_db: Option<f32>) {
+        self.controls.set_loudness_gain_db(gain_db);
+    }
+
+    /// Enables or disables loudness normalisation and updates the target loudness in LUFS.
+    pub fn set_loudness_norm(&self, enabled: bool, target_lufs: f32) {
+        self.controls.set_loudness_norm(enabled, target_lufs);
+    }
+
+    /// Enables, disables, or updates the vocal level for real-time Sing-Along vocal reduction.
+    pub fn set_sing_along(&self, settings: SingAlongSettings) {
+        self.controls.set_sing_along(settings);
+    }
+
+    /// Returns the online EBU R128 measured `(integrated_lufs, sample_peak)` for the active track,
+    /// once at least one gated 400 ms block has been measured.
+    pub fn measured_lufs(&self) -> Option<(f32, f32)> {
+        lock(&self.controls.measured).map(|m| (m.integrated_lufs, m.peak))
+    }
+
+    /// Duration in seconds of the active track measured so far by the online EBU R128 meter.
+    pub fn measured_secs(&self) -> f32 {
+        lock(&self.controls.measured).map_or(0.0, |m| m.measured_secs)
+    }
+
+    /// Drains any finalized measurements from tracks that finished via seamless transitions.
+    pub fn take_completed_measurements(&self) -> Vec<CompletedMeasurement> {
+        self.controls.take_completed_measurements()
     }
 
     /// Source frames handed to PipeWire since open. Updated once per graph

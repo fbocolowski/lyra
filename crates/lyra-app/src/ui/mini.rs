@@ -14,7 +14,7 @@ use crate::ui::kit::{
     self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill, toggle_btn,
 };
 use crate::ui::player::{
-    drawer_body, live_progress_fill, play_pause_btn, scrubber_track, volume_slider,
+    drawer_body, live_progress_fill, play_pause_btn, scrub_drag, scrubber_track, volume_slider,
 };
 
 pub const SQUARE_SIZE: (f32, f32) = (340.0, 340.0);
@@ -113,20 +113,24 @@ fn square_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .child(
             el().key("mini-top-scrim")
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .h(72.0)
+                .h(80.0)
                 .linear_gradient(
                     PI,
-                    [(0.0, Color::BLACK.alpha(0.46)), (1.0, Color::TRANSPARENT)],
+                    [
+                        (0.0, Color::BLACK.alpha(0.58)),
+                        (0.55, Color::BLACK.alpha(0.24)),
+                        (1.0, Color::TRANSPARENT),
+                    ],
                 )
                 .a11y_hidden(),
         )
         .child(
             el().key("mini-bottom-scrim")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(184.0)
+                .h(192.0)
                 .linear_gradient(
                     0.0,
-                    [(0.0, Color::BLACK.alpha(0.56)), (1.0, Color::TRANSPARENT)],
+                    [(0.0, Color::BLACK.alpha(0.60)), (1.0, Color::TRANSPARENT)],
                 )
                 .a11y_hidden(),
         )
@@ -245,10 +249,33 @@ fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
     let has = s.now.is_some();
     let ink = if has { t.text } else { t.text3 };
     let (gap, nav_sz, nav_box, pw, ph, pr, pg) = if compact {
-        (4.0, 14.0, 24.0, 28.0, 26.0, 7.0, 17.5)
+        (4.0, 13.5, 24.0, 32.0, 32.0, 16.0, 16.0)
     } else {
-        (16.0, 17.0, 32.0, 38.0, 34.0, 10.0, 22.0)
+        (18.0, 16.5, 32.0, 38.0, 38.0, 19.0, 20.0)
     };
+    let pill_fill = if t.dark {
+        Color::WHITE.alpha(if compact { 0.13 } else { 0.16 })
+    } else {
+        Color::BLACK.alpha(if compact { 0.07 } else { 0.09 })
+    };
+    let pill_hover = if t.dark {
+        Color::WHITE.alpha(if compact { 0.20 } else { 0.24 })
+    } else {
+        Color::BLACK.alpha(if compact { 0.12 } else { 0.14 })
+    };
+    let play_btn = play_pause_btn(
+        "mini-play-pause",
+        s.is_playing(),
+        pw,
+        ph,
+        pr,
+        pg,
+        ink,
+        pill_hover,
+        t.press,
+    )
+    .fill(pill_fill)
+    .border(t.hair, t.sep);
     let r = row()
         .key("mini-transport")
         .gap(gap)
@@ -257,28 +284,20 @@ fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
         .child(
             icon_btn("mini-prev", &icons::PREV, nav_sz, ink, "Previous", t)
                 .size(nav_box, nav_box)
+                .radius(nav_box / 2.0)
                 .on_press(|s: &mut Lyra| s.prev()),
         )
-        .child(play_pause_btn(
-            "mini-play-pause",
-            s.is_playing(),
-            pw,
-            ph,
-            pr,
-            pg,
-            ink,
-            t.glass.hover,
-            t.press,
-        ))
+        .child(play_btn)
         .child(
             icon_btn("mini-next", &icons::NEXT, nav_sz, ink, "Next", t)
                 .size(nav_box, nav_box)
+                .radius(nav_box / 2.0)
                 .on_press(|s: &mut Lyra| s.next()),
         );
     if compact {
         r
     } else {
-        r.w_full().h(34.0).justify_center()
+        r.w_full().h(38.0).justify_center()
     }
 }
 
@@ -292,9 +311,9 @@ fn square_control_card(s: &Lyra, t: Theme) -> El {
         .key("mini-utility")
         .w_full()
         .h(26.0)
-        .gap(6.0)
+        .gap(4.0)
         .center_y()
-        .child(volume_slider(s, 82.0, t.text2, t.track, t.text2, t.dark))
+        .child(volume_slider(s, 84.0, t.text2, t.track, t.text2, t.dark))
         .child(el().grow(1.0))
         .child(panel_btn(
             "mini-lyrics",
@@ -311,9 +330,8 @@ fn square_control_card(s: &Lyra, t: Theme) -> El {
     let body = col()
         .key("mini-controls")
         .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(6.0)
+        .padding(14.0)
+        .gap(8.0)
         .child(track_meta_block(s, t))
         .child(mini_transport(s, false, t))
         .child(mini_scrubber(s, t))
@@ -329,13 +347,19 @@ fn square_control_card(s: &Lyra, t: Theme) -> El {
     )
 }
 
-// ── Strip mode (340×84, or 340×324 with drawer) ──────────────────────────────
+// ── Strip mode (540×76 / 340×84, or 340×324 with drawer) ─────────────────────
 
 fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
     let docked = drawer_open && h >= 180.0;
     let strip_h = if docked { 84.0 } else { h };
-    let art_side = (strip_h - 16.0).clamp(40.0, 68.0);
-    let hover_rest = if s.mini.controls_pinned { 1.0 } else { 0.0 };
+    let pad_x = if w < 360.0 { 10.0 } else { 12.0 };
+    let art_side = if w < 320.0 {
+        44.0
+    } else {
+        (strip_h - 24.0).clamp(42.0, 52.0)
+    };
+    let wide = w >= 420.0;
+    let utility_rest = if s.mini.controls_pinned { 1.0 } else { 0.78 };
     let bg_glass = pin_fill(el().key("mini-strip-frost"))
         .fill(if t.glass.solid {
             t.glass.opaque
@@ -344,28 +368,72 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         })
         .backdrop_blur(if t.glass.solid { 0.0 } else { 22.0 })
         .a11y_hidden();
+    let top_rim = el()
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .h(t.hair)
+        .fill(t.glass.rim_top)
+        .a11y_hidden();
     let thumb = match &s.now {
-        Some(tr) => artwork(s, tr.artwork.as_ref(), art_side, art_side, 8.0, t),
+        Some(tr) => artwork(s, tr.artwork.as_ref(), art_side, art_side, 8.0, t).shadow(
+            1.0,
+            4.0,
+            t.shadow_soft,
+        ),
         None => el()
             .size(art_side, art_side)
             .radius(8.0)
             .continuous_corners()
             .center()
             .fill(t.control)
-            .child(ic(&icons::NOTE, 20.0, t.text3)),
+            .border(t.hair, t.art_border)
+            .child(ic(&icons::NOTE, 18.0, t.text3)),
     };
-    let rest_content = pin_fill(row().key("mini-strip-rest"))
-        .px(10.0)
-        .py(8.0)
-        .gap(10.0)
+    let identity = row()
+        .key("mini-strip-identity")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .gap(if w < 320.0 { 8.0 } else { 10.0 })
         .center_y()
         .window_drag()
-        .group_opacity(1.0 - hover_rest, 0.0)
-        .motion(theme::SNAP)
         .child(thumb)
-        .child(flex_col().gap(4.0).child(track_meta_block(s, t)).child(
-            progress_bar(s, "mini-strip-progress", "mini-strip-fill", 1.5, t.track, t).w_full(),
-        ));
+        .child(strip_meta_block(s, t));
+    let controls = if wide {
+        let vol_w = if w >= 480.0 { 56.0 } else { 44.0 };
+        row()
+            .key("mini-strip-controls")
+            .gap(10.0)
+            .center_y()
+            .child(mini_transport(s, true, t))
+            .child(volume_slider(s, vol_w, t.text2, t.track, t.text2, t.dark))
+            .child(kit::v_sep(18.0, t.sep, t))
+            .child(
+                strip_utility_cluster(s, false, t)
+                    .group_opacity(utility_rest, 1.0)
+                    .motion(theme::SNAP),
+            )
+    } else {
+        col()
+            .key("mini-strip-controls")
+            .gap(4.0)
+            .items_end()
+            .justify_center()
+            .child(
+                strip_utility_cluster(s, w < 320.0, t)
+                    .group_opacity(utility_rest, 1.0)
+                    .motion(theme::SNAP),
+            )
+            .child(mini_transport(s, true, t))
+    };
+    let main_row = row()
+        .key("mini-strip-row")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(3.0))
+        .px(pad_x)
+        .gap(if wide { 10.0 } else { 8.0 })
+        .center_y()
+        .child(identity)
+        .child(controls);
     let stage = el()
         .key("mini-strip-stage")
         .w_full()
@@ -374,31 +442,25 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .hover_group()
         .child(full_bleed_artwork(s, w, strip_h, t))
         .child(bg_glass)
-        .child(rest_content)
-        .child(strip_hover_controls(s, hover_rest, t));
+        .child(top_rim)
+        .child(main_row)
+        .child(strip_edge_scrubber(s, t));
     with_docked_drawer("mini-strip", stage, s, w, docked, t)
 }
 
-fn strip_hover_controls(s: &Lyra, rest_op: f32, t: Theme) -> El {
-    let title = s.now.as_ref().map_or("Not playing", |tr| tr.title.as_str());
-    let btn = |key: &str, i: &'static rune::Icon, on: bool, lbl: &str| {
-        mini_glyph_btn(key, 22.0, 22.0, 5.0, i, 12.5, on, t.text2, lbl, t)
+fn strip_utility_cluster(s: &Lyra, ultra_compact: bool, t: Theme) -> El {
+    let (side, icon_sz, gap) = if ultra_compact {
+        (22.0, 12.0, 2.0)
+    } else {
+        (24.0, 13.0, 4.0)
     };
-    let top_row = row()
-        .key("mini-strip-top")
-        .w_full()
-        .h(22.0)
-        .gap(3.0)
+    let btn = |key: &str, i: &'static rune::Icon, on: bool, lbl: &str| {
+        mini_glyph_btn(key, side, side, 6.0, i, icon_sz, on, t.text2, lbl, t)
+    };
+    row()
+        .key("mini-strip-utility")
+        .gap(gap)
         .center_y()
-        .child(
-            el().grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h_full()
-                .center_y()
-                .window_drag()
-                .child(kit::label_trunc(title, theme::SMALL_STRONG, t.text)),
-        )
         .child(
             btn(
                 "mini-lyrics",
@@ -433,31 +495,68 @@ fn strip_hover_controls(s: &Lyra, rest_op: f32, t: Theme) -> El {
         .child(
             btn("mini-exit", &icons::EXPAND, false, "Return to main window")
                 .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_miniplayer(false, tx)),
-        );
-    let mid_row = row()
-        .key("mini-strip-mid")
-        .w_full()
-        .h(26.0)
-        .gap(6.0)
-        .center_y()
-        .child(mini_transport(s, true, t))
-        .child(el().grow(1.0))
-        .child(volume_slider(s, 72.0, t.text2, t.track, t.text2, t.dark));
-    pin_fill(col().key("mini-strip-controls"))
-        .px(10.0)
-        .py(6.0)
-        .gap(3.0)
-        .justify_center()
-        .fill(if t.glass.solid {
-            t.glass.opaque
-        } else {
-            t.glass.bar.alpha((t.glass.bar.a + 0.06).min(0.94))
+        )
+}
+
+fn strip_meta_block(s: &Lyra, t: Theme) -> El {
+    let Some(tr) = s.now.as_ref() else {
+        return flex_col()
+            .key("mini-meta")
+            .gap(2.0)
+            .child(kit::label_trunc("Not playing", theme::BODY_STRONG, t.text2))
+            .child(kit::label_trunc("Choose a song", theme::SMALL, t.text3));
+    };
+    let sub = if !tr.artist.is_empty() {
+        tr.artist.as_str()
+    } else {
+        tr.album.as_str()
+    };
+    flex_col()
+        .key("mini-meta")
+        .gap(2.0)
+        .child(kit::title_with_explicit(
+            &tr.title,
+            theme::BODY_STRONG,
+            t.text,
+            5.0,
+            tr.explicit,
+            false,
+            t,
+        ))
+        .child(kit::label_trunc(sub, theme::SMALL, t.text2))
+}
+
+fn strip_edge_scrubber(s: &Lyra, t: Theme) -> El {
+    let fill = live_progress_fill(
+        s,
+        el().key("mini-strip-fill")
+            .w_full()
+            .h_full()
+            .origin(0.0, 0.5)
+            .fill(t.accent),
+    );
+    let dur = s.progress.duration_ms();
+    let frac = s.progress.fraction(s.clock);
+    el().key("mini-progress")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(10.0)
+        .hover_group()
+        .role("slider")
+        .label("Song position")
+        .range_value((frac * 100.0) as f64, 0.0, 100.0)
+        .focusable(true)
+        .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
+            scrub_drag(s, d, tx, dur);
         })
-        .group_opacity(rest_op, 1.0)
-        .motion(theme::SNAP)
-        .child(top_row)
-        .child(mid_row)
-        .child(mini_scrubber(s, t))
+        .child(
+            el().key("mini-strip-progress")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(3.0)
+                .fill(t.track)
+                .group_fill(t.badge_border)
+                .motion(theme::SNAP)
+                .child(fill),
+        )
 }
 
 // ── Shared MiniPlayer building blocks ────────────────────────────────────────
@@ -472,11 +571,11 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
         return col()
             .key("mini-meta")
             .w_full()
-            .gap(1.0)
-            .child(kit::label("Not playing", theme::SMALL_STRONG, t.text2))
+            .gap(2.0)
+            .child(kit::label("Not playing", theme::BODY_STRONG, t.text2))
             .child(kit::label_trunc(
                 "Choose a song to start listening",
-                theme::CARD_SUB,
+                theme::SMALL,
                 t.text3,
             ));
     };
@@ -491,17 +590,17 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
         .key("mini-meta")
         .w_full()
         .min_w(0.0)
-        .gap(1.0)
+        .gap(2.0)
         .child(kit::title_with_explicit(
             &tr.title,
-            theme::SMALL_STRONG,
+            theme::BODY_STRONG,
             t.text,
             5.0,
             tr.explicit,
             false,
             t,
         ))
-        .child(kit::label_trunc(subtitle, theme::CARD_SUB, t.text2))
+        .child(kit::label_trunc(subtitle, theme::SMALL, t.text2))
 }
 
 fn progress_bar(s: &Lyra, key: &str, fill_key: &str, radius: f32, track: Color, t: Theme) -> El {
@@ -523,8 +622,8 @@ fn progress_bar(s: &Lyra, key: &str, fill_key: &str, radius: f32, track: Color, 
 }
 
 fn mini_scrubber(s: &Lyra, t: Theme) -> El {
-    let time = |key: &str, init: &str, live: &rune::LiveText, end: bool| {
-        let r = row().key(key).w(32.0).center_y();
+    let time = |key: &str, init: &str, live: &rune::LiveText, w: f32, end: bool| {
+        let r = row().key(key).w(w).center_y();
         (if end { r.justify_end() } else { r }).child(
             text(init)
                 .font(theme::NUM_TINY)
@@ -550,13 +649,20 @@ fn mini_scrubber(s: &Lyra, t: Theme) -> El {
         .h(14.0)
         .gap(6.0)
         .center_y()
-        .child(time("mini-elapsed", "0:00", &s.progress.elapsed, true))
+        .child(time(
+            "mini-elapsed",
+            "0:00",
+            &s.progress.elapsed,
+            30.0,
+            false,
+        ))
         .child(track)
         .child(time(
             "mini-remaining",
             "-0:00",
             &s.progress.remaining,
-            false,
+            34.0,
+            true,
         ))
 }
 

@@ -195,6 +195,9 @@ pub struct Track {
     /// <https://developer.apple.com/documentation/applemusicapi/song/relationships-data.dictionary>
     #[serde(default)]
     pub in_library: bool,
+    /// Popular / top track on its album (Apple Music-style star marker).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub popular: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

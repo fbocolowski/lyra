@@ -359,6 +359,8 @@ wire_struct!(
         pub is_live: bool = "de_bool",
         pub is_group: bool = "de_bool",
         pub can_edit: bool = "de_bool",
+        #[serde(alias = "popular")]
+        pub is_popular: bool = "de_bool",
         pub genre_names: Vec<String> = "de_str_vec",
         pub audio_traits: Vec<String> = "de_str_vec",
         pub play_params: Option<RawPlayParams> = "de_opt_map",

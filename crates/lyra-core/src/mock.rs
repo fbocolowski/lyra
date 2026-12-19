@@ -141,6 +141,8 @@ fn traits_for(i: usize) -> AudioTraits {
     }
 }
 
+const MOCK_POPULAR_TRACK_INDICES: [usize; 3] = [0, 1, 5];
+
 fn album_track(i: usize, n: usize) -> Track {
     let (title, artist, year) = ALBUMS[i % ALBUMS.len()];
     let genre = MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()];
@@ -180,6 +182,7 @@ fn album_track(i: usize, n: usize) -> Track {
             format!("{year}-06-15")
         }),
         isrc: Some(format!("USLYR{:02}{:02}{:03}", year % 100, i % 99, n + 1)),
+        popular: MOCK_POPULAR_TRACK_INDICES.contains(&n),
         ..Track::default()
     }
 }
@@ -319,7 +322,10 @@ fn mock_artist(i: usize) -> Artist {
         origin: Some(city.into()),
         born_or_formed: Some(FORMED[i % FORMED.len()].into()),
         is_group: i % 3 != 1,
-        top_songs: (0..6).map(|n| album_track(i, n)).collect(),
+        top_songs: MOCK_POPULAR_TRACK_INDICES
+            .into_iter()
+            .map(|n| album_track(i, n))
+            .collect(),
         latest_release: Some(Box::new(primary.clone())),
         albums: vec![
             primary,
@@ -1644,6 +1650,16 @@ mod tests {
         assert_eq!(album.related.len(), 3);
         assert_eq!(album.other_versions.len(), 1);
         assert!(album.tracks[0].composer.is_some());
+        let popular_ids: Vec<&str> = album
+            .tracks
+            .iter()
+            .filter(|t| t.popular)
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(popular_ids.len(), 3);
+        let artist0 = cat.artist("artist-0").unwrap();
+        let top_ids: Vec<&str> = artist0.top_songs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(popular_ids, top_ids);
         assert!(cat.album("album-1").unwrap().more_by.is_empty());
 
         let artist = cat.artist("artist-2").unwrap();

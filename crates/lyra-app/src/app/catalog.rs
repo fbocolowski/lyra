@@ -10,6 +10,31 @@ use crate::sort::{AlbumSort, ArtistSort, SongSort};
 const PAGE_CACHE: usize = 24;
 /// Screenful cap for eager artwork prefetch; offscreen covers load lazily via `on_visible`.
 const ART_PREFETCH_CAP: usize = 24;
+/// Cap for the in-memory popular track cache so very long sessions stay bounded.
+const MAX_POPULAR_TRACKS: usize = 4_096;
+
+fn apply_popular_sets(
+    album: &mut Album,
+    ids: &HashSet<String>,
+    keys: &HashSet<(String, String)>,
+) -> bool {
+    let mut changed = false;
+    for tr in &mut album.tracks {
+        if tr.popular {
+            continue;
+        }
+        let id = tr.id.trim();
+        let matched = (!id.is_empty() && ids.contains(id))
+            || (!tr.is_music_video
+                && crate::play_stats::normalized_track_key(&tr.title, &tr.artist)
+                    .is_some_and(|key| keys.contains(&key)));
+        if matched {
+            tr.popular = true;
+            changed = true;
+        }
+    }
+    changed
+}
 
 /// Loading and Ready are kept. Idle and Failed run again the next time the page is opened,
 /// so a dropped connection is not stuck until the process restarts.
@@ -304,35 +329,53 @@ impl Lyra {
 
     pub fn add_track_to_library(&mut self, track: &Track) {
         if !self.track_in_library(track) {
-            self.add_library(track_kind(track), &track.id, Vec::new());
+            self.add_library(
+                track_kind(track),
+                &track.id,
+                Vec::new(),
+                vec![track.clone()],
+            );
         }
     }
 
     pub fn add_album_to_library(&mut self, id: &str) {
-        let tracks = self
+        let (extra, added_tracks) = self
             .albums
             .get(id)
             .and_then(Load::ready)
             .map(|album| {
-                album
+                let extra = album
                     .tracks
                     .iter()
                     .filter(|t| !t.id.trim().is_empty())
                     .map(|t| (track_kind(t), t.id.clone()))
-                    .collect()
+                    .collect();
+                let added_tracks = album
+                    .tracks
+                    .iter()
+                    .filter(|t| !t.id.trim().is_empty())
+                    .cloned()
+                    .collect();
+                (extra, added_tracks)
             })
             .unwrap_or_default();
-        self.add_library(LibraryAdd::Album, id, tracks);
+        self.add_library(LibraryAdd::Album, id, extra, added_tracks);
     }
 
     pub fn add_playlist_to_library(&mut self, id: &str) {
-        self.add_library(LibraryAdd::Playlist, id, Vec::new());
+        self.add_library(LibraryAdd::Playlist, id, Vec::new(), Vec::new());
     }
 
     /// Marks the resource immediately, then posts `POST /v1/me/library`. A failed
     /// call removes only the marks this attempt added. Success reloads Recently
     /// Added and the matching library list.
-    fn add_library(&mut self, kind: LibraryAdd, id: &str, extra: Vec<(LibraryAdd, String)>) {
+    fn add_library(
+        &mut self,
+        kind: LibraryAdd,
+        id: &str,
+        extra: Vec<(LibraryAdd, String)>,
+        added_tracks: Vec<Track>,
+    ) {
         let id = id.trim();
         if id.is_empty() || self.already_in_library(kind, id) {
             return;
@@ -378,11 +421,139 @@ impl Lyra {
                         s.revert_library(&fresh);
                     }
                 } else {
+                    if !added_tracks.is_empty() {
+                        let now = crate::recommend::now_unix_secs();
+                        let mut noted = false;
+                        for tr in &added_tracks {
+                            noted |= s.play_stats.note_added_to_library(tr, now);
+                        }
+                        if noted {
+                            s.persist_play_stats();
+                        }
+                    }
                     s.refresh_library_lists(kind);
                 }
                 true
             },
         );
+    }
+
+    // ── Popular track tracking ───────────────────────────────────────────────
+
+    /// Whether `track` should display the Apple Music-style popular track marker on its album.
+    pub fn is_popular_track(&self, track: &Track) -> bool {
+        if track.popular {
+            return true;
+        }
+        let id = track.id.trim();
+        if !id.is_empty() && self.popular_track_ids.contains(id) {
+            return true;
+        }
+        if !track.is_music_video
+            && let Some(key) = crate::play_stats::normalized_track_key(&track.title, &track.artist)
+            && self.popular_track_keys.contains(&key)
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn record_popular_tracks<'a>(
+        &mut self,
+        tracks: impl IntoIterator<Item = &'a Track>,
+    ) -> bool {
+        let mut added = false;
+        for tr in tracks {
+            let id = tr.id.trim();
+            if !id.is_empty()
+                && self.popular_track_ids.len() < MAX_POPULAR_TRACKS
+                && self.popular_track_ids.insert(id.to_string())
+            {
+                added = true;
+            }
+            if !tr.is_music_video
+                && self.popular_track_keys.len() < MAX_POPULAR_TRACKS
+                && let Some(key) = crate::play_stats::normalized_track_key(&tr.title, &tr.artist)
+                && self.popular_track_keys.insert(key)
+            {
+                added = true;
+            }
+        }
+        added
+    }
+
+    pub(super) fn record_popular_shelves(&mut self, shelves: &[Shelf]) {
+        let mut added = false;
+        for sh in shelves {
+            let is_top_songs =
+                sh.id.starts_with("songs-") || sh.title.to_ascii_lowercase().contains("top song");
+            for item in &sh.items {
+                if let Item::Track(tr) = item
+                    && (is_top_songs || tr.popular)
+                {
+                    added |= self.record_popular_tracks(std::iter::once(tr));
+                }
+            }
+        }
+        if added {
+            self.propagate_popular_to_loaded_albums();
+        }
+    }
+
+    pub(super) fn record_popular_search(&mut self, res: &lyra_core::SearchResults) {
+        let mut added = false;
+        for item in &res.top {
+            match item {
+                Item::Track(tr) => added |= self.record_popular_tracks(std::iter::once(tr)),
+                Item::Artist(a) => added |= self.record_popular_tracks(&a.top_songs),
+                _ => {}
+            }
+        }
+        for tr in &res.songs {
+            if tr.popular {
+                added |= self.record_popular_tracks(std::iter::once(tr));
+            }
+        }
+        for artist in &res.artists {
+            added |= self.record_popular_tracks(&artist.top_songs);
+        }
+        if added {
+            self.propagate_popular_to_loaded_albums();
+        }
+    }
+
+    fn propagate_popular_to_loaded_albums(&mut self) -> bool {
+        let mut changed = false;
+        for load in self.albums.values_mut() {
+            if let Load::Ready(album) = load {
+                changed |=
+                    apply_popular_sets(album, &self.popular_track_ids, &self.popular_track_keys);
+            }
+        }
+        changed
+    }
+
+    fn seed_play_stats_from_shelves(&mut self, shelves: &[Shelf]) {
+        let mut recent_tracks = Vec::new();
+        for sh in shelves {
+            let is_recent = sh.id == "recently-played"
+                || sh.id == "recent"
+                || sh.title.eq_ignore_ascii_case("recently played");
+            if !is_recent {
+                continue;
+            }
+            for item in &sh.items {
+                if let Item::Track(tr) = item {
+                    recent_tracks.push(tr.clone());
+                }
+            }
+        }
+        if !recent_tracks.is_empty() {
+            let now = crate::recommend::now_unix_secs();
+            if self.play_stats.seed_recently_played(&recent_tracks, now) {
+                self.persist_play_stats();
+            }
+        }
     }
 
     fn already_in_library(&self, kind: LibraryAdd, id: &str) -> bool {
@@ -480,10 +651,12 @@ impl Lyra {
         if epoch != self.catalog_gen || request != self.home_request {
             return false;
         }
-        if let Ok(shelves) = &r
-            && (self.sync || self.page == Page::Home)
-        {
-            self.want_shelf_art(shelves);
+        if let Ok(shelves) = &r {
+            self.record_popular_shelves(shelves);
+            self.seed_play_stats_from_shelves(shelves);
+            if self.sync || self.page == Page::Home {
+                self.want_shelf_art(shelves);
+            }
         }
         let success = r.is_ok();
         let next = self.catalog_load(r);
@@ -540,6 +713,7 @@ impl Lyra {
             |s| &mut s.browse,
             |be| be.catalog.browse(),
             |s, page| {
+                s.record_popular_shelves(&page.charts);
                 s.want_shelf_art(&page.charts);
                 if !matches!(s.genres, Load::Ready(_)) {
                     s.genres = Load::Ready(page.genres.clone());
@@ -619,7 +793,10 @@ impl Lyra {
             id,
             page_slot!(genre_pages, genres),
             |be, k| be.catalog.genre(k),
-            |s, _, detail| s.want_shelf_art(&detail.shelves),
+            |s, _, detail| {
+                s.record_popular_shelves(&detail.shelves);
+                s.want_shelf_art(&detail.shelves);
+            },
             |_| {},
         );
     }
@@ -636,6 +813,45 @@ impl Lyra {
     }
 
     fn on_album_ready(&mut self, _: &str, a: &mut Album) {
+        self.record_popular_tracks(a.tracks.iter().filter(|t| t.popular));
+        apply_popular_sets(a, &self.popular_track_ids, &self.popular_track_keys);
+        if !a.tracks.is_empty()
+            && !a.tracks.iter().any(|t| t.popular)
+            && let Some(artist_id) = a
+                .artist_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && !id.starts_with("r."))
+        {
+            if let Some(cached) = self.artists.get(artist_id).and_then(Load::ready) {
+                let top_songs = cached.top_songs.clone();
+                self.record_popular_tracks(&top_songs);
+                apply_popular_sets(a, &self.popular_track_ids, &self.popular_track_keys);
+            } else if !self.offline_mode
+                && !self.popular_artists_fetched.contains(artist_id)
+                && (self.sync || self.handle.is_some())
+            {
+                let aid = artist_id.to_string();
+                let epoch = self.catalog_gen;
+                self.popular_artists_fetched.insert(aid.clone());
+                self.spawn(
+                    "album popular tracks",
+                    move |be| be.catalog.artist(&aid),
+                    move |s, res| {
+                        if epoch != s.catalog_gen {
+                            return false;
+                        }
+                        if let Ok(artist) = res {
+                            let added = s.record_popular_tracks(&artist.top_songs);
+                            let updated = s.propagate_popular_to_loaded_albums();
+                            return added || updated;
+                        }
+                        false
+                    },
+                );
+                apply_popular_sets(a, &self.popular_track_ids, &self.popular_track_keys);
+            }
+        }
         self.want_art(a.artwork.as_ref(), crate::art::LARGE);
         self.want_arts(
             a.more_by
@@ -685,6 +901,10 @@ impl Lyra {
             page_slot!(artists, artists),
             |be, k| be.catalog.artist(k),
             |s, _, a| {
+                s.popular_artists_fetched.insert(a.id.clone());
+                if s.record_popular_tracks(&a.top_songs) {
+                    s.propagate_popular_to_loaded_albums();
+                }
                 s.want_art(a.banner.as_ref().or(a.artwork.as_ref()), crate::art::LARGE);
                 s.want_art(a.artwork.as_ref(), crate::art::LARGE);
                 let arts = a
@@ -923,6 +1143,19 @@ impl Lyra {
                     );
                 }
                 if let Some(heavy) = heavy {
+                    let heavy_tracks: Vec<Track> = heavy
+                        .iter()
+                        .filter_map(|it| match it {
+                            Item::Track(tr) => Some(tr.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !heavy_tracks.is_empty()
+                        && s.play_stats
+                            .seed_recently_played(&heavy_tracks, crate::recommend::now_unix_secs())
+                    {
+                        s.persist_play_stats();
+                    }
                     if on_page {
                         s.want_arts(heavy.iter().map(Item::artwork), crate::art::SMALL, 16);
                     }
@@ -1411,5 +1644,88 @@ mod tests {
         assert!(app.albums.contains_key("back"), "back stack evicted");
         assert!(app.albums.len() <= PAGE_CACHE + 2);
         assert!(!app.albums.contains_key("old-0"));
+    }
+
+    #[test]
+    fn library_adds_mark_unplayed_and_home_recently_played_seeds_play_stats() {
+        let mut app = player();
+        app.load_album("album-3");
+        let track = app
+            .albums
+            .get("album-3")
+            .and_then(Load::ready)
+            .unwrap()
+            .tracks[0]
+            .clone();
+        assert!(!app.play_stats.is_unplayed(&track));
+
+        // Adding the album marks its tracks as added in play_stats -> unplayed.
+        app.add_album_to_library("album-3");
+        assert!(app.play_stats.is_unplayed(&track));
+
+        // Failed add does not record unplayed.
+        let fail = Track {
+            id: "fail-library".into(),
+            title: "Fail".into(),
+            artist: "Nobody".into(),
+            ..Track::default()
+        };
+        app.add_track_to_library(&fail);
+        assert!(!app.play_stats.is_unplayed(&fail));
+
+        // Recently Played shelf on Home seeds play_stats so synced plays clear unplayed dot.
+        let req = app.home_request;
+        assert!(app.finish_home(
+            app.catalog_gen,
+            req,
+            Ok(vec![Shelf {
+                id: "recently-played".into(),
+                title: "Recently Played".into(),
+                items: vec![Item::Track(track.clone())],
+            }]),
+        ));
+        assert!(!app.play_stats.is_unplayed(&track));
+        assert_eq!(app.play_stats.play_count(&track), 1);
+    }
+
+    #[test]
+    fn album_without_popular_flags_enriches_from_artist_top_songs_and_charts() {
+        let mut app = player();
+        let mut unflagged = lyra_core::mock::album(0);
+        for tr in &mut unflagged.tracks {
+            tr.popular = false;
+        }
+        assert!(app.finish_album(app.catalog_gen, "album-0".into(), Ok(unflagged)));
+        let ready = app.albums.get("album-0").and_then(Load::ready).unwrap();
+        assert_eq!(
+            ready
+                .tracks
+                .iter()
+                .filter(|t| app.is_popular_track(t))
+                .count(),
+            3,
+            "missing popular flags should be enriched from artist top songs"
+        );
+
+        // Chart shelves also populate popular_track_ids / popular_track_keys.
+        let chart_song = Track {
+            id: "chart-hit-99".into(),
+            title: "Chart Hit".into(),
+            artist: "Chart Artist".into(),
+            ..Track::default()
+        };
+        app.record_popular_shelves(&[Shelf {
+            id: "songs-most-played".into(),
+            title: "Top Songs".into(),
+            items: vec![Item::Track(chart_song.clone())],
+        }]);
+        assert!(app.is_popular_track(&chart_song));
+        let library_edition = Track {
+            id: "i.otherCopy".into(),
+            title: "Chart Hit (Deluxe Edition)".into(),
+            artist: "Chart Artist".into(),
+            ..Track::default()
+        };
+        assert!(app.is_popular_track(&library_edition));
     }
 }

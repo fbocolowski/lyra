@@ -182,6 +182,7 @@ impl Lyra {
         }
         match r {
             Ok(res) => {
+                self.record_popular_search(&res);
                 let arts = res
                     .top
                     .iter()

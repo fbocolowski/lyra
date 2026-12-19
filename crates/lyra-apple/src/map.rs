@@ -300,6 +300,7 @@ pub(crate) fn into_artist(res: RawResource) -> Option<Artist> {
                 .filter_map(|t| into_track_in(t, inherited))
                 .map(|mut t| {
                     t.source = Some(lyra_core::PlaySource::Artist);
+                    t.popular = true;
                     t
                 })
                 .collect()
@@ -331,16 +332,39 @@ pub(crate) fn into_artist(res: RawResource) -> Option<Artist> {
     Some(artist)
 }
 
-/// Lightweight artist-albums mapper for "More by {Artist}", skipping bio, top songs, and views.
-pub(crate) fn into_artist_albums_only(res: RawResource) -> Option<Vec<Album>> {
+/// Lightweight artist mapper for album pages ("More by {Artist}" + popular-track matching),
+/// skipping bio, editorial notes, and unrelated views.
+pub(crate) fn into_artist_albums_and_top_songs(
+    res: RawResource,
+) -> Option<(Vec<Album>, Vec<Track>)> {
     let id = res.id?;
     let name = res.attributes.and_then(|a| a.name).unwrap_or_default();
     let rel_albums = res.relationships.map(|r| r.albums.data).unwrap_or_default();
-    let (featured, full) = match res.views {
-        Some(v) => (Some(v.featured_albums.data), Some(v.full_albums.data)),
-        None => (None, None),
+    let inherited = Inherited {
+        artist: &name,
+        artist_id: &id,
+        ..Inherited::default()
     };
-    Some(select_artist_albums(rel_albums, featured, full, &name, &id))
+    let (featured, full, top_songs) = match res.views {
+        Some(v) => {
+            let v = *v;
+            let top = v
+                .top_songs
+                .data
+                .into_iter()
+                .filter_map(|t| into_track_in(t, inherited))
+                .map(|mut t| {
+                    t.source = Some(lyra_core::PlaySource::Artist);
+                    t.popular = true;
+                    t
+                })
+                .collect();
+            (Some(v.featured_albums.data), Some(v.full_albums.data), top)
+        }
+        None => (None, None, Vec::new()),
+    };
+    let albums = select_artist_albums(rel_albums, featured, full, &name, &id);
+    Some((albums, top_songs))
 }
 
 pub(crate) fn into_track(res: RawResource) -> Option<Track> {
@@ -421,6 +445,7 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         release_date,
         isrc: attrs.isrc.take(),
         in_library,
+        popular: attrs.is_popular,
     })
 }
 
@@ -1047,6 +1072,177 @@ pub(crate) fn inherit_album(
         if track.release_date.is_none() {
             track.release_date = release_date.map(str::to_string);
             track.availability = availability(track.playable(), release_date);
+        }
+    }
+}
+
+const POPULAR_EDITION_KEYWORDS: &[&str] = &[
+    "deluxe",
+    "remaster",
+    "single",
+    "bonus",
+    "explicit",
+    "clean",
+    "edition",
+    "anniversary",
+    "expanded",
+    "radio edit",
+    "album version",
+    "mono",
+    "stereo",
+    "feat.",
+    "feat ",
+    "ft.",
+    "ft ",
+    "featuring",
+    "digital",
+    "standard",
+    "original",
+    "mastered",
+];
+
+const POPULAR_DASH_KEYWORDS: &[&str] = &[
+    "single",
+    "ep",
+    "deluxe",
+    "remaster",
+    "bonus",
+    "radio edit",
+    "album version",
+    "explicit",
+    "clean",
+    "edition",
+    "anniversary",
+    "expanded",
+    "mono",
+    "stereo",
+];
+
+fn collapse_alnum(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if matches!(ch, '\'' | '\u{2019}' | '\u{2018}' | '`') {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_popular_edition_groups(lower: &str) -> String {
+    let mut out = String::with_capacity(lower.len());
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let close = match bytes[i] {
+            b'(' => Some(b')'),
+            b'[' => Some(b']'),
+            _ => None,
+        };
+        if let Some(close_byte) = close
+            && let Some(rel_end) = lower[i + 1..].find(close_byte as char)
+        {
+            let inner = &lower[i + 1..i + 1 + rel_end];
+            if POPULAR_EDITION_KEYWORDS.iter().any(|kw| inner.contains(kw)) {
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        let ch = lower[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_popular_title(title: &str) -> String {
+    let lower = normalize_display(title).to_lowercase();
+    let stripped = strip_popular_edition_groups(&lower);
+    let mut trimmed = stripped.trim();
+    for sep in [" - ", " — ", " – "] {
+        if let Some((head, tail)) = trimmed.rsplit_once(sep)
+            && !head.trim().is_empty()
+            && POPULAR_DASH_KEYWORDS.iter().any(|kw| tail.contains(kw))
+        {
+            trimmed = head;
+            break;
+        }
+    }
+    collapse_alnum(trimmed)
+}
+
+fn normalize_popular_artist(artist: &str) -> String {
+    let lower = normalize_display(artist).to_lowercase();
+    let mut primary = lower.as_str();
+    for marker in [
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " (feat.",
+        " (ft.",
+        " [feat.",
+        " [ft.",
+    ] {
+        if let Some((head, _)) = primary.split_once(marker)
+            && !head.trim().is_empty()
+        {
+            primary = head;
+        }
+    }
+    collapse_alnum(&primary.replace('&', " and "))
+}
+
+fn normalized_popular_key(title: &str, artist: &str) -> Option<(String, String)> {
+    let t = normalize_popular_title(title);
+    let a = normalize_popular_artist(artist);
+    (!t.is_empty() && !a.is_empty()).then_some((t, a))
+}
+
+/// Marks tracks on `album` that appear in `top_songs` as `popular = true`, matching by
+/// catalog track ID or normalized `(title, artist)`. Existing `popular = true` flags are
+/// preserved, and non-matching tracks are left unchanged.
+pub fn mark_popular_tracks(album: &mut Album, top_songs: &[Track]) {
+    if top_songs.is_empty() || album.tracks.is_empty() {
+        return;
+    }
+    let mut ids: HashSet<&str> = HashSet::with_capacity(top_songs.len());
+    let mut keys: HashSet<(String, String)> = HashSet::with_capacity(top_songs.len());
+    for song in top_songs {
+        let id = song.id.trim();
+        if !id.is_empty() {
+            ids.insert(id);
+        }
+        if !song.is_music_video
+            && let Some(key) = normalized_popular_key(&song.title, &song.artist)
+        {
+            keys.insert(key);
+        }
+    }
+    for track in &mut album.tracks {
+        if track.popular {
+            continue;
+        }
+        let id = track.id.trim();
+        if (!id.is_empty() && ids.contains(id))
+            || (!track.is_music_video
+                && normalized_popular_key(&track.title, &track.artist)
+                    .is_some_and(|key| keys.contains(&key)))
+        {
+            track.popular = true;
         }
     }
 }
@@ -1703,5 +1899,84 @@ mod tests {
         let artist = map_artist_resource(&artist_json).expect("artist");
         assert_eq!(artist.top_songs.len(), 1);
         assert_eq!(artist.top_songs[0].artist_id.as_deref(), Some("998877"));
+        assert!(artist.top_songs[0].popular);
+    }
+
+    #[test]
+    fn mark_popular_tracks_matches_by_id_and_normalized_title_artist() {
+        let mut album = album_from_response(&load("album_views.json")).expect("album");
+        album.tracks.push(Track {
+            id: "697199999".into(),
+            title: "Aerodynamic".into(),
+            artist: "Daft Punk".into(),
+            ..Track::default()
+        });
+        album.tracks.push(Track {
+            id: "697199998".into(),
+            title: "Harder, Better, Faster, Stronger (2021 Remaster)".into(),
+            artist: "Daft Punk".into(),
+            ..Track::default()
+        });
+        album.tracks.push(Track {
+            id: "697199997".into(),
+            title: "One More Time".into(),
+            artist: "Daft Punk".into(),
+            is_music_video: true,
+            ..Track::default()
+        });
+
+        let artist_val = load("artist_views.json");
+        let artist = map_artist_resource(artist_val.pointer("/data/0").unwrap()).expect("artist");
+        let mut top_songs = artist.top_songs;
+        top_songs.push(Track {
+            id: "different-single-id".into(),
+            title: "Harder Better Faster Stronger - Single".into(),
+            artist: "Daft Punk feat. Robot".into(),
+            ..Track::default()
+        });
+
+        mark_popular_tracks(&mut album, &top_songs);
+        assert!(album.tracks[0].popular, "One More Time matched by ID");
+        assert!(album.tracks[1].popular, "Digital Love matched by ID");
+        assert!(
+            !album.tracks[2].popular,
+            "Aerodynamic is not in top_songs and must stay non-popular"
+        );
+        assert!(
+            album.tracks[3].popular,
+            "Harder Better Faster Stronger matched by normalized (title, artist)"
+        );
+        assert!(
+            !album.tracks[4].popular,
+            "music video with different ID must not match song by title/artist"
+        );
+    }
+
+    #[test]
+    fn track_preserves_popularity_attribute_hint() {
+        let track = map_track(&serde_json::json!({
+            "id": "101",
+            "type": "songs",
+            "attributes": {
+                "name": "Star Track",
+                "artistName": "Artist",
+                "isPopular": true,
+                "playParams": { "id": "101", "kind": "song" }
+            }
+        }))
+        .unwrap();
+        assert!(track.popular);
+
+        let plain = map_track(&serde_json::json!({
+            "id": "102",
+            "type": "songs",
+            "attributes": {
+                "name": "Deep Cut",
+                "artistName": "Artist",
+                "playParams": { "id": "102", "kind": "song" }
+            }
+        }))
+        .unwrap();
+        assert!(!plain.popular);
     }
 }

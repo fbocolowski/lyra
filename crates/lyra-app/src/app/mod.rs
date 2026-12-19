@@ -260,6 +260,13 @@ pub struct Lyra {
     pub listening_history: bool,
     pub lastfm: LastFmState,
     play_tracker: lyra_core::play::PlayTracker,
+    pub play_stats: crate::play_stats::PlayStats,
+    /// Catalog track IDs known to be popular (from artist top songs and top-songs charts).
+    pub(super) popular_track_ids: HashSet<String>,
+    /// Normalized `(title, artist)` keys of known popular tracks for cross-edition matching.
+    pub(super) popular_track_keys: HashSet<(String, String)>,
+    /// Artist IDs whose popular tracks have already been loaded or requested.
+    pub(super) popular_artists_fetched: HashSet<String>,
     #[cfg(feature = "real")]
     history: Option<lyra_apple::activity::History>,
     home_request: u64,
@@ -403,6 +410,11 @@ impl Lyra {
         } else {
             crate::recommend::Recommender::load_default()
         };
+        let play_stats = if be.mock || rune::is_headless() {
+            crate::play_stats::PlayStats::in_memory()
+        } else {
+            crate::play_stats::PlayStats::load_default()
+        };
         let transition_mode = saved.transition_mode.normalized();
         let loudness_norm = saved.loudness_norm.normalized();
         let sing_along = saved.sing_along.normalized();
@@ -431,6 +443,10 @@ impl Lyra {
             listening_history: saved.listening_history,
             lastfm: LastFmState::new(saved.scrobble_enabled),
             play_tracker: Default::default(),
+            play_stats,
+            popular_track_ids: HashSet::new(),
+            popular_track_keys: HashSet::new(),
+            popular_artists_fetched: HashSet::new(),
             #[cfg(feature = "real")]
             history: be.history(),
             home_request: 0,
@@ -805,6 +821,7 @@ impl Lyra {
         self.restore_account();
         self.boot_scrobble();
         self.boot_updates();
+        self.persist_play_stats();
     }
 
     // ── Navigation ──────────────────────────────────────────────────────────

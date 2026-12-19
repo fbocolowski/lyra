@@ -778,6 +778,28 @@ pub(super) fn album_col_width(w: f32) -> Option<f32> {
     (w >= 660.0).then(|| (w * 0.28).clamp(150.0, 220.0))
 }
 
+fn popular_star_gutter(tr: &Track, popular: bool, t: Theme) -> El {
+    if popular {
+        el().key(format!("popular-{}", tr.id))
+            .size(12.0, 12.0)
+            .center()
+            .role("status")
+            .label("Popular")
+            .child(ic(&icons::STAR, 10.0, t.text3))
+    } else {
+        el().size(12.0, 12.0).a11y_hidden()
+    }
+}
+
+fn unplayed_dot(tr: &Track, t: Theme) -> El {
+    el().key(format!("unplayed-{}", tr.id))
+        .size(5.0, 5.0)
+        .radius(2.5)
+        .fill(t.accent)
+        .role("status")
+        .label("Unplayed")
+}
+
 /// One track row: number (or accent bars while playing; play glyph on hover), title,
 /// optional thumbnail/artist/album, hover "…" menu button and right-aligned duration.
 #[allow(clippy::too_many_arguments)]
@@ -795,6 +817,9 @@ pub(crate) fn song_row(
     let playable = tr.playable();
     let current = playable && s.now.as_ref().is_some_and(|n| n.id == tr.id);
     let playing = current && s.is_playing();
+    let is_album_row = !with_thumb && in_playlist.is_none();
+    let is_popular = is_album_row && s.is_popular_track(tr);
+    let is_unplayed = playable && !current && s.play_stats.is_unplayed(tr);
     let row_h = if with_thumb { 48.0 } else { 42.0 };
     let active_fill = if t.dark {
         Color::WHITE.alpha(0.075)
@@ -804,30 +829,42 @@ pub(crate) fn song_row(
 
     let lead: Option<El> = if !show_number {
         None
-    } else if current {
-        Some(
-            el().w(28.0)
-                .center()
-                .child(kit::equalizer("eq", playing, t.accent)),
-        )
     } else {
-        let num = if with_thumb {
-            i + 1
+        let num_w = if is_album_row { 24.0 } else { 28.0 };
+        let cell = if current {
+            el().w(num_w)
+                .center()
+                .child(kit::equalizer("eq", playing, t.accent))
         } else {
-            tr.track_number.map_or(i + 1, |n| n as usize)
+            let num = if with_thumb {
+                i + 1
+            } else {
+                tr.track_number.map_or(i + 1, |n| n as usize)
+            };
+            let number = text(format!("{num}")).font(theme::NUM).color(t.text3);
+            let slot = el().w(num_w).h(20.0).center();
+            if playable {
+                slot.child(number.group_opacity(1.0, 0.0)).child(
+                    pin_fill(el()).center().group_opacity(0.0, 1.0).child(ic(
+                        &icons::PLAY,
+                        12.5,
+                        t.accent_text,
+                    )),
+                )
+            } else {
+                slot.child(number)
+            }
         };
-        let number = text(format!("{num}")).font(theme::NUM).color(t.text3);
-        let slot = el().w(28.0).h(20.0).center();
-        Some(if playable {
-            slot.child(number.group_opacity(1.0, 0.0)).child(
-                pin_fill(el()).center().group_opacity(0.0, 1.0).child(ic(
-                    &icons::PLAY,
-                    12.5,
-                    t.accent_text,
-                )),
-            )
+        Some(if is_album_row {
+            row()
+                .w(38.0)
+                .h(20.0)
+                .center_y()
+                .gap(2.0)
+                .child(popular_star_gutter(tr, is_popular, t))
+                .child(cell)
         } else {
-            slot.child(number)
+            cell
         })
     };
 
@@ -847,7 +884,8 @@ pub(crate) fn song_row(
     .child_opt(
         tr.is_music_video
             .then(|| text("Video").font(theme::SMALL).color(t.text3)),
-    );
+    )
+    .child_opt(is_unplayed.then(|| unplayed_dot(tr, t)));
 
     let more_key: Rc<str> = Rc::from(format!("more-{}-{}-{i}", in_playlist.unwrap_or("x"), tr.id));
     let target = Rc::new(MenuTarget::Track {
@@ -1634,5 +1672,166 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.state.now.is_none(), "clicking album should not play");
         assert_eq!(rt.state.page, Page::Album("album-0".into()));
+    }
+
+    #[test]
+    fn album_page_renders_popular_markers_only_for_popular_tracks_and_keeps_alignment() {
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        let tracks = vec![
+            Track {
+                id: "pop-1".into(),
+                title: "Hit Single".into(),
+                artist: "Neon Tides".into(),
+                duration_ms: 210_000,
+                track_number: Some(1),
+                popular: true,
+                ..Default::default()
+            },
+            Track {
+                id: "deep-2".into(),
+                title: "Album Cut".into(),
+                artist: "Neon Tides".into(),
+                duration_ms: 195_000,
+                track_number: Some(2),
+                popular: false,
+                ..Default::default()
+            },
+        ];
+        app.albums.insert(
+            "alb-pop".into(),
+            Load::Ready(Album {
+                id: "alb-pop".into(),
+                title: "Test LP".into(),
+                artist: "Neon Tides".into(),
+                tracks,
+                ..Default::default()
+            }),
+        );
+        app.page = Page::Album("alb-pop".into());
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        let star = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("popular-pop-1"))
+            .expect("popular track must render popular-* marker");
+        assert_eq!(star.label.as_deref(), Some("Popular"));
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("popular-deep-2")),
+            "non-popular track must not render popular-* marker"
+        );
+
+        let title_x = |txt: &str| {
+            elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(txt))
+                .expect("title text")
+                .rect[0]
+        };
+        assert_eq!(
+            title_x("Hit Single"),
+            title_x("Album Cut"),
+            "popular star gutter must keep track titles aligned"
+        );
+    }
+
+    #[test]
+    fn track_rows_render_unplayed_dot_until_played() {
+        use std::time::{Duration, Instant};
+
+        use lyra_core::{PlayerState, PlayerStatus};
+        use rune::{Env, Runtime};
+
+        let baseline = crate::play_stats::parse_iso8601_unix("2026-06-01T00:00:00Z").unwrap();
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.play_stats = crate::play_stats::PlayStats::in_memory_at(baseline);
+        app.boot();
+
+        let unplayed = Track {
+            id: "lib-fresh".into(),
+            title: "Fresh Addition".into(),
+            artist: "Neon Tides".into(),
+            album: "Midnight Arcade".into(),
+            duration_ms: 180_000,
+            in_library: true,
+            date_added: Some("2026-06-10T12:00:00Z".into()),
+            ..Default::default()
+        };
+        let pre_existing = Track {
+            id: "lib-old".into(),
+            title: "Old Library Song".into(),
+            artist: "Neon Tides".into(),
+            album: "Midnight Arcade".into(),
+            duration_ms: 180_000,
+            in_library: true,
+            date_added: Some("2024-03-01T12:00:00Z".into()),
+            ..Default::default()
+        };
+        app.lib_songs = Load::Ready(vec![unplayed.clone(), pre_existing.clone()]);
+        app.page = Page::Library(crate::app::LibTab::Songs);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        assert!(
+            rt.find("unplayed-lib-fresh").is_some(),
+            "newly added unplayed library track must render unplayed-* dot"
+        );
+        assert!(
+            rt.find("unplayed-lib-old").is_none(),
+            "pre-baseline library track must not render unplayed-* dot"
+        );
+
+        // Clicking the track starts playback, immediately hiding the unplayed dot while active.
+        rt.click("row-lib-fresh-0");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.now.as_ref().map(|t| t.id.as_str()),
+            Some("lib-fresh")
+        );
+        assert!(
+            rt.find("unplayed-lib-fresh").is_none(),
+            "unplayed-* dot must hide while the track is playing"
+        );
+
+        // Playing the track for 30s triggers PlaySink (HistoryDue) and clears the dot permanently.
+        let base = Instant::now();
+        let unix_ms = (baseline + 900_000) * 1_000;
+        let st0 = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_secs(0),
+            duration: Duration::from_secs(180),
+            ..Default::default()
+        };
+        let st30 = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_secs(30),
+            duration: Duration::from_secs(180),
+            ..Default::default()
+        };
+        rt.state.tick_play_sinks_at(&st0, base, unix_ms);
+        assert!(rt.state.tick_play_sinks_at(
+            &st30,
+            base + Duration::from_secs(30),
+            unix_ms + 30_000,
+        ));
+        // Switch away so the track is no longer currently playing; dot must stay gone!
+        rt.state.now = None;
+        rt.invalidate();
+        rt.frame(0.2);
+
+        assert!(
+            rt.find("unplayed-lib-fresh").is_none(),
+            "unplayed-* dot must disappear once track has been played"
+        );
     }
 }

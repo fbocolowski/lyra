@@ -37,9 +37,27 @@ impl Lyra {
         }
     }
 
+    pub(super) fn persist_play_stats(&mut self) {
+        if self.sync {
+            return;
+        }
+        if let Some((path, store, epoch)) = self.play_stats.take_background_save() {
+            let _ = rune::task::spawn("save play stats", move || {
+                crate::play_stats::write_background_snapshot(&path, &store, epoch);
+            });
+        }
+    }
+
+    pub(super) fn flush_play_stats(&mut self) {
+        if !self.sync {
+            self.play_stats.flush();
+        }
+    }
+
     pub(crate) fn close_history(&mut self) {
         self.flush_prefs();
         self.flush_recommender();
+        self.flush_play_stats();
         self.finish_history(EndReason::Exit);
         #[cfg(feature = "real")]
         if let Some(history) = self.history.take() {
@@ -66,7 +84,7 @@ impl Lyra {
     }
 
     #[cfg(test)]
-    pub(super) fn tick_play_sinks_at(
+    pub(crate) fn tick_play_sinks_at(
         &mut self,
         st: &PlayerStatus,
         now: std::time::Instant,
@@ -85,51 +103,42 @@ impl Lyra {
         };
         let want_history = self.wants_history_sink();
         let want_scrobble = self.lastfm.is_active();
-        if !want_history && !want_scrobble {
-            return false;
-        }
         let queued_before = self
             .lastfm
             .scrobbler
             .as_ref()
             .map_or(0, lyra_scrobble::Scrobbler::queued_count);
+        let stats_rev_before = self.play_stats.revision();
+        let mut sinks: Vec<&mut dyn lyra_core::play::PlaySink> = Vec::with_capacity(3);
+        sinks.push(&mut self.play_stats);
         #[cfg(feature = "real")]
-        let history_sink: Option<&mut dyn lyra_core::play::PlaySink> = if want_history {
-            self.history
-                .as_mut()
-                .map(|h| h as &mut dyn lyra_core::play::PlaySink)
-        } else {
-            None
-        };
+        if want_history && let Some(history) = self.history.as_mut() {
+            sinks.push(history);
+        }
         #[cfg(not(feature = "real"))]
-        let history_sink: Option<&mut dyn lyra_core::play::PlaySink> = None;
-        let scrobbler_sink = if want_scrobble {
-            self.lastfm.scrobbler.as_mut()
-        } else {
-            None
-        };
-        dispatch_play_sinks(
-            &mut self.play_tracker,
-            track,
-            st,
-            timing,
-            history_sink,
-            scrobbler_sink,
-        );
+        let _ = want_history;
+        if want_scrobble && let Some(scrobbler) = self.lastfm.scrobbler.as_mut() {
+            sinks.push(scrobbler);
+        }
+        dispatch_play_sinks_slice(&mut self.play_tracker, track, st, timing, &mut sinks);
+        let mut changed = false;
+        if self.play_stats.revision() != stats_rev_before {
+            self.persist_play_stats();
+            changed = true;
+        }
         if want_scrobble {
             let queued_after = self
                 .lastfm
                 .scrobbler
                 .as_ref()
                 .map_or(0, lyra_scrobble::Scrobbler::queued_count);
-            let changed = queued_after != self.lastfm.queued_count;
+            changed |= queued_after != self.lastfm.queued_count;
             self.lastfm.queued_count = queued_after;
             if queued_after > queued_before {
                 self.lastfm_flush(false);
             }
-            return changed;
         }
-        false
+        changed
     }
 
     // ── Playback ────────────────────────────────────────────────────────────
@@ -1143,8 +1152,34 @@ impl Lyra {
     }
 }
 
+/// Dispatches accepted playback polls to every active [`lyra_core::play::PlaySink`]
+/// from a single shared timeline.
+pub(super) fn dispatch_play_sinks_slice(
+    tracker: &mut lyra_core::play::PlayTracker,
+    track: &Track,
+    st: &PlayerStatus,
+    timing: Option<(std::time::Instant, u64)>,
+    sinks: &mut [&mut dyn lyra_core::play::PlaySink],
+) {
+    if sinks.is_empty() {
+        return;
+    }
+    match timing {
+        None => tracker.tick(track, st, sinks),
+        Some((now, at_ms)) => {
+            let events = tracker.observe(track, st, now, at_ms);
+            if !events.is_empty() {
+                for sink in sinks {
+                    sink.on_play_events(track, st, at_ms, &events);
+                }
+            }
+        }
+    }
+}
+
 /// Dispatches accepted playback polls to whichever sinks are currently active
 /// (Apple listening history, Last.fm scrobbler, or both) from a single shared timeline.
+#[cfg(test)]
 pub(super) fn dispatch_play_sinks(
     tracker: &mut lyra_core::play::PlayTracker,
     track: &Track,
@@ -1160,20 +1195,7 @@ pub(super) fn dispatch_play_sinks(
     if let Some(sink) = scrobbler {
         sinks.push(sink);
     }
-    if sinks.is_empty() {
-        return;
-    }
-    match timing {
-        None => tracker.tick(track, st, &mut sinks),
-        Some((now, at_ms)) => {
-            let events = tracker.observe(track, st, now, at_ms);
-            if !events.is_empty() {
-                for sink in sinks {
-                    sink.on_play_events(track, st, at_ms, &events);
-                }
-            }
-        }
-    }
+    dispatch_play_sinks_slice(tracker, track, st, timing, &mut sinks);
 }
 
 #[cfg(test)]
@@ -1856,5 +1878,38 @@ mod tests {
         assert!(app.on_status(app.play_seq, Ok(ended(210_000))));
         assert_eq!(app.now.as_ref().unwrap().id, "c");
         assert_eq!(spy.play_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn play_stats_sink_records_plays_even_when_history_and_lastfm_are_disabled() {
+        let mut app = player();
+        app.listening_history = false;
+        app.lastfm.enabled = false;
+        let track = Track {
+            id: "local-track-1".into(),
+            title: "Signal".into(),
+            artist: "Neon Tides".into(),
+            duration_ms: 180_000,
+            in_library: true,
+            ..Track::default()
+        };
+        let baseline = app.play_stats.baseline_unix();
+        app.play_stats.note_added_to_library(&track, baseline + 10);
+        assert!(app.play_stats.is_unplayed(&track));
+        app.now = Some(track.clone());
+
+        let base = std::time::Instant::now();
+        let unix_ms = (baseline + 60) * 1_000;
+        let st = |secs| PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_secs(secs),
+            duration: Duration::from_secs(180),
+            ..Default::default()
+        };
+        assert!(!app.tick_play_sinks_at(&st(0), base, unix_ms));
+        assert!(app.play_stats.is_unplayed(&track));
+        assert!(app.tick_play_sinks_at(&st(30), base + Duration::from_secs(30), unix_ms + 30_000,));
+        assert!(!app.play_stats.is_unplayed(&track));
+        assert_eq!(app.play_stats.play_count(&track), 1);
     }
 }

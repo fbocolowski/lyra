@@ -789,6 +789,9 @@ impl Lyra {
         self.favorites.clear();
         self.favorite_gen.clear();
         self.library_added.clear();
+        self.popular_track_ids.clear();
+        self.popular_track_keys.clear();
+        self.popular_artists_fetched.clear();
         self.library_epoch = self.library_epoch.wrapping_add(1);
         self.results = Load::Idle;
         self.results_for.clear();

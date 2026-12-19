@@ -13,6 +13,7 @@ mod icons;
 mod keep_awake;
 mod keys;
 mod notify;
+mod play_stats;
 mod progress;
 mod queue;
 mod recommend;

@@ -201,13 +201,19 @@ struct Timed<K, V> {
 
 type CachedRecommendations = Timed<(String, String), Arc<[serde_json::Value]>>;
 
+#[derive(Clone, Default)]
+struct ArtistContext {
+    albums: Vec<Album>,
+    top_songs: Vec<Track>,
+}
+
 #[derive(Default)]
 struct CatalogCache {
     genres: Option<Timed<(String, String), Vec<Genre>>>,
     station_genres: Option<Timed<String, Vec<StationGenre>>>,
     recommendations_epoch: u64,
     recommendations: Option<CachedRecommendations>,
-    artist_albums: Vec<Timed<(String, String), Vec<Album>>>,
+    artist_context: Vec<Timed<(String, String), ArtistContext>>,
     lyrics: Vec<Timed<(String, String), Lyrics>>,
 }
 
@@ -221,7 +227,7 @@ impl CatalogCache {
         self.genres = None;
         self.station_genres = None;
         self.invalidate_recommendations();
-        self.artist_albums.clear();
+        self.artist_context.clear();
         self.lyrics.clear();
     }
 }
@@ -620,21 +626,30 @@ impl AppleMusic {
         });
     }
 
-    fn cached_artist_albums(&self, sf: &str, artist_id: &str) -> Option<Vec<Album>> {
+    fn cached_artist_context(&self, sf: &str, artist_id: &str) -> Option<ArtistContext> {
         lru_get(
-            &mut lock(&self.inner.cache).artist_albums,
+            &mut lock(&self.inner.cache).artist_context,
             sf,
             artist_id,
             ARTIST_ALBUMS_TTL,
         )
     }
 
-    fn cache_artist_albums(&self, sf: &str, artist_id: &str, albums: &[Album]) {
+    fn cache_artist_context(
+        &self,
+        sf: &str,
+        artist_id: &str,
+        albums: &[Album],
+        top_songs: &[Track],
+    ) {
         lru_put(
-            &mut lock(&self.inner.cache).artist_albums,
+            &mut lock(&self.inner.cache).artist_context,
             sf,
             artist_id,
-            albums.to_vec(),
+            ArtistContext {
+                albums: albums.to_vec(),
+                top_songs: top_songs.to_vec(),
+            },
             ARTIST_ALBUMS_CAP,
         );
     }
@@ -1112,7 +1127,14 @@ impl AppleMusic {
         }
     }
 
-    fn more_by(&self, sf: &str, artist_id: &str, album_id: &str) -> Vec<Album> {
+    /// Fetches (or reuses cached) "More by {Artist}" albums and artist `top-songs` in a single
+    /// request so album popular-track detection adds zero extra round trips.
+    fn artist_context(
+        &self,
+        sf: &str,
+        artist_id: &str,
+        album_id: &str,
+    ) -> (Vec<Album>, Vec<Track>) {
         let filter = |albums: Vec<Album>| {
             albums
                 .into_iter()
@@ -1120,34 +1142,34 @@ impl AppleMusic {
                 .take(24)
                 .collect()
         };
-        if let Some(cached) = self.cached_artist_albums(sf, artist_id) {
-            return filter(cached);
+        if let Some(cached) = self.cached_artist_context(sf, artist_id) {
+            return (filter(cached.albums), cached.top_songs);
         }
         let Ok(id) = path_id(artist_id) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Ok(page) = self.get_query_typed::<ApiPage<RawResource>>(
             &format!("/v1/catalog/{sf}/artists/{id}"),
             &[
                 ("include", "albums"),
                 ("limit[albums]", "25"),
-                ("views", "full-albums"),
+                ("views", "full-albums,top-songs"),
             ],
         ) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let Some(albums) = page
+        let Some((albums, top_songs)) = page
             .data
             .into_iter()
             .next()
-            .and_then(map::into_artist_albums_only)
+            .and_then(map::into_artist_albums_and_top_songs)
         else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        if !albums.is_empty() {
-            self.cache_artist_albums(sf, artist_id, &albums);
+        if !albums.is_empty() || !top_songs.is_empty() {
+            self.cache_artist_context(sf, artist_id, &albums, &top_songs);
         }
-        filter(albums)
+        (filter(albums), top_songs)
     }
 
     fn extend_tracks(&self, next: Option<&str>, tracks: &mut Vec<Track>) -> lyra_core::Result<()> {
@@ -1183,20 +1205,27 @@ impl AppleMusic {
             .as_mut()
             .and_then(|r| r.tracks.next.take());
         let mut album = map::into_album(resource, true).ok_or(lyra_core::Error::NotFound)?;
+        let mut top_songs = Vec::new();
         match (tracks_next.as_deref(), album.artist_id.as_deref()) {
             (Some(next), Some(artist_id)) => {
                 let album_id = &album.id;
-                let (tracks_res, more_by) = std::thread::scope(|s| {
-                    let more_h = spawn_inheriting(s, || self.more_by(&sf, artist_id, album_id));
+                let (tracks_res, (more_by, artist_top)) = std::thread::scope(|s| {
+                    let ctx_h =
+                        spawn_inheriting(s, || self.artist_context(&sf, artist_id, album_id));
                     let mut extra = Vec::new();
                     let tracks_res = self.extend_tracks(Some(next), &mut extra).map(|()| extra);
-                    (tracks_res, more_h.join().unwrap_or_default())
+                    (tracks_res, ctx_h.join().unwrap_or_default())
                 });
                 album.tracks.extend(tracks_res?);
                 album.more_by = more_by;
+                top_songs = artist_top;
             }
             (Some(next), None) => self.extend_tracks(Some(next), &mut album.tracks)?,
-            (None, Some(artist_id)) => album.more_by = self.more_by(&sf, artist_id, &album.id),
+            (None, Some(artist_id)) => {
+                let (more_by, artist_top) = self.artist_context(&sf, artist_id, &album.id);
+                album.more_by = more_by;
+                top_songs = artist_top;
+            }
             (None, None) => {}
         }
         map::inherit_album(
@@ -1208,6 +1237,7 @@ impl AppleMusic {
             album.genre.as_deref(),
             album.release_date.as_deref(),
         );
+        map::mark_popular_tracks(&mut album, &top_songs);
         Ok(album)
     }
 
@@ -1262,6 +1292,15 @@ impl AppleMusic {
             album.genre.as_deref(),
             album.release_date.as_deref(),
         );
+        if let Some(artist_id) = album
+            .artist_id
+            .as_deref()
+            .filter(|id| !id.starts_with("r."))
+            && let Ok(sf) = self.storefront()
+            && let Some(cached) = self.cached_artist_context(&sf, artist_id)
+        {
+            map::mark_popular_tracks(&mut album, &cached.top_songs);
+        }
         Ok(album)
     }
 }
@@ -1396,8 +1435,8 @@ impl Catalog for AppleMusic {
             }
         }
         let artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
-        if !artist.albums.is_empty() {
-            self.cache_artist_albums(&sf, &artist.id, &artist.albums);
+        if !artist.albums.is_empty() || !artist.top_songs.is_empty() {
+            self.cache_artist_context(&sf, &artist.id, &artist.albums, &artist.top_songs);
         }
         Ok(artist)
     }
@@ -3191,9 +3230,50 @@ mod network_and_cache_tests {
         assert_eq!(server.count_matching("/artists/5468295"), 1);
 
         server.clear_requests();
-        assert_eq!(client.album("697194953").unwrap().title, "Discovery");
+        let album = client.album("697194953").unwrap();
+        assert_eq!(album.title, "Discovery");
+        assert!(
+            album.tracks.iter().all(|t| t.popular),
+            "cached artist top-songs should mark popular tracks on album without extra RTT"
+        );
         assert_eq!(server.count_matching("/artists/5468295"), 0);
         assert_eq!(server.total_requests(), 1);
+    }
+
+    #[test]
+    fn direct_album_open_marks_popular_tracks_via_artist_context_without_extra_rtt() {
+        let (sf_json, artist_json, album_json) = (
+            fixture("storefront.json"),
+            fixture("artist_views.json"),
+            fixture("album_views.json"),
+        );
+        let saw_top_songs_view = Arc::new(AtomicBool::new(false));
+        let saw_bg = Arc::clone(&saw_top_songs_view);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/artists/5468295") {
+                if path.contains("top-songs") {
+                    saw_bg.store(true, Ordering::SeqCst);
+                }
+                Some((200, artist_json.clone()))
+            } else if path.contains("/albums/697194953") {
+                Some((200, album_json.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let album = client.album("697194953").unwrap();
+        assert!(saw_top_songs_view.load(Ordering::SeqCst));
+        assert_eq!(server.count_matching("/albums/697194953"), 1);
+        assert_eq!(server.count_matching("/artists/5468295"), 1);
+        assert_eq!(server.total_requests(), 2);
+        assert!(album.tracks[0].popular);
+        assert!(album.tracks[1].popular);
     }
 
     #[test]

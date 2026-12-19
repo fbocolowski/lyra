@@ -824,6 +824,19 @@ impl AppleMusic {
         &self,
         first_url: &str,
         max_pages: usize,
+        on_item: impl FnMut(T),
+    ) -> lyra_core::Result<()> {
+        self.paged_typed_query(first_url, &[], max_pages, on_item)
+    }
+
+    /// Streams typed pages while preserving non-`offset` query parameters from the initial
+    /// request that Apple's `next` link omitted (e.g. `limit`, `include[...]`, `fields[...]`,
+    /// `sort`).
+    fn paged_typed_query<T: DeserializeOwned>(
+        &self,
+        first_url: &str,
+        carry_query: &[(&str, &str)],
+        max_pages: usize,
         mut on_item: impl FnMut(T),
     ) -> lyra_core::Result<()> {
         let mut next = Some(self.absolute_url(first_url));
@@ -841,7 +854,8 @@ impl AppleMusic {
             else {
                 return Ok(());
             };
-            let page: ApiPage<T> = self.get_api_typed(&url)?;
+            let extra = missing_page_query(&url, carry_query);
+            let page: ApiPage<T> = self.fetch_typed(&url, &extra)?;
             next = page.next;
             for item in page.data {
                 on_item(item);
@@ -867,7 +881,7 @@ impl AppleMusic {
             }
         }
         if let Some(next) = page.next {
-            self.paged_typed(&next, MAX_PAGES, |item| {
+            self.paged_typed_query(&next, query, MAX_PAGES, |item| {
                 if let Some(mapped) = f(item) {
                     out.push(mapped);
                 }
@@ -1479,15 +1493,49 @@ impl Catalog for AppleMusic {
     fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
         self.require_user()?;
         let offset = offset.to_string();
-        self.collect_typed(
-            "/v1/me/library/songs",
-            &[
-                ("limit", "100"),
-                ("offset", offset.as_str()),
-                ("include", "catalog"),
-            ],
-            map::into_track,
-        )
+        // `LibrarySongs.Attributes` omits `dateAdded` on Apple's API, whereas the song's
+        // parent `library-albums` relationship carries `dateAdded` and Apple Music Web's
+        // `sort=-dateAdded` orders the listing newest-added first (also keeping the newest
+        // tracks when a large library hits `MAX_PAGES`). Scoped `include[library-songs]`
+        // avoids expanding catalog albums for every row. Fall back on HTTP 400 so an API
+        // restriction on `sort`/`fields` never blocks loading the Songs tab.
+        let primary = [
+            ("limit", "100"),
+            ("offset", offset.as_str()),
+            ("include[library-songs]", "catalog,albums"),
+            ("fields[library-albums]", "dateAdded"),
+            ("sort", "-dateAdded"),
+        ];
+        match self.collect_typed("/v1/me/library/songs", &primary, map::into_track) {
+            Ok(tracks) => Ok(tracks),
+            Err(lyra_core::Error::Network(msg)) if msg == "HTTP 400" => {
+                log::warn!("library songs sort/fields unavailable ({msg}), falling back");
+                let with_albums = [
+                    ("limit", "100"),
+                    ("offset", offset.as_str()),
+                    ("include[library-songs]", "catalog,albums"),
+                ];
+                match self.collect_typed("/v1/me/library/songs", &with_albums, map::into_track) {
+                    Ok(tracks) => Ok(tracks),
+                    Err(lyra_core::Error::Network(msg2)) if msg2 == "HTTP 400" => {
+                        log::warn!(
+                            "library songs album include unavailable ({msg2}), falling back"
+                        );
+                        self.collect_typed(
+                            "/v1/me/library/songs",
+                            &[
+                                ("limit", "100"),
+                                ("offset", offset.as_str()),
+                                ("include", "catalog"),
+                            ],
+                            map::into_track,
+                        )
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
@@ -2172,6 +2220,58 @@ fn accept_page_url_with(
         return Err(lyra_core::Error::Other("pagination loop".into()));
     }
     Ok(Some(canonical))
+}
+
+/// Returns the non-`offset` query parameters from `query` that are not already present on `url`.
+fn missing_page_query<'a>(url: &str, query: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let existing: Vec<Cow<'_, str>> = url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(q))
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| pair.split_once('=').map_or(pair, |(k, _)| k))
+        .map(percent_decode_key)
+        .collect();
+    query
+        .iter()
+        .copied()
+        .filter(|(k, _)| *k != "offset" && !existing.iter().any(|have| have.as_ref() == *k))
+        .collect()
+}
+
+fn percent_decode_key(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('%') {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn next_link(page: &serde_json::Value) -> Option<String> {
@@ -3494,5 +3594,207 @@ mod network_and_cache_tests {
             Err(lyra_core::Error::SessionExpired)
         ));
         assert_eq!(expired_server.count_matching("/v1/me/recommendations"), 1);
+    }
+
+    #[test]
+    fn missing_page_query_forwards_only_absent_non_offset_params() {
+        let query = [
+            ("limit", "100"),
+            ("offset", "0"),
+            ("include[library-songs]", "catalog,albums"),
+            ("fields[library-albums]", "dateAdded"),
+            ("sort", "-dateAdded"),
+        ];
+        let missing = missing_page_query(
+            "https://amp-api.music.apple.com/v1/me/library/songs?offset=100",
+            &query,
+        );
+        assert_eq!(
+            missing,
+            vec![
+                ("limit", "100"),
+                ("include[library-songs]", "catalog,albums"),
+                ("fields[library-albums]", "dateAdded"),
+                ("sort", "-dateAdded"),
+            ]
+        );
+        let already = missing_page_query(
+            "https://amp-api.music.apple.com/v1/me/library/songs?offset=100&limit=100&include%5Blibrary-songs%5D=catalog%2Calbums&sort=-dateAdded",
+            &query,
+        );
+        assert_eq!(already, vec![("fields[library-albums]", "dateAdded")]);
+    }
+
+    #[test]
+    fn library_songs_requests_date_added_sort_and_preserves_params_across_pages() {
+        let page1 = serde_json::json!({
+            "data": [{
+                "id": "i.newest",
+                "type": "library-songs",
+                "attributes": {
+                    "name": "Zebra",
+                    "artistName": "Artist A",
+                    "albumName": "Album New",
+                    "playParams": { "id": "i.newest", "catalogId": "9001" }
+                },
+                "relationships": {
+                    "albums": {
+                        "data": [{
+                            "id": "l.new",
+                            "type": "library-albums",
+                            "attributes": { "dateAdded": "2026-04-01T12:00:00Z" }
+                        }]
+                    }
+                }
+            }],
+            "next": "/v1/me/library/songs?offset=100"
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [{
+                "id": "i.oldest",
+                "type": "library-songs",
+                "attributes": {
+                    "name": "Alpha",
+                    "artistName": "Artist B",
+                    "albumName": "Album Old",
+                    "playParams": { "id": "i.oldest", "catalogId": "9002" }
+                },
+                "relationships": {
+                    "albums": {
+                        "data": [{
+                            "id": "l.old",
+                            "type": "library-albums",
+                            "attributes": { "dateAdded": "2023-01-15T08:00:00Z" }
+                        }]
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if !path.starts_with("/v1/me/library/songs") {
+                return Some((404, "{}".into()));
+            }
+            if path.contains("offset=100") {
+                Some((200, page2.clone()))
+            } else {
+                Some((200, page1.clone()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let tracks = client.library_songs(0).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "9001");
+        assert_eq!(
+            tracks[0].date_added.as_deref(),
+            Some("2026-04-01T12:00:00Z")
+        );
+        assert_eq!(tracks[0].album_id, None);
+        assert_eq!(tracks[1].id, "9002");
+        assert_eq!(
+            tracks[1].date_added.as_deref(),
+            Some("2023-01-15T08:00:00Z")
+        );
+        assert_eq!(tracks[1].album_id, None);
+
+        let recorded: Vec<String> = server
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert_eq!(recorded.len(), 2);
+        for req_path in &recorded {
+            assert!(req_path.contains("sort=-dateAdded"), "{req_path}");
+            assert!(req_path.contains("limit=100"), "{req_path}");
+            assert!(
+                req_path.contains("include%5Blibrary-songs%5D=catalog%2Calbums")
+                    || req_path.contains("include[library-songs]=catalog,albums"),
+                "{req_path}"
+            );
+            assert!(
+                req_path.contains("fields%5Blibrary-albums%5D=dateAdded")
+                    || req_path.contains("fields[library-albums]=dateAdded"),
+                "{req_path}"
+            );
+        }
+        assert!(recorded[0].contains("offset=0"), "{}", recorded[0]);
+        assert!(recorded[1].contains("offset=100"), "{}", recorded[1]);
+        assert_eq!(
+            recorded[1].matches("offset=").count(),
+            1,
+            "next page must not duplicate offset: {}",
+            recorded[1]
+        );
+    }
+
+    #[test]
+    fn library_songs_falls_back_cleanly_on_http_400() {
+        let body = serde_json::json!({
+            "data": [{
+                "id": "i.song1",
+                "type": "library-songs",
+                "attributes": {
+                    "name": "Fallback Track",
+                    "artistName": "Artist",
+                    "playParams": { "id": "i.song1", "catalogId": "555" }
+                },
+                "relationships": {
+                    "albums": {
+                        "data": [{
+                            "id": "l.alb",
+                            "type": "library-albums",
+                            "attributes": { "dateAdded": "2025-07-01T00:00:00Z" }
+                        }]
+                    }
+                }
+            }]
+        })
+        .to_string();
+
+        // Reject sort=-dateAdded with 400 -> falls back to include[library-songs]=catalog,albums
+        let body_a = body.clone();
+        let server_a = FakeAmp::start(move |_, path, _| {
+            if path.contains("sort=-dateAdded") {
+                Some((400, "{}".into()))
+            } else {
+                Some((200, body_a.clone()))
+            }
+        });
+        let client_a = test_client(&server_a.base, "us");
+        let tracks_a = client_a.library_songs(0).unwrap();
+        assert_eq!(tracks_a.len(), 1);
+        assert_eq!(tracks_a[0].id, "555");
+        assert_eq!(
+            tracks_a[0].date_added.as_deref(),
+            Some("2025-07-01T00:00:00Z")
+        );
+        assert_eq!(server_a.count_matching("/v1/me/library/songs"), 2);
+
+        // Reject typed include too -> falls back to plain include=catalog
+        let body_b = body;
+        let server_b = FakeAmp::start(move |_, path, _| {
+            if path.contains("include=catalog") {
+                Some((200, body_b.clone()))
+            } else {
+                Some((400, "{}".into()))
+            }
+        });
+        let client_b = test_client(&server_b.base, "us");
+        let tracks_b = client_b.library_songs(0).unwrap();
+        assert_eq!(tracks_b.len(), 1);
+        assert_eq!(tracks_b[0].id, "555");
+        assert_eq!(server_b.count_matching("/v1/me/library/songs"), 3);
+
+        // 401 SessionExpired must NOT retry fallback queries
+        let server_401 = FakeAmp::start(|_, _, _| Some((401, "{}".into())));
+        let client_401 = test_client(&server_401.base, "us");
+        assert!(matches!(
+            client_401.library_songs(0),
+            Err(lyra_core::Error::SessionExpired)
+        ));
+        assert_eq!(server_401.count_matching("/v1/me/library/songs"), 1);
     }
 }

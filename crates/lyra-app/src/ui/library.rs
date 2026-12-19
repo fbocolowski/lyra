@@ -151,6 +151,7 @@ fn albums(s: &Lyra, w: f32, t: Theme) -> El {
                 c as u8,
                 s.library_sort.albums_desc,
                 s.album_filter.text.as_str(),
+                s.lib_view_cache.borrow().generation(),
                 all.as_ptr() as usize,
                 all.len(),
                 all.first().map(|a| a.id.as_str()),
@@ -252,6 +253,7 @@ fn song_table(s: &Lyra, all: &[Track], indices: Arc<[usize]>, w: f32, t: Theme) 
         s.library_sort.songs as u8,
         s.library_sort.songs_desc,
         s.song_filter.text.as_str(),
+        s.lib_view_cache.borrow().generation(),
         all.as_ptr() as usize,
         all.len(),
         all.first().map(|t| t.id.as_str()),
@@ -664,6 +666,7 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
                     c as u8,
                     desc,
                     s.playlists_filter.text.as_str(),
+                    s.lib_view_cache.borrow().generation(),
                     all.as_ptr() as usize,
                     all.len(),
                     all.first().map(|p| p.id.as_str()),
@@ -741,6 +744,7 @@ fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, 
         s.library_sort.playlists as u8,
         s.library_sort.playlists_desc,
         s.playlists_filter.text.as_str(),
+        s.lib_view_cache.borrow().generation(),
         all.as_ptr() as usize,
         all.len(),
         all.first().map(|p| p.id.as_str()),
@@ -1257,5 +1261,121 @@ mod tests {
         rt.click("playlists-list-row-pl-z-0");
         rt.frame(0.05);
         assert_eq!(rt.state.page, Page::Playlist("pl-z".into()));
+    }
+
+    #[test]
+    fn songs_tab_sorting_by_date_added_changes_rendered_row_order_and_toggles_direction() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        // Deliberately order titles inversely to date_added so Title asc != DateAdded desc.
+        app.lib_songs = Load::Ready(vec![
+            Track {
+                id: "s-newest".into(),
+                title: "Zebra".into(),
+                artist: "Artist C".into(),
+                album: "Album New".into(),
+                duration_ms: 200_000,
+                date_added: Some("2026-04-01T12:00:00Z".into()),
+                ..Default::default()
+            },
+            Track {
+                id: "s-middle".into(),
+                title: "Middle".into(),
+                artist: "Artist B".into(),
+                album: "Album Mid".into(),
+                duration_ms: 190_000,
+                date_added: Some("2024-06-15T12:00:00Z".into()),
+                ..Default::default()
+            },
+            Track {
+                id: "s-oldest".into(),
+                title: "Alpha".into(),
+                artist: "Artist A".into(),
+                album: "Album Old".into(),
+                duration_ms: 180_000,
+                date_added: Some("2022-01-10T12:00:00Z".into()),
+                ..Default::default()
+            },
+        ]);
+        app.go(Page::Library(LibTab::Songs));
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+
+        // Default sort is Title ascending: Alpha (0), Middle (1), Zebra (2).
+        assert_eq!(rt.state.library_sort.songs, SongSort::Title);
+        assert!(!rt.state.library_sort.songs_desc);
+        assert!(rt.find("row-s-oldest-0").is_some());
+        assert!(rt.find("row-s-middle-1").is_some());
+        assert!(rt.find("row-s-newest-2").is_some());
+
+        // Click Sort By -> Date Added: starts descending (newest first).
+        rt.click("sort-btn-Songs");
+        rt.frame(0.05);
+        assert!(rt.find("sort-menu-Songs").is_some());
+        rt.click("sort-song-added");
+        rt.frame(0.05);
+        assert_eq!(rt.state.library_sort.songs, SongSort::DateAdded);
+        assert!(rt.state.library_sort.songs_desc);
+        assert!(rt.find("row-s-newest-0").is_some());
+        assert!(rt.find("row-s-middle-1").is_some());
+        assert!(rt.find("row-s-oldest-2").is_some());
+
+        // Click Date Added again: toggles to ascending (oldest first).
+        rt.click("sort-btn-Songs");
+        rt.frame(0.05);
+        rt.click("sort-song-added");
+        rt.frame(0.05);
+        assert_eq!(rt.state.library_sort.songs, SongSort::DateAdded);
+        assert!(!rt.state.library_sort.songs_desc);
+        assert!(rt.find("row-s-oldest-0").is_some());
+        assert!(rt.find("row-s-middle-1").is_some());
+        assert!(rt.find("row-s-newest-2").is_some());
+
+        // Even when Apple omits `dateAdded` on every track (arrival order is newest-first from
+        // `sort=-dateAdded`), choosing Date Added still changes rendered order away from Title
+        // ascending and toggling flips it.
+        rt.update(|s, _| {
+            s.library_sort.songs = SongSort::Title;
+            s.library_sort.songs_desc = false;
+            s.lib_songs = Load::Ready(vec![
+                Track {
+                    id: "u-newest".into(),
+                    title: "Zebra".into(),
+                    artist: "Artist".into(),
+                    album: "Alb".into(),
+                    duration_ms: 180_000,
+                    date_added: None,
+                    ..Default::default()
+                },
+                Track {
+                    id: "u-oldest".into(),
+                    title: "Alpha".into(),
+                    artist: "Artist".into(),
+                    album: "Alb".into(),
+                    duration_ms: 180_000,
+                    date_added: None,
+                    ..Default::default()
+                },
+            ]);
+            s.lib_view_cache.get_mut().clear();
+        });
+        rt.frame(0.05);
+        assert!(rt.find("row-u-oldest-0").is_some());
+        assert!(rt.find("row-u-newest-1").is_some());
+
+        rt.click("sort-btn-Songs");
+        rt.frame(0.05);
+        rt.click("sort-song-added");
+        rt.frame(0.05);
+        assert!(rt.find("row-u-newest-0").is_some());
+        assert!(rt.find("row-u-oldest-1").is_some());
+
+        rt.click("sort-btn-Songs");
+        rt.frame(0.05);
+        rt.click("sort-song-added");
+        rt.frame(0.05);
+        assert!(rt.find("row-u-oldest-0").is_some());
+        assert!(rt.find("row-u-newest-1").is_some());
     }
 }

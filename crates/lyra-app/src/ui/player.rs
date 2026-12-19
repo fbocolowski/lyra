@@ -23,6 +23,16 @@ use crate::ui::{BAR_H, INSET, PANEL_R, TOP, now_palette};
 
 const NP_ART: &str = "np-art";
 
+/// Outer corner radius of the bottom playback bar, matching the sidebar and inspector (`PANEL_R`).
+const BAR_R: f32 = PANEL_R;
+/// Uniform frame inset around the playback bar artwork on top, bottom, and left edges (`8pt`).
+const BAR_ART_INSET: f32 = 8.0;
+/// Concentric corner radius (`BAR_R - BAR_ART_INSET = 10pt`) so top, bottom, left, and diagonal
+/// corner clearances are uniformly `8pt` with zero corner pinch.
+const BAR_ART_R: f32 = BAR_R - BAR_ART_INSET;
+/// Square album/song artwork size in the playback bar (`60 - 16 = 44pt`).
+const BAR_ART_SIDE: f32 = BAR_H - 2.0 * BAR_ART_INSET;
+
 static HEART_OUTLINE: Icon = Icon {
     name: "heart-outline",
     view: 24.0,
@@ -353,16 +363,16 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
         .key("player")
         .pin(Some(lead + INSET), None, Some(INSET), Some(INSET))
         .h(BAR_H)
-        .pl(9.0)
-        .pr(14.0)
+        .pl(BAR_ART_INSET)
+        .pr(12.0)
         .gap(if compact { 8.0 } else { 18.0 })
         .center_y()
-        .clip_rounded(BAR_H / 2.0)
+        .clip_rounded(BAR_R)
         .motion(theme::GLIDE)
         .child(bar_now(s, show_favorite, t))
         .child(centre)
         .child_opt((show_volume || show_panels).then_some(right));
-    let capsule = glass(bar_row, BAR_H / 2.0, Tint::Bar, t);
+    let capsule = glass(bar_row, BAR_R, Tint::Bar, t);
     if busy_page(s) && !t.glass.solid {
         let boost = if t.dark { 0.07 } else { 0.06 };
         capsule.fill(t.glass.bar.alpha((t.glass.bar.a + boost).min(0.94)))
@@ -465,7 +475,7 @@ fn bar_favorite_btn(s: &Lyra, tr: &Track, t: Theme) -> El {
 }
 
 fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
-    let side = BAR_H - 18.0;
+    let side = BAR_ART_SIDE;
     let left = row().key("bar-now").w(0.0).grow(1.0).min_w(0.0).center_y();
     let Some(tr) = s.now.as_ref() else {
         if let Some(session) = s
@@ -474,17 +484,18 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
             .filter(|session| session.station.is_stream())
         {
             return left
-                .gap(11.0)
+                .gap(12.0)
                 .child(station_hold(s, &session.station, side, t));
         }
         return left
-            .gap(11.0)
+            .gap(12.0)
             .child(
                 el().size(side, side)
-                    .radius(8.0)
+                    .radius(BAR_ART_R)
                     .continuous_corners()
                     .center()
                     .fill(t.control)
+                    .border(t.hair, t.art_border)
                     .child(ic(&icons::NOTE, 16.0, t.text3)),
             )
             .child(kit::label("Not playing", theme::SMALL, t.text3));
@@ -492,19 +503,23 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
     let art = el()
         .key("np-art-btn")
         .size(side, side)
+        .radius(BAR_ART_R)
+        .continuous_corners()
+        .shadow(2.0, 6.0, t.shadow_soft)
         .hover_group()
         .role("button")
         .label("Open Now Playing")
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(
-            artwork(s, tr.artwork.as_ref(), side, side, 8.0, t)
+            artwork(s, tr.artwork.as_ref(), side, side, BAR_ART_R, t)
                 .matched(NP_ART)
                 .matched_motion(theme::FLIGHT),
         )
         .child(
             pin_fill(el())
-                .radius(8.0)
+                .radius(BAR_ART_R)
+                .continuous_corners()
                 .center()
                 .fill(Color::BLACK.alpha(0.45))
                 .group_opacity(0.0, 1.0)
@@ -514,7 +529,7 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
     let track_info = row()
         .shrink()
         .min_w(0.0)
-        .gap(11.0)
+        .gap(12.0)
         .center_y()
         .child(art)
         .child(
@@ -700,9 +715,9 @@ fn station_hold(s: &Lyra, station: &lyra_core::Station, side: f32, t: Theme) -> 
     row()
         .key("bar-station")
         .w_full()
-        .gap(11.0)
+        .gap(12.0)
         .center_y()
-        .child(artwork(s, station.artwork.as_ref(), side, side, 8.0, t).key("station-art"))
+        .child(artwork(s, station.artwork.as_ref(), side, side, BAR_ART_R, t).key("station-art"))
         .child(
             flex_col()
                 .gap(1.0)
@@ -2220,5 +2235,50 @@ mod tests {
         let mut narrow = Runtime::new(rt.state, crate::ui::view, (640.0, 600.0), Env::default());
         narrow.frame(0.0);
         assert!(narrow.find("bar-favorite").is_none());
+    }
+
+    #[test]
+    fn bar_artwork_has_uniform_concentric_frame_inset() {
+        use rune::{Env, Runtime};
+
+        assert_eq!(BAR_R, PANEL_R);
+        assert_eq!(BAR_R - BAR_ART_R, BAR_ART_INSET);
+        assert_eq!(BAR_ART_SIDE, BAR_H - 2.0 * BAR_ART_INSET);
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.load_album("album-0");
+        app.play_album("album-0", crate::queue::Start::Track(1));
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        let elems = rt.elements();
+        let bar = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("player"))
+            .expect("player bar");
+        let art = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("np-art-btn"))
+            .expect("np-art-btn");
+
+        let left_gap = art.rect[0] - bar.rect[0];
+        let top_gap = art.rect[1] - bar.rect[1];
+        let bottom_gap = (bar.rect[1] + bar.rect[3]) - (art.rect[1] + art.rect[3]);
+        assert!(
+            (left_gap - BAR_ART_INSET).abs() < 0.5,
+            "left gap {left_gap} != {BAR_ART_INSET}"
+        );
+        assert!(
+            (top_gap - BAR_ART_INSET).abs() < 0.5,
+            "top gap {top_gap} != {BAR_ART_INSET}"
+        );
+        assert!(
+            (bottom_gap - BAR_ART_INSET).abs() < 0.5,
+            "bottom gap {bottom_gap} != {BAR_ART_INSET}"
+        );
+        assert!((art.rect[2] - BAR_ART_SIDE).abs() < 0.5);
+        assert!((art.rect[3] - BAR_ART_SIDE).abs() < 0.5);
     }
 }

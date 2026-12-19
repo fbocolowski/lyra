@@ -32,11 +32,11 @@ pub const FS_SCROLL: &str = "fs-lyric-scroll";
 pub const GAP_MS: u64 = 5_000;
 const BG_BIG: f32 = 22.0;
 const BG_DRAWER: f32 = 13.0;
-const FS_CONTROLS_H: f32 = 42.0;
+const FS_CONTROLS_H: f32 = 36.0;
 
 // ── Sing-Along quick controls (drawer header & full-screen lyrics) ──────────
 
-fn compact_vocal_slider(
+fn vocal_slider_track(
     key: &str,
     level: f32,
     width: f32,
@@ -54,47 +54,57 @@ fn compact_vocal_slider(
         t.track
     };
     let bar_fill = if on_dark { Color::WHITE } else { accent };
+    el().key(key)
+        .size(width, 20.0)
+        .center_y()
+        .role("slider")
+        .label("Sing-Along vocal level")
+        .range_value(f64::from(pct), 0.0, 100.0)
+        .focusable(true)
+        .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
+            let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            if d.phase == Phase::Up {
+                s.set_sing_along_vocal_level(f);
+            } else {
+                s.set_sing_along_vocal_level_preview(f);
+            }
+        })
+        .child(
+            el().size(width, 4.0)
+                .radius(2.0)
+                .fill(track_fill)
+                .a11y_hidden()
+                .child(el().size(width * clamped, 4.0).radius(2.0).fill(bar_fill)),
+        )
+        .child(
+            el().absolute(thumb_x, (20.0 - thumb) / 2.0)
+                .size(thumb, thumb)
+                .radius(thumb / 2.0)
+                .fill(Color::WHITE)
+                .border(0.75, Color::BLACK.alpha(0.22))
+                .shadow(1.0, 2.0, Color::BLACK.alpha(0.24))
+                .a11y_hidden(),
+        )
+}
+
+fn compact_vocal_slider(
+    key: &str,
+    level: f32,
+    width: f32,
+    on_dark: bool,
+    accent: Color,
+    t: Theme,
+) -> El {
+    let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
     let pct_color = if on_dark {
-        Color::WHITE.alpha(0.80)
+        Color::WHITE.alpha(0.84)
     } else {
         t.text2
     };
     row()
         .center_y()
         .gap(8.0)
-        .child(
-            el().key(key)
-                .size(width, 20.0)
-                .center_y()
-                .role("slider")
-                .label("Sing-Along vocal level")
-                .range_value(f64::from(pct), 0.0, 100.0)
-                .focusable(true)
-                .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
-                    let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-                    if d.phase == Phase::Up {
-                        s.set_sing_along_vocal_level(f);
-                    } else {
-                        s.set_sing_along_vocal_level_preview(f);
-                    }
-                })
-                .child(
-                    el().size(width, 4.0)
-                        .radius(2.0)
-                        .fill(track_fill)
-                        .a11y_hidden()
-                        .child(el().size(width * clamped, 4.0).radius(2.0).fill(bar_fill)),
-                )
-                .child(
-                    el().absolute(thumb_x, (20.0 - thumb) / 2.0)
-                        .size(thumb, thumb)
-                        .radius(thumb / 2.0)
-                        .fill(Color::WHITE)
-                        .border(0.75, Color::BLACK.alpha(0.22))
-                        .shadow(1.0, 2.0, Color::BLACK.alpha(0.24))
-                        .a11y_hidden(),
-                ),
-        )
+        .child(vocal_slider_track(key, level, width, on_dark, accent, t))
         .child(el().w(34.0).items_end().child(kit::label(
             format!("{pct}%"),
             theme::NUM_TINY,
@@ -105,14 +115,16 @@ fn compact_vocal_slider(
 /// Quick Sing-Along toggle and compact vocal-level slider for the lyrics drawer header.
 pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
     let active = s.sing_along.enabled;
+    let pct = (s.sing_along.vocal_level.clamp(0.0, 1.0) * 100.0).round() as u32;
     let pill = row()
         .key("drawer-sing-along-toggle")
-        .h(28.0)
+        .h(26.0)
         .px(10.0)
         .gap(6.0)
         .center_y()
-        .radius(14.0)
+        .radius(13.0)
         .fill(if active { t.accent } else { t.control })
+        .border(t.hair, if active { Color::TRANSPARENT } else { t.sep })
         .hover(if active {
             Color::WHITE.alpha(0.10)
         } else {
@@ -128,7 +140,7 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
         .on_press(Lyra::toggle_sing_along)
         .child(ic(
             &icons::MIC,
-            13.5,
+            13.0,
             if active { Color::WHITE } else { t.text2 },
         ))
         .child(kit::label(
@@ -136,41 +148,39 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
             theme::SMALL_STRONG,
             if active { Color::WHITE } else { t.text },
         ));
-    let mut header = col()
+    row()
         .key("drawer-sing-along-bar")
         .w_full()
         .px(16.0)
         .py(8.0)
-        .gap(8.0)
+        .gap(10.0)
+        .flex_wrap()
+        .center_y()
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(pill)
-                .child(el().grow(1.0))
-                .child_opt(active.then(|| kit::label("Vocals", theme::SMALL, t.text3))),
-        );
-    if active {
-        header = header.child(
+        .child(pill)
+        .child_opt(active.then(|| {
             row()
                 .key("drawer-sing-along-level-row")
-                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .justify_end()
                 .center_y()
                 .gap(8.0)
-                .child(kit::label("0%", theme::NUM_TINY, t.text3))
-                .child(compact_vocal_slider(
+                .child(kit::label(
+                    format!("Vocals {pct}%"),
+                    theme::NUM_TINY,
+                    t.text2,
+                ))
+                .child(vocal_slider_track(
                     "drawer-sing-along-slider",
                     s.sing_along.vocal_level,
-                    132.0,
+                    82.0,
                     false,
                     t.accent,
                     t,
-                )),
-        );
-    }
-    header
+                ))
+        }))
 }
 
 fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
@@ -179,16 +189,24 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
     let accent = dark_theme.accent;
     let pill = row()
         .key("fs-sing-along-toggle")
-        .h(30.0)
         .px(12.0)
+        .py(5.0)
         .gap(6.0)
         .center_y()
-        .radius(15.0)
+        .radius(14.0)
         .fill(if active {
             accent
         } else {
             Color::WHITE.alpha(0.12)
         })
+        .border(
+            1.0,
+            if active {
+                Color::WHITE.alpha(0.24)
+            } else {
+                Color::WHITE.alpha(0.18)
+            },
+        )
         .hover(if active {
             Color::WHITE.alpha(0.10)
         } else {
@@ -202,22 +220,28 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
         .checked(active)
         .focusable(true)
         .on_press(Lyra::toggle_sing_along)
-        .child(ic(&icons::MIC, 14.0, Color::WHITE))
+        .child(ic(&icons::MIC, 13.5, Color::WHITE))
         .child(kit::label("Sing-Along", theme::SMALL_STRONG, Color::WHITE));
-    let slider_w = if w >= 380.0 { 136.0 } else { 96.0 };
+    let slider_w = if w >= 380.0 { 116.0 } else { 84.0 };
     row()
         .key("fs-sing-along-bar")
         .w(w)
         .h(FS_CONTROLS_H)
+        .pb(4.0)
         .center_y()
-        .gap(12.0)
-        .child(pill)
+        .justify_end()
+        .gap(10.0)
         .child_opt(active.then(|| {
             row()
                 .key("fs-sing-along-controls")
+                .h(28.0)
+                .px(11.0)
+                .radius(14.0)
+                .fill(Color::WHITE.alpha(0.10))
+                .border(1.0, Color::WHITE.alpha(0.16))
                 .center_y()
                 .gap(8.0)
-                .child(kit::label("Vocals", theme::SMALL, Color::WHITE.alpha(0.72)))
+                .child(kit::label("Vocals", theme::SMALL, Color::WHITE.alpha(0.76)))
                 .child(compact_vocal_slider(
                     "fs-sing-along-slider",
                     s.sing_along.vocal_level,
@@ -227,6 +251,7 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
                     dark_theme,
                 ))
         }))
+        .child(pill)
 }
 
 #[derive(Clone)]
@@ -977,12 +1002,13 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
 // ── Full screen ──────────────────────────────────────────────────────────────
 
 pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
-    let body_h = (h - FS_CONTROLS_H).max(120.0);
-    let body = big_body(s, w, body_h, reduced);
+    let body_h = (h - FS_CONTROLS_H).max(0.0);
+    let body = big_body(s, w, body_h, reduced).grow(1.0).min_h(0.0);
     col()
         .key("fs-lyrics-wrap")
         .w(w)
         .h(h)
+        .min_h(0.0)
         .child(fs_sing_along_bar(s, w))
         .child(body)
 }
@@ -1111,7 +1137,7 @@ fn big_body(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         .h(h)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .mask_fade_y(0.22, 0.24)
+        .mask_fade_y(0.16, 0.22)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })

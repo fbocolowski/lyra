@@ -181,6 +181,7 @@ def check_one(job):
                 "/drawer-scroll/",
                 "/fs-queue/",
                 "/fs-lyrics/",
+                "/fs-lyric-scroll/",
             )
         )
 

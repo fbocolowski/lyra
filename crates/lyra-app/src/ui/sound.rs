@@ -13,7 +13,7 @@ use crate::app::{Load, Lyra};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, flex_col, ic, icon_btn, secondary_btn, toggle_btn};
-use crate::ui::settings::{card_head, switch};
+use crate::ui::settings::{card_head, settings_card, switch};
 
 pub fn output_button(s: &Lyra, t: Theme) -> El {
     toggle_btn(
@@ -212,7 +212,7 @@ fn transition_segmented(s: &Lyra, t: Theme) -> El {
         TransitionMode::Crossfade { .. } => TransitionChoice::Crossfade,
         TransitionMode::AutoMix => TransitionChoice::AutoMix,
     };
-    let (width, seg_h, pad) = (246.0, 28.0, 2.0);
+    let (width, seg_h, pad) = (252.0, 32.0, 2.0);
     let each = (width - pad * 2.0) / 3.0;
     let idx = OPTIONS.iter().position(|(c, _)| *c == active).unwrap_or(0);
     let mut segs = row().key("transition-mode-segs");
@@ -222,7 +222,7 @@ fn transition_segmented(s: &Lyra, t: Theme) -> El {
             el().key(format!("transition-mode-{lbl}"))
                 .size(each, seg_h - pad * 2.0)
                 .center()
-                .radius(5.0)
+                .radius(6.0)
                 .hover(if on { Color::TRANSPARENT } else { t.hover })
                 .role("segment")
                 .label(lbl)
@@ -253,15 +253,15 @@ fn transition_segmented(s: &Lyra, t: Theme) -> El {
         .role("segmented")
         .size(width, seg_h)
         .padding(pad)
-        .radius(7.0)
+        .radius(8.0)
         .fill(t.surface_alt)
-        .border(t.hair, t.sep)
+        .border(1.0, t.sep)
         .motion(theme::SNAP)
         .child(
             el().key("transition-mode-indicator")
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
-                .radius(5.0)
+                .radius(6.0)
                 .fill(if t.dark {
                     Color::srgb(0x3A3A3D)
                 } else {
@@ -388,12 +388,12 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
                 col()
                     .key("settings-crossfade-details")
                     .w_full()
-                    .px(12.0)
-                    .py(10.0)
+                    .px(14.0)
+                    .py(12.0)
                     .gap(10.0)
-                    .radius(8.0)
+                    .radius(10.0)
                     .fill(t.surface_alt)
-                    .border(t.hair, t.sep_subtle)
+                    .border(1.0, t.sep_subtle)
                     .child(crossfade_slider(secs, t))
                     .child(kit::divider_subtle(t))
                     .child(
@@ -431,11 +431,11 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
             section = section.child(
                 el().key("settings-automix-note")
                     .w_full()
-                    .px(12.0)
-                    .py(9.0)
-                    .radius(8.0)
+                    .px(14.0)
+                    .py(11.0)
+                    .radius(10.0)
                     .fill(t.surface_alt)
-                    .border(t.hair, t.sep_subtle)
+                    .border(1.0, t.sep_subtle)
                     .child(kit::label_wrap(
                         "Analyzes outro decay, intro silence, and tempo to beat-match compatible tracks with a smooth low-end blend over 3–10 s, falling back to an energy-matched crossfade for quiet or divergent passages.",
                         theme::SMALL,
@@ -462,7 +462,7 @@ fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
                 .total_cmp(&(b.0 - target_lufs).abs())
         })
         .map_or(0, |(i, _)| i);
-    let (width, seg_h, pad) = (246.0, 28.0, 2.0);
+    let (width, seg_h, pad) = (252.0, 32.0, 2.0);
     let each = (width - pad * 2.0) / 3.0;
     let mut segs = row().key("loudness-target-segs");
     for (i, (lufs, lbl, key)) in OPTIONS.into_iter().enumerate() {
@@ -471,7 +471,7 @@ fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
             el().key(key)
                 .size(each, seg_h - pad * 2.0)
                 .center()
-                .radius(5.0)
+                .radius(6.0)
                 .hover(if on { Color::TRANSPARENT } else { t.hover })
                 .role("segment")
                 .label(lbl)
@@ -493,15 +493,15 @@ fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
         .role("segmented")
         .size(width, seg_h)
         .padding(pad)
-        .radius(7.0)
+        .radius(8.0)
         .fill(t.surface_alt)
-        .border(t.hair, t.sep)
+        .border(1.0, t.sep)
         .motion(theme::SNAP)
         .child(
             el().key("loudness-target-indicator")
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
-                .radius(5.0)
+                .radius(6.0)
                 .fill(if t.dark {
                     Color::srgb(0x3A3A3D)
                 } else {
@@ -553,12 +553,12 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
             col()
                 .key("settings-loudness-details")
                 .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .radius(8.0)
+                .px(14.0)
+                .py(12.0)
+                .gap(10.0)
+                .radius(10.0)
                 .fill(t.surface_alt)
-                .border(t.hair, t.sep_subtle)
+                .border(1.0, t.sep_subtle)
                 .child(
                     row()
                         .w_full()
@@ -688,12 +688,12 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
             col()
                 .key("settings-sing-along-details")
                 .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .radius(8.0)
+                .px(14.0)
+                .py(12.0)
+                .gap(10.0)
+                .radius(10.0)
                 .fill(t.surface_alt)
-                .border(t.hair, t.sep_subtle)
+                .border(1.0, t.sep_subtle)
                 .child(sing_along_slider(sa.vocal_level, t))
                 .child(kit::label_wrap(
                     "Lowers center-panned vocals on stereo tracks while keeping bass and stereo instruments intact. Automatically bypasses mono and surround (5.1/7.1) audio.",
@@ -720,10 +720,11 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
         let mut list = col()
             .key("settings-output-list")
             .w_full()
-            .padding(4.0)
-            .radius(8.0)
+            .padding(6.0)
+            .gap(2.0)
+            .radius(10.0)
             .fill(t.surface_alt)
-            .border(t.hair, t.sep_subtle)
+            .border(1.0, t.sep_subtle)
             .role("radiogroup")
             .label("Audio output device");
         for (i, dev) in devices.iter().enumerate() {
@@ -736,7 +737,7 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
     } else {
         Cow::Borrowed("Off · 10-band graphic equalizer")
     };
-    let card = kit::surface_card("playback", t)
+    let card = settings_card("playback", t)
         .child(card_head(
             "Playback",
             "Choose where Lyra plays, how tracks transition, and shape the sound with Sound Check, Sing-Along, and the equalizer.",
@@ -771,8 +772,9 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
                 )
                 .child(
                     secondary_btn("settings-eq-open", Some(&icons::SLIDERS), "Equalizer…", t)
-                        .h(30.0)
-                        .px(12.0)
+                        .h(32.0)
+                        .px(13.0)
+                        .radius(8.0)
                         .on_press(|s: &mut Lyra| s.open_equalizer()),
                 )
                 .child(
@@ -789,7 +791,7 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
 }
 
 pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
-    let sheet_w = (win_w - 48.0).clamp(440.0, 620.0);
+    let sheet_w = (win_w - 48.0).clamp(440.0, 628.0);
     let eq = &s.equalizer;
     let header = row()
         .key("eq-header")
@@ -815,14 +817,14 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
         );
     let preset_btn = row()
         .key("eq-preset-btn")
-        .h(30.0)
-        .w(188.0)
-        .px(11.0)
+        .h(32.0)
+        .w(196.0)
+        .px(12.0)
         .gap(8.0)
         .center_y()
-        .radius(7.0)
-        .fill(t.surface_alt)
-        .border(t.hair, t.sep)
+        .radius(8.0)
+        .fill(if t.dark { t.surface_alt } else { t.bg })
+        .border(1.0, t.sep)
         .role("button")
         .label("Equalizer preset")
         .focusable(true)
@@ -838,6 +840,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
     let preset_row = row()
         .key("eq-preset-row")
         .w_full()
+        .h(32.0)
         .center_y()
         .gap(10.0)
         .child(kit::label("Preset", theme::SMALL_STRONG, t.text2))
@@ -845,33 +848,42 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
         .child(el().grow(1.0))
         .child(
             secondary_btn("eq-reset", None, "Reset", t)
-                .h(30.0)
-                .px(12.0)
+                .h(32.0)
+                .px(14.0)
+                .radius(8.0)
                 .on_press(|s: &mut Lyra| s.reset_equalizer()),
         );
-    let track_h = 152.0;
+    let track_h = 156.0;
+    let mid_y = track_h / 2.0;
+    let fader_w = ((sheet_w - 44.0 - 28.0 - 44.0 - 12.0 - 24.0) / 11.0).clamp(28.0, 40.0);
+    let zero_line_c = if t.dark {
+        Color::WHITE.alpha(0.15)
+    } else {
+        Color::BLACK.alpha(0.16)
+    };
     let scale_col = col()
         .key("eq-scale")
-        .w(40.0)
+        .w(42.0)
         .h(track_h)
+        .pr(4.0)
         .items_end()
         .child(kit::label("+12 dB", theme::NUM_TINY, t.text3))
         .child(el().grow(1.0))
         .child(kit::label("0 dB", theme::NUM_TINY, t.text2))
         .child(el().grow(1.0))
         .child(kit::label("-12 dB", theme::NUM_TINY, t.text3));
-    let mut sliders = row()
-        .key("eq-sliders")
+    let mut faders = row()
+        .key("eq-fader-row")
         .w_full()
         .gap(2.0)
         .items_start()
-        .child(col().w(40.0).gap(6.0).child(scale_col).child(el().h(26.0)))
         .child(eq_fader(
             "eq-preamp",
             "Pre",
             eq.preamp,
             eq.enabled,
             track_h,
+            fader_w,
             t,
             |s, db, commit| {
                 s.set_equalizer_preamp_preview(db);
@@ -882,18 +894,19 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
             },
         ))
         .child(
-            el().w(10.0)
+            el().w(12.0)
                 .h(track_h)
                 .center()
-                .child(kit::v_sep(track_h - 12.0, t.sep, t)),
+                .child(kit::v_sep(track_h - 14.0, t.sep, t)),
         );
     for (i, lbl) in EQ_BAND_LABELS.iter().enumerate() {
-        sliders = sliders.child(eq_fader(
+        faders = faders.child(eq_fader(
             &format!("eq-band-{i}"),
             lbl,
             eq.bands[i],
             eq.enabled,
             track_h,
+            fader_w,
             t,
             move |s, db, commit| {
                 s.set_equalizer_band_preview(i, db);
@@ -904,22 +917,55 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
             },
         ));
     }
+    let fader_stage = el()
+        .key("eq-fader-stage")
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            el().key("eq-max-line")
+                .pin(Some(6.0), Some(7.0), Some(6.0), None)
+                .h(t.hair)
+                .fill(t.sep_subtle)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("eq-zero-line")
+                .pin(Some(2.0), Some(mid_y - 0.5), Some(4.0), None)
+                .h(1.0)
+                .fill(zero_line_c)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("eq-min-line")
+                .pin(Some(6.0), Some(track_h - 7.0), Some(6.0), None)
+                .h(t.hair)
+                .fill(t.sep_subtle)
+                .a11y_hidden(),
+        )
+        .child(faders);
+    let sliders = row()
+        .key("eq-sliders")
+        .w_full()
+        .gap(2.0)
+        .items_start()
+        .child(col().w(42.0).gap(6.0).child(scale_col).child(el().h(28.0)))
+        .child(fader_stage);
     let inner = col()
         .key("eq-sheet-inner")
         .w(sheet_w)
-        .padding(20.0)
-        .gap(14.0)
+        .padding(22.0)
+        .gap(16.0)
         .child(header)
         .child(kit::divider_subtle(t))
         .child(preset_row)
         .child(
             el().key("eq-deck")
                 .w_full()
-                .px(12.0)
-                .py(14.0)
-                .radius(10.0)
+                .px(14.0)
+                .py(16.0)
+                .radius(12.0)
                 .fill(t.surface_alt)
-                .border(t.hair, t.sep_subtle)
+                .border(1.0, t.sep)
                 .opacity(if eq.enabled { 1.0 } else { 0.62 })
                 .child(sliders),
         );
@@ -991,17 +1037,19 @@ fn eq_preset_popover(s: &Lyra, t: Theme) -> El {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eq_fader(
     key: &str,
     lbl: &str,
     db: f32,
     enabled: bool,
     track_h: f32,
+    col_w: f32,
     t: Theme,
     on_change: impl Fn(&mut Lyra, f32, bool) + 'static,
 ) -> El {
     let clamped = db.clamp(-12.0, 12.0);
-    let (thumb, col_w) = (13.0, 40.0);
+    let thumb = 14.0;
     let thumb_y = (((12.0 - clamped) / 24.0) * (track_h - thumb)).clamp(0.0, track_h - thumb);
     let mid_y = track_h / 2.0;
     let knob_c = thumb_y + thumb / 2.0;
@@ -1021,12 +1069,6 @@ fn eq_fader(
             );
         })
         .child(
-            el().absolute((col_w - 12.0) / 2.0, mid_y - 0.5)
-                .size(12.0, 1.0)
-                .fill(t.sep)
-                .a11y_hidden(),
-        )
-        .child(
             el().absolute(track_x, 0.0)
                 .size(4.0, track_h)
                 .radius(2.0)
@@ -1045,15 +1087,20 @@ fn eq_fader(
                 .size(thumb, thumb)
                 .radius(thumb / 2.0)
                 .fill(if t.dark {
-                    Color::srgb(0xE5E5EA)
+                    Color::srgb(0xF5F5F7)
                 } else {
                     Color::WHITE
                 })
-                .border(0.75, Color::BLACK.alpha(if t.dark { 0.25 } else { 0.20 }))
-                .shadow(1.0, 2.5, Color::BLACK.alpha(0.24))
+                .border(1.0, Color::BLACK.alpha(if t.dark { 0.34 } else { 0.20 }))
+                .shadow(
+                    1.5,
+                    4.0,
+                    Color::BLACK.alpha(if t.dark { 0.38 } else { 0.22 }),
+                )
                 .a11y_hidden(),
         );
-    let db_str: Cow<'static, str> = if clamped.abs() < 0.05 {
+    let non_zero = clamped.abs() >= 0.05;
+    let db_str: Cow<'static, str> = if !non_zero {
         Cow::Borrowed("0")
     } else if clamped > 0.0 {
         Cow::Owned(format!("+{clamped:.1}"))
@@ -1063,10 +1110,18 @@ fn eq_fader(
     col()
         .grow(1.0)
         .items_center()
-        .gap(4.0)
+        .gap(5.0)
         .child(slider)
         .child(kit::label(lbl, theme::NUM_TINY, t.text2))
-        .child(kit::label(db_str.as_ref(), theme::NUM_TINY, t.text3))
+        .child(kit::label(
+            db_str.as_ref(),
+            theme::NUM_TINY,
+            if enabled && non_zero {
+                t.text2
+            } else {
+                t.text3
+            },
+        ))
 }
 
 #[cfg(test)]

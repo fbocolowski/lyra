@@ -1,7 +1,7 @@
 //! Settings page: Apple Music account, audio quality, playback, appearance, and desktop integration.
 
 use lyra_core::{QualityPref, SpatialMode};
-use rune::{Color, El, col, el, row, secret_input, text_input};
+use rune::{Color, El, Shadow, col, el, row, secret_input, text_input};
 
 use super::pages::page_header;
 use crate::app::{AccountUi, Appearance, DrmUi, Load, Lyra, SidebarLogo, UpdateUi};
@@ -9,15 +9,40 @@ use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, accent_btn, flex_col, rise, secondary_btn};
 
+pub(super) fn settings_card(key: &str, t: Theme) -> El {
+    let border_c = if t.dark {
+        t.sep
+    } else {
+        Color::BLACK.alpha(0.12)
+    };
+    let lift_c = if t.dark {
+        Color::BLACK.alpha(0.18)
+    } else {
+        Color::BLACK.alpha(0.05)
+    };
+    col()
+        .key(key)
+        .w_full()
+        .px(18.0)
+        .py(16.0)
+        .gap(14.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.surface)
+        .border(1.0, border_c)
+        .box_shadow(Shadow::core_animation(0.0, 1.0, 3.0, lift_c))
+}
+
 pub(super) fn page(s: &Lyra, w: f32, t: Theme) -> El {
     col()
         .key("settings")
         .w_full()
         .max_w(740.0)
         .gap(16.0)
+        .pb(24.0)
         .child(page_header("Settings", None, t))
         .child(rise(account_card(s, w, t), 0))
-        .child(kit::surface_card("listening-history", t).child(toggle_row(
+        .child(settings_card("listening-history", t).child(toggle_row(
             "listening-history-switch",
             "Use listening history",
             "Update Recently Played and recommendations in Apple Music with what you play in Lyra.",
@@ -40,7 +65,7 @@ fn card_sections(
     items: impl IntoIterator<Item = El>,
     t: Theme,
 ) -> El {
-    let mut card = kit::surface_card(key, t).child(card_head(title, body, t));
+    let mut card = settings_card(key, t).child(card_head(title, body, t));
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
             card = card.child(kit::divider_subtle(t));
@@ -184,7 +209,7 @@ fn update_card(s: &Lyra, t: Theme) -> El {
             t.text3,
         )
     });
-    kit::surface_card("update", t)
+    settings_card("update", t)
         .child(card_head("Software update", &format!("You're running Lyra {version}."), t))
         .child(status)
         .child_opt(manual_note)
@@ -201,7 +226,7 @@ fn update_card(s: &Lyra, t: Theme) -> El {
 
 pub(super) fn card_head(title: &str, body: &str, t: Theme) -> El {
     col()
-        .gap(3.0)
+        .gap(4.0)
         .w_full()
         .child(kit::label(title, theme::H3, t.text))
         .child(kit::label_wrap(body, theme::SMALL, t.text2))
@@ -215,7 +240,7 @@ fn segmented_choice<T: Copy + Eq + Send + Sync + 'static>(
     t: Theme,
     select: fn(&mut Lyra, T, &mut rune::Tx),
 ) -> El {
-    let (seg_h, pad) = (28.0, 2.0);
+    let (seg_h, pad) = (32.0, 2.0);
     let each = (width - pad * 2.0) / 3.0;
     let idx = options.iter().position(|(a, _)| *a == value).unwrap_or(2);
     let mut segs = row().key(format!("{key}-segs"));
@@ -225,7 +250,7 @@ fn segmented_choice<T: Copy + Eq + Send + Sync + 'static>(
             el().key(format!("{key}-{lbl}"))
                 .size(each, seg_h - pad * 2.0)
                 .center()
-                .radius(5.0)
+                .radius(6.0)
                 .hover(if on { Color::TRANSPARENT } else { t.hover })
                 .role("segment")
                 .label(lbl)
@@ -250,15 +275,15 @@ fn segmented_choice<T: Copy + Eq + Send + Sync + 'static>(
         .role("segmented")
         .size(width, seg_h)
         .padding(pad)
-        .radius(7.0)
+        .radius(8.0)
         .fill(t.surface_alt)
-        .border(t.hair, t.sep)
+        .border(1.0, t.sep)
         .motion(theme::SNAP)
         .child(
             el().key(format!("{key}-indicator"))
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
-                .radius(5.0)
+                .radius(6.0)
                 .fill(if t.dark {
                     Color::srgb(0x3A3A3D)
                 } else {
@@ -274,13 +299,13 @@ fn segmented_choice<T: Copy + Eq + Send + Sync + 'static>(
 fn compact_secondary_btn(key: &str, title: &str, t: Theme) -> El {
     row()
         .key(key)
-        .h(28.0)
-        .px(10.0)
+        .h(32.0)
+        .px(12.0)
         .center_y()
         .justify_center()
-        .radius(6.0)
+        .radius(8.0)
         .fill(t.control)
-        .border(t.hair, t.sep)
+        .border(1.0, t.sep)
         .role("button")
         .label(title)
         .focusable(true)
@@ -294,13 +319,13 @@ fn compact_secondary_btn(key: &str, title: &str, t: Theme) -> El {
 
 fn palette_preview_dot(left: Color, right: Color, t: Theme) -> El {
     row()
-        .size(16.0, 16.0)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .clip_rounded(9.0)
         .border(1.0, t.sep)
         .a11y_hidden()
-        .child(el().size(8.0, 16.0).fill(left))
-        .child(el().size(8.0, 16.0).fill(right))
+        .child(el().size(9.0, 18.0).fill(left))
+        .child(el().size(9.0, 18.0).fill(right))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -315,18 +340,20 @@ fn palette_chip(
 ) -> El {
     row()
         .key(key)
-        .h(30.0)
-        .px(10.0)
-        .gap(7.0)
+        .h(32.0)
+        .px(11.0)
+        .gap(8.0)
         .center_y()
-        .radius(15.0)
+        .radius(16.0)
         .fill(if active {
             t.accent.alpha(0.16)
-        } else {
+        } else if t.dark {
             t.surface_alt
+        } else {
+            t.bg
         })
         .border(
-            if active { 1.5 } else { t.hair },
+            if active { 1.5 } else { 1.0 },
             if active { t.accent_text } else { t.sep },
         )
         .hover(if active { Color::TRANSPARENT } else { t.hover })
@@ -349,7 +376,7 @@ fn palette_chip(
             },
             if active { t.text } else { t.text2 },
         ))
-        .child_opt(active.then(|| kit::ic(&icons::CHECK, 11.0, t.accent_text)))
+        .child_opt(active.then(|| kit::ic(&icons::CHECK, 11.5, t.accent_text)))
 }
 
 fn theme_palette_section(s: &Lyra, t: Theme) -> El {
@@ -423,7 +450,7 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
 }
 
 fn accent_color_section(s: &Lyra, t: Theme) -> El {
-    let mut colors = row().gap(5.0).flex_wrap().center_y();
+    let mut colors = row().gap(6.0).flex_wrap().center_y();
     for (color, name) in theme::Accent::OPTIONS {
         let on = s.accent == color;
         let dot = el()
@@ -434,9 +461,9 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
             .child_opt(on.then(|| kit::ic(&icons::CHECK, 13.0, Color::WHITE)));
         colors = colors.child(
             el().key(format!("accent-{name}"))
-                .size(30.0, 30.0)
+                .size(32.0, 32.0)
                 .center()
-                .radius(15.0)
+                .radius(16.0)
                 .role("radio")
                 .label(format!("{name} accent"))
                 .checked(on)
@@ -477,13 +504,13 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
         .fill(swatch_fill)
         .child_opt(custom_active.then(|| kit::ic(&icons::CHECK, 13.0, Color::WHITE)));
     if preview_rgb.is_none() {
-        swatch_dot = swatch_dot.border(t.hair, t.sep);
+        swatch_dot = swatch_dot.border(1.0, t.sep);
     }
     let swatch = el()
         .key("accent-custom-swatch")
-        .size(30.0, 30.0)
+        .size(32.0, 32.0)
         .center()
-        .radius(15.0)
+        .radius(16.0)
         .role("radio")
         .label("Custom accent color")
         .checked(custom_active)
@@ -508,15 +535,21 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
     let has_error = s.accent_hex_error.is_some();
     let hex_field = row()
         .key("accent-hex-box")
-        .w(116.0)
-        .h(30.0)
+        .w(120.0)
+        .h(32.0)
         .px(10.0)
         .center_y()
-        .radius(7.0)
-        .fill(t.surface_alt)
+        .radius(8.0)
+        .fill(if t.dark { t.surface_alt } else { t.bg })
         .border(
-            if has_error { 1.0 } else { t.hair },
-            if has_error { t.red } else { t.sep },
+            1.0,
+            if has_error {
+                t.red
+            } else if t.dark {
+                t.sep
+            } else {
+                Color::BLACK.alpha(0.14)
+            },
         )
         .child(
             text_input(&s.accent_hex_input, theme::NUM)
@@ -535,6 +568,7 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
     let custom_row = row()
         .key("accent-custom-row")
         .w_full()
+        .min_h(32.0)
         .flex_wrap()
         .gap(8.0)
         .center_y()
@@ -543,15 +577,14 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
         .child(hex_field)
         .child(
             compact_secondary_btn("accent-hex-apply", "Apply", t)
-                .h(30.0)
-                .px(12.0)
+                .px(14.0)
                 .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_accent_hex(tx)),
         );
 
     col()
         .key("accent-section")
         .w_full()
-        .gap(8.0)
+        .gap(10.0)
         .child(setting_row("Accent color", colors, t))
         .child(custom_row)
         .child_opt(
@@ -726,46 +759,53 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
         .label("Audio quality");
     for (idx, (q, title, spec, desc)) in OPTS.into_iter().enumerate() {
         let on = s.pref == q;
-        list = list.child(
-            row()
-                .key(format!("q-{q:?}"))
-                .w_full()
-                .min_h(46.0)
-                .px(10.0)
-                .py(8.0)
-                .gap(12.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .motion(theme::SNAP)
-                .role("radio")
-                .label(title)
-                .checked(on)
-                .focusable(true)
-                .on_press(move |s: &mut Lyra| s.set_quality(q))
-                .child(
-                    el().size(17.0, 17.0)
-                        .radius(8.5)
-                        .center()
-                        .border(
-                            if on { 5.0 } else { 1.5 },
-                            if on { t.accent } else { t.text3 },
-                        )
-                        .motion(theme::SNAP),
-                )
-                .child(
-                    flex_col()
-                        .gap(1.0)
-                        .child(kit::label_wrap(title, theme::BODY_STRONG, t.text))
-                        .child(kit::label_wrap(desc, theme::SMALL, t.text3)),
-                )
-                .child(kit::label(spec, theme::NUM, t.text2)),
-        );
+        let row_el = row()
+            .key(format!("q-{q:?}"))
+            .w_full()
+            .min_h(48.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(12.0)
+            .center_y()
+            .radius(8.0)
+            .hover(t.hover)
+            .motion(theme::SNAP)
+            .role("radio")
+            .label(title)
+            .checked(on)
+            .focusable(true)
+            .on_press(move |s: &mut Lyra| s.set_quality(q))
+            .child(
+                el().size(17.0, 17.0)
+                    .radius(8.5)
+                    .center()
+                    .border(
+                        if on { 5.0 } else { 1.5 },
+                        if on { t.accent } else { t.text3 },
+                    )
+                    .motion(theme::SNAP),
+            )
+            .child(
+                flex_col()
+                    .gap(1.0)
+                    .child(kit::label_wrap(title, theme::BODY_STRONG, t.text))
+                    .child(kit::label_wrap(desc, theme::SMALL, t.text3)),
+            )
+            .child(kit::label(
+                spec,
+                theme::NUM,
+                if on { t.text } else { t.text2 },
+            ));
+        list = list.child(if on {
+            row_el.fill(t.accent.alpha(if t.dark { 0.08 } else { 0.06 }))
+        } else {
+            row_el
+        });
         if idx < 2 {
             list = list.child(el().w_full().px(10.0).child(kit::divider_subtle(t)));
         }
     }
-    let mut c = kit::surface_card("quality", t)
+    let mut c = settings_card("quality", t)
         .child(card_head(
             "Audio quality",
             "Streaming format for playback. Changing this restarts the current track at the same position.",
@@ -827,7 +867,7 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
 }
 
 fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
-    let mut c = kit::surface_card("account", t).child(card_head(
+    let mut c = settings_card("account", t).child(card_head(
         "Apple Music account",
         if s.be.mock {
             "Offline demo. Open Lyra without --mock to use your Apple Music account."
@@ -1091,14 +1131,21 @@ pub(super) fn field(key: &str, lbl: &str, input: El, t: Theme) -> El {
         .child(kit::label(lbl, theme::SMALL_STRONG, t.text2))
         .child(
             row()
-                .h(36.0)
-                .px(10.0)
+                .h(34.0)
+                .px(11.0)
                 .center_y()
-                .radius(7.0)
+                .radius(8.0)
                 .w_full()
                 .min_w(0.0)
-                .fill(t.surface_alt)
-                .border(t.hair, t.sep)
+                .fill(if t.dark { t.surface_alt } else { t.bg })
+                .border(
+                    1.0,
+                    if t.dark {
+                        t.sep
+                    } else {
+                        Color::BLACK.alpha(0.14)
+                    },
+                )
                 .child(input.label(lbl).grow(1.0).shrink()),
         )
 }

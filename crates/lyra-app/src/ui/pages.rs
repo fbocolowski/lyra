@@ -52,6 +52,7 @@ pub fn page(s: &Lyra, avail_w: f32, lead: f32, sidebar_docked: bool, panel_w: f3
         Page::Library(tab) => super::library::page(s, *tab, w, t),
         Page::Album(id) => return keyed(s, album_page(s, id, lead, pad, trail, w, t)),
         Page::Playlist(id) => return keyed(s, playlist_page(s, id, lead, pad, trail, w, t)),
+        Page::SmartPlaylist(id) => super::smart_playlist::page(s, id, w, t),
         Page::Artist(id) => return keyed(s, artist::page(s, id, lead, pad, w, t)),
         Page::Settings => super::settings::page(s, w, t),
     };

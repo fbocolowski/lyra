@@ -37,6 +37,7 @@ mod playlists;
 mod prefs;
 mod scrobble;
 mod search;
+mod smart_playlists;
 mod sound;
 mod startup;
 mod station;
@@ -46,6 +47,7 @@ pub use account::{AccountUi, DrmUi, SettingsState};
 pub use playlists::{PlaylistDrag, PlaylistMenu, apply_track_order, is_favorite_songs};
 pub use prefs::{Appearance, Saved, SidebarLogo, load_saved};
 pub use scrobble::{LastFmState, LastFmStatus};
+pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 pub use sound::TrackInfoSheet;
 pub use updates::UpdateUi;
 
@@ -75,6 +77,7 @@ pub enum Page {
     Library(LibTab),
     Album(String),
     Playlist(String),
+    SmartPlaylist(String),
     Artist(String),
     Settings,
 }
@@ -91,6 +94,7 @@ impl Page {
             Page::Library(t) => format!("library-{t:?}"),
             Page::Album(id) => format!("album-{id}"),
             Page::Playlist(id) => format!("playlist-{id}"),
+            Page::SmartPlaylist(id) => format!("smart-playlist-{id}"),
             Page::Artist(id) => format!("artist-{id}"),
             Page::Settings => "settings".into(),
         }
@@ -253,6 +257,12 @@ pub struct Lyra {
     /// Playlists created this session. A library refresh keeps them if Apple has
     /// not listed the new resource yet.
     session_playlists: Vec<Playlist>,
+    /// Rule-based local Smart Playlists (starter presets + user-created).
+    pub smart_playlists: Vec<crate::smart_playlist::SmartPlaylist>,
+    /// Open Smart Playlist rule-builder modal sheet, if any.
+    pub smart_playlist_editor: Option<SmartPlaylistEditor>,
+    smart_playlist_path: Option<std::path::PathBuf>,
+    smart_playlist_seq: u64,
     pub recent: Load<Vec<Item>>,
     pub radio: Load<RadioHome>,
     /// Identifies requests even when the same station is opened twice.
@@ -403,6 +413,14 @@ impl Lyra {
         } else {
             crate::recommend::Recommender::load_default()
         };
+        let (smart_playlists, smart_playlist_path) = if be.mock || rune::is_headless() {
+            (crate::smart_playlist::default_smart_playlists(), None)
+        } else {
+            (
+                crate::smart_playlist::load_default(),
+                crate::smart_playlist::default_path(),
+            )
+        };
         let transition_mode = saved.transition_mode.normalized();
         let loudness_norm = saved.loudness_norm.normalized();
         let sing_along = saved.sing_along.normalized();
@@ -481,6 +499,10 @@ impl Lyra {
             add_playlist: None,
             playlist_seq: 0,
             session_playlists: Vec::new(),
+            smart_playlists,
+            smart_playlist_editor: None,
+            smart_playlist_path,
+            smart_playlist_seq: 0,
             radio: Load::Idle,
             station_seq: 0,
             autoplay: saved.autoplay,

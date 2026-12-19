@@ -172,6 +172,7 @@ impl Lyra {
             Page::Playlist(id) => {
                 self.playlists.insert(id.clone(), Load::Idle);
             }
+            Page::SmartPlaylist(_) => self.lib_songs = Load::Idle,
             Page::Artist(id) => {
                 self.artists.insert(id.clone(), Load::Idle);
             }
@@ -440,6 +441,7 @@ impl Lyra {
             Page::Library(LibTab::Downloaded) => self.load_downloads(),
             Page::Album(id) => self.load_album(id),
             Page::Playlist(id) => self.load_playlist(id),
+            Page::SmartPlaylist(_) => self.load_library_songs(),
             Page::Artist(id) => self.load_artist(id),
             Page::Settings => {
                 self.refresh_media_cache();

@@ -214,30 +214,43 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
         |s| s.song_filter = TextEdit::new(""),
         t,
     );
-    filtered_page(
-        s,
-        LibTab::Songs,
-        "Songs",
-        "songs",
-        &s.lib_songs,
-        indices,
-        filter,
-        &choices,
-        c.label(),
-        s.library_sort.songs_desc,
-        ("songs-failed", "songs-loading"),
-        || {
-            kit::empty_state(
-                "no-songs",
-                &icons::NOTE,
-                "No songs in your library",
-                "Add songs from Apple Music and they will appear here.",
-                t,
-            )
-        },
-        |all, shown| song_table(s, all, shown, w, t),
-        t,
-    )
+    let subtitle = indices
+        .as_ref()
+        .map(|shown| format!("{} songs", shown.len()));
+    let body = match (&s.lib_songs, indices) {
+        (Load::Failed(err), _) => pages::failed("songs-failed", err, t),
+        (Load::Ready(all), _) if all.is_empty() => kit::empty_state(
+            "no-songs",
+            &icons::NOTE,
+            "No songs in your library",
+            "Add songs from Apple Music and they will appear here.",
+            t,
+        ),
+        (_, Some(shown)) if shown.is_empty() => empty_filter(t),
+        (Load::Ready(all), Some(shown)) => song_table(s, all, shown, w, t),
+        _ => pages::loading("songs-loading", t),
+    };
+    let find_dups = kit::secondary_btn("btn-find-library-duplicates", None, "Find Duplicates", t)
+        .h(32.0)
+        .px(12.0)
+        .on_press(|s: &mut Lyra| s.open_library_duplicates());
+    let tools = row()
+        .key("lib-tools-Songs")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .items_start()
+        .child(filter)
+        .child(sort_menu(
+            s,
+            LibTab::Songs,
+            &choices,
+            c.label(),
+            s.library_sort.songs_desc,
+            t,
+        ))
+        .child(find_dups);
+    shell("Songs", subtitle.as_deref(), Some(tools), body, t)
 }
 
 fn song_table(s: &Lyra, all: &[Track], indices: Arc<[usize]>, w: f32, t: Theme) -> El {

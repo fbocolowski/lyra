@@ -189,6 +189,8 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 item("shuffle", "Shuffle"),
                 item("next", "Play Next"),
                 item("last", "Play Last"),
+                Line::Sep,
+                item("find-duplicates", "Find Duplicates…"),
             ];
             let library = s
                 .playlists
@@ -429,6 +431,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("station", MenuTarget::Artist(id)) => s.create_station_from_artist(id),
         ("pin", MenuTarget::Playlist(p)) => s.toggle_playlist_pin(p),
         ("reset", MenuTarget::Playlist(p)) => s.reset_track_order(p),
+        ("find-duplicates", MenuTarget::Playlist(p)) => s.open_playlist_duplicates(p),
         ("add", target) => {
             let anchor = s
                 .menu
@@ -770,6 +773,8 @@ mod tests {
         let owned = lines(&s, &MenuTarget::Playlist("p.mine".into()));
         assert!(!ids(&owned).contains(&"add-lib"));
         assert!(ids(&owned).contains(&"share"));
+        assert!(ids(&owned).contains(&"find-duplicates"));
+        assert!(titles(&owned).contains(&"Find Duplicates…".to_string()));
 
         let artist = lines(&s, &MenuTarget::Artist("artist-2".into()));
         assert_eq!(ids(&artist), ["station", "share"]);

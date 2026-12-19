@@ -788,7 +788,10 @@ impl Lyra {
                     );
                 }
             },
-            |s| s.lib_view_cache.get_mut().clear(),
+            |s| {
+                s.apply_hidden_library_duplicates();
+                s.lib_view_cache.get_mut().clear();
+            },
         );
     }
 

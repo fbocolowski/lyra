@@ -4,14 +4,14 @@
 use std::sync::Arc;
 
 use lyra_core::Track;
-use rune::{Color, El, GrowthSpec, TextEdit, VirtualFill, col, el, row, text};
+use rune::{Color, Cursor, El, GrowthSpec, TextEdit, VirtualFill, col, el, row, text};
 
 use crate::app::{LibTab, Load, Lyra, Page};
 use crate::icons;
 use crate::queue::Start;
 use crate::sort::{self, AlbumSort, ArtistSort, PlaylistsSort, PlaylistsViewMode, SongSort};
 use crate::theme::{self, Theme};
-use crate::ui::kit::{self, ChildOpt, ItemRef, button_box, ic, icon_btn};
+use crate::ui::kit::{self, ChildOpt, ItemRef, button_box, ic};
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::pages;
 
@@ -88,7 +88,7 @@ fn filtered_page<T>(
         .key(format!("lib-tools-{tab:?}"))
         .w_full()
         .flex_wrap()
-        .gap(8.0)
+        .gap(kit::TOOLBAR_GAP)
         .items_start()
         .child(filter)
         .child(sort_menu(s, tab, choices, sort_label, sort_desc, t));
@@ -223,15 +223,18 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
         (Load::Ready(all), Some(shown)) => song_table(s, all, shown, w, t),
         _ => pages::loading("songs-loading", t),
     };
-    let find_dups = kit::secondary_btn("btn-find-library-duplicates", None, "Find Duplicates", t)
-        .h(32.0)
-        .px(12.0)
-        .on_press(|s: &mut Lyra| s.open_library_duplicates());
+    let find_dups = kit::toolbar_btn(
+        "btn-find-library-duplicates",
+        Some(&kit::DUPLICATES_ICON),
+        "Find Duplicates",
+        t,
+    )
+    .on_press(|s: &mut Lyra| s.open_library_duplicates());
     let tools = row()
         .key("lib-tools-Songs")
         .w_full()
         .flex_wrap()
-        .gap(8.0)
+        .gap(kit::TOOLBAR_GAP)
         .items_start()
         .child(filter)
         .child(sort_menu(
@@ -314,15 +317,16 @@ fn song_table(s: &Lyra, all: &[Track], indices: Arc<[usize]>, w: f32, t: Theme) 
         .key("lib-songs")
         .w_full()
         .gap(0.0)
-        .child(songs_head(s, album_w, w, t))
+        .child(songs_head(s, album_w, t))
         .child(rows)
 }
 
-fn songs_head(s: &Lyra, album_w: Option<f32>, w: f32, t: Theme) -> El {
+fn songs_head(s: &Lyra, album_w: Option<f32>, t: Theme) -> El {
     let (sort, desc) = (s.library_sort.songs, s.library_sort.songs_desc);
-    let col_hdr = |key: &'static str, lbl: &'static str, grow: bool, target: SongSort| {
+    let col_hdr = |key: &'static str, lbl: &'static str, target: SongSort| {
         let on = sort == target;
-        let h = row()
+        let color = if on { t.accent_text } else { t.text3 };
+        row()
             .key(key)
             .h(30.0)
             .gap(4.0)
@@ -330,30 +334,43 @@ fn songs_head(s: &Lyra, album_w: Option<f32>, w: f32, t: Theme) -> El {
             .role("button")
             .label(format!("Sort by {lbl}"))
             .focusable(true)
-            .hover(t.hover)
-            .radius(4.0)
+            .cursor(Cursor::Pointer)
+            .hover_group()
             .on_press(move |s: &mut Lyra| s.set_song_sort(target))
-            .child(kit::label(
-                lbl,
-                theme::SMALL,
-                if on { t.accent_text } else { t.text3 },
-            ))
-            .child_opt(
-                on.then(|| kit::label(if desc { "↓" } else { "↑" }, theme::SMALL, t.accent_text)),
-            );
-        if grow { h.grow(1.0) } else { h }
+            .child(
+                kit::label(
+                    lbl,
+                    if on {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    color,
+                )
+                .group_color(if on { t.accent_text } else { t.text }),
+            )
+            .child_opt(on.then(|| {
+                kit::label(
+                    if desc { "↓" } else { "↑" },
+                    theme::SMALL_STRONG,
+                    t.accent_text,
+                )
+            }))
     };
+    // Song title and artist are stacked inside the same flex column, so group their sort
+    // triggers tightly at the left edge instead of stranding an orphaned Artist header.
     let title_cell = row()
         .key("tl-title")
         .grow(1.0)
         .min_w(0.0)
         .center_y()
-        .gap(8.0)
-        .child(col_hdr("sort-col-title", "Song", true, SongSort::Title))
-        .child_opt(
-            (w >= 800.0)
-                .then(|| col_hdr("sort-col-artist", "Artist", false, SongSort::Artist).w(88.0)),
-        );
+        .gap(6.0)
+        .child(col_hdr("sort-col-title", "Song", SongSort::Title))
+        .child(kit::label("/", theme::SMALL, t.text3.alpha(0.5)).a11y_hidden())
+        .child(col_hdr("sort-col-artist", "Artist", SongSort::Artist));
+    // Trailing alignment: `spacer(52) + gap(12) + time(56) = 120`, matching `song_row`'s
+    // `row_mark(26) + gap(12) + more(26) + gap(12) + time(44) = 120` to the pixel while
+    // leaving room for `"Time ↑"` inside the right-aligned Time header.
     row()
         .key("tl-head")
         .w_full()
@@ -362,13 +379,19 @@ fn songs_head(s: &Lyra, album_w: Option<f32>, w: f32, t: Theme) -> El {
         .gap(12.0)
         .center_y()
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep)
-        .child(kit::label("#", theme::SMALL, t.text3).w(28.0))
-        .child(title_cell)
-        .child_opt(
-            album_w.map(|aw| col_hdr("sort-col-album", "Album", false, SongSort::Album).w(aw)),
+        .child(
+            el().w(28.0)
+                .center()
+                .child(kit::label("#", theme::SMALL, t.text3)),
         )
-        .child(el().w(28.0))
-        .child(col_hdr("sort-col-time", "Time", false, SongSort::Duration).w(44.0))
+        .child(title_cell)
+        .child_opt(album_w.map(|aw| col_hdr("sort-col-album", "Album", SongSort::Album).w(aw)))
+        .child(el().w(52.0))
+        .child(
+            col_hdr("sort-col-time", "Time", SongSort::Duration)
+                .w(56.0)
+                .justify_end(),
+        )
 }
 
 fn artists(s: &Lyra, w: f32, t: Theme) -> El {
@@ -642,7 +665,7 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
         .key("lib-tools-Playlists")
         .w_full()
         .flex_wrap()
-        .gap(8.0)
+        .gap(kit::TOOLBAR_GAP)
         .items_start()
         .child(filter)
         .child(sort_menu(
@@ -689,6 +712,12 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
 }
 
 fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
+    let seg_h = kit::TOOLBAR_H - kit::TOOLBAR_SEG_INSET * 2.0;
+    let active_fill = if t.dark {
+        Color::WHITE.alpha(0.12)
+    } else {
+        t.bg
+    };
     let seg = |key: &'static str,
                icon: &'static rune::Icon,
                label: &'static str,
@@ -696,33 +725,35 @@ fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
         let active = mode == target;
         let mut btn = row()
             .key(key)
-            .h(26.0)
-            .px(9.0)
-            .gap(5.0)
+            .w(32.0)
+            .h(seg_h)
             .center()
-            .radius(6.0)
+            .radius(kit::TOOLBAR_SEG_R)
+            .continuous_corners()
             .role("button")
             .label(label)
             .checked(active)
             .focusable(true)
+            .cursor(Cursor::Pointer)
             .hover(if active { Color::TRANSPARENT } else { t.hover })
             .press(t.press)
             .motion(theme::SNAP)
             .on_press(move |s: &mut Lyra| s.set_playlists_view(target))
-            .child(ic(icon, 14.0, if active { t.accent_text } else { t.text2 }));
+            .child(ic(icon, 13.5, if active { t.accent_text } else { t.text2 }));
         if active {
-            btn = btn.fill(t.glass.sel);
+            btn = btn.fill(active_fill).shadow(0.5, 2.0, t.shadow_soft);
         }
         btn
     };
     row()
         .key("playlists-view-toggle")
-        .h(32.0)
-        .padding(3.0)
+        .h(kit::TOOLBAR_H)
+        .padding(kit::TOOLBAR_SEG_INSET)
         .gap(2.0)
         .center_y()
-        .radius(8.0)
-        .fill(t.surface)
+        .radius(kit::TOOLBAR_R)
+        .continuous_corners()
+        .fill(t.surface_alt)
         .border(t.hair, t.sep)
         .child(seg(
             "playlists-view-grid",
@@ -848,7 +879,7 @@ fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> E
                 .a11y_hidden(),
         )
         .child(
-            kit::artwork(s, p.artwork.as_ref(), 44.0, 44.0, 6.0, t)
+            kit::playlist_artwork(s, p, 44.0, 44.0, 6.0, t)
                 .matched(mid)
                 .matched_motion(theme::FLIGHT),
         )
@@ -932,40 +963,10 @@ fn filter_field(
     on_clear: impl Fn(&mut Lyra) + 'static,
     t: Theme,
 ) -> El {
-    let input = kit::search_input(
-        &format!("{key}-input"),
-        edit,
-        theme::SMALL,
-        "Filter",
-        "Filter",
-        t.text3,
-        t,
-        on_edit,
-    )
-    .on_input_change(|_s: &mut Lyra, _tx: &mut rune::Tx| {});
-    let clear = (!edit.text.trim().is_empty()).then(|| {
-        icon_btn(
-            &format!("{key}-clear"),
-            &icons::CLOSE,
-            11.0,
-            t.text3,
-            "Clear filter",
-            t,
-        )
-        .on_press(on_clear)
-    });
-    kit::search_box(
-        key,
-        32.0,
-        10.0,
-        8.0,
-        8.0,
-        t.surface,
-        (t.hair, t.sep),
-        13.0,
-        t.text3,
-        input,
-        clear,
+    let input_key = format!("{key}-input");
+    let clear_key = format!("{key}-clear");
+    kit::toolbar_filter(
+        key, &input_key, &clear_key, "Filter", "Filter", edit, on_edit, on_clear, t,
     )
     .w(220.0)
     .max_w(260.0)
@@ -973,27 +974,8 @@ fn filter_field(
 
 fn sort_menu(s: &Lyra, tab: LibTab, choices: &[Choice], label: &str, desc: bool, t: Theme) -> El {
     let open = s.sort_menu == Some(tab);
-    let arrow = if desc { "↓" } else { "↑" };
-    let button = row()
-        .key(format!("sort-btn-{tab:?}"))
-        .h(32.0)
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .radius(8.0)
-        .fill(t.surface)
-        .border(t.hair, t.sep)
-        .role("button")
-        .label(format!("Sort By: {label}"))
-        .focusable(true)
-        .hover(t.hover)
-        .on_press(move |s: &mut Lyra| s.toggle_sort_menu(tab))
-        .child(kit::label(
-            format!("Sort By: {label} {arrow}"),
-            theme::SMALL,
-            t.text,
-        ))
-        .child(ic(&icons::CHEVRON_DOWN, 12.0, t.text3));
+    let button = kit::toolbar_sort_btn(&format!("sort-btn-{tab:?}"), label, desc, t)
+        .on_press(move |s: &mut Lyra| s.toggle_sort_menu(tab));
     col()
         .key(format!("sort-block-{tab:?}"))
         .gap(6.0)
@@ -1003,9 +985,11 @@ fn sort_menu(s: &Lyra, tab: LibTab, choices: &[Choice], label: &str, desc: bool,
                 .key(format!("sort-menu-{tab:?}"))
                 .min_w(180.0)
                 .padding(4.0)
-                .radius(8.0)
+                .radius(kit::TOOLBAR_R)
+                .continuous_corners()
                 .fill(t.surface)
-                .border(t.hair, t.sep);
+                .border(t.hair, t.sep)
+                .shadow(4.0, 14.0, t.shadow_soft);
             for c in choices {
                 menu = menu.child(
                     row()
@@ -1062,11 +1046,11 @@ fn empty_filter(t: Theme) -> El {
 
 pub fn hero_library(in_library: bool, t: Theme, on_add: impl Fn(&mut Lyra) + 'static) -> El {
     if in_library {
-        kit::secondary_btn("hero-library", Some(&icons::CHECK), "In Library", t)
+        kit::hero_secondary_btn("hero-library", Some(&icons::CHECK), "In Library", t)
             .role("status")
             .label("In Library")
     } else {
-        kit::secondary_btn("hero-add", Some(&icons::PLUS), "Add", t)
+        kit::hero_secondary_btn("hero-add", Some(&icons::PLUS), "Add", t)
             .label("Add to Library")
             .on_press(on_add)
     }
@@ -1377,5 +1361,125 @@ mod tests {
         rt.frame(0.05);
         assert!(rt.find("row-u-oldest-0").is_some());
         assert!(rt.find("row-u-newest-1").is_some());
+    }
+
+    #[test]
+    fn songs_header_columns_align_with_rows_and_toolbar_controls_are_32pt() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_songs = Load::Ready(vec![Track {
+            id: "s-align".into(),
+            title: "Cascade".into(),
+            artist: "Aurelie Vance".into(),
+            album: "Glass Gardens".into(),
+            duration_ms: 154_000,
+            in_library: true,
+            ..Default::default()
+        }]);
+        app.go(Page::Library(LibTab::Songs));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        let rect_of = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+
+        // Unified 32 pt toolbar control heights
+        for key in [
+            "filter-songs",
+            "sort-btn-Songs",
+            "btn-find-library-duplicates",
+        ] {
+            let rect = rect_of(key);
+            assert!(
+                (rect[3] - kit::TOOLBAR_H).abs() < 0.5,
+                "{key} height should be 32pt, got {:.1}",
+                rect[3]
+            );
+        }
+
+        // Artist sort trigger sits beside Song, not stranded near Album
+        let song_hdr = rect_of("sort-col-title");
+        let artist_hdr = rect_of("sort-col-artist");
+        let album_hdr = rect_of("sort-col-album");
+        let time_hdr = rect_of("sort-col-time");
+        assert!(
+            artist_hdr[0] - (song_hdr[0] + song_hdr[2]) < 32.0,
+            "Artist header should sit next to Song header, not orphaned far right: song={song_hdr:?} artist={artist_hdr:?}"
+        );
+        assert!(
+            album_hdr[0] - (artist_hdr[0] + artist_hdr[2]) > 200.0,
+            "Artist header must not crowd Album header"
+        );
+
+        // Album header left edge aligns with row album text left edge; Time header right edge
+        // aligns with row duration right edge.
+        let row_album = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Glass Gardens"))
+            .expect("row album text")
+            .rect;
+        let row_time = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("2:34"))
+            .expect("row duration text")
+            .rect;
+        assert!(
+            (album_hdr[0] - row_album[0]).abs() < 1.0,
+            "Album header x ({:.1}) must match row album x ({:.1})",
+            album_hdr[0],
+            row_album[0]
+        );
+        assert!(
+            ((time_hdr[0] + time_hdr[2]) - (row_time[0] + row_time[2])).abs() < 1.5,
+            "Time header right ({:.1}) must match row time right ({:.1})",
+            time_hdr[0] + time_hdr[2],
+            row_time[0] + row_time[2]
+        );
+    }
+
+    #[test]
+    fn playlists_toolbar_controls_are_32pt_and_favorite_songs_uses_signature_cover() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Playlists));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        for key in [
+            "filter-playlists",
+            "sort-btn-Playlists",
+            "playlists-view-toggle",
+        ] {
+            let rect = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect;
+            assert!(
+                (rect[3] - kit::TOOLBAR_H).abs() < 0.5,
+                "{key} height should be 32pt, got {:.1}",
+                rect[3]
+            );
+        }
+
+        assert!(
+            elements.iter().any(|e| {
+                e.key.as_deref() == Some("art")
+                    && e.path.contains("pl-fav")
+                    && e.label.as_deref() == Some("Favorite Songs")
+            }),
+            "Favorite Songs card should render signature Favorite Songs artwork"
+        );
     }
 }

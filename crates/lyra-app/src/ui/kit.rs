@@ -10,8 +10,9 @@ use lyra_core::{
 };
 use rune::tok::TextStyle;
 use rune::{
-    Align, BackdropBlur, Beat, Color, El, Icon, IntoTextStr, LoopSpec, ScrollSpec, Sequence,
-    Shadow, Side, SurfaceFit, TextEdit, Transition, Tx, col, el, icon, row, text, text_input,
+    Align, BackdropBlur, Beat, Color, Cursor, El, Icon, IntoTextStr, LoopSpec, ScrollSpec,
+    Sequence, Shadow, Side, SurfaceFit, TextEdit, Transition, Tx, col, el, icon, row, text,
+    text_input,
 };
 
 use crate::app::{Lyra, Page};
@@ -302,6 +303,27 @@ fn pill_btn(
         .child(label(title, theme::BODY_STRONG, ink))
 }
 
+pub const TOOLBAR_H: f32 = 32.0;
+pub const TOOLBAR_R: f32 = 8.0;
+pub const TOOLBAR_SEG_INSET: f32 = 2.0;
+pub const TOOLBAR_SEG_R: f32 = 6.0;
+pub const TOOLBAR_GAP: f32 = 8.0;
+
+pub static FAVORITE_STAR: Icon = Icon {
+    name: "favorite-songs",
+    view: 24.0,
+    body: r#"<path d="M12 2.7c.28 0 .53.16.66.41l2.55 5.18 5.72.83c.62.09.87.86.42 1.3l-4.14 4.03.98 5.7c.1.62-.55 1.09-1.1.8L12 18.25 7.01 20.95c-.55.29-1.2-.18-1.1-.8l.98-5.7-4.14-4.03c-.45-.44-.2-1.21.42-1.3l5.72-.83 2.55-5.18c.13-.25.38-.41.66-.41z" fill="currentColor"/>"#,
+};
+
+pub static DUPLICATES_ICON: Icon = Icon {
+    name: "duplicates-layers",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M8.5 8.5H18C19.1 8.5 20 9.4 20 10.5V18C20 19.1 19.1 20 18 20H10.5C9.4 20 8.5 19.1 8.5 18V8.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="M15.5 8.5V6C15.5 4.9 14.6 4 13.5 4H6C4.9 4 4 4.9 4 6V13.5C4 14.6 4.9 15.5 6 15.5H8.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    ),
+};
+
 pub fn accent_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
     pill_btn(
         key,
@@ -328,6 +350,157 @@ pub fn secondary_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme)
         t.press,
         Some((t.hair, t.sep)),
     )
+}
+
+/// Primary hero CTA (`Play`): 36 pt height, 10 pt continuous corners, solid accent with subtle elevation.
+pub fn hero_primary_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
+    accent_btn(key, i, title, t)
+        .h(36.0)
+        .px(20.0)
+        .radius(10.0)
+        .continuous_corners()
+        .box_shadow(Shadow::core_animation(
+            0.0,
+            2.0,
+            10.0,
+            t.accent.alpha(if t.dark { 0.32 } else { 0.24 }),
+        ))
+        .box_shadow(Shadow::core_animation(
+            0.0,
+            0.5,
+            1.5,
+            Color::BLACK.alpha(if t.dark { 0.28 } else { 0.10 }),
+        ))
+}
+
+/// Accent-tinted secondary hero CTA (`Shuffle`): clear visual subordination beneath `Play`.
+pub fn hero_tinted_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
+    pill_btn(
+        key,
+        i,
+        title,
+        18.0,
+        t.accent.alpha(if t.dark { 0.15 } else { 0.11 }),
+        t.accent_text,
+        t.accent.alpha(if t.dark { 0.23 } else { 0.17 }),
+        t.accent.alpha(if t.dark { 0.30 } else { 0.23 }),
+        Some((t.hair, t.accent.alpha(if t.dark { 0.28 } else { 0.22 }))),
+    )
+    .h(36.0)
+    .radius(10.0)
+    .continuous_corners()
+}
+
+/// Neutral secondary hero CTA (`+ Add` / `In Library`): matches the 36 pt / 10 pt hero row rhythm.
+pub fn hero_secondary_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
+    secondary_btn(key, i, title, t)
+        .h(36.0)
+        .px(16.0)
+        .radius(10.0)
+        .continuous_corners()
+}
+
+/// Unified 32 pt toolbar action button (`Find Duplicates`, etc.): calm surface, 8 pt corners.
+pub fn toolbar_btn(key: &str, i: Option<&'static Icon>, title: &str, t: Theme) -> El {
+    row()
+        .key(key)
+        .h(TOOLBAR_H)
+        .px(11.0)
+        .gap(6.0)
+        .center_y()
+        .justify_center()
+        .radius(TOOLBAR_R)
+        .continuous_corners()
+        .fill(t.surface)
+        .border(t.hair, t.sep)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(t.hover)
+        .press(t.press)
+        .press_scale(0.98)
+        .motion(theme::SNAP)
+        .child_opt(i.map(|i| ic(i, 13.0, t.text2)))
+        .child(label(title, theme::SMALL_STRONG, t.text))
+}
+
+/// Unified 32 pt toolbar Sort trigger: muted `Sort By:` prefix + emphasized active value + chevron.
+pub fn toolbar_sort_btn(key: &str, active_label: &str, desc: bool, t: Theme) -> El {
+    let arrow = if desc { "↓" } else { "↑" };
+    row()
+        .key(key)
+        .h(TOOLBAR_H)
+        .px(11.0)
+        .gap(5.0)
+        .center_y()
+        .radius(TOOLBAR_R)
+        .continuous_corners()
+        .fill(t.surface)
+        .border(t.hair, t.sep)
+        .role("button")
+        .label(format!("Sort By: {active_label}"))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(t.hover)
+        .press(t.press)
+        .press_scale(0.98)
+        .motion(theme::SNAP)
+        .child(label("Sort By:", theme::SMALL, t.text2))
+        .child(label(
+            format!("{active_label} {arrow}"),
+            theme::SMALL_STRONG,
+            t.text,
+        ))
+        .child(ic(&icons::CHEVRON_DOWN, 11.5, t.text3))
+}
+
+/// Unified 32 pt toolbar filter input: recessed `surface_alt` well, 8 pt corners, compact clear button.
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_filter(
+    key: &str,
+    input_key: &str,
+    clear_key: &str,
+    a11y_label: &str,
+    placeholder: &str,
+    edit: &TextEdit,
+    on_edit: impl Fn(&mut Lyra) -> &mut TextEdit + 'static,
+    on_clear: impl Fn(&mut Lyra) + 'static,
+    t: Theme,
+) -> El {
+    let input = search_input(
+        input_key,
+        edit,
+        theme::SMALL,
+        a11y_label,
+        placeholder,
+        t.text3,
+        t,
+        on_edit,
+    )
+    .on_input_change(|_s: &mut Lyra, _tx: &mut Tx| {});
+    let clear = (!edit.text.trim().is_empty()).then(|| {
+        button_box(clear_key, 20.0, 20.0, 10.0, "Clear filter")
+            .hover(t.hover)
+            .press(t.press)
+            .motion(theme::SNAP)
+            .on_press(on_clear)
+            .child(ic(&icons::CLOSE, 10.0, t.text3))
+    });
+    search_box(
+        key,
+        TOOLBAR_H,
+        10.0,
+        7.0,
+        TOOLBAR_R,
+        t.surface_alt,
+        (t.hair, t.sep),
+        13.0,
+        t.text3,
+        input,
+        clear,
+    )
+    .continuous_corners()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,17 +680,25 @@ pub fn trait_badges(key: &str, traits: AudioTraits, t: Theme) -> El {
         )
 }
 
-fn explicit_badge(fill: Color, ink: Color) -> El {
-    el().size(14.0, 14.0)
-        .radius(3.0)
+fn explicit_badge_sized(side: f32, radius: f32, font_size: f32, fill: Color, ink: Color) -> El {
+    el().size(side, side)
+        .radius(radius)
         .center()
         .fill(fill)
         .label("Explicit")
-        .child(label("E", TextStyle::new(9.0, 750.0), ink))
+        .child(label("E", TextStyle::new(font_size, 750.0), ink))
+}
+
+fn explicit_badge(fill: Color, ink: Color) -> El {
+    explicit_badge_sized(14.0, 3.0, 9.0, fill, ink)
 }
 
 pub fn explicit_mark(t: Theme) -> El {
     explicit_badge(t.control, t.text2)
+}
+
+pub fn explicit_mark_hero(t: Theme) -> El {
+    explicit_badge_sized(17.0, 4.0, 10.5, t.control, t.text2)
 }
 
 pub fn explicit_mark_light() -> El {
@@ -538,7 +719,7 @@ pub fn title_with_explicit(
         .min_w(0.0)
         .gap(gap)
         .center_y()
-        .child(label(title, font, color).shrink().truncate())
+        .child(label(title, font, color).shrink().min_w(0.0).truncate())
         .child_opt(explicit.then(|| {
             if light_badge {
                 explicit_mark_light()
@@ -652,6 +833,53 @@ pub fn artwork_surface(
 
 pub fn artwork(s: &Lyra, art: Option<&Artwork>, w: f32, h: f32, radius: f32, t: Theme) -> El {
     artwork_surface(s, art, w, h, radius, true, t)
+}
+
+/// Whether `p` should display the signature Favorite Songs gradient star cover when artwork is absent.
+pub fn is_favorite_playlist_art(p: &Playlist) -> bool {
+    crate::app::is_favorite_songs(p) || p.id == "p.favorites"
+}
+
+/// Signature Apple Music-style Favorite Songs cover art: warm-to-deep accent gradient,
+/// centered crisp white star, and matching `t.art_border` rim.
+pub fn favorite_songs_artwork(w: f32, h: f32, radius: f32, bordered: bool, t: Theme) -> El {
+    let [l, c, hue] = theme::to_oklch(t.accent);
+    let top = theme::oklch_gamut((l + 0.08).min(0.74), (c * 1.02).min(0.24), hue + 8.0);
+    let mid = t.accent;
+    let bot = theme::oklch_gamut((l - 0.17).max(0.30), (c * 0.92).min(0.22), hue - 10.0);
+    let star_size = (w.min(h) * 0.44).clamp(11.0, 96.0);
+    let base = el()
+        .size(w, h)
+        .radius(radius)
+        .clip_rounded(radius)
+        .role("img")
+        .label("Favorite Songs")
+        .linear_gradient(PI * 0.78, [(0.0, top), (0.48, mid), (1.0, bot)])
+        .center()
+        .child(ic(&FAVORITE_STAR, star_size, Color::WHITE.alpha(0.96)));
+    if bordered {
+        base.child(
+            pin_fill(el())
+                .radius(radius)
+                .border(t.hair, t.art_border)
+                .a11y_hidden(),
+        )
+    } else {
+        base
+    }
+}
+
+/// Playlist cover artwork, falling back to the signature Favorite Songs gradient card when
+/// `p` is Apple's Favorite Songs playlist without custom artwork.
+pub fn playlist_artwork(s: &Lyra, p: &Playlist, w: f32, h: f32, radius: f32, t: Theme) -> El {
+    if is_favorite_playlist_art(p)
+        && p.artwork.as_ref().is_none_or(|a| a.url_template.is_empty())
+        && s.art.get(p.artwork.as_ref()).is_none()
+    {
+        favorite_songs_artwork(w, h, radius, true, t)
+    } else {
+        artwork(s, p.artwork.as_ref(), w, h, radius, t)
+    }
 }
 
 pub fn thumb(s: &Lyra, track: &Track, side: f32, t: Theme) -> El {
@@ -829,11 +1057,14 @@ pub fn item_card_ref(
     let id = item.id();
     let mid = matched_id(scope, id);
     let round = matches!(item, ItemRef::Artist(_));
-    let radius = if round { w / 2.0 } else { 7.0 };
-    let art = artwork(s, item.artwork(), w, w, radius, t)
-        .key("art")
-        .matched(mid.clone())
-        .matched_motion(theme::FLIGHT);
+    let radius = if round { w / 2.0 } else { 8.0 };
+    let art = match item {
+        ItemRef::Playlist(p) => playlist_artwork(s, p, w, w, radius, t),
+        _ => artwork(s, item.artwork(), w, w, radius, t),
+    }
+    .key("art")
+    .matched(mid.clone())
+    .matched_motion(theme::FLIGHT);
     let action = Rc::new(CardAction::from_ref(item));
     let play = (!round && !item.disabled()).then(|| {
         let play_action = Rc::clone(&action);

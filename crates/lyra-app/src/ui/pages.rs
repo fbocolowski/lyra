@@ -18,8 +18,7 @@ use crate::theme::{self, Theme, fmt_time, fmt_total, parse_hex};
 use crate::ui::artist;
 use crate::ui::browse;
 use crate::ui::kit::{
-    self, ChildOpt, ItemRef, accent_btn, artwork, ic, icon_btn, item_card_ref, pin_fill, rise,
-    section_title,
+    self, ChildOpt, ItemRef, artwork, ic, icon_btn, item_card_ref, pin_fill, rise, section_title,
 };
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::{BOTTOM_CLEAR, INSET, TOP};
@@ -612,6 +611,7 @@ struct Hero<'a> {
     meta: String,
     notes: Option<&'a str>,
     art: Option<&'a lyra_core::Artwork>,
+    favorite_art: bool,
     traits: lyra_core::AudioTraits,
     menu: MenuTarget,
     explicit: bool,
@@ -636,11 +636,15 @@ fn hero(
         .hero_match
         .clone()
         .unwrap_or_else(|| kit::matched_id("hero", h.id));
-    let art = artwork(s, h.art, side, side, 8.0, t)
-        .key("hero-art")
-        .matched(mid)
-        .matched_motion(theme::FLIGHT)
-        .shadow(10.0, 28.0, t.shadow);
+    let art = if h.favorite_art {
+        kit::favorite_songs_artwork(side, side, 10.0, true, t)
+    } else {
+        artwork(s, h.art, side, side, 10.0, t)
+    }
+    .key("hero-art")
+    .matched(mid)
+    .matched_motion(theme::FLIGHT)
+    .shadow(10.0, 28.0, t.shadow);
 
     let by_link = {
         let mut b = text(h.by)
@@ -672,19 +676,25 @@ fn hero(
         );
 
     let title_row = row()
+        .key("hero-title-row")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .center_y()
         .child(
             text(h.title)
+                .key("hero-title")
                 .font(theme::ALBUM_TITLE)
                 .color(t.text)
-                .grow(1.0)
                 .shrink()
+                .min_w(0.0)
                 .wrap()
                 .max_lines(if stacked { 3 } else { 2 }),
         )
-        .child_opt(h.explicit.then(|| kit::explicit_mark(t)));
+        .child_opt(
+            h.explicit
+                .then(|| kit::explicit_mark_hero(t).key("hero-explicit")),
+        );
 
     let top_info = col()
         .w_full()
@@ -712,24 +722,30 @@ fn hero(
         .gap(10.0)
         .center_y()
         .child(
-            accent_btn("hero-play", Some(&icons::PLAY), "Play", t)
+            kit::hero_primary_btn("hero-play", Some(&icons::PLAY), "Play", t)
                 .min_w(btn_min_w)
                 .on_press(move |s: &mut Lyra| play(s, Start::Play)),
         )
         .child(
-            accent_btn("hero-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
+            kit::hero_tinted_btn("hero-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
                 .min_w(btn_min_w)
                 .on_press(move |s: &mut Lyra| on_play(s, Start::Shuffle)),
         )
         .child(super::library::hero_library(h.in_library, t, on_add))
-        .child(menu::more_button(
-            format!("hero-more-{}", h.id),
-            "More",
-            34.0,
-            h.menu,
-            t.text2,
-            t,
-        ));
+        .child(
+            menu::more_button(
+                format!("hero-more-{}", h.id),
+                "More",
+                36.0,
+                h.menu,
+                t.text2,
+                t,
+            )
+            .radius(10.0)
+            .continuous_corners()
+            .fill(t.control)
+            .border(t.hair, t.sep),
+        );
 
     let mut info = col()
         .key("hero-info")
@@ -756,7 +772,10 @@ fn hero(
         .child(info)
 }
 
-fn tracklist_head(album_col_w: Option<f32>, t: Theme) -> El {
+fn tracklist_head(album_col_w: Option<f32>, reorderable: bool, t: Theme) -> El {
+    // Matches trailing cells in `song_row`: `row_mark(26) + gap(12) + more(26) = 64`, plus
+    // `grip(22) + gap(12) = 34` when drag-to-reorder is active.
+    let trailing_w = if reorderable { 98.0 } else { 64.0 };
     row()
         .key("tl-head")
         .w_full()
@@ -765,12 +784,23 @@ fn tracklist_head(album_col_w: Option<f32>, t: Theme) -> El {
         .gap(12.0)
         .center_y()
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep)
-        .child(text("#").font(theme::SMALL).color(t.text3).w(28.0))
+        .child(
+            el().w(28.0)
+                .center()
+                .child(text("#").font(theme::SMALL).color(t.text3)),
+        )
         .child(text("Song").font(theme::SMALL).color(t.text3).grow(1.0))
-        .child_opt(album_col_w.map(|aw| text("Album").font(theme::SMALL).color(t.text3).w(aw)))
-        .child(el().w(64.0))
+        .child_opt(album_col_w.map(|aw| {
+            text("Album")
+                .key("tl-head-album")
+                .font(theme::SMALL)
+                .color(t.text3)
+                .w(aw)
+        }))
+        .child(el().w(trailing_w))
         .child(
             row()
+                .key("tl-head-time")
                 .w(44.0)
                 .justify_end()
                 .child(text("Time").font(theme::SMALL).color(t.text3)),
@@ -781,14 +811,18 @@ pub(super) fn album_col_width(w: f32) -> Option<f32> {
     (w >= 660.0).then(|| (w * 0.28).clamp(150.0, 220.0))
 }
 
-fn popular_star_gutter(tr: &Track, popular: bool, t: Theme) -> El {
+fn popular_star_gutter(tr: &Track, popular: bool, current: bool, t: Theme) -> El {
     if popular {
         el().key(format!("popular-{}", tr.id))
             .size(12.0, 12.0)
             .center()
             .role("status")
             .label("Popular")
-            .child(ic(&icons::STAR, 10.0, t.text3))
+            .child(ic(
+                &icons::STAR,
+                11.0,
+                if current { t.accent_text } else { t.text2 },
+            ))
     } else {
         el().size(12.0, 12.0).a11y_hidden()
     }
@@ -796,8 +830,8 @@ fn popular_star_gutter(tr: &Track, popular: bool, t: Theme) -> El {
 
 fn unplayed_dot(tr: &Track, t: Theme) -> El {
     el().key(format!("unplayed-{}", tr.id))
-        .size(5.0, 5.0)
-        .radius(2.5)
+        .size(6.0, 6.0)
+        .radius(3.0)
         .fill(t.accent)
         .role("status")
         .label("Unplayed")
@@ -825,7 +859,7 @@ pub(crate) fn song_row(
     let is_unplayed = playable && !current && s.play_stats.is_unplayed(tr);
     let row_h = if with_thumb { 48.0 } else { 42.0 };
     let active_fill = if t.dark {
-        Color::WHITE.alpha(0.075)
+        Color::WHITE.alpha(0.08)
     } else {
         Color::BLACK.alpha(0.055)
     };
@@ -864,7 +898,7 @@ pub(crate) fn song_row(
                 .h(20.0)
                 .center_y()
                 .gap(2.0)
-                .child(popular_star_gutter(tr, is_popular, t))
+                .child(popular_star_gutter(tr, is_popular, current, t))
                 .child(cell)
         } else {
             cell
@@ -923,19 +957,20 @@ pub(crate) fn song_row(
         .px(10.0)
         .gap(12.0)
         .center_y()
-        .radius(6.0)
+        .radius(8.0)
+        .continuous_corners()
         .hover_group()
         .focusable(true)
         .label(row_label.as_ref())
         .on_secondary_press(move |s: &mut Lyra, _, tx: &mut rune::Tx| {
             menu::open(s, tx, (*sec_target).clone(), sec_anchor.to_string());
         })
-        .child(
-            el().pin(Some(10.0), None, Some(10.0), Some(0.0))
+        .child_opt((!current).then(|| {
+            el().pin(Some(12.0), None, Some(12.0), Some(0.0))
                 .h(t.hair)
                 .fill(t.sep_subtle)
-                .a11y_hidden(),
-        );
+                .a11y_hidden()
+        }));
     r = if playable {
         r.hover(t.hover)
             .press(t.press)
@@ -1173,7 +1208,7 @@ fn track_scroller(
         .gap(0.0)
         .child(head)
         .child(if album_col_w.is_some() {
-            tracklist_head(album_col_w, t)
+            tracklist_head(album_col_w, false, t)
         } else {
             kit::divider(t)
         })
@@ -1347,6 +1382,7 @@ fn album_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Th
                     meta,
                     notes: a.editorial_notes.as_deref(),
                     art: a.artwork.as_ref(),
+                    favorite_art: false,
                     traits: a.traits,
                     menu: MenuTarget::Album(a.id.clone()),
                     explicit: a.explicit,
@@ -1394,6 +1430,9 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
             if s.has_custom_order(&p.id) {
                 meta.push_str(" · Custom order on this computer");
             }
+            let favorite_art = kit::is_favorite_playlist_art(p)
+                && p.artwork.as_ref().is_none_or(|a| a.url_template.is_empty())
+                && s.art.get(p.artwork.as_ref()).is_none();
             let h = hero(
                 s,
                 Hero {
@@ -1404,6 +1443,7 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
                     meta,
                     notes: p.description.as_deref(),
                     art: p.artwork.as_ref(),
+                    favorite_art,
                     traits,
                     menu: MenuTarget::Playlist(p.id.clone()),
                     explicit: false,
@@ -1457,7 +1497,7 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
                 indices,
                 filtered,
                 album_col_width(w),
-                art_tint(p.artwork.as_ref()),
+                art_tint(p.artwork.as_ref()).or_else(|| favorite_art.then_some(t.accent)),
                 lead,
                 pad,
                 trail,
@@ -1470,53 +1510,29 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
 }
 
 fn playlist_tools(s: &Lyra, shown: usize, total: usize, filtered: bool, t: Theme) -> El {
-    let query = s.playlist_filter.text.as_str();
-    let input = kit::search_input(
+    let filter_box = kit::toolbar_filter(
+        "playlist-filter",
         "playlist-filter-input",
-        &s.playlist_filter,
-        theme::SMALL,
+        "playlist-filter-clear",
         "Filter songs",
         "Filter songs...",
-        t.text3,
-        t,
+        &s.playlist_filter,
         |s: &mut Lyra| &mut s.playlist_filter,
+        |s: &mut Lyra| s.clear_playlist_filter(),
+        t,
     )
-    .on_input_change(|_s: &mut Lyra, _tx: &mut rune::Tx| {});
-    let clear = (!query.is_empty()).then(|| {
-        icon_btn(
-            "playlist-filter-clear",
-            &icons::CLOSE,
-            11.0,
-            t.text3,
-            "Clear filter",
-            t,
-        )
-        .on_press(|s: &mut Lyra| s.clear_playlist_filter())
-    });
-    let filter_box = kit::search_box(
-        "playlist-filter",
-        32.0,
-        10.0,
-        8.0,
-        8.0,
-        t.surface,
-        (t.hair, t.sep),
-        13.0,
-        t.text3,
-        input,
-        clear,
-    )
-    .w(240.0)
-    .max_w(280.0);
+    .w(220.0)
+    .max_w(260.0);
 
     let badge = filtered.then(|| {
         row()
             .key("playlist-filter-count")
-            .h(32.0)
+            .h(kit::TOOLBAR_H)
             .px(10.0)
             .center_y()
-            .radius(8.0)
-            .fill(t.surface)
+            .radius(kit::TOOLBAR_R)
+            .continuous_corners()
+            .fill(t.surface_alt)
             .border(t.hair, t.sep)
             .role("status")
             .child(kit::label(
@@ -1531,7 +1547,7 @@ fn playlist_tools(s: &Lyra, shown: usize, total: usize, filtered: bool, t: Theme
         .w_full()
         .pb(12.0)
         .flex_wrap()
-        .gap(8.0)
+        .gap(kit::TOOLBAR_GAP)
         .items_start()
         .child(filter_box)
         .child(playlist_sort_menu(s, t))
@@ -1541,28 +1557,9 @@ fn playlist_tools(s: &Lyra, shown: usize, total: usize, filtered: bool, t: Theme
 fn playlist_sort_menu(s: &Lyra, t: Theme) -> El {
     let active = s.library_sort.playlist_tracks;
     let desc = s.library_sort.playlist_tracks_desc;
-    let arrow = if desc { "↓" } else { "↑" };
     let label = active.label();
-    let button = row()
-        .key("playlist-sort-btn")
-        .h(32.0)
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .radius(8.0)
-        .fill(t.surface)
-        .border(t.hair, t.sep)
-        .role("button")
-        .label(format!("Sort By: {label}"))
-        .focusable(true)
-        .hover(t.hover)
-        .on_press(|s: &mut Lyra| s.toggle_playlist_sort_menu())
-        .child(kit::label(
-            format!("Sort By: {label} {arrow}"),
-            theme::SMALL,
-            t.text,
-        ))
-        .child(ic(&icons::CHEVRON_DOWN, 12.0, t.text3));
+    let button = kit::toolbar_sort_btn("playlist-sort-btn", label, desc, t)
+        .on_press(|s: &mut Lyra| s.toggle_playlist_sort_menu());
 
     const OPTIONS: [(&str, PlaylistSort); 6] = [
         ("playlist-sort-manual", PlaylistSort::Manual),
@@ -1582,9 +1579,11 @@ fn playlist_sort_menu(s: &Lyra, t: Theme) -> El {
                 .key("playlist-sort-menu")
                 .min_w(188.0)
                 .padding(4.0)
-                .radius(8.0)
+                .radius(kit::TOOLBAR_R)
+                .continuous_corners()
                 .fill(t.surface)
                 .border(t.hair, t.sep)
+                .shadow(4.0, 14.0, t.shadow_soft)
                 .on_escape(|s: &mut Lyra, _| s.playlist_sort_open = false);
             for (key, sort) in OPTIONS {
                 let is_active = active == sort;
@@ -1729,7 +1728,7 @@ fn playlist_track_scroller(
         .child(head)
         .child(tools)
         .child(if !empty_filter && album_col_w.is_some() {
-            tracklist_head(album_col_w, t)
+            tracklist_head(album_col_w, s.can_reorder(playlist_id), t)
         } else {
             kit::divider(t)
         })
@@ -1790,7 +1789,7 @@ fn hero_loading(s: &Lyra, width: f32, t: Theme) -> El {
     } else {
         (width - side - 28.0).clamp(140.0, 320.0)
     };
-    let art = kit::skeleton("sk-art", side, side, 8.0, t)
+    let art = kit::skeleton("sk-art", side, side, 10.0, t)
         .matched(mid)
         .matched_motion(theme::FLIGHT);
     let bars = col()
@@ -2287,5 +2286,143 @@ mod tests {
         rt.frame(0.05);
         assert!(rt.state.can_reorder("p.mix"));
         assert!(rt.find("grip-p.mix-0").is_some());
+    }
+
+    #[test]
+    fn album_hero_explicit_badge_sits_tightly_beside_title_and_wraps_on_narrow_widths() {
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Album("album-0".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        let rect_of = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let title = rect_of("hero-title");
+        let badge = rect_of("hero-explicit");
+        let gap = badge[0] - (title[0] + title[2]);
+        assert!(
+            (6.0..=10.0).contains(&gap),
+            "explicit badge should sit ~8pt beside album title, got gap={gap:.1} (title={title:?}, badge={badge:?})"
+        );
+
+        // Long explicit title at narrow 560x520 stays within the viewport without pushing badge off-screen.
+        let mut narrow = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        narrow.sync = true;
+        narrow.boot();
+        if let Some(Load::Ready(alb)) = narrow.albums.get_mut("album-0") {
+            alb.title = "Midnight Arcade Extended Collector's Edition (Remastered Vol. IV)".into();
+            alb.explicit = true;
+        }
+        narrow.go(Page::Album("album-0".into()));
+        let mut nrt = Runtime::new(narrow, crate::ui::view, (560.0, 520.0), Env::default());
+        nrt.frame(0.0);
+        let n_badge = nrt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("hero-explicit"))
+            .expect("narrow explicit badge")
+            .rect;
+        assert!(
+            n_badge[0] + n_badge[2] <= 560.0,
+            "narrow hero explicit badge must not overflow viewport: {n_badge:?}"
+        );
+    }
+
+    #[test]
+    fn playlist_tracklist_head_aligns_album_and_time_with_rows() {
+        use rune::{Env, Runtime};
+
+        let tracks = vec![
+            Track {
+                id: "al-1".into(),
+                title: "Signal".into(),
+                artist: "Neon Tides".into(),
+                album: "Midnight Arcade".into(),
+                duration_ms: 185_000,
+                ..Default::default()
+            },
+            Track {
+                id: "al-2".into(),
+                title: "Halo".into(),
+                artist: "Neon Tides".into(),
+                album: "Midnight Arcade".into(),
+                duration_ms: 210_000,
+                ..Default::default()
+            },
+        ];
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.playlists.insert(
+            "p.align".into(),
+            Load::Ready(lyra_core::Playlist {
+                id: "p.align".into(),
+                title: "Align Check".into(),
+                curator: "You".into(),
+                is_library: true,
+                tracks,
+                ..Default::default()
+            }),
+        );
+        app.go(Page::Playlist("p.align".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        // Reorderable (Manual) mode: Album header aligns with row album text.
+        let elements = rt.elements();
+        let hdr_album = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tl-head-album"))
+            .expect("album header")
+            .rect;
+        let row_album = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Midnight Arcade"))
+            .expect("row album text")
+            .rect;
+        assert!(
+            (hdr_album[0] - row_album[0]).abs() < 1.0,
+            "reorderable Album header x ({:.1}) must match row album x ({:.1})",
+            hdr_album[0],
+            row_album[0]
+        );
+
+        // Switch to Title sort (non-reorderable): settle GLIDE motion and verify Album header
+        // still aligns with row album text.
+        rt.click("playlist-sort-btn");
+        rt.frame(0.05);
+        rt.click("playlist-sort-title");
+        for _ in 0..30 {
+            rt.frame(0.05);
+        }
+        let elements = rt.elements();
+        let hdr_album = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tl-head-album"))
+            .expect("album header sorted")
+            .rect;
+        let row_album = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Midnight Arcade"))
+            .expect("row album text sorted")
+            .rect;
+        assert!(
+            (hdr_album[0] - row_album[0]).abs() < 1.0,
+            "sorted Album header x ({:.1}) must match row album x ({:.1})",
+            hdr_album[0],
+            row_album[0]
+        );
     }
 }

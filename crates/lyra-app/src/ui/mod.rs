@@ -108,7 +108,10 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         .w_full()
         .h_full()
         .fill(t.bg)
-        .clip_rounded(0.0);
+        // Use a rectangular clip rather than `clip_rounded(0.0)`: raised chrome
+        // children reopen ancestor rounded-clip layers, which would isolate
+        // their `backdrop_blur` from the window content behind them.
+        .clip_soft(0.0);
     if s.mini.active {
         cx.set_titlebar(rune::Titlebar::new(28.0).controls(false));
         return overlays(root.child(mini::view(s, w, h, t)), s, w, t);
@@ -163,20 +166,27 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
                 .motion(theme::GLIDE)
                 .window_drag(),
         )
-        .child(top_controls(
-            s,
-            sh.lead,
-            sh.sidebar_docked,
-            sh.overlay_mode,
-            chrome_lead,
-            t,
-        ));
+        // Floating Liquid Glass chrome stays raised above `content` so Rune's
+        // shared-element artwork flights (which lift above normal siblings in
+        // tree order) glide underneath the bar, sidebar, controls and inspector.
+        .child(
+            top_controls(
+                s,
+                sh.lead,
+                sh.sidebar_docked,
+                sh.overlay_mode,
+                chrome_lead,
+                t,
+            )
+            .raise(),
+        );
     if sh.overlay_mode && sh.sidebar_visible {
         root = root
             .child(
                 pin_fill(el().key("sidebar-scrim-fill"))
                     .fill(Color::BLACK.alpha(0.32))
-                    .a11y_hidden(),
+                    .a11y_hidden()
+                    .raise(),
             )
             .child(
                 el().key("sidebar-scrim")
@@ -186,7 +196,8 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
                         Some(0.0),
                         Some(BAR_H + INSET),
                     )
-                    .on_press(|s: &mut Lyra| s.sidebar_overlay = false),
+                    .on_press(|s: &mut Lyra| s.sidebar_overlay = false)
+                    .raise(),
             );
     }
     if sh.sidebar_visible {
@@ -207,16 +218,12 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
                 sh.bar_lead == 0.0,
                 t,
             )
+            .raise()
         }));
     }
     root = root
-        .child(player::bar(
-            s,
-            sh.bar_lead,
-            w - sh.bar_lead - INSET * 2.0,
-            t,
-        ))
-        .child_opt(show_inspector.then(|| player::inspector(s, panel_w, t)));
+        .child(player::bar(s, sh.bar_lead, w - sh.bar_lead - INSET * 2.0, t).raise())
+        .child_opt(show_inspector.then(|| player::inspector(s, panel_w, t).raise()));
     overlays(root, s, w, t)
 }
 
@@ -290,37 +297,45 @@ fn overlays(root: El, s: &Lyra, w: f32, t: Theme) -> El {
         show_pl_menu
             .then_some(s.playlist_menu.as_ref())
             .flatten()
-            .map(|m| playlists::menu(s, m, t)),
+            .map(|m| playlists::menu(s, m, t).raise()),
     )
-    .child_opt(s.menu.as_ref().map(|m| menu::popover(s, m, t)))
-    .child_opt(s.output_picker_open.then(|| sound::output_popover(s, t)))
-    .child_opt(s.eq_open.then(|| sound::equalizer_sheet(s, w, t)))
+    .child_opt(s.menu.as_ref().map(|m| menu::popover(s, m, t).raise()))
+    .child_opt(
+        s.output_picker_open
+            .then(|| sound::output_popover(s, t).raise()),
+    )
+    .child_opt(s.eq_open.then(|| sound::equalizer_sheet(s, w, t).raise()))
     .child_opt(
         s.info_sheet
             .as_ref()
-            .map(|sh| info::info_sheet(s, sh, w, t)),
+            .map(|sh| info::info_sheet(s, sh, w, t).raise()),
     )
-    .child_opt(s.duplicates.as_ref().map(|d| duplicates::sheet(s, d, w, t)))
+    .child_opt(
+        s.duplicates
+            .as_ref()
+            .map(|d| duplicates::sheet(s, d, w, t).raise()),
+    )
     .child_opt(
         s.add_playlist
             .as_ref()
-            .map(|add| add_playlist::menu(s, add, t)),
+            .map(|add| add_playlist::menu(s, add, t).raise()),
     )
     .child_opt(
         s.new_playlist
             .as_ref()
-            .map(|ed| new_playlist::sheet(s, ed, t)),
+            .map(|ed| new_playlist::sheet(s, ed, t).raise()),
     )
     .child_opt(
         s.smart_playlist_editor
             .as_ref()
-            .map(|ed| smart_playlist::editor_sheet(s, ed, w, t)),
+            .map(|ed| smart_playlist::editor_sheet(s, ed, w, t).raise()),
     )
     .child_opt(s.toast.as_ref().map(|toast| {
         el().key("toast-slot")
             .pin(Some(0.0), None, Some(0.0), Some(BAR_H + INSET + 8.0))
             .h(36.0)
             .center()
+            .raise()
             .child(kit::toast_capsule(&toast.text, t))
     }))
 }
@@ -751,5 +766,197 @@ mod tests {
         rt.frame(0.02);
         assert!(rt.state.sidebar_open);
         assert!(rt.find("sidebar").is_some());
+    }
+
+    #[test]
+    fn album_back_transition_artwork_stays_under_playing_bar() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        // Window height 900 puts the third Home shelf ("New releases") artwork
+        // (~745..921) half-visible above and half-under the floating player bar (~830..890).
+        let mut rt = Runtime::new(app, view, (1280.0, 900.0), Env::default());
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+
+        let player_rect = rt.presented("player").expect("player bar mounted").0;
+        let card_key = "card-shelf-new-album-9";
+        let card_rect = rt.presented(card_key).expect("lower-shelf album card").0;
+        let card_bottom = card_rect[1] + card_rect[3];
+        assert!(
+            card_rect[1] < player_rect[1] && card_bottom > player_rect[1],
+            "test setup: card {card_rect:?} should be partially under player bar {player_rect:?}",
+        );
+
+        let rects_overlap = |a: [f32; 4], b: [f32; 4]| {
+            a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+        };
+        let rect_matches = |a: [f32; 4], b: [f32; 4]| {
+            (a[0] - b[0]).abs() < 2.0
+                && (a[1] - b[1]).abs() < 2.0
+                && (a[2] - b[2]).abs() < 2.0
+                && (a[3] - b[3]).abs() < 2.0
+        };
+
+        // Click the visible top portion of the card to open the album page.
+        rt.pointer_down(card_rect[0] + 40.0, card_rect[1] + 20.0);
+        rt.pointer_up(card_rect[0] + 40.0, card_rect[1] + 20.0);
+        rt.frame(0.02);
+        assert!(matches!(rt.state.page, Page::Album(_)));
+
+        // Verify Home -> Album forward takeoff also stays under the player bar.
+        let hero_takeoff = rt.presented("hero-art").expect("hero art flying").0;
+        assert!(
+            rects_overlap(hero_takeoff, player_rect),
+            "expected forward takeoff {hero_takeoff:?} to still overlap player bar {player_rect:?}",
+        );
+        let above_player_forward = rt.drawn_above("player");
+        assert!(
+            above_player_forward.is_empty(),
+            "forward album artwork flight must stay under player bar, got {above_player_forward:?}",
+        );
+        assert!(
+            rt.drawn_above("hero-art")
+                .iter()
+                .any(|occ| rect_matches(occ.rect, player_rect)),
+            "player bar must paint above overlapping forward hero-art takeoff",
+        );
+
+        // Settle on the Album page, record hero-art resting y, then press Back to return to Home.
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+        let hero_rest = rt.presented("hero-art").expect("settled hero art").0;
+        assert!(
+            hero_rest[1] < 200.0,
+            "hero art should rest near top of album page, got {hero_rest:?}",
+        );
+
+        rt.click("back");
+        rt.frame(0.0);
+        assert_eq!(rt.state.page, Page::Home);
+
+        let art_path = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("art") && e.path.contains(card_key) && !e.exiting)
+            .expect("returning Home card artwork")
+            .path;
+
+        let mut saw_mid_flight_travel = false;
+        let mut saw_mid_flight_overlap = false;
+        let mut elapsed = 0.0f64;
+        while elapsed < 0.40 {
+            rt.frame(0.02);
+            elapsed += 0.02;
+            let (art_rect, _) = rt.presented(&art_path).expect("flying card art");
+            let player_now = rt.presented("player").expect("player bar").0;
+
+            if art_rect[1] > hero_rest[1] + 20.0 && art_rect[1] < card_rect[1] - 20.0 {
+                saw_mid_flight_travel = true;
+            }
+
+            // At every frame of the Back transition, nothing from content may draw over chrome.
+            for chrome_key in ["player", "sidebar", "top-controls"] {
+                let above_chrome = rt.drawn_above(chrome_key);
+                assert!(
+                    above_chrome.is_empty(),
+                    "t={elapsed:.2}s: flying album artwork drew over {chrome_key}: {above_chrome:?}",
+                );
+            }
+
+            if rects_overlap(art_rect, player_now) && elapsed >= 0.04 {
+                saw_mid_flight_overlap = true;
+                let above_art = rt.drawn_above(&art_path);
+                assert!(
+                    above_art
+                        .iter()
+                        .any(|occ| rect_matches(occ.rect, player_now)),
+                    "t={elapsed:.2}s: player bar {player_now:?} must paint above overlapping flying artwork {art_rect:?}, drawn_above={above_art:?}",
+                );
+            }
+        }
+        assert!(
+            saw_mid_flight_travel,
+            "expected returning artwork to smoothly fly from hero y={} down to card y={}",
+            hero_rest[1], card_rect[1],
+        );
+        assert!(
+            saw_mid_flight_overlap,
+            "expected returning artwork flight to overlap player bar during t=0.04..0.40s",
+        );
+
+        let player_info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("player"))
+            .expect("player element info");
+        assert!(
+            player_info.backdrop_blur > 0.0,
+            "raised player bar must keep Liquid Glass backdrop blur active",
+        );
+    }
+
+    #[test]
+    fn overlays_paint_above_raised_player_bar_and_fullscreen_flight_settles() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let mut rt = Runtime::new(app, view, (1280.0, 900.0), Env::default());
+        for _ in 0..10 {
+            rt.frame(0.02);
+        }
+
+        // Modal sheets (scrim + sheet) must still paint above the raised player bar.
+        rt.update(|s, _| s.eq_open = true);
+        rt.frame(0.02);
+        rt.frame(0.02);
+        assert!(
+            !rt.drawn_above("player").is_empty(),
+            "open modal sheet scrim must paint above the raised player bar",
+        );
+        rt.update(|s, _| s.close_equalizer());
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert!(rt.drawn_above("player").is_empty());
+
+        // Anchored player menu popover must still paint above the raised player bar.
+        rt.click("bar-more");
+        rt.frame(0.02);
+        rt.frame(0.02);
+        assert!(rt.find("menu").is_some(), "bar-more popover mounted");
+        let menu_rect = rt.presented("menu").expect("menu rect").0;
+        let player_rect = rt.presented("player").expect("player rect").0;
+        if menu_rect[1] + menu_rect[3] > player_rect[1] {
+            assert!(
+                !rt.drawn_above("player").is_empty(),
+                "anchored popover overlapping player bar must paint above it",
+            );
+        }
+        rt.update(|s, _| s.menu = None);
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+
+        // Opening and closing Fullscreen Now Playing with NP_ART flight settles cleanly.
+        rt.update(|s, _| {
+            s.play_album("album-0", crate::queue::Start::Play);
+            s.open_fullscreen();
+        });
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.fullscreen);
+        assert!(rt.find("fs-art").is_some());
+
+        rt.update(|s, _| s.fullscreen = false);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.state.fullscreen);
+        assert!(rt.find("player").is_some());
+        assert!(rt.drawn_above("player").is_empty());
     }
 }

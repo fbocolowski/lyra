@@ -5,6 +5,7 @@ pub mod add_playlist;
 mod artist;
 mod browse;
 mod downloads;
+mod duplicates;
 mod first_run;
 mod info;
 mod kit;
@@ -297,6 +298,7 @@ fn overlays(root: El, s: &Lyra, w: f32, t: Theme) -> El {
             .as_ref()
             .map(|sh| info::info_sheet(s, sh, w, t)),
     )
+    .child_opt(s.duplicates.as_ref().map(|d| duplicates::sheet(s, d, w, t)))
     .child_opt(
         s.add_playlist
             .as_ref()

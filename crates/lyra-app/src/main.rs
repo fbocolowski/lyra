@@ -9,6 +9,7 @@ mod art;
 mod backend;
 mod custom_theme;
 mod discord;
+mod duplicates;
 mod icons;
 mod keep_awake;
 mod keys;

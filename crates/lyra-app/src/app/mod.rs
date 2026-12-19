@@ -30,6 +30,7 @@ mod autoplay;
 mod catalog;
 mod desktop;
 pub mod downloads;
+mod duplicates;
 mod lyrics;
 mod playback;
 mod playlist_edit;
@@ -43,6 +44,7 @@ mod station;
 mod updates;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
+pub use duplicates::DuplicateState;
 pub use playlists::{PlaylistDrag, PlaylistMenu, apply_track_order, is_favorite_songs};
 pub use prefs::{Appearance, Saved, SidebarLogo, load_saved};
 pub use scrobble::{LastFmState, LastFmStatus};
@@ -314,6 +316,10 @@ pub struct Lyra {
     pub crossfade_preserve_albums: bool,
     /// Song "Get Info" sheet. Holds the track, including its composer credit.
     pub info_sheet: Option<TrackInfoSheet>,
+    /// Duplicate Finder modal state, when open.
+    pub duplicates: Option<DuplicateState>,
+    /// Hidden Library Songs duplicate identifiers persisted to `~/.local/state/lyra/hidden-duplicates.json`.
+    pub hidden_duplicates: crate::duplicates::HiddenDuplicates,
     pub fullscreen: bool,
     /// Headless scene: draw every focus ring so the accent stroke can be checked on glass.
     pub focus_preview: bool,
@@ -407,7 +413,18 @@ impl Lyra {
         #[cfg(feature = "real")]
         lyra_apple::forbid_retries_on_this_thread();
         let startup = startup::Snapshots::new(!be.mock);
-        let loaded = startup.load_all();
+        let mut loaded = startup.load_all();
+        let mut hidden_duplicates = if be.mock || rune::is_headless() {
+            crate::duplicates::HiddenDuplicates::in_memory()
+        } else {
+            crate::duplicates::HiddenDuplicates::load_default()
+        };
+        if let Load::Ready(songs) = &mut loaded.songs
+            && !hidden_duplicates.is_empty()
+        {
+            let current = std::mem::take(songs);
+            *songs = hidden_duplicates.filter_and_stash(current);
+        }
         let recommender = if be.mock || rune::is_headless() {
             crate::recommend::Recommender::in_memory()
         } else {
@@ -540,6 +557,8 @@ impl Lyra {
             crossfade_secs,
             crossfade_preserve_albums,
             info_sheet: None,
+            duplicates: None,
+            hidden_duplicates,
             fullscreen: false,
             focus_preview: false,
             reveal_current: false,
@@ -786,6 +805,9 @@ impl Lyra {
         self.settings.lossless_request = None;
         self.lastfm.busy = false;
         self.lastfm.flushing = false;
+        if let Some(d) = &mut self.duplicates {
+            d.busy = false;
+        }
         fail_map(&mut self.albums, msg);
         fail_map(&mut self.playlists, msg);
         fail_map(&mut self.artists, msg);

@@ -4,10 +4,10 @@
 use std::borrow::Cow;
 use std::f32::consts::PI;
 
-use lyra_core::Track;
+use lyra_core::{StreamQuality, Track};
 use rune::{
-    Beat, Color, Cursor, El, LoopSpec, Phase, Sequence, SurfaceFit, Transition, col, el, memo, row,
-    text,
+    Beat, Color, Cursor, El, Icon, LoopSpec, Phase, Sequence, SurfaceFit, Transition, col, el,
+    memo, row, text,
 };
 
 use crate::app::{LibTab, Lyra, Page, Panel};
@@ -16,12 +16,27 @@ use crate::progress::Bar;
 use crate::queue::Repeat;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{
-    self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill, toggle_btn,
+    self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill,
 };
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::{BAR_H, INSET, PANEL_R, TOP, now_palette};
 
 const NP_ART: &str = "np-art";
+
+static HEART_OUTLINE: Icon = Icon {
+    name: "heart-outline",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M12 7.2C11.1 5.4 9.7 4.5 8.2 4.5C5.6 4.5 3.8 6.4 3.8 9.1C3.8 13.7 8.4 16.9 12 19.8C15.6 16.9 20.2 13.7 20.2 9.1C20.2 6.4 18.4 4.5 15.8 4.5C14.3 4.5 12.9 5.4 12 7.2Z""#,
+        r#" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#
+    ),
+};
+
+static HEART_FILLED: Icon = Icon {
+    name: "heart-filled",
+    view: 24.0,
+    body: r#"<path d="M12 6.9C11.0 5.0 9.6 4.1 8.0 4.1C5.2 4.1 3.3 6.1 3.3 9.0C3.3 13.9 8.2 17.2 12 20.2C15.8 17.2 20.7 13.9 20.7 9.0C20.7 6.1 18.8 4.1 16.0 4.1C14.4 4.1 13.0 5.0 12 6.9Z" fill="currentColor"/>"#,
+};
 
 // ── Shared playback building blocks (used by bar, fullscreen, and miniplayer) ─
 
@@ -215,22 +230,24 @@ fn busy_page(s: &Lyra) -> bool {
     )
 }
 
-/// The floating player: artwork, title and artist on the left; transport over a thin scrubber
-/// in the middle; the honest stream format, volume, lyrics and queue on the right.
+/// The floating player: artwork, title, artist and quick favourite on the left; primary transport
+/// over a refined scrubber in the middle; precision audio readout, volume and panel controls on
+/// the right.
 pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
-    let compact = width < 1050.0;
+    let compact = width < 1150.0;
+    let show_favorite = width >= 680.0;
     let show_quality = width >= 720.0;
     let show_volume = width >= 610.0;
     let show_secondary = width >= 545.0;
     let show_panels = width >= 430.0;
-    let show_more = width >= 744.0;
+    let show_more = width >= 760.0;
     let more_w = if show_more { 32.0 } else { 0.0 };
     let transport_w = if !show_secondary {
         (width - 290.0 - more_w).clamp(136.0, 200.0)
     } else if !show_volume {
         (width - 355.0 - more_w).clamp(188.0, 240.0)
     } else {
-        (width - 515.0 - more_w).clamp(196.0, 350.0)
+        (width - 535.0 - more_w).clamp(196.0, 340.0)
     };
     let live_stream = s
         .queue
@@ -241,20 +258,21 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
         .key("bar-centre")
         .w(transport_w)
         .shrink()
-        .gap(1.0)
+        .pt(1.0)
+        .gap(3.0)
         .items_center()
         .opacity(if s.now.is_some() || live_stream {
             1.0
         } else {
             0.4
         })
-        .child(bar_transport(s, show_secondary, t))
+        .child(bar_transport(s, show_secondary, compact, t))
         .child(if live_stream {
             el().key("bar-live")
                 .w_full()
-                .h(14.0)
+                .h(12.0)
                 .center()
-                .child(kit::label("Live", theme::NUM_TINY, t.text3))
+                .child(kit::label("Live", theme::NUM_TINY, t.text2))
         } else {
             bar_scrubber(s, transport_w < 175.0, t)
         });
@@ -262,55 +280,62 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
     let mut right = row().key("bar-right").gap(2.0).center_y().justify_end();
     if show_volume {
         right = right.w(0.0).grow(1.0).min_w(0.0);
+        let vol_fill = if t.dark {
+            Color::WHITE.alpha(0.78)
+        } else {
+            Color::BLACK.alpha(0.68)
+        };
         let volume = volume_slider(
             s,
-            if compact { 66.0 } else { 76.0 },
+            if compact { 64.0 } else { 72.0 },
             t.text2,
             t.track,
-            t.text2,
+            vol_fill,
             t.dark,
         );
         let audio = if compact { col() } else { row() }
             .center_y()
             .items_center()
-            .gap(if compact { 0.0 } else { 12.0 })
+            .gap(if compact { 2.0 } else { 10.0 })
             .child_opt(
                 show_quality
                     .then_some(s.quality.as_ref())
                     .flatten()
-                    .map(|q| kit::stream_readout("bar-quality", q, t.text2)),
+                    .map(|q| bar_quality_badge(q, compact, t)),
             )
             .child(volume);
+        let mut output_btn = super::sound::output_button(s, t).radius(14.0);
+        if s.output_picker_open {
+            output_btn = output_btn
+                .fill(t.accent.alpha(if t.dark { 0.18 } else { 0.11 }))
+                .border(t.hair, t.accent.alpha(if t.dark { 0.32 } else { 0.22 }));
+        }
         right = right
             .child(audio)
-            .child(el().w(4.0))
-            .child(super::sound::output_button(s, t));
+            .child(
+                el().px(if compact { 3.0 } else { 6.0 })
+                    .center()
+                    .child(kit::v_sep(16.0, t.sep, t)),
+            )
+            .child(output_btn);
     }
     if show_panels {
-        let panel_btn = |key: &str, icon_: &'static rune::Icon, target: Panel, label: &str| {
-            toggle_btn(key, icon_, 15.5, s.panel == target, label, t).on_press(
-                move |s: &mut Lyra| {
-                    s.sidebar_overlay = false;
-                    s.panel = if s.panel == target {
-                        Panel::None
-                    } else {
-                        target
-                    };
-                },
-            )
-        };
         right = right
-            .child(panel_btn(
+            .child(bar_panel_btn(
                 "lyrics-toggle",
                 &icons::LYRICS,
                 Panel::Lyrics,
+                s.panel == Panel::Lyrics,
                 "Lyrics",
+                t,
             ))
-            .child(panel_btn(
+            .child(bar_panel_btn(
                 "queue-toggle",
                 &icons::QUEUE,
                 Panel::Queue,
+                s.panel == Panel::Queue,
                 "Playing next",
+                t,
             ))
             .child_opt(show_more.then(|| {
                 menu::more_button(
@@ -334,35 +359,126 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
         .center_y()
         .clip_rounded(BAR_H / 2.0)
         .motion(theme::GLIDE)
-        .child(bar_now(s, t))
+        .child(bar_now(s, show_favorite, t))
         .child(centre)
         .child_opt((show_volume || show_panels).then_some(right));
     let capsule = glass(bar_row, BAR_H / 2.0, Tint::Bar, t);
     if busy_page(s) && !t.glass.solid {
-        capsule.fill(t.glass.bar.alpha((t.glass.bar.a + 0.08).min(0.94)))
+        let boost = if t.dark { 0.07 } else { 0.06 };
+        capsule.fill(t.glass.bar.alpha((t.glass.bar.a + boost).min(0.94)))
     } else {
         capsule
     }
 }
 
-fn bar_now(s: &Lyra, t: Theme) -> El {
+fn bar_quality_badge(q: &StreamQuality, compact: bool, t: Theme) -> El {
+    let title = kit::format_stream_quality(q);
+    let glyph = if q.is_lossless() {
+        Some(&icons::WAVE)
+    } else if q.is_atmos() {
+        Some(&icons::DOLBY)
+    } else {
+        None
+    };
+    let badge_fill = if t.dark {
+        Color::WHITE.alpha(0.065)
+    } else {
+        Color::BLACK.alpha(0.048)
+    };
+    let badge_border = if t.dark {
+        Color::WHITE.alpha(0.16)
+    } else {
+        Color::BLACK.alpha(0.16)
+    };
+    row()
+        .key("bar-quality")
+        .h(if compact { 18.0 } else { 20.0 })
+        .px(if compact { 6.0 } else { 7.0 })
+        .gap(4.0)
+        .center_y()
+        .radius(5.0)
+        .continuous_corners()
+        .fill(badge_fill)
+        .border(t.hair, badge_border)
+        .role("status")
+        .label(title.as_str())
+        .child_opt(glyph.map(|i| ic(i, 10.5, t.text2)))
+        .child(kit::label(title, theme::NUM_TINY, t.text2))
+}
+
+fn bar_panel_btn(
+    key: &str,
+    icon_: &'static Icon,
+    target: Panel,
+    active: bool,
+    label: &str,
+    t: Theme,
+) -> El {
+    let btn = button_box(key, 28.0, 28.0, 14.0, label)
+        .checked(active)
+        .hover(t.glass.hover)
+        .press(t.press)
+        .press_scale(0.93)
+        .motion(theme::SNAP)
+        .on_press(move |s: &mut Lyra| {
+            s.sidebar_overlay = false;
+            s.panel = if s.panel == target {
+                Panel::None
+            } else {
+                target
+            };
+        })
+        .child(ic(
+            icon_,
+            15.0,
+            if active { t.accent_text } else { t.text2 },
+        ));
+    if active {
+        btn.fill(t.accent.alpha(if t.dark { 0.18 } else { 0.11 }))
+            .border(t.hair, t.accent.alpha(if t.dark { 0.32 } else { 0.22 }))
+    } else {
+        btn
+    }
+}
+
+fn bar_favorite_btn(s: &Lyra, tr: &Track, t: Theme) -> El {
+    let fav = s.is_favorite(tr);
+    let track = tr.clone();
+    button_box(
+        "bar-favorite",
+        28.0,
+        28.0,
+        14.0,
+        if fav { "Undo Favourite" } else { "Favourite" },
+    )
+    .checked(fav)
+    .hover(t.glass.hover)
+    .press(t.press)
+    .press_scale(0.90)
+    .motion(theme::SNAP)
+    .on_press(move |s: &mut Lyra| s.toggle_favorite(&track))
+    .child(ic(
+        if fav { &HEART_FILLED } else { &HEART_OUTLINE },
+        14.5,
+        if fav { t.accent } else { t.text3 },
+    ))
+}
+
+fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
     let side = BAR_H - 18.0;
-    let left = row()
-        .key("bar-now")
-        .w(0.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(11.0)
-        .center_y();
+    let left = row().key("bar-now").w(0.0).grow(1.0).min_w(0.0).center_y();
     let Some(tr) = s.now.as_ref() else {
         if let Some(session) = s
             .queue
             .station()
             .filter(|session| session.station.is_stream())
         {
-            return left.child(station_hold(s, &session.station, side, t));
+            return left
+                .gap(11.0)
+                .child(station_hold(s, &session.station, side, t));
         }
         return left
+            .gap(11.0)
             .child(
                 el().size(side, side)
                     .radius(8.0)
@@ -394,25 +510,37 @@ fn bar_now(s: &Lyra, t: Theme) -> El {
                 .group_opacity(0.0, 1.0)
                 .child(ic(&icons::EXPAND, 13.0, Color::WHITE)),
         );
-    left.child(art).child(
-        flex_col()
-            .key("bar-meta")
-            .gap(1.0)
-            .role("button")
-            .label("Open Now Playing")
-            .focusable(true)
-            .on_press(|s: &mut Lyra| s.open_fullscreen())
-            .child(kit::title_with_explicit(
-                &tr.title,
-                theme::SMALL_STRONG,
-                t.text,
-                6.0,
-                tr.explicit,
-                false,
-                t,
-            ))
-            .child(bar_subtitle(s, tr, t)),
-    )
+    let can_fav = show_favorite && s.can_favorite(tr);
+    let track_info = row()
+        .shrink()
+        .min_w(0.0)
+        .gap(11.0)
+        .center_y()
+        .child(art)
+        .child(
+            col()
+                .key("bar-meta")
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .role("button")
+                .label("Open Now Playing")
+                .focusable(true)
+                .on_press(|s: &mut Lyra| s.open_fullscreen())
+                .child(kit::title_with_explicit(
+                    &tr.title,
+                    theme::SMALL_STRONG,
+                    t.text,
+                    6.0,
+                    tr.explicit,
+                    false,
+                    t,
+                ))
+                .child(bar_subtitle(s, tr, t)),
+        );
+    left.gap(4.0)
+        .child(track_info)
+        .child_opt(can_fav.then(|| bar_favorite_btn(s, tr, t)))
 }
 
 fn station_subtitle(s: &Lyra) -> Option<String> {
@@ -598,60 +726,102 @@ fn repeat_meta(repeat: Repeat) -> (&'static rune::Icon, &'static str) {
     }
 }
 
-fn bar_transport(s: &Lyra, show_secondary: bool, t: Theme) -> El {
+fn transport_toggle(key: &str, icon_: &'static Icon, on: bool, label: &str, t: Theme) -> El {
+    let mut btn = button_box(key, 28.0, 28.0, 14.0, label)
+        .checked(on)
+        .hover(t.glass.hover)
+        .press(t.press)
+        .press_scale(0.92)
+        .motion(theme::SNAP)
+        .child(
+            ic(icon_, 13.5, if on { t.accent_text } else { t.text2 })
+                .offset(0.0, if on { -1.5 } else { 0.0 }),
+        );
+    if on {
+        btn = btn
+            .fill(t.accent.alpha(if t.dark { 0.16 } else { 0.10 }))
+            .border(t.hair, t.accent.alpha(if t.dark { 0.28 } else { 0.20 }))
+            .child(
+                el().absolute(12.5, 22.0)
+                    .size(3.0, 3.0)
+                    .radius(1.5)
+                    .fill(t.accent_text)
+                    .a11y_hidden(),
+            );
+    }
+    btn
+}
+
+fn bar_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> El {
+    let has_media = s.now.is_some();
     let playing = s.is_playing();
-    let ink = if s.now.is_some() { t.text } else { t.text3 };
+    let ink = if has_media { t.text } else { t.text3 };
     let repeat = s.repeat();
     let (rep_icon, rep_label) = repeat_meta(repeat);
-    row()
-        .key("transport")
-        .gap(8.0)
-        .h(30.0)
-        .center_y()
-        .child_opt(show_secondary.then(|| {
-            toggle_btn(
-                "shuffle",
-                &icons::SHUFFLE,
-                13.5,
-                s.queue.shuffle(),
-                "Shuffle",
-                t,
-            )
-            .size(28.0, 28.0)
-            .on_press(|s: &mut Lyra| s.toggle_shuffle())
-        }))
-        .child(
-            icon_btn("prev", &icons::PREV, 17.0, ink, "Previous", t)
-                .size(32.0, 28.0)
-                .on_press(|s: &mut Lyra| s.prev()),
-        )
-        .child(play_pause_btn(
+    let play_btn = if has_media {
+        let (hover_c, press_c) = if t.dark {
+            (Color::BLACK.alpha(0.10), Color::BLACK.alpha(0.18))
+        } else {
+            (Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.24))
+        };
+        play_pause_btn(
             "play-pause",
             playing,
-            34.0,
-            30.0,
-            8.0,
-            21.0,
-            ink,
+            32.0,
+            32.0,
+            16.0,
+            16.0,
+            t.bg,
+            hover_c,
+            press_c,
+        )
+        .fill(t.text)
+        .shadow(
+            1.0,
+            4.0,
+            Color::BLACK.alpha(if t.dark { 0.30 } else { 0.16 }),
+        )
+    } else {
+        play_pause_btn(
+            "play-pause",
+            playing,
+            32.0,
+            32.0,
+            16.0,
+            16.0,
+            t.text3,
             t.glass.hover,
             t.press,
-        ))
+        )
+        .fill(t.control)
+    };
+    row()
+        .key("transport")
+        .gap(if compact { 6.0 } else { 10.0 })
+        .h(32.0)
+        .center_y()
+        .child_opt(show_secondary.then(|| {
+            transport_toggle("shuffle", &icons::SHUFFLE, s.queue.shuffle(), "Shuffle", t)
+                .on_press(|s: &mut Lyra| s.toggle_shuffle())
+        }))
         .child(
-            icon_btn("next", &icons::NEXT, 17.0, ink, "Next", t)
-                .size(32.0, 28.0)
+            icon_btn("prev", &icons::PREV, 16.0, ink, "Previous", t)
+                .size(30.0, 30.0)
+                .radius(15.0)
+                .hover(t.glass.hover)
+                .on_press(|s: &mut Lyra| s.prev()),
+        )
+        .child(play_btn)
+        .child(
+            icon_btn("next", &icons::NEXT, 16.0, ink, "Next", t)
+                .size(30.0, 30.0)
+                .radius(15.0)
+                .hover(t.glass.hover)
                 .on_press(|s: &mut Lyra| s.next()),
         )
         .child_opt(show_secondary.then(|| {
-            toggle_btn(
-                "repeat",
-                rep_icon,
-                13.5,
-                repeat != Repeat::Off,
-                rep_label,
-                t,
-            )
-            .size(28.0, 28.0)
-            .on_press(|s: &mut Lyra| s.cycle_repeat())
+            transport_toggle("repeat", rep_icon, repeat != Repeat::Off, rep_label, t)
+                .on_press(|s: &mut Lyra| s.cycle_repeat())
         }))
 }
 
@@ -661,37 +831,35 @@ fn bar_scrubber(s: &Lyra, narrow: bool, t: Theme) -> El {
     let rem_live = s.progress.remaining.get();
     let elapsed = clock_sample(&el_live, dur, false);
     let remaining = clock_sample(&rem_live, dur, true);
+    let rail_hover = if t.dark {
+        Color::WHITE.alpha(0.28)
+    } else {
+        Color::BLACK.alpha(0.26)
+    };
     let track = scrubber_track(
         s,
         "np-progress",
         "bar-track",
         "bar-fill",
         12.0,
-        3.0,
+        3.5,
         t.track,
-        t.badge_border,
+        rail_hover,
         t.accent,
     )
     .grow(1.0);
     row()
         .key("bar-scrub")
         .w_full()
-        .h(14.0)
+        .h(12.0)
         .gap(if narrow { 5.0 } else { 8.0 })
         .center_y()
-        .child(clock_label(
-            "bar-elapsed",
-            &elapsed,
-            &s.progress.elapsed,
-            t.text3,
-        ))
+        .child(clock_label("bar-elapsed", &elapsed, &s.progress.elapsed, t.text2).offset(0.0, -0.5))
         .child(track)
-        .child(clock_label(
-            "bar-remaining",
-            &remaining,
-            &s.progress.remaining,
-            t.text3,
-        ))
+        .child(
+            clock_label("bar-remaining", &remaining, &s.progress.remaining, t.text2)
+                .offset(0.0, -0.5),
+        )
 }
 
 pub(super) fn volume_slider(
@@ -708,8 +876,13 @@ pub(super) fn volume_slider(
     } else {
         &icons::VOLUME
     };
-    let thumb = 11.0;
+    let thumb = 10.0;
     let thumb_x = ((w - thumb) * v).clamp(0.0, w - thumb);
+    let track_hover = if dark {
+        Color::WHITE.alpha(0.26)
+    } else {
+        Color::BLACK.alpha(0.24)
+    };
     row()
         .key("volume")
         .gap(7.0)
@@ -720,6 +893,7 @@ pub(super) fn volume_slider(
                 .w(w)
                 .h(20.0)
                 .center_y()
+                .hover_group()
                 .role("slider")
                 .label("Volume")
                 .range_value((v * 100.0) as f64, 0.0, 100.0)
@@ -735,10 +909,12 @@ pub(super) fn volume_slider(
                 })
                 .child(
                     el().w(w)
-                        .h(3.0)
-                        .radius(1.5)
+                        .h(3.5)
+                        .radius(1.75)
                         .fill(track_color)
-                        .child(el().w(w * v).h_full().radius(1.5).fill(fill_color)),
+                        .group_fill(track_hover)
+                        .motion(theme::SNAP)
+                        .child(el().w(w * v).h_full().radius(1.75).fill(fill_color)),
                 )
                 .child(
                     el().key("vol-knob")
@@ -746,22 +922,15 @@ pub(super) fn volume_slider(
                         .size(thumb, thumb)
                         .radius(thumb / 2.0)
                         .fill(if dark {
-                            Color::srgb(0xE5E5EA)
+                            Color::srgb(0xF5F5F7)
                         } else {
                             Color::WHITE
                         })
-                        .border(
-                            if dark { 0.75 } else { 1.0 },
-                            if dark {
-                                Color::BLACK.alpha(0.28)
-                            } else {
-                                Color::srgb(0x6E6E73)
-                            },
-                        )
+                        .border(0.75, Color::BLACK.alpha(if dark { 0.28 } else { 0.20 }))
                         .shadow(
                             1.0,
-                            if dark { 3.0 } else { 4.0 },
-                            Color::BLACK.alpha(if dark { 0.28 } else { 0.42 }),
+                            if dark { 3.0 } else { 3.5 },
+                            Color::BLACK.alpha(if dark { 0.30 } else { 0.20 }),
                         ),
                 ),
         )
@@ -789,11 +958,14 @@ pub fn inspector(s: &Lyra, w: f32, t: Theme) -> El {
                             .h(TOP - INSET)
                             .w_full()
                             .pl(18.0)
-                            .pr(8.0)
+                            .pr(10.0)
                             .center_y()
+                            .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
                             .child(text(title).font(theme::H3).color(t.text).grow(1.0))
                             .child(
                                 icon_btn("close-drawer", &icons::CLOSE, 13.5, t.text2, "Close", t)
+                                    .radius(14.0)
+                                    .hover(t.glass.hover)
                                     .on_press(|s: &mut Lyra| s.panel = Panel::None),
                             ),
                     )
@@ -1996,5 +2168,57 @@ mod tests {
             rt.state.now.as_ref().and_then(|t| t.artist_id.as_deref()),
             Some("artist-0")
         );
+    }
+
+    #[test]
+    fn bar_favorite_toggles_catalog_tracks_and_hides_for_uploads_or_narrow_bars() {
+        let mut s = fullscreen_player();
+        s.fullscreen = false;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+
+        let fav_btn = |rt: &Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("bar-favorite") && !e.exiting)
+        };
+        let idle = fav_btn(&rt).expect("bar-favorite mounted for catalog track");
+        assert_eq!(idle.label.as_deref(), Some("Favourite"));
+
+        // Clicking invokes `toggle_favorite` (in mock mode the cloud call errors and reverts,
+        // while positive recommender signal confirms the click reached `toggle_favorite`).
+        rt.click("bar-favorite");
+        rt.frame(0.1);
+        assert!(
+            rt.state.recommender.artist_affinity_score("Jaze") > 0.0,
+            "clicking bar-favorite should invoke toggle_favorite"
+        );
+
+        // When favourited, the heart reflects active state & label.
+        rt.update(|s, _| {
+            s.favorites.insert("t1".into());
+        });
+        rt.frame(0.1);
+        let active = fav_btn(&rt).expect("bar-favorite mounted when favourited");
+        assert_eq!(active.label.as_deref(), Some("Undo Favourite"));
+
+        // Library-only uploads (i.*) cannot be favourited via the catalog API.
+        rt.update(|s, _| {
+            if let Some(now) = s.now.as_mut() {
+                now.id = "i.upload123".into();
+            }
+        });
+        rt.frame(0.1);
+        assert!(fav_btn(&rt).is_none());
+
+        // Restore a catalog track and verify the quick heart hides cleanly at narrow widths.
+        rt.update(|s, _| {
+            if let Some(now) = s.now.as_mut() {
+                now.id = "t1".into();
+            }
+        });
+        let mut narrow = Runtime::new(rt.state, crate::ui::view, (640.0, 600.0), Env::default());
+        narrow.frame(0.0);
+        assert!(narrow.find("bar-favorite").is_none());
     }
 }

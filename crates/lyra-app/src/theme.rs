@@ -477,7 +477,7 @@ impl Theme {
             text2: ink.alpha(pick!(0.64, 0.68)),
             text3: ink.alpha(pick!(0.52, 0.55)),
             control: ink.alpha(pick!(0.11, 0.075)),
-            track: ink.alpha(pick!(0.16, 0.12)),
+            track: ink.alpha(pick!(0.18, 0.16)),
             accent,
             accent_text,
             shadow: Color::BLACK.alpha(pick!(0.42, 0.16)),
@@ -488,14 +488,14 @@ impl Theme {
             glass: Glass {
                 solid: false,
                 panel: Color::srgba(pick!(0x2A2A_2CA8, 0xF7F7_F9A6)),
-                bar: Color::srgba(pick!(0x2626_28D0, 0xFBFB_FCD2)),
+                bar: Color::srgba(pick!(0x2222_25D8, 0xF9F9_FBE0)),
                 button: Color::srgba(pick!(0x3030_32B8, 0xFFFF_FFC0)),
                 opaque: Color::srgb(pick!(0x29292B, 0xF4F4F6)),
-                rim_top: Color::WHITE.alpha(pick!(0.17, 0.95)),
-                rim_bottom: ink.alpha(pick!(0.035, 0.07)),
-                sheen: Color::WHITE.alpha(pick!(0.08, 0.70)),
-                contact: Color::BLACK.alpha(pick!(0.32, 0.10)),
-                ambient: Color::BLACK.alpha(pick!(0.34, 0.13)),
+                rim_top: Color::WHITE.alpha(pick!(0.20, 0.96)),
+                rim_bottom: ink.alpha(pick!(0.04, 0.10)),
+                sheen: Color::WHITE.alpha(pick!(0.09, 0.74)),
+                contact: Color::BLACK.alpha(pick!(0.32, 0.12)),
+                ambient: Color::BLACK.alpha(pick!(0.34, 0.15)),
                 saturate: pick!(1.7, 1.8),
                 brighten: pick!(1.06, 1.04),
                 sel: ink.alpha(pick!(0.12, 0.075)),
@@ -550,7 +550,7 @@ impl Theme {
             text2,
             text3,
             control: ink.alpha(pick!(0.12, 0.08)),
-            track: ink.alpha(pick!(0.17, 0.13)),
+            track: ink.alpha(pick!(0.18, 0.16)),
             accent,
             accent_text,
             shadow: Color::BLACK.alpha(pick!(0.44, 0.16)),
@@ -561,14 +561,14 @@ impl Theme {
             glass: Glass {
                 solid: false,
                 panel: panel_base.alpha(pick!(0.68, 0.68)),
-                bar: bar_base.alpha(pick!(0.82, 0.84)),
+                bar: bar_base.alpha(pick!(0.85, 0.88)),
                 button: panel_base.alpha(pick!(0.74, 0.78)),
                 opaque: panel_base,
-                rim_top: Color::WHITE.alpha(pick!(0.16, 0.90)),
-                rim_bottom: ink.alpha(pick!(0.04, 0.075)),
-                sheen: Color::WHITE.alpha(pick!(0.07, 0.65)),
-                contact: Color::BLACK.alpha(pick!(0.32, 0.10)),
-                ambient: Color::BLACK.alpha(pick!(0.34, 0.13)),
+                rim_top: Color::WHITE.alpha(pick!(0.19, 0.92)),
+                rim_bottom: ink.alpha(pick!(0.045, 0.10)),
+                sheen: Color::WHITE.alpha(pick!(0.08, 0.68)),
+                contact: Color::BLACK.alpha(pick!(0.32, 0.12)),
+                ambient: Color::BLACK.alpha(pick!(0.34, 0.15)),
                 saturate: pick!(1.65, 1.75),
                 brighten: pick!(1.05, 1.03),
                 sel: ink.alpha(pick!(0.13, 0.08)),
@@ -769,6 +769,51 @@ mod tests {
         assert!(
             contrast_ratio(light.text2, Color::WHITE) > contrast_ratio(light.text3, Color::WHITE)
         );
+    }
+
+    #[test]
+    fn bar_glass_preserves_wcag_aa_contrast_over_extreme_artwork() {
+        fn enc(c: f32) -> f32 {
+            let c = c.clamp(0.0, 1.0);
+            if c <= 0.0031308 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            }
+        }
+        fn dec(c: f32) -> f32 {
+            let c = c.clamp(0.0, 1.0);
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn composite_over(fg: Color, bg: Color) -> Color {
+            let a = fg.a.clamp(0.0, 1.0);
+            let mix = |f: f32, b: f32| dec(enc(f) * a + enc(b) * (1.0 - a));
+            Color {
+                r: mix(fg.r, bg.r),
+                g: mix(fg.g, bg.g),
+                b: mix(fg.b, bg.b),
+                a: 1.0,
+            }
+        }
+        for dark in [true, false] {
+            let t = Theme::resolve(dark, 1.0, Accent::Red);
+            let worst_backdrop = if dark { Color::WHITE } else { Color::BLACK };
+            let bar_surface = composite_over(t.glass.bar, worst_backdrop);
+            assert!(
+                contrast_ratio(t.text, bar_surface) >= WCAG_AA_TEXT,
+                "dark={dark} bar text contrast {:.2} < 4.5",
+                contrast_ratio(t.text, bar_surface)
+            );
+            assert!(
+                contrast_ratio(t.text2, bar_surface) >= WCAG_AA_TEXT,
+                "dark={dark} bar text2 contrast {:.2} < 4.5",
+                contrast_ratio(t.text2, bar_surface)
+            );
+        }
     }
 
     #[test]

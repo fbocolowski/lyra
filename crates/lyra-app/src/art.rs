@@ -236,7 +236,7 @@ fn remember(
 // ── Shared HTTP agent & bounded artwork download pool ───────────────────────
 
 fn build_agent(https_only: bool) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let mut cfg = ureq::Agent::config_builder()
         .https_only(https_only)
         .http_status_as_error(false)
         .max_redirects(0)
@@ -247,9 +247,11 @@ fn build_agent(https_only: bool) -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_send_request(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(12)))
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .into()
+        .timeout_global(Some(Duration::from_secs(20)));
+    if https_only {
+        cfg = cfg.proxy(crate::setup::env_proxy());
+    }
+    cfg.build().into()
 }
 
 /// Process-wide HTTP agent dedicated to artwork downloads so TCP+TLS connections to Apple's CDN

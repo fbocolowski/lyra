@@ -61,6 +61,7 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Right => s.seek_by(10_000.0),
         Key::Up if !ctrl => s.nudge_volume(0.05),
         Key::Down if !ctrl => s.nudge_volume(-0.05),
+        Key::Escape if s.smart_playlist_editor.is_some() => s.close_smart_playlist_editor(),
         Key::Escape if s.duplicates.is_some() => s.close_duplicates(),
         Key::Escape if s.info_sheet.is_some() => s.close_track_info(),
         Key::Escape if s.eq_preset_menu_open => s.eq_preset_menu_open = false,

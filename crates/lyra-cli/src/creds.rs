@@ -3,6 +3,7 @@
 //! Checks both the OS Secret Service (`org.freedesktop.secrets` over blocking `zbus` on Linux)
 //! and the fallback config file (`~/.config/lyra/credentials.json`), selecting the newest
 //! generation just like `lyra-app`. Never panics or fails when credentials or D-Bus are absent.
+#![cfg_attr(not(feature = "real"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 

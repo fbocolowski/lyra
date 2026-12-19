@@ -89,21 +89,38 @@ The AppImage needs no terminal.
 
 - Lyra streams ALAC at up to 24-bit/192 kHz and Dolby Atmos (7.1.4 Spatial Audio
   binaural HRTF for headphones or discrete 5.1 / 7.1 surround) straight to PipeWire.
-  You can choose the audio output and Spatial Audio mode in Settings.
-- The interface runs natively on Wayland and X11 and draws on the GPU. It has Light,
-  Dark and System themes, compact MiniPlayer modes, and settings that reduce motion and
-  transparency.
-- You can browse Home, New, Radio with live stations, Search, Artists, Albums, Songs,
-  Made for You and Favorite Songs, and you can create and edit playlists.
+  You can choose the audio output, Spatial Audio mode, true gapless playback,
+  adjustable crossfade, AutoMix beat-aligned blending, Sound Check (EBU R128 loudness
+  normalisation), and a 10-band equalizer with presets in Settings.
+- The interface runs natively on Wayland and X11 and draws on the GPU. It includes
+  Light, Dark and System modes, built-in and custom JSON themes
+  (`~/.config/lyra/themes/*.json`), OKLCH contrast-clamped custom accent hex colors,
+  compact MiniPlayer modes, and settings that reduce motion and transparency.
+- You can browse Home, New, Radio with live stations, Search (with instant local
+  library & recent suggestions), Artists, Albums (with popular-song star markers),
+  Songs (with unplayed dots for newly added library tracks), Made for You, Favorite
+  Songs, and Playlists (with inside-playlist sort/filter, Grid/List view toggle,
+  rule-based Smart Playlists, and a Duplicate Finder).
 - Word-by-word lyrics follow the song in a side drawer or in the full-screen Now Playing
-  view. The full-screen view takes its colours from the album art.
+  view, complete with real-time **Sing-Along** vocal reduction controls right next to
+  synced lyrics. The full-screen view takes its colours from the album art.
+- Continuous AutoPlay uses persisted recently-heard deduplication, artist diversity
+  spacing, skip-triggered re-seeding, and multi-tier fallback suggestions. Optional
+  **Last.fm scrobbling** is built into Settings with keyring storage and offline queuing.
 - On a slow connection, Lyra switches to a lower stream quality instead of stopping, and
   it switches back when the connection recovers. It loads the next track in advance and
   caches streams on disk.
-- You can download songs, albums and playlists. Playing a download still needs a network
-  connection, because Apple Music authorizes each play.
+- You can download songs, albums, playlists, and personal library uploads. Uploaded
+  unencrypted tracks, downloaded cover art, and Downloaded library browsing work with
+  zero network connection in **Offline Mode**, and cached FairPlay leases are preserved
+  offline until they expire (see [`OFFLINE_PLAYBACK.md`](OFFLINE_PLAYBACK.md) for full
+  details).
+- **Command-line & terminal mode (`lyra-cli`)**: control a running Lyra desktop window
+  over MPRIS2 / `org.lyra.Control` D-Bus or browse, search, and play music headlessly
+  with an interactive terminal UI (`lyra-cli tui`).
 - Media keys and lock-screen controls work through MPRIS2. Lyra also has tray controls,
-  track notifications and a 10-band equalizer with presets.
+  track notifications, and hardened local permissions/updater/IPC security (documented
+  in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md)).
 - Turn on **Settings → Desktop & MiniPlayer → Discord Rich Presence** to show the
   current song, artist, cover art and progress on your Discord profile. Open the
   Discord desktop app and allow activity sharing in Discord. Lyra reconnects
@@ -137,46 +154,49 @@ The AppImage needs no terminal.
 
 ## Roadmap
 
-These features are planned. None of them has a release date yet, and the order may
-change. To suggest a feature, or to ask for one of these sooner, open a
-[feature request](https://github.com/vekhyat/lyra/issues/new?template=feature_request.yml).
+These features are planned or completed. None of the remaining items has a release date
+yet, and the order may change. To suggest a feature, or to ask for one of these sooner,
+open a [feature request](https://github.com/vekhyat/lyra/issues/new?template=feature_request.yml).
 
 ### Playback and sound
 
-- [ ] True gapless playback, so live albums, DJ mixes and classical works play with no
+- [x] True gapless playback, so live albums, DJ mixes and classical works play with no
   silence between tracks.
-- [ ] Crossfade between songs, with an adjustable length.
-- [ ] AutoMix, which blends the end of one song into the start of the next.
-- [ ] Loudness normalisation, so every track plays at a similar volume.
+- [x] Crossfade between songs, with an adjustable length.
+- [x] AutoMix, which blends the end of one song into the start of the next.
+- [x] Loudness normalisation, so every track plays at a similar volume.
 
 ### Listening and discovery
 
-- [ ] Better recommendations for autoplay and suggestions.
-- [ ] A sing-along mode that lowers the vocals so you can sing to the synced lyrics.
-- [ ] Last.fm scrobbling. The code for it is in `lyra-scrobble`, but the app doesn't use it yet.
+- [x] Better recommendations for autoplay and suggestions.
+- [x] A sing-along mode that lowers the vocals so you can sing to the synced lyrics.
+- [x] Last.fm scrobbling, wired into Settings with keyring storage and offline queuing.
 
 ### Library and playlists
 
-- [ ] Smart playlists that fill themselves from rules you set, such as genre, artist
-  or date added.
-- [ ] A duplicate finder that shows repeated songs in a playlist or the library and lets
+- [x] Smart playlists that fill themselves from rules you set, such as genre, artist,
+  play count or date added.
+- [x] A duplicate finder that shows repeated songs in a playlist or the library and lets
   you remove them.
-- [ ] A dot next to songs you added but haven't played yet.
-- [ ] A marker for an album's popular songs, as in Apple Music.
-- [ ] Sorting and filtering inside a playlist, and a choice of list or grid on the
+- [x] A dot next to songs you added but haven't played yet.
+- [x] A marker for an album's popular songs, as in Apple Music.
+- [x] Sorting and filtering inside a playlist, and a choice of list or grid on the
   Playlists page.
 
 ### Offline and platforms
 
-- [ ] Playing downloads with no network connection at all.
-- [ ] A command-line mode for browsing and controlling playback from a terminal, with no
-  window.
+- [x] Offline Mode and playing downloads with no network connection (100% zero-network
+  for uploaded library tracks & Downloaded browsing/art, plus cached FairPlay lease
+  retention while valid; see [`OFFLINE_PLAYBACK.md`](OFFLINE_PLAYBACK.md)).
+- [x] A command-line mode (`lyra-cli`) for browsing and controlling playback from a
+  terminal, with no window.
 - [ ] A Windows app.
 
 ### Customisation and security
 
-- [ ] Custom themes and accent colours, in addition to the Light, Dark and System themes.
-- [ ] A full security review of the app.
+- [x] Custom themes and custom accent hex colours, in addition to the Light, Dark and
+  System themes.
+- [x] A full security review and hardening pass (see [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md)).
 
 ## FAQ
 

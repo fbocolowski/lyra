@@ -8,14 +8,18 @@ use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "real")]
+use lyra_core::Credentials;
 use lyra_core::{
-    Album, Artist, Catalog, Credentials, Error as CoreError, Playback, PlayerState, Playlist,
-    SearchResults, StreamQuality, Track,
+    Album, Artist, Catalog, Error as CoreError, Playback, PlayerState, Playlist, SearchResults,
+    StreamQuality, Track,
 };
 use serde::Serialize;
 
 use crate::cli::{Command, LibraryCategory, SearchType};
-use crate::creds::{self, AudioDefaults};
+#[cfg(feature = "real")]
+use crate::creds;
+use crate::creds::AudioDefaults;
 use crate::format::{
     format_album_detail_human, format_albums_human, format_artist_detail_human,
     format_artists_human, format_duration_ms, format_lyrics_human, format_playlist_detail_human,

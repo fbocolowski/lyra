@@ -1,8 +1,7 @@
 //! App state, rule-builder editor mutations, evaluation, playback, and Apple Music export
 //! for Smart Playlists.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::HashSet;
 
 use lyra_core::Track;
 use rune::TextEdit;
@@ -13,8 +12,6 @@ use crate::smart_playlist::{
     EvalContext, MatchMode, RuleField, RuleOp, SmartLimit, SmartPlaylist, SmartRule, SmartSort,
     save_smart_playlists,
 };
-
-static EMPTY_PLAY_COUNTS: LazyLock<HashMap<String, u32>> = LazyLock::new(HashMap::new);
 
 /// Which inline picker tray is currently expanded inside the rule-builder modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,27 +147,36 @@ impl SmartPlaylistEditor {
 }
 
 impl Lyra {
-    /// Context supplied to [`SmartPlaylist::evaluate`]. Wave 4 will wire live play counts here.
-    pub fn smart_eval_context(&self) -> EvalContext<'_> {
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        EvalContext {
-            favorites: &self.favorites,
-            play_counts: &EMPTY_PLAY_COUNTS,
-            now_unix,
-        }
-    }
-
     pub fn smart_playlist(&self, id: &str) -> Option<&SmartPlaylist> {
         self.smart_playlists.iter().find(|sp| sp.id == id)
     }
 
-    /// Evaluates `sp` against loaded library songs plus any session-favorited tracks in memory.
+    /// Evaluates `sp` against loaded library songs plus any session-favorited tracks in memory,
+    /// using live [`crate::play_stats::PlayStats`] counts (including cross-ID catalog/library matches).
     pub fn evaluate_smart_playlist(&self, sp: &SmartPlaylist) -> Vec<Track> {
         let pool = self.smart_playlist_track_pool();
-        let ctx = self.smart_eval_context();
+        let mut play_counts = self.play_stats.play_counts_snapshot();
+        for tr in &pool {
+            let id = tr.id.trim();
+            if !id.is_empty() {
+                let count = self.play_stats.play_count(tr);
+                if count > 0 {
+                    play_counts
+                        .entry(id.to_string())
+                        .and_modify(|existing| *existing = (*existing).max(count))
+                        .or_insert(count);
+                }
+            }
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ctx = EvalContext {
+            favorites: &self.favorites,
+            play_counts: &play_counts,
+            now_unix,
+        };
         sp.evaluate(&pool, &ctx)
     }
 
@@ -582,5 +588,43 @@ mod tests {
         app.save_smart_playlist_editor();
         assert!(app.smart_playlist_editor.is_some());
         assert!(app.smart_playlist_editor.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn play_stats_sink_feeds_smart_playlist_play_count_rules() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.load_library_songs();
+
+        let songs = app.lib_songs.ready().unwrap().clone();
+        assert!(songs.len() >= 2);
+        let played = songs[0].clone();
+
+        let most_played = SmartPlaylist {
+            id: "smart-played".into(),
+            name: "Played At Least Once".into(),
+            description: String::new(),
+            match_mode: MatchMode::All,
+            rules: vec![SmartRule {
+                field: RuleField::PlayCount,
+                op: RuleOp::GreaterThan,
+                value: "0".into(),
+            }],
+            limit: Some(SmartLimit {
+                max_tracks: 25,
+                sort_by: SmartSort::PlayCount,
+                descending: true,
+            }),
+        };
+
+        assert!(app.evaluate_smart_playlist(&most_played).is_empty());
+
+        app.play_stats.record_play(&played, 1_750_000_000);
+        let matched = app.evaluate_smart_playlist(&most_played);
+        assert!(
+            matched.iter().any(|t| t.id == played.id),
+            "SmartPlaylist PlayCount rule must reflect live PlayStats counts"
+        );
     }
 }

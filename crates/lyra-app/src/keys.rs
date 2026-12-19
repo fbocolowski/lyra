@@ -13,6 +13,21 @@ fn is_miniplayer_shortcut(e: &KeyEvent) -> bool {
             && matches!(&e.key, Key::Text(t) if t.eq_ignore_ascii_case("m")))
 }
 
+/// Capture-phase shortcut handler so Space always toggles play/pause outside text inputs,
+/// even when a button, track row or scroll container currently holds keyboard focus.
+pub fn on_key_capture(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.text_focused() || e.mods.ctrl || e.mods.cmd || e.mods.alt || e.mods.shift {
+        return false;
+    }
+    if matches!(&e.key, Key::Text(t) if t == " ") {
+        if !tx.key_repeat() {
+            s.toggle_play();
+        }
+        return true;
+    }
+    false
+}
+
 pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
     if is_miniplayer_shortcut(e) {
         s.toggle_miniplayer(tx);
@@ -91,9 +106,10 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
 mod tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
-    use super::{is_miniplayer_shortcut, on_key};
+    use super::{is_miniplayer_shortcut, on_key, on_key_capture};
     use crate::app::{Lyra, Panel, Saved};
     use crate::backend::Backend;
+    use lyra_core::PlayerState;
 
     fn text_key(ch: &str) -> KeyEvent {
         KeyEvent {
@@ -232,5 +248,28 @@ mod tests {
 
         assert!(!rt.state.fullscreen);
         assert_eq!(rt.state.panel, Panel::None);
+    }
+
+    #[test]
+    fn space_toggles_play_pause_outside_text_inputs() {
+        let mut rt = runtime_with_track();
+        rt.state.status.state = PlayerState::Playing;
+
+        // Capture-phase handler toggles play/pause even when a non-text element is focused.
+        let mut tx = rune::Tx::default();
+        assert!(on_key_capture(&mut rt.state, &text_key(" "), &mut tx));
+        assert_eq!(rt.state.status.state, PlayerState::Paused);
+
+        // Fallback on_key handler also toggles play/pause.
+        rt.key(text_key(" "));
+        rt.frame(0.2);
+        assert_eq!(rt.state.status.state, PlayerState::Playing);
+
+        // Ignored while typing in search.
+        rt.key(text_key("/"));
+        rt.frame(0.3);
+        rt.key(text_key(" "));
+        rt.frame(0.4);
+        assert_eq!(rt.state.status.state, PlayerState::Playing);
     }
 }

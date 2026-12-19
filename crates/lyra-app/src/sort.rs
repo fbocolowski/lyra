@@ -1,10 +1,8 @@
 //! Client-side library ordering and filtering.
 //!
-//! Apple documents no sort parameter on the library collection calls — only `include`,
-//! `l`, `limit` and `offset`:
-//! - <https://developer.apple.com/documentation/applemusicapi/get-all-library-albums>
-//! - <https://developer.apple.com/documentation/applemusicapi/get-all-library-songs>
-//! - <https://developer.apple.com/documentation/applemusicapi/get-all-library-artists>
+//! Apple's public API docs omit `dateAdded` on `library-songs` attributes, so `lyra-apple`
+//! requests library songs with Apple Music Web's `sort=-dateAdded` and reads parent
+//! `library-albums.dateAdded` as well; all other sorts run client-side on the loaded lists.
 //!
 //! Comparisons follow the Music app: case- and diacritic-insensitive, and a leading
 //! article (`The `, `A `, `An `) is ignored so "The Beatles" sorts with B.
@@ -260,7 +258,7 @@ pub fn prepare_playlist_track_indices(
             sort_track_indices(&mut indices, tracks, SongSort::Duration, desc)
         }
         PlaylistSort::DateAdded => {
-            sort_track_indices(&mut indices, tracks, SongSort::DateAdded, desc)
+            sort_tracks_by_date_added(&mut indices, tracks, desc, false);
         }
     }
     indices
@@ -371,16 +369,33 @@ fn sort_track_indices(indices: &mut [usize], tracks: &[Track], sort: SongSort, d
             });
         }
         SongSort::DateAdded => {
-            indices.sort_by(|&a, &b| {
-                cmp_date(
-                    tracks[a].date_added.as_deref(),
-                    tracks[b].date_added.as_deref(),
-                    desc,
-                )
-                .then_with(|| cmp_text(&tracks[a].title, &tracks[b].title, false))
-            });
+            sort_tracks_by_date_added(indices, tracks, desc, true);
         }
     }
+}
+
+/// Sorts `indices` by [`Track::date_added`].
+///
+/// When dates are equal or absent (e.g., multiple songs from the same library album, or
+/// undated tracks when Apple omits `dateAdded`), falls back to arrival order rather than
+/// alphabetical title order so `DateAdded` still honors server-side `sort=-dateAdded` (for
+/// library songs, `newest_first_arrival = true`) or playlist append order (for playlists,
+/// `newest_first_arrival = false`) and toggling direction visibly flips the list.
+fn sort_tracks_by_date_added(
+    indices: &mut [usize],
+    tracks: &[Track],
+    desc: bool,
+    newest_first_arrival: bool,
+) {
+    let reverse_arrival = desc != newest_first_arrival;
+    indices.sort_by(|&a, &b| {
+        cmp_date(
+            tracks[a].date_added.as_deref(),
+            tracks[b].date_added.as_deref(),
+            desc,
+        )
+        .then_with(|| orient(a.cmp(&b), reverse_arrival))
+    });
 }
 
 fn sort_artist_indices(indices: &mut [usize], artists: &[Artist], sort: ArtistSort, desc: bool) {
@@ -395,6 +410,7 @@ fn sort_artist_indices(indices: &mut [usize], artists: &[Artist], sort: ArtistSo
 /// one's address with the same ends and a different middle.
 #[derive(Default)]
 pub struct LibraryViewCache {
+    generation: u64,
     albums: Option<MemoSlot<AlbumSort>>,
     songs: Option<MemoSlot<SongSort>>,
     artists: Option<MemoSlot<ArtistSort>>,
@@ -460,7 +476,17 @@ impl<S: Copy + Eq> MemoSlot<S> {
 impl LibraryViewCache {
     /// Forgets every cached view; the next frame sorts again.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        let next = self.generation.wrapping_add(1);
+        *self = Self {
+            generation: next,
+            ..Self::default()
+        };
+    }
+
+    /// Monotonic counter bumped on every [`clear`](Self::clear) so virtualized list
+    /// version keys invalidate even when an allocator reuses a slice or `Arc` address.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn albums(&mut self, a: &[Album], s: AlbumSort, d: bool, q: &str) -> Arc<[usize]> {
@@ -1180,9 +1206,66 @@ mod tests {
         );
 
         let mut cache = LibraryViewCache::default();
+        let g0 = cache.generation();
         let a = cache.playlists(&playlists, PlaylistsSort::Title, false, "");
         let b = cache.playlists(&playlists, PlaylistsSort::Title, false, "");
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(&*a, &[1, 0, 2]);
+        cache.clear();
+        assert_eq!(cache.generation(), g0 + 1);
+    }
+
+    #[test]
+    fn date_added_sort_honors_arrival_order_when_dates_are_missing_or_tied() {
+        // Library songs arriving newest-first from Apple `sort=-dateAdded` with no `date_added`:
+        // DateAdded must NOT collapse to ascending Title order and must flip when direction toggles.
+        let undated_songs = vec![
+            track("Zebra", "Artist", "Album", 100, None),
+            track("Middle", "Artist", "Album", 100, None),
+            track("Alpha", "Artist", "Album", 100, None),
+        ];
+        assert_eq!(
+            prepare_track_indices(&undated_songs, SongSort::Title, false, ""),
+            vec![2, 1, 0]
+        );
+        assert_eq!(
+            prepare_track_indices(&undated_songs, SongSort::DateAdded, true, ""),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            prepare_track_indices(&undated_songs, SongSort::DateAdded, false, ""),
+            vec![2, 1, 0]
+        );
+
+        // Equal album timestamps preserve newest-first arrival order on desc and reverse on asc.
+        let tied_songs = vec![
+            track("Zebra", "A", "Alb", 100, Some("2025-05-01T00:00:00Z")),
+            track("Alpha", "A", "Alb", 100, Some("2025-05-01T00:00:00Z")),
+            track("Older", "A", "Old", 100, Some("2024-01-01T00:00:00Z")),
+        ];
+        assert_eq!(
+            prepare_track_indices(&tied_songs, SongSort::DateAdded, true, ""),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            prepare_track_indices(&tied_songs, SongSort::DateAdded, false, ""),
+            vec![2, 1, 0]
+        );
+
+        // Undated playlist tracks arrive oldest-first (playlist append order), so desc puts the
+        // most recently appended track first and asc keeps original order.
+        let undated_playlist = vec![
+            track("Zebra", "Artist", "Album", 100, None),
+            track("Middle", "Artist", "Album", 100, None),
+            track("Alpha", "Artist", "Album", 100, None),
+        ];
+        assert_eq!(
+            prepare_playlist_track_indices(&undated_playlist, PlaylistSort::DateAdded, true, ""),
+            vec![2, 1, 0]
+        );
+        assert_eq!(
+            prepare_playlist_track_indices(&undated_playlist, PlaylistSort::DateAdded, false, ""),
+            vec![0, 1, 2]
+        );
     }
 }

@@ -388,6 +388,10 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         "music-videos" | "library-music-videos" | "music-video"
     ) || play_params.as_ref().is_some_and(|p| p.kind == "musicVideo");
     let mut rels = res.relationships.map(|b| *b);
+    let date_added = attrs
+        .date_added
+        .take()
+        .or_else(|| track_album_date_added(rels.as_mut()));
     let album = attrs
         .album_name
         .take()
@@ -402,7 +406,7 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         .unwrap_or_else(|| inherited.artist.to_string());
     let artist_id =
         track_artist_id(rels.as_mut()).or_else(|| inherited_artist_id(&artist, inherited));
-    let album_id = track_album_id(rels.as_mut()).or_else(|| non_empty(inherited.album_id));
+    let album_id = track_album_id(rels.as_mut(), &id).or_else(|| non_empty(inherited.album_id));
     let composer = attrs.composer_name.take().or_else(|| {
         let names: Vec<String> = rels
             .as_mut()?
@@ -426,7 +430,7 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         album_id,
         artist_id,
         duration_ms: attrs.duration_in_millis.unwrap_or(0),
-        date_added: attrs.date_added.take(),
+        date_added,
         track_number: positive_u32(attrs.track_number),
         disc_number: positive_u32(attrs.disc_number),
         explicit: attrs
@@ -897,22 +901,48 @@ fn track_artist_id(rels: Option<&mut RawRelationships>) -> Option<String> {
     })
 }
 
-/// Checks direct track `albums` first, then falls back to a nested `catalog`
-/// relationship on `library-songs` when present.
-fn track_album_id(rels: Option<&mut RawRelationships>) -> Option<String> {
+fn is_library_album(res: &RawResource) -> bool {
+    res.kind == "library-albums" || res.id.as_deref().is_some_and(|id| id.starts_with("l."))
+}
+
+/// Reads `dateAdded` from a song's included `library-albums` relationship when Apple
+/// omits `dateAdded` on `library-songs` attributes.
+fn track_album_date_added(rels: Option<&mut RawRelationships>) -> Option<String> {
+    rels?
+        .albums
+        .data
+        .iter_mut()
+        .find_map(|a| a.attributes.as_mut()?.date_added.take())
+}
+
+/// Checks direct catalog track `albums` first, then falls back to a nested `catalog`
+/// relationship on `library-songs`. A `library-albums` (`l.*`) ID is used only for
+/// library-only uploads without a catalog song ID so catalog-matched library songs do
+/// not inherit private `l.*` album IDs (which would break share links).
+fn track_album_id(rels: Option<&mut RawRelationships>, track_id: &str) -> Option<String> {
     let rels = rels?;
-    rels.albums
+    if let Some(id) = rels
+        .albums
         .data
         .first_mut()
+        .filter(|a| !is_library_album(a))
         .and_then(|a| a.id.take())
-        .or_else(|| {
-            rels.catalog
-                .data
-                .first_mut()
-                .and_then(|c| c.relationships.as_deref_mut())
-                .and_then(|r| r.albums.data.first_mut())
-                .and_then(|a| a.id.take())
-        })
+    {
+        return Some(id);
+    }
+    if let Some(id) = rels
+        .catalog
+        .data
+        .first_mut()
+        .and_then(|c| c.relationships.as_deref_mut())
+        .and_then(|r| r.albums.data.first_mut())
+        .and_then(|a| a.id.take())
+    {
+        return Some(id);
+    }
+    lyra_core::is_library_song_id(track_id)
+        .then(|| rels.albums.data.first_mut().and_then(|a| a.id.take()))
+        .flatten()
 }
 
 /// Album artist id is only safe to copy onto a track that is actually by that artist.
@@ -1978,5 +2008,101 @@ mod tests {
         }))
         .unwrap();
         assert!(!plain.popular);
+    }
+
+    #[test]
+    fn library_song_inherits_date_added_from_library_album_without_leaking_library_album_id() {
+        let with_lib_album = map_track(&serde_json::json!({
+            "id": "i.lib1",
+            "type": "library-songs",
+            "attributes": {
+                "name": "Get Lucky",
+                "artistName": "Daft Punk",
+                "albumName": "Random Access Memories",
+                "playParams": { "id": "i.lib1", "catalogId": "617154367" }
+            },
+            "relationships": {
+                "albums": {
+                    "data": [{
+                        "id": "l.alb1",
+                        "type": "library-albums",
+                        "attributes": { "dateAdded": "2026-03-10T12:00:00Z" }
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(with_lib_album.id, "617154367");
+        assert_eq!(
+            with_lib_album.date_added.as_deref(),
+            Some("2026-03-10T12:00:00Z")
+        );
+        assert_eq!(
+            with_lib_album.album_id, None,
+            "catalog-matched library song must not inherit private l.* album id"
+        );
+
+        let with_nested_catalog_album = map_track(&serde_json::json!({
+            "id": "i.lib2",
+            "type": "library-songs",
+            "attributes": {
+                "name": "Instant Crush",
+                "artistName": "Daft Punk",
+                "dateAdded": "2026-04-01T00:00:00Z",
+                "playParams": { "id": "i.lib2", "catalogId": "617154368" }
+            },
+            "relationships": {
+                "albums": {
+                    "data": [{
+                        "id": "l.alb2",
+                        "type": "library-albums",
+                        "attributes": { "dateAdded": "2024-01-01T00:00:00Z" }
+                    }]
+                },
+                "catalog": {
+                    "data": [{
+                        "id": "617154368",
+                        "type": "songs",
+                        "relationships": {
+                            "albums": { "data": [{ "id": "617154241", "type": "albums" }] }
+                        }
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            with_nested_catalog_album.date_added.as_deref(),
+            Some("2026-04-01T00:00:00Z"),
+            "song-level dateAdded takes precedence over album dateAdded"
+        );
+        assert_eq!(
+            with_nested_catalog_album.album_id.as_deref(),
+            Some("617154241"),
+            "nested catalog album id wins over library-albums id"
+        );
+
+        let upload = map_track(&serde_json::json!({
+            "id": "i.upload1",
+            "type": "library-songs",
+            "attributes": {
+                "name": "Home Demo",
+                "artistName": "Me",
+                "playParams": { "id": "i.upload1" }
+            },
+            "relationships": {
+                "albums": {
+                    "data": [{
+                        "id": "l.uploadAlb",
+                        "type": "library-albums",
+                        "attributes": { "dateAdded": "2025-11-01T00:00:00Z" }
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(upload.id, "i.upload1");
+        assert_eq!(upload.date_added.as_deref(), Some("2025-11-01T00:00:00Z"));
+        assert_eq!(upload.album_id.as_deref(), Some("l.uploadAlb"));
     }
 }

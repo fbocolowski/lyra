@@ -992,7 +992,10 @@ impl Lyra {
                     );
                 }
             },
-            |s| s.lib_view_cache.get_mut().clear(),
+            |s| {
+                s.backfill_song_dates_from_albums();
+                s.lib_view_cache.get_mut().clear();
+            },
         );
     }
 
@@ -1012,9 +1015,104 @@ impl Lyra {
             },
             |s| {
                 s.apply_hidden_library_duplicates();
+                s.backfill_song_dates_from_albums();
                 s.lib_view_cache.get_mut().clear();
             },
         );
+    }
+
+    /// Fills missing `Track::date_added` values on loaded library songs from loaded library
+    /// albums (which carry `dateAdded` on Apple's API). Ensures Date Added sorting works even
+    /// on cached pre-fix `songs.json` snapshots or fallback responses without album relations.
+    pub(super) fn backfill_song_dates_from_albums(&mut self) {
+        let (Load::Ready(songs), Load::Ready(albums)) = (&mut self.lib_songs, &self.lib_albums)
+        else {
+            return;
+        };
+        if !songs
+            .iter()
+            .any(|t| t.date_added.as_deref().is_none_or(|d| d.trim().is_empty()))
+        {
+            return;
+        }
+        let mut by_id: HashMap<&str, &str> = HashMap::new();
+        let mut by_title_artist: HashMap<(String, String), &str> = HashMap::new();
+        let mut by_title_unique: HashMap<String, Option<&str>> = HashMap::new();
+        for album in albums {
+            let Some(date) = album
+                .date_added
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            else {
+                continue;
+            };
+            let id = album.id.trim();
+            if !id.is_empty() {
+                by_id.entry(id).or_insert(date);
+            }
+            let title = crate::sort::music_fold(album.title.trim());
+            if !title.is_empty() {
+                let artist = crate::sort::music_fold(album.artist.trim());
+                if !artist.is_empty() {
+                    by_title_artist
+                        .entry((title.clone(), artist))
+                        .and_modify(|cur| {
+                            if date > *cur {
+                                *cur = date;
+                            }
+                        })
+                        .or_insert(date);
+                }
+                by_title_unique
+                    .entry(title)
+                    .and_modify(|slot| {
+                        if *slot != Some(date) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(date));
+            }
+        }
+        if by_id.is_empty() && by_title_artist.is_empty() && by_title_unique.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for track in songs.iter_mut() {
+            if track
+                .date_added
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty())
+            {
+                continue;
+            }
+            let found = track
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .and_then(|id| by_id.get(id).copied())
+                .or_else(|| {
+                    let title = crate::sort::music_fold(track.album.trim());
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let artist = crate::sort::music_fold(track.artist.trim());
+                    if !artist.is_empty()
+                        && let Some(&date) = by_title_artist.get(&(title.clone(), artist))
+                    {
+                        return Some(date);
+                    }
+                    by_title_unique.get(&title).copied().flatten()
+                });
+            if let Some(date) = found {
+                track.date_added = Some(date.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            self.lib_view_cache.get_mut().clear();
+        }
     }
 
     pub fn load_library_playlists(&mut self) {
@@ -1202,6 +1300,9 @@ impl Lyra {
     }
 
     pub fn set_song_sort(&mut self, sort: SongSort) {
+        if sort == SongSort::DateAdded {
+            self.backfill_song_dates_from_albums();
+        }
         self.set_sort(
             |s| (&mut s.songs, &mut s.songs_desc),
             sort,
@@ -1732,5 +1833,83 @@ mod tests {
             ..Track::default()
         };
         assert!(app.is_popular_track(&library_edition));
+    }
+
+    #[test]
+    fn set_song_sort_date_added_backfills_missing_song_dates_from_library_albums() {
+        let mut app = player();
+        app.lib_albums = Load::Ready(vec![
+            Album {
+                id: "alb-old".into(),
+                title: "First Album".into(),
+                artist: "Artist A".into(),
+                date_added: Some("2022-01-01T00:00:00Z".into()),
+                ..Album::default()
+            },
+            Album {
+                id: "alb-new".into(),
+                title: "Latest Album".into(),
+                artist: "Artist B".into(),
+                date_added: Some("2026-04-01T00:00:00Z".into()),
+                ..Album::default()
+            },
+            Album {
+                id: "alb-comp".into(),
+                title: "Unique Compilation".into(),
+                artist: "Various Artists".into(),
+                date_added: Some("2024-06-15T00:00:00Z".into()),
+                ..Album::default()
+            },
+        ]);
+        app.lib_songs = Load::Ready(vec![
+            Track {
+                id: "t-old".into(),
+                title: "Alpha".into(),
+                artist: "Artist A".into(),
+                album: "First Album".into(),
+                date_added: None,
+                ..Track::default()
+            },
+            Track {
+                id: "t-new".into(),
+                title: "Zebra".into(),
+                artist: "Artist B".into(),
+                album: "Latest Album".into(),
+                date_added: None,
+                ..Track::default()
+            },
+            Track {
+                id: "t-comp".into(),
+                title: "Middle".into(),
+                artist: "Guest Artist".into(),
+                album: "Unique Compilation".into(),
+                date_added: None,
+                ..Track::default()
+            },
+            Track {
+                id: "t-keep".into(),
+                title: "Keep Date".into(),
+                artist: "Artist A".into(),
+                album: "First Album".into(),
+                date_added: Some("2025-12-25T00:00:00Z".into()),
+                ..Track::default()
+            },
+        ]);
+
+        let gen_before = app.lib_view_cache.borrow().generation();
+        app.set_song_sort(SongSort::DateAdded);
+        assert_eq!(app.library_sort.songs, SongSort::DateAdded);
+        assert!(app.library_sort.songs_desc);
+        assert!(app.lib_view_cache.borrow().generation() > gen_before);
+
+        let songs = app.lib_songs.ready().unwrap();
+        assert_eq!(songs[0].date_added.as_deref(), Some("2022-01-01T00:00:00Z"));
+        assert_eq!(songs[1].date_added.as_deref(), Some("2026-04-01T00:00:00Z"));
+        assert_eq!(songs[2].date_added.as_deref(), Some("2024-06-15T00:00:00Z"));
+        assert_eq!(
+            songs[3].date_added.as_deref(),
+            Some("2025-12-25T00:00:00Z"),
+            "existing song date_added must not be overwritten"
+        );
     }
 }

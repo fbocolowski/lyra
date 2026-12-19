@@ -115,7 +115,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         .clip_soft(0.0);
     if s.mini.active {
         cx.set_titlebar(rune::Titlebar::new(28.0).controls(false));
-        return overlays(root.child(mini::view(s, w, h, t)), s, w, t);
+        return overlays(root.child(mini::view(s, w, h, t)), s, w, false, t);
     }
     cx.set_titlebar(rune::Titlebar::new(TOP));
     if first_run::shows(s) {
@@ -136,7 +136,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             cx.is_reduced_motion(),
             t,
         );
-        return overlays(root.child(fs), s, w, t);
+        return overlays(root.child(fs), s, w, false, t);
     }
 
     let sh = shell_layout(w, s.sidebar_open, s.sidebar_overlay);
@@ -224,10 +224,11 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             .raise()
         }));
     }
+    let bar_w = w - sh.bar_lead - INSET * 2.0;
     root = root
-        .child(player::bar(s, sh.bar_lead, w - sh.bar_lead - INSET * 2.0, t).raise())
+        .child(player::bar(s, sh.bar_lead, bar_w, t).raise())
         .child_opt(show_inspector.then(|| player::inspector(s, panel_w, t).raise()));
-    overlays(root, s, w, t)
+    overlays(root, s, w, bar_w >= 720.0, t)
 }
 
 fn sidebar_version(
@@ -294,8 +295,12 @@ fn sidebar_version(
     h.finish()
 }
 
-fn overlays(root: El, s: &Lyra, w: f32, t: Theme) -> El {
+fn overlays(root: El, s: &Lyra, w: f32, bar_has_quality: bool, t: Theme) -> El {
     let show_pl_menu = (s.sidebar_open || s.sidebar_overlay) && !s.fullscreen && !s.mini.active;
+    let show_quality_popover = s.quality_popover_open
+        && s.quality.is_some()
+        && !s.mini.active
+        && (s.fullscreen || bar_has_quality);
     root.child_opt(
         show_pl_menu
             .then_some(s.playlist_menu.as_ref())
@@ -307,6 +312,7 @@ fn overlays(root: El, s: &Lyra, w: f32, t: Theme) -> El {
         s.output_picker_open
             .then(|| sound::output_popover(s, t).raise()),
     )
+    .child_opt(show_quality_popover.then(|| sound::quality_popover(s, t).raise()))
     .child_opt(s.eq_open.then(|| sound::equalizer_sheet(s, w, t).raise()))
     .child_opt(
         s.info_sheet

@@ -5,9 +5,9 @@ use std::borrow::Cow;
 
 use lyra_core::{
     AudioOutputDevice, EQ_BAND_LABELS, EqualizerPreset, MAX_CROSSFADE_SECS, MIN_CROSSFADE_SECS,
-    OutputKind, TransitionMode,
+    OutputKind, QualityPref, StreamQuality, TransitionMode,
 };
-use rune::{Align, Color, Drag, El, Phase, Side, Tx, col, el, row};
+use rune::{Align, Color, Cursor, Drag, El, Phase, Side, Tx, col, el, row};
 
 use crate::app::{Load, Lyra};
 use crate::icons;
@@ -187,6 +187,217 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
         Some((0.06, 0.95)),
         t,
         Lyra::close_output_picker,
+    )
+}
+
+fn quality_tier_label(q: &StreamQuality) -> Cow<'static, str> {
+    if q.is_lossless() {
+        if q.sample_rate.is_some_and(|r| r > 48_000) {
+            Cow::Borrowed("Hi-Res Lossless")
+        } else {
+            Cow::Borrowed("Lossless")
+        }
+    } else if q.is_atmos() {
+        Cow::Borrowed("Dolby Atmos")
+    } else if q.codec.eq_ignore_ascii_case("aac") {
+        Cow::Borrowed("High Quality")
+    } else if q.codec.is_empty() {
+        Cow::Borrowed("Audio Quality")
+    } else {
+        Cow::Owned(q.codec.to_ascii_uppercase())
+    }
+}
+
+fn quality_codec_label(q: &StreamQuality) -> Cow<'static, str> {
+    if q.is_lossless() {
+        Cow::Borrowed("ALAC (Apple Lossless)")
+    } else if q.is_atmos() {
+        Cow::Borrowed("Dolby Digital Plus JOC")
+    } else if q.codec.eq_ignore_ascii_case("aac") {
+        Cow::Borrowed("AAC")
+    } else if q.codec.is_empty() {
+        Cow::Borrowed("Unknown")
+    } else {
+        Cow::Owned(q.codec.to_ascii_uppercase())
+    }
+}
+
+fn quality_pref_short(pref: QualityPref, atmos: bool, q: &StreamQuality) -> &'static str {
+    if atmos && q.is_atmos() {
+        return "Atmos";
+    }
+    match pref {
+        QualityPref::HiResLossless => "Hi-Res",
+        QualityPref::Lossless => "Lossless",
+        QualityPref::High => "High",
+    }
+}
+
+fn quality_spec_row(key: &str, name: &str, value: impl rune::IntoTextStr, t: Theme) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(kit::label(name, theme::SMALL, t.text3).grow(1.0))
+        .child(
+            kit::label(value, theme::NUM, t.text)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+/// Apple Music-style stream quality popover anchored to the ALAC/Atmos/AAC badge.
+pub fn quality_popover(s: &Lyra, t: Theme) -> El {
+    let Some(q) = s.quality.as_ref() else {
+        return el().key("quality-popover-empty");
+    };
+    let tier = quality_tier_label(q);
+    let summary = kit::format_stream_quality(q);
+    let (badge_icon, accented) = if q.is_lossless() {
+        (&icons::WAVE, true)
+    } else if q.is_atmos() {
+        (&icons::DOLBY, true)
+    } else {
+        (&icons::NOTE, false)
+    };
+    let badge = el()
+        .size(32.0, 32.0)
+        .radius(8.0)
+        .continuous_corners()
+        .fill(if accented {
+            t.accent.alpha(if t.dark { 0.16 } else { 0.11 })
+        } else {
+            t.control
+        })
+        .border(
+            t.hair,
+            if accented {
+                t.accent.alpha(if t.dark { 0.28 } else { 0.20 })
+            } else {
+                t.sep_subtle
+            },
+        )
+        .center()
+        .child(ic(
+            badge_icon,
+            15.0,
+            if accented { t.accent_text } else { t.text2 },
+        ));
+
+    let header = row()
+        .key("quality-popover-head")
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(10.0)
+        .center_y()
+        .child(badge)
+        .child(
+            flex_col()
+                .gap(1.0)
+                .child(kit::label_trunc(tier.as_ref(), theme::BODY_STRONG, t.text))
+                .child(kit::label_trunc(summary.as_str(), theme::SMALL, t.text2)),
+        );
+
+    let active_output = s
+        .output_devices
+        .ready()
+        .and_then(|devs| devs.iter().find(|d| d.active))
+        .map(|d| d.name.as_str());
+
+    let specs = col()
+        .key("quality-popover-specs")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(5.0)
+        .radius(9.0)
+        .continuous_corners()
+        .fill(if t.dark {
+            Color::WHITE.alpha(0.05)
+        } else {
+            Color::BLACK.alpha(0.035)
+        })
+        .border(t.hair, t.sep_subtle)
+        .child(quality_spec_row(
+            "qp-codec",
+            "Codec",
+            quality_codec_label(q).as_ref(),
+            t,
+        ))
+        .child_opt(
+            q.bit_depth
+                .map(|b| quality_spec_row("qp-depth", "Bit Depth", format!("{b}-bit"), t)),
+        )
+        .child_opt(
+            q.sample_rate
+                .map(|r| quality_spec_row("qp-rate", "Sample Rate", kit::format_khz(r), t)),
+        )
+        .child_opt(
+            q.bitrate_kbps
+                .map(|k| quality_spec_row("qp-bitrate", "Bitrate", format!("{k} kbps"), t)),
+        )
+        .child_opt(
+            q.channels_label()
+                .map(|ch| quality_spec_row("qp-channels", "Channels", ch, t)),
+        )
+        .child_opt(active_output.map(|name| quality_spec_row("qp-output", "Output", name, t)));
+
+    let pref_val = quality_pref_short(s.pref, s.dolby_atmos, q);
+    let body = col()
+        .key("quality-popover-body")
+        .w(284.0)
+        .px(6.0)
+        .py(8.0)
+        .gap(4.0)
+        .child(header)
+        .child(el().w_full().px(6.0).py(2.0).child(specs))
+        .child(kit::padded_divider(8.0, 4.0, t.sep_subtle, t))
+        .child(
+            row()
+                .key("quality-open-settings")
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(10.0)
+                .center_y()
+                .radius(7.0)
+                .role("menuitem")
+                .label("Audio Quality Settings")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover(t.glass.hover)
+                .press(t.press)
+                .on_press(|s: &mut Lyra| s.open_audio_quality_settings())
+                .child(
+                    el().size(20.0, 16.0)
+                        .center()
+                        .child(ic(&icons::SETTINGS, 14.0, t.text2)),
+                )
+                .child(kit::label("Audio Quality…", theme::BODY, t.text).grow(1.0))
+                .child(kit::label(pref_val, theme::SMALL, t.text3)),
+        );
+
+    let (anchor, side, align, gap) = if s.fullscreen {
+        ("fs-quality".to_string(), Side::Bottom, Align::Start, 8.0)
+    } else {
+        ("bar-quality".to_string(), Side::Top, Align::Center, 10.0)
+    };
+
+    kit::anchored_popover(
+        body,
+        "quality-popover",
+        Some("Audio quality"),
+        14.0,
+        anchor,
+        side,
+        align,
+        gap,
+        Some((0.06, 0.95)),
+        t,
+        Lyra::close_quality_popover,
     )
 }
 
@@ -1183,5 +1394,46 @@ mod tests {
         assert!(!rt.state.sing_along.enabled);
         assert!(!mock_pb.sing_along().enabled);
         assert!(rt.find("settings-sing-along-slider").is_none());
+    }
+
+    #[test]
+    fn clicking_bar_quality_badge_opens_stream_popover_and_navigates_to_settings() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.load_album("album-0");
+        app.play_album("album-0", crate::queue::Start::Track(1));
+        app.quality = Some(lyra_core::StreamQuality {
+            codec: "alac".into(),
+            bit_depth: Some(24),
+            sample_rate: Some(192_000),
+            bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
+        });
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.3);
+
+        assert!(rt.find("bar-quality").is_some());
+        assert!(rt.find("quality-popover").is_none());
+
+        rt.click("bar-quality");
+        rt.frame(0.2);
+        assert!(rt.state.quality_popover_open);
+        assert!(rt.find("quality-popover").is_some());
+        assert!(rt.find("qp-codec").is_some());
+        assert!(rt.find("qp-depth").is_some());
+        assert!(rt.find("qp-rate").is_some());
+        assert!(rt.find("qp-channels").is_some());
+        assert!(rt.find("quality-open-settings").is_some());
+
+        // Clicking Audio Quality… closes the popover and opens Settings.
+        rt.click("quality-open-settings");
+        rt.frame(0.2);
+        assert!(!rt.state.quality_popover_open);
+        assert!(rt.find("quality-popover").is_none());
+        assert_eq!(rt.state.page, Page::Settings);
     }
 }

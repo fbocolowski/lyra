@@ -264,6 +264,7 @@ impl Lyra {
         if self.output_picker_open {
             self.menu = None;
             self.playlist_menu = None;
+            self.quality_popover_open = false;
             self.output_error = None;
             self.refresh_output_devices();
         }
@@ -271,6 +272,33 @@ impl Lyra {
 
     pub fn close_output_picker(&mut self) {
         self.output_picker_open = false;
+    }
+
+    pub fn toggle_quality_popover(&mut self) {
+        if self.quality.is_none() {
+            self.quality_popover_open = false;
+            return;
+        }
+        self.quality_popover_open = !self.quality_popover_open;
+        if self.quality_popover_open {
+            self.menu = None;
+            self.playlist_menu = None;
+            self.output_picker_open = false;
+            if self.output_devices.is_idle() {
+                self.refresh_output_devices();
+            }
+        }
+    }
+
+    pub fn close_quality_popover(&mut self) {
+        self.quality_popover_open = false;
+    }
+
+    pub fn open_audio_quality_settings(&mut self) {
+        self.quality_popover_open = false;
+        self.output_picker_open = false;
+        self.fullscreen = false;
+        self.go(super::Page::Settings);
     }
 
     pub fn refresh_output_devices(&mut self) {
@@ -333,6 +361,7 @@ impl Lyra {
 
     pub fn open_equalizer(&mut self) {
         self.output_picker_open = false;
+        self.quality_popover_open = false;
         self.menu = None;
         self.playlist_menu = None;
         self.info_sheet = None;
@@ -398,6 +427,7 @@ impl Lyra {
         self.menu = None;
         self.playlist_menu = None;
         self.output_picker_open = false;
+        self.quality_popover_open = false;
         self.eq_open = false;
         self.apply_cached_track_ids(&mut track);
 
@@ -743,5 +773,44 @@ mod tests {
         s.toggle_sing_along();
         assert!(!s.sing_along.enabled);
         assert!(!mock_pb.sing_along().enabled);
+    }
+
+    #[test]
+    fn quality_popover_toggles_coordinates_popovers_and_opens_settings() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+
+        // Without an active stream quality, toggling is a no-op.
+        s.toggle_quality_popover();
+        assert!(!s.quality_popover_open);
+
+        // Once streaming quality is present, toggling opens the popover and loads devices.
+        s.quality = Some(lyra_core::StreamQuality {
+            codec: "alac".into(),
+            bit_depth: Some(24),
+            sample_rate: Some(192_000),
+            bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
+        });
+        s.toggle_quality_popover();
+        assert!(s.quality_popover_open);
+        assert!(s.output_devices.ready().is_some());
+
+        // Opening the output picker closes the quality popover, and vice versa.
+        s.toggle_output_picker();
+        assert!(s.output_picker_open);
+        assert!(!s.quality_popover_open);
+
+        s.toggle_quality_popover();
+        assert!(s.quality_popover_open);
+        assert!(!s.output_picker_open);
+
+        // Opening Audio Quality settings closes the popover, leaves fullscreen, and navigates.
+        s.fullscreen = true;
+        s.open_audio_quality_settings();
+        assert!(!s.quality_popover_open);
+        assert!(!s.fullscreen);
+        assert_eq!(s.page, crate::app::Page::Settings);
     }
 }

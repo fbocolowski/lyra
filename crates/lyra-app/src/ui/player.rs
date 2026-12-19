@@ -311,7 +311,7 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
                 show_quality
                     .then_some(s.quality.as_ref())
                     .flatten()
-                    .map(|q| bar_quality_badge(q, compact, t)),
+                    .map(|q| bar_quality_badge(q, s.quality_popover_open, compact, t)),
             )
             .child(volume);
         let mut output_btn = super::sound::output_button(s, t).radius(14.0);
@@ -381,7 +381,7 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
     }
 }
 
-fn bar_quality_badge(q: &StreamQuality, compact: bool, t: Theme) -> El {
+fn bar_quality_badge(q: &StreamQuality, active: bool, compact: bool, t: Theme) -> El {
     let title = kit::format_stream_quality(q);
     let glyph = if q.is_lossless() {
         Some(&icons::WAVE)
@@ -390,15 +390,26 @@ fn bar_quality_badge(q: &StreamQuality, compact: bool, t: Theme) -> El {
     } else {
         None
     };
-    let badge_fill = if t.dark {
-        Color::WHITE.alpha(0.065)
+    let (badge_fill, badge_border, ink) = if active {
+        (
+            t.accent.alpha(if t.dark { 0.18 } else { 0.11 }),
+            t.accent.alpha(if t.dark { 0.32 } else { 0.22 }),
+            t.accent_text,
+        )
     } else {
-        Color::BLACK.alpha(0.048)
-    };
-    let badge_border = if t.dark {
-        Color::WHITE.alpha(0.16)
-    } else {
-        Color::BLACK.alpha(0.16)
+        (
+            if t.dark {
+                Color::WHITE.alpha(0.065)
+            } else {
+                Color::BLACK.alpha(0.048)
+            },
+            if t.dark {
+                Color::WHITE.alpha(0.16)
+            } else {
+                Color::BLACK.alpha(0.16)
+            },
+            t.text2,
+        )
     };
     row()
         .key("bar-quality")
@@ -410,10 +421,18 @@ fn bar_quality_badge(q: &StreamQuality, compact: bool, t: Theme) -> El {
         .continuous_corners()
         .fill(badge_fill)
         .border(t.hair, badge_border)
-        .role("status")
-        .label(title.as_str())
-        .child_opt(glyph.map(|i| ic(i, 10.5, t.text2)))
-        .child(kit::label(title, theme::NUM_TINY, t.text2))
+        .role("button")
+        .label(format!("Audio quality: {title}"))
+        .checked(active)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(t.glass.hover)
+        .press(t.press)
+        .press_scale(0.95)
+        .motion(theme::SNAP)
+        .on_press(|s: &mut Lyra| s.toggle_quality_popover())
+        .child_opt(glyph.map(|i| ic(i, 10.5, ink)))
+        .child(kit::label(title, theme::NUM_TINY, ink))
 }
 
 fn bar_panel_btn(
@@ -1437,11 +1456,45 @@ fn fs_meta(s: &Lyra, tr: &Track, compact: bool, t: Theme) -> El {
         ))
         .child(fs_subtitle(s, tr, sub_font))
         .child_opt(s.quality.as_ref().map(|q| {
-            el().pt(qual_pt).child(kit::stream_readout(
-                "fs-quality",
-                q,
-                Color::WHITE.alpha(0.54),
-            ))
+            let title = kit::format_stream_quality(q);
+            let glyph = if q.is_lossless() {
+                Some(&icons::WAVE)
+            } else if q.is_atmos() {
+                Some(&icons::DOLBY)
+            } else {
+                None
+            };
+            let ink = if s.quality_popover_open {
+                Color::WHITE
+            } else {
+                Color::WHITE.alpha(0.60)
+            };
+            el().pt(qual_pt).child(
+                row()
+                    .key("fs-quality")
+                    .h(20.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(5.0)
+                    .continuous_corners()
+                    .fill(if s.quality_popover_open {
+                        Color::WHITE.alpha(0.16)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .role("button")
+                    .label(format!("Audio quality: {title}"))
+                    .checked(s.quality_popover_open)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(Color::WHITE.alpha(0.12))
+                    .press(Color::WHITE.alpha(0.20))
+                    .motion(theme::SNAP)
+                    .on_press(|s: &mut Lyra| s.toggle_quality_popover())
+                    .child_opt(glyph.map(|i| ic(i, 11.0, ink)))
+                    .child(kit::label(title, theme::NUM_TINY, ink)),
+            )
         }))
 }
 

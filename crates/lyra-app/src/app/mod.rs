@@ -311,6 +311,7 @@ pub struct Lyra {
     pub progress: Progress,
     pub volume: f32,
     pub output_picker_open: bool,
+    pub quality_popover_open: bool,
     pub output_devices: Load<Vec<AudioOutputDevice>>,
     pub output_device: Option<String>,
     pub output_error: Option<String>,
@@ -568,6 +569,7 @@ impl Lyra {
             progress: Progress::default(),
             volume: saved.volume.clamp(0.0, 1.0),
             output_picker_open: false,
+            quality_popover_open: false,
             output_devices: Load::Idle,
             output_device: saved.output_device.clone(),
             output_error: None,
@@ -908,6 +910,7 @@ impl Lyra {
     fn reset_page_transient(&mut self, leaving: &Page, entering: &Page) {
         self.sort_menu = None;
         self.playlist_sort_open = false;
+        self.quality_popover_open = false;
         if leaving != entering {
             self.cancel_stale_art();
             if matches!(leaving, Page::Playlist(_)) || matches!(entering, Page::Playlist(_)) {

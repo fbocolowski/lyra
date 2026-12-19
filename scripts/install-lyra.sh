@@ -153,7 +153,7 @@ do_uninstall() {
     echo "Uninstalling Lyra from $PREFIX ..."
 
     rm -rf -- "$LIB_DIR"
-    rm -f -- "$BIN_DIR/lyra"
+    rm -f -- "$BIN_DIR/lyra" "$BIN_DIR/lyra-cli"
     remove_data_assets "$DATA_DIR"
     remove_legacy_data_assets
 
@@ -253,6 +253,10 @@ mkdir -p -- "$LIB_DIR"
 for item in lyra libhybris-core.so NOTICE.libhybris; do
     cp -a "$PAYLOAD_DIR/$item" "$LIB_DIR/"
 done
+if [ -f "$PAYLOAD_DIR/lyra-cli" ]; then
+    cp -a "$PAYLOAD_DIR/lyra-cli" "$LIB_DIR/"
+    chmod +x "$LIB_DIR/lyra-cli"
+fi
 if [ -d "$PAYLOAD_DIR/hybris-linker" ]; then
     cp -a "$PAYLOAD_DIR/hybris-linker" "$LIB_DIR/"
 fi
@@ -273,6 +277,9 @@ chmod +x "$LIB_DIR/lyra"
 # Launcher symlink: Linux resolves /proc/self/exe to $LIB_DIR/lyra so sibling
 # dependencies such as libhybris-core.so resolve automatically.
 ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lyra"
+if [ -x "$LIB_DIR/lyra-cli" ]; then
+    ln -sfn "../lib/lyra/lyra-cli" "$BIN_DIR/lyra-cli"
+fi
 
 # An older install may have put its launcher under <prefix>/share.
 remove_legacy_data_assets
@@ -325,6 +332,9 @@ fi
 echo ""
 echo "Lyra installed to $LIB_DIR"
 echo "  Launcher : $BIN_DIR/lyra"
+if [ -L "$BIN_DIR/lyra-cli" ]; then
+    echo "  CLI      : $BIN_DIR/lyra-cli"
+fi
 echo "  Desktop  : $APPS_DIR/lyra.desktop"
 echo "  Icons    : $ICON_THEME_DIR"
 

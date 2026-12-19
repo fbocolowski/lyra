@@ -42,9 +42,9 @@ install -m 644 "$REPO/android/hybris-linker/q.so" "$OUT/hybris-linker/q.so"
 install -m 755 "$REPO/scripts/fetch-fairplay-libs.sh" "$OUT/fetch-fairplay-libs.sh"
 install -m 644 "$REPO/android/fairplay-libs.lock" "$OUT/fairplay-libs.lock"
 
-# ── 2. Build the Rust binary (lyra) ──────────────────────────────────────────
-echo "==> Building the Rust release binary (lyra-app)..."
-CARGO_ARGS=(build --release --manifest-path "$REPO/Cargo.toml" -p lyra-app)
+# ── 2. Build the Rust binaries (lyra + lyra-cli) ─────────────────────────────
+echo "==> Building the Rust release binaries (lyra-app, lyra-cli)..."
+CARGO_ARGS=(build --release --locked --manifest-path "$REPO/Cargo.toml" -p lyra-app -p lyra-cli)
 if [ -n "${CARGO_BUILD_JOBS:-}" ]; then
     CARGO_ARGS+=(-j "$CARGO_BUILD_JOBS")
 fi
@@ -53,6 +53,8 @@ cargo "${CARGO_ARGS[@]}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
 cp "$TARGET_DIR/release/lyra" "$OUT/lyra"
 chmod +x "$OUT/lyra"
+cp "$TARGET_DIR/release/lyra-cli" "$OUT/lyra-cli"
+chmod +x "$OUT/lyra-cli"
 
 echo "==> Lyra build complete → $OUT"
-ls -lh "$OUT/lyra" "$OUT/libhybris-core.so"
+ls -lh "$OUT/lyra" "$OUT/lyra-cli" "$OUT/libhybris-core.so"

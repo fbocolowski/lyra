@@ -207,6 +207,10 @@ copy_runtime_payload() {
     for item in lyra libhybris-core.so NOTICE.libhybris; do
         cp -a "$SRC_DIR/$item" "$dest/"
     done
+    if [ -f "$SRC_DIR/lyra-cli" ]; then
+        cp -a "$SRC_DIR/lyra-cli" "$dest/"
+        chmod +x "$dest/lyra-cli"
+    fi
     if [ -d "$SRC_DIR/hybris-linker" ]; then
         cp -a "$SRC_DIR/hybris-linker" "$dest/"
     fi

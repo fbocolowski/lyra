@@ -8,10 +8,29 @@ mod standalone;
 mod term;
 mod tui;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 
 use cli::{CliAction, Command, GlobalOptions, ModeOverride};
 use standalone::Standalone;
+
+/// Writes `text` to stdout while treating `BrokenPipe` (e.g. piping into `head`) as a clean exit.
+fn write_stdout(text: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(err) = out.write_all(text.as_bytes()).and_then(|()| out.flush())
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("lyra-cli: stdout error: {err}");
+    }
+}
+
+fn write_stdout_line(text: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(err) = writeln!(out, "{text}").and_then(|()| out.flush())
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("lyra-cli: stdout error: {err}");
+    }
+}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -26,11 +45,11 @@ fn main() {
 
     let (code, native_playback_started) = match action {
         CliAction::Help => {
-            println!("{}", cli::help_text());
+            write_stdout_line(cli::help_text());
             (0, false)
         }
         CliAction::Version => {
-            println!("{}", cli::version_string());
+            write_stdout_line(&cli::version_string());
             (0, false)
         }
         CliAction::Run { opts, command } => dispatch(opts, command),
@@ -58,7 +77,7 @@ fn dispatch(opts: GlobalOptions, command: Command) -> (i32, bool) {
             if io::stdout().is_terminal() {
                 Command::Tui
             } else {
-                println!("{}", cli::help_text());
+                write_stdout_line(cli::help_text());
                 return (0, false);
             }
         }
@@ -82,7 +101,7 @@ fn dispatch(opts: GlobalOptions, command: Command) -> (i32, bool) {
             let runner = Standalone::new(opts.mock);
             match runner.run_catalog_command(&command, opts.json) {
                 Ok(out) => {
-                    print!("{out}");
+                    write_stdout(&out);
                     (0, runner.native_playback_started())
                 }
                 Err(err) => {
@@ -120,7 +139,7 @@ fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
             .and_then(|client| remote::run_remote_command(&client, &cmd, opts.json))
         {
             Ok(out) => {
-                print!("{out}");
+                write_stdout(&out);
                 (0, false)
             }
             Err(err) => {
@@ -141,7 +160,7 @@ fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
     let mut runner = Standalone::new(opts.mock);
     match runner.play_target(id, opts.json) {
         Ok(out) => {
-            print!("{out}");
+            write_stdout(&out);
             (0, runner.native_playback_started())
         }
         Err(err) => {

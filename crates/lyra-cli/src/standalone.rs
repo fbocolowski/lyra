@@ -454,7 +454,8 @@ fn play_non_tty_loop(
     let mut quality = initial_quality;
     loop {
         let track = &tracks[idx];
-        println!(
+        let _ = writeln!(
+            io::stdout().lock(),
             "▶ [{}/{}] {} — {} ({})",
             idx + 1,
             tracks.len(),

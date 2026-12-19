@@ -14,6 +14,7 @@ mod keys;
 mod notify;
 mod progress;
 mod queue;
+mod recommend;
 mod scenes;
 mod scrobble_store;
 mod setup;

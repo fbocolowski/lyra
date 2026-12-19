@@ -218,6 +218,8 @@ impl Lyra {
             *n
         };
         self.note_favorite(&id, favorite);
+        self.recommender.note_favorite(track, favorite);
+        self.persist_recommender();
         if !self.sync && self.handle.is_none() {
             self.note_favorite(&id, !favorite);
             log::warn!("could not sync favourite: no ui handle");

@@ -20,6 +20,7 @@ mod playlists;
 mod radio;
 mod scrobble;
 mod settings;
+mod smart_playlist;
 mod sound;
 
 use std::hash::{Hash, Hasher};
@@ -254,6 +255,7 @@ fn sidebar_version(
         s.page.key(),
         &s.query,
         s.search_focused,
+        &s.smart_playlists,
         &s.pinned_playlists,
         &s.playlist_order,
         s.playlist_menu.as_ref().map(|m| (&m.id, &m.anchor)),
@@ -308,6 +310,11 @@ fn overlays(root: El, s: &Lyra, w: f32, t: Theme) -> El {
         s.new_playlist
             .as_ref()
             .map(|ed| new_playlist::sheet(s, ed, t)),
+    )
+    .child_opt(
+        s.smart_playlist_editor
+            .as_ref()
+            .map(|ed| smart_playlist::editor_sheet(s, ed, w, t)),
     )
     .child_opt(s.toast.as_ref().map(|toast| {
         el().key("toast-slot")
@@ -666,6 +673,7 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
     for (k, lbl, i, p) in LIBRARY_NAV {
         list = list.child(nav_row(s, k, lbl, i, p, t));
     }
+    list = list.child(smart_playlist::sidebar_section(s, t));
     let (pins, rest) = playlists::sections(s, t);
     let inner = col()
         .key("sidebar-inner")

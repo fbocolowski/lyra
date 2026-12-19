@@ -22,6 +22,7 @@ mod scenes;
 mod scrobble_store;
 mod setup;
 mod share;
+mod smart_playlist;
 mod sort;
 mod station;
 mod theme;

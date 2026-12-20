@@ -153,6 +153,8 @@ pub static SCENES: &[Scene] = &[
     ("output-popover-light", |s| light(s, output_scene)),
     ("quality-popover", quality_scene),
     ("quality-popover-light", |s| light(s, quality_scene)),
+    ("home-playing-macos", home_macos_scene),
+    ("home-light-macos", |s| light(s, home_macos_scene)),
     ("equalizer", eq_scene),
     ("equalizer-light", |s| light(s, eq_scene)),
     ("get-info", get_info_scene),
@@ -366,6 +368,11 @@ fn output_scene(s: &mut Lyra) {
 fn quality_scene(s: &mut Lyra) {
     play72(s, Some(album0()));
     s.toggle_quality_popover();
+}
+
+fn home_macos_scene(s: &mut Lyra) {
+    play72(s, None);
+    s.set_playbar_style(crate::app::PlaybarStyle::MacOs);
 }
 
 fn eq_scene(s: &mut Lyra) {

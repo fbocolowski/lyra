@@ -245,14 +245,22 @@ fn busy_page(s: &Lyra) -> bool {
 }
 
 /// Subtle bottom-edge fade covering the floating gap beneath [`PlaybarStyle::Floating`] so
-/// scrolled page slivers never peek beneath the capsule.
-#[allow(dead_code)] // Wired into `ui/mod.rs` during workstream integration.
+/// scrolled page slivers never peek beneath the capsule while preserving Liquid Glass blur
+/// across the bar itself.
 pub fn floating_bottom_mask(lead: f32, t: Theme) -> El {
     el().key("player-bottom-mask")
         .pin(Some(lead), None, Some(0.0), Some(0.0))
-        .h(INSET + BAR_H * 0.4)
-        .linear_gradient(0.0, [(0.0, t.bg), (0.38, t.bg), (1.0, t.bg.alpha(0.0))])
+        .h(INSET + 16.0)
+        .linear_gradient(0.0, [(0.0, t.bg), (0.45, t.bg), (1.0, t.bg.alpha(0.0))])
         .a11y_hidden()
+}
+
+/// Bottom clearance reserved for the active playback bar style (`inspector`, `toast`, etc.).
+pub const fn bar_clear_bottom(style: PlaybarStyle) -> f32 {
+    match style {
+        PlaybarStyle::Floating => BAR_H + INSET * 2.0,
+        PlaybarStyle::MacOs => MACOS_BAR_H + INSET,
+    }
 }
 
 /// Bottom playback bar, dispatched between the floating Liquid Glass capsule and the docked
@@ -1454,7 +1462,12 @@ pub fn inspector(s: &Lyra, w: f32, t: Theme) -> El {
     let (title, body) = drawer_body(s, s.panel, w, 18.0, t);
     glass(
         el().key(format!("inspector-{title}"))
-            .pin(None, Some(INSET), Some(INSET), Some(BAR_H + INSET * 2.0))
+            .pin(
+                None,
+                Some(INSET),
+                Some(INSET),
+                Some(bar_clear_bottom(s.playbar_style)),
+            )
             .w(w)
             .clip_rounded(PANEL_R)
             .transition(Transition::offset(28.0, 0.0).combined(Transition::opacity()))

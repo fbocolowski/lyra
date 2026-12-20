@@ -225,10 +225,18 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         }));
     }
     let bar_w = w - sh.bar_lead - INSET * 2.0;
+    let bar_has_quality = match s.playbar_style {
+        crate::app::PlaybarStyle::Floating => bar_w >= 720.0,
+        crate::app::PlaybarStyle::MacOs => bar_w >= 780.0,
+    };
     root = root
+        .child_opt(
+            (s.playbar_style == crate::app::PlaybarStyle::Floating)
+                .then(|| player::floating_bottom_mask(sh.bar_lead, t)),
+        )
         .child(player::bar(s, sh.bar_lead, bar_w, t).raise())
         .child_opt(show_inspector.then(|| player::inspector(s, panel_w, t).raise()));
-    overlays(root, s, w, bar_w >= 720.0, sh.sidebar_docked, t)
+    overlays(root, s, w, bar_has_quality, sh.sidebar_docked, t)
 }
 
 fn sidebar_version(
@@ -251,6 +259,7 @@ fn sidebar_version(
         s.accent,
         s.custom_theme.as_deref(),
         s.sidebar_logo as u8,
+        s.playbar_style as u8,
     )
         .hash(&mut h);
     (
@@ -380,7 +389,12 @@ fn overlays(
         )
         .child_opt(s.toast.as_ref().map(|toast| {
             el().key("toast-slot")
-                .pin(Some(0.0), None, Some(0.0), Some(BAR_H + INSET + 8.0))
+                .pin(
+                    Some(0.0),
+                    None,
+                    Some(0.0),
+                    Some(player::bar_clear_bottom(s.playbar_style) - 4.0),
+                )
                 .h(36.0)
                 .center()
                 .raise()
@@ -879,7 +893,7 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
                 Some(INSET),
                 None,
                 Some(if above_bar {
-                    BAR_H + INSET * 2.0
+                    player::bar_clear_bottom(s.playbar_style)
                 } else {
                     INSET
                 }),

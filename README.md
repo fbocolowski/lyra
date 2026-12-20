@@ -9,7 +9,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/vekhyat/lyra?style=for-the-badge&color=FA233B&label=Download)](https://github.com/vekhyat/lyra/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/vekhyat/lyra/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/vekhyat/lyra/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
-[![Platform](https://img.shields.io/badge/Linux-x86__64-1f2937?style=for-the-badge)](#install)
+[![Platform](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64-1f2937?style=for-the-badge)](#install)
 [![Support Lyra on Buy Me a Coffee](https://img.shields.io/badge/Support_Lyra-41414A?style=for-the-badge&logo=buymeacoffee&logoColor=FFDD00)](https://buymeacoffee.com/vekhyat)
 
 [Install](#install) · [Getting started](#getting-started) · [Features](#features) ·
@@ -39,8 +39,9 @@ Lyra is a native Rust program, not a website in a browser wrapper or an Electron
 
 ## Install
 
-Lyra runs on 64-bit x86 Linux desktops that use PipeWire, such as Ubuntu 24.04 or later,
-Fedora, Arch, Linux Mint and Pop!_OS.
+Lyra runs on 64-bit Linux (`x86_64` and `aarch64`, including 16 KiB-page ARM64 kernels
+such as Apple Silicon Linux) desktops that use PipeWire, such as Ubuntu 24.04 or later,
+Fedora, Arch, CachyOS, Linux Mint and Pop!_OS.
 
 ### One-line install
 
@@ -71,11 +72,19 @@ curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
 
 The AppImage needs no terminal.
 
-1. Download `Lyra-<version>-x86_64.AppImage` from the
-   [latest release](https://github.com/vekhyat/lyra/releases/latest) page.
+1. Download `Lyra-<version>-x86_64.AppImage` (or the `aarch64` build when published) from
+   the [latest release](https://github.com/vekhyat/lyra/releases/latest) page.
 2. Right-click the file, open Properties and turn on Executable as Program. Some file
    managers call this setting Allow executing file as program.
 3. Double-click the file to open Lyra. You don't need to install `libfuse2`.
+
+### Arch Linux & CachyOS (AUR)
+
+Ready-to-build AUR packages (`lyra-bin` for prebuilt releases and `lyra-git` for
+building from source, supporting both `x86_64` and `aarch64`) are provided in
+[`packaging/aur/`](packaging/aur/README.md). See
+[`packaging/aur/README.md`](packaging/aur/README.md) for `makepkg -si` instructions,
+PipeWire runtime dependencies, `lyra-cli`, and FairPlay first-run setup.
 
 ## Getting started
 
@@ -283,7 +292,7 @@ cd lyra
 make build     # build release binaries into dist/lyra/
 make run       # launch ./dist/lyra/lyra
 make install   # install into ~/.local (override with PREFIX=/usr/local)
-make package   # create dist/Lyra-<version>-x86_64.tar.gz and .AppImage
+make package   # create dist/Lyra-<version>-<arch>.tar.gz and .AppImage
 make dev       # run on offline mock data (no Apple account needed)
 make clean     # remove build output (scripts/clean.sh --all also cleans target/)
 ```
@@ -308,7 +317,7 @@ crates/
   lyra-scrobble   Last.fm scrobbling with offline queue, not yet used by the app
   lyra-app        The `lyra` binary and GPU-accelerated Rune UI
 android/          libhybris runtime, linker shim, Android stubs, pinned FairPlay lockfile
-packaging/        Linux desktop entry and scalable SVG app icon
+packaging/        Linux desktop entry, scalable SVG icon, and Arch/CachyOS AUR PKGBUILDs
 scripts/          Build, packaging, installation, FairPlay setup, and lint scripts
 install.sh        One-line release installer for end users
 ```

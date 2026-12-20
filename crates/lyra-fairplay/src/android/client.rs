@@ -169,8 +169,8 @@ impl Client {
         call("device setup", || {
             // SAFETY: out slots and argument pointers live through the calls.
             unsafe {
-                (apple.device_guid_instance)(&mut guid);
-                (apple.device_guid_configure)(
+                apple.call_device_guid_instance(&mut guid);
+                apple.call_device_guid_configure(
                     out,
                     guid.obj,
                     android_id.as_raw(),
@@ -294,7 +294,7 @@ impl Client {
         let response = call("sign-in", || {
             // SAFETY: the request context lives for the process; `flow` is an out slot.
             unsafe {
-                (a.auth_flow_make_shared)(&mut flow, &self.req_ctx);
+                a.call_auth_flow_make_shared(&mut flow, &self.req_ctx);
                 (a.auth_flow_run)(flow.obj);
                 deref_obj((a.auth_flow_response)(flow.obj))
             }
@@ -432,7 +432,7 @@ impl Client {
         call("subscription status", || {
             let mut fairplay = SharedPtr::NULL;
             // SAFETY: the request context lives for the process; `fairplay` is an out slot.
-            unsafe { (a.request_context_fairplay)(&mut fairplay, self.req_ctx.obj) };
+            unsafe { a.call_request_context_fairplay(&mut fairplay, self.req_ctx.obj) };
             if fairplay.is_null() {
                 return false;
             }
@@ -525,7 +525,7 @@ impl Client {
             let mut out = StdString::new();
             let no_bag = SharedPtr::NULL;
             // SAFETY: the request context lives for the process; `out` is an out slot.
-            unsafe { (a.request_context_storefront)(&mut out, self.req_ctx.obj, &no_bag) };
+            unsafe { a.call_request_context_storefront(&mut out, self.req_ctx.obj, &no_bag) };
             out.to_string_lossy()
         })
         .ok()
@@ -536,7 +536,7 @@ impl Client {
         call("device GUID", || {
             let mut data = SharedPtr::NULL;
             // SAFETY: the DeviceGUID singleton lives for the process; `data` is an out slot.
-            unsafe { (a.device_guid)(&mut data, self.guid.obj) };
+            unsafe { a.call_device_guid(&mut data, self.guid.obj) };
             // SAFETY: a live Data object or NULL.
             unsafe { data_bytes(a, data.obj) }
         })
@@ -611,8 +611,13 @@ impl Client {
                 (b.into_raw(), len)
             });
 
-        // SAFETY: the HTTPMessage emplace vtable; libc++ puts the object 32 bytes in.
-        let message = unsafe { emplace(a.http_message_block, 2048, 32) };
+        #[cfg(target_arch = "aarch64")]
+        let http_msg_offset = 24;
+        #[cfg(not(target_arch = "aarch64"))]
+        let http_msg_offset = 32;
+        // SAFETY: the HTTPMessage emplace vtable; libc++ puts the object 24 bytes in on aarch64
+        // (verified from __on_zero_shared: `add x0, x0, #0x18`) and 32 bytes in on x86_64.
+        let message = unsafe { emplace(a.http_message_block, 2048, http_msg_offset) };
         // SAFETY: zeroed storage for a URLRequest, which needs well under 2 KiB.
         let request = unsafe { libc::calloc(1, 2048) };
         if request.is_null() {
@@ -683,7 +688,7 @@ impl Client {
             let mut key = SharedPtr::NULL;
             // SAFETY: the FootHill session lives for the process; strings live through the call.
             unsafe {
-                (a.foothill_persistent_key)(
+                a.call_foothill_persistent_key(
                     &mut key,
                     self.foothill,
                     id.as_raw(),
@@ -703,7 +708,7 @@ impl Client {
             // SAFETY: a live persistent key; both shared pointers are kept (never released),
             // so the key context stays valid until a lease refresh resets it.
             unsafe {
-                (a.foothill_decrypt_context)(
+                a.call_foothill_decrypt_context(
                     &mut context,
                     self.foothill,
                     key.obj,
@@ -808,13 +813,13 @@ impl Client {
             let mut response = SharedPtr::NULL;
             // SAFETY: the lease lives for the process; arguments live through the calls.
             unsafe {
-                (a.lease_request_asset)(&mut response, self.lease, &adam, &flavors, &offline);
+                a.call_lease_request_asset(&mut response, self.lease, &adam, &flavors, &offline);
                 if response.is_null() || (a.asset_response_valid)(response.obj) == 0 {
                     return None;
                 }
                 let asset = deref_obj((a.asset_response_asset)(response.obj))?;
                 let mut url = StdString::new();
-                (a.playback_asset_url)(&mut url, asset);
+                a.call_playback_asset_url(&mut url, asset);
                 Some(url.to_string_lossy())
             }
         })
@@ -859,7 +864,7 @@ impl Client {
                     return None;
                 }
                 let mut url = StdString::new();
-                (a.purchase_asset_url)(&mut url, asset.obj);
+                a.call_purchase_asset_url(&mut url, asset.obj);
                 Some(url.to_string_lossy())
             }
         })
@@ -1010,14 +1015,14 @@ fn request_context(a: &Apple, base_dir: &Path, fields: &[CString]) -> Result<Sha
         // SAFETY: every string lives through the calls; the context and config live for the
         // process.
         unsafe {
-            (a.request_context_make_shared)(&mut ctx, mpl_db.as_raw());
+            a.call_request_context_make_shared(&mut ctx, mpl_db.as_raw());
             (a.config_new)(config.obj);
             (a.config_base_directory)(config.obj, mpl_db.as_raw());
             for (set, val) in setters.into_iter().zip(&f) {
                 set(config.obj, val.as_raw());
             }
             (a.request_context_manager_configure)(&ctx);
-            (a.request_context_init)(out, ctx.obj, &config);
+            a.call_request_context_init(out, ctx.obj, &config);
             (a.request_context_fairplay_directory)(ctx.obj, base.as_raw());
         }
     })?;
@@ -1033,7 +1038,7 @@ fn presentation(apple: &Apple, req_ctx: &SharedPtr) -> Result<SharedPtr, String>
     call("sign-in handlers", || {
         // SAFETY: `ui` is an out slot; the handlers are valid for the process.
         unsafe {
-            (a.presentation_make_shared)(&mut ui);
+            a.call_presentation_make_shared(&mut ui);
             (a.presentation_dialog_handler)(ui.obj, on_dialog);
             (a.presentation_credentials_handler)(ui.obj, on_credentials);
             (a.request_context_presentation)(req_ctx.obj, &ui);

@@ -1,0 +1,112 @@
+# Maintainer: Vekhyat Jain <https://github.com/vekhyat>
+# Note: Packaged as `lyra-git` to avoid colliding with the unrelated `lyra-music-bin` AUR package.
+
+pkgname=lyra-git
+pkgver=0.5.0.r0.g0000000
+pkgrel=1
+pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback and CLI (git)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/vekhyat/lyra'
+license=('MIT')
+depends=(
+    'pipewire'
+    'glibc'
+    'gcc-libs'
+    'vulkan-icd-loader'
+    'hicolor-icon-theme'
+)
+optdepends=(
+    'libsecret: system keyring storage for Apple Music & Last.fm credentials'
+    'xdg-desktop-portal: Wayland file pickers and link opening'
+)
+makedepends=(
+    'rust'
+    'cargo'
+    'git'
+    'gcc'
+    'pkgconf'
+    'clang'
+    'librsvg'
+)
+provides=('lyra' 'lyra-cli')
+conflicts=('lyra' 'lyra-bin')
+options=('!lto' '!strip')
+install="${pkgname}.install"
+source=("${pkgname}::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/$pkgname"
+    (
+        set -o pipefail
+        git describe --long --tags --abbrev=7 2>/dev/null \
+            | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' \
+        || printf '0.5.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    )
+}
+
+prepare() {
+    cd "$srcdir/$pkgname"
+    cargo fetch --locked
+}
+
+build() {
+    cd "$srcdir/$pkgname"
+    scripts/build-lyra.sh dist/lyra
+
+    local sz
+    for sz in 64 128 256 512; do
+        mkdir -p "dist/icons/${sz}x${sz}"
+        rsvg-convert -w "$sz" -h "$sz" packaging/lyra.svg -o "dist/icons/${sz}x${sz}/lyra.png"
+    done
+}
+
+package() {
+    cd "$srcdir/$pkgname"
+    local out="$PWD/dist/lyra"
+    local libdir="$pkgdir/usr/lib/lyra"
+
+    install -dm755 "$libdir" "$libdir/hybris-linker" "$libdir/android-stubs" "$pkgdir/usr/bin"
+
+    # Runtime payload
+    install -Dm755 "$out/lyra" "$libdir/lyra"
+    install -Dm755 "$out/lyra-cli" "$libdir/lyra-cli"
+    install -Dm755 "$out/libhybris-core.so" "$libdir/libhybris-core.so"
+    install -Dm644 "$out/hybris-linker/q.so" "$libdir/hybris-linker/q.so"
+    install -Dm755 "$out/fetch-fairplay-libs.sh" "$libdir/fetch-fairplay-libs.sh"
+    install -Dm644 "$out/fairplay-libs.lock" "$libdir/fairplay-libs.lock"
+    install -Dm644 "$out/NOTICE.libhybris" "$libdir/NOTICE.libhybris"
+
+    local stub
+    for stub in libandroid.so libOpenSLES.so libdl.so; do
+        install -Dm644 "$out/android-stubs/$stub" "$libdir/android-stubs/$stub"
+    done
+
+    # Launcher symlinks (/proc/self/exe resolves into /usr/lib/lyra so sibling libs work)
+    ln -sfn '../lib/lyra/lyra' "$pkgdir/usr/bin/lyra"
+    ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra-cli"
+
+    # Desktop entry
+    install -dm755 "$pkgdir/usr/share/applications"
+    sed 's|^Exec=.*|Exec=/usr/bin/lyra %U|' packaging/lyra.desktop \
+        > "$pkgdir/usr/share/applications/lyra.desktop"
+    chmod 644 "$pkgdir/usr/share/applications/lyra.desktop"
+
+    # Hicolor icons (scalable SVG + 64/128/256/512 PNGs)
+    install -Dm644 packaging/lyra.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/lyra.svg"
+    local sz
+    for sz in 64 128 256 512; do
+        install -Dm644 "dist/icons/${sz}x${sz}/lyra.png" \
+            "$pkgdir/usr/share/icons/hicolor/${sz}x${sz}/apps/lyra.png"
+    done
+
+    # Licenses and third-party notices
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+    if [ -f THIRD_PARTY_NOTICES.md ]; then
+        install -Dm644 THIRD_PARTY_NOTICES.md \
+            "$pkgdir/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+    fi
+    install -Dm644 "$out/NOTICE.libhybris" \
+        "$pkgdir/usr/share/licenses/${pkgname}/NOTICE.libhybris"
+}

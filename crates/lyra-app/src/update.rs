@@ -226,9 +226,10 @@ impl Install {
 
     /// The release file this install updates from.
     fn asset(&self, version: &str) -> Option<String> {
+        let arch = std::env::consts::ARCH;
         match self {
-            Install::AppImage(_) => Some(format!("Lyra-{version}-x86_64.AppImage")),
-            Install::Prefix(_) => Some(format!("Lyra-{version}-x86_64.tar.gz")),
+            Install::AppImage(_) => Some(format!("Lyra-{version}-{arch}.AppImage")),
+            Install::Prefix(_) => Some(format!("Lyra-{version}-{arch}.tar.gz")),
             Install::Unmanaged => None,
         }
     }
@@ -1078,6 +1079,20 @@ mod tests {
             Some(b.to_ascii_lowercase())
         );
         assert_eq!(expected_hash(&sums, "Lyra-0.2.0-x86_64"), None);
+    }
+
+    #[test]
+    fn picks_architecture_specific_release_asset_name() {
+        let arch = std::env::consts::ARCH;
+        assert_eq!(
+            Install::AppImage(PathBuf::from("/tmp/Lyra.AppImage")).asset("0.5.0"),
+            Some(format!("Lyra-0.5.0-{arch}.AppImage"))
+        );
+        assert_eq!(
+            Install::Prefix(PathBuf::from("/tmp/prefix")).asset("0.5.0"),
+            Some(format!("Lyra-0.5.0-{arch}.tar.gz"))
+        );
+        assert_eq!(Install::Unmanaged.asset("0.5.0"), None);
     }
 
     #[test]

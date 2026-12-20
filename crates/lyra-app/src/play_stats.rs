@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::recommend::{normalize_artist, normalize_title, now_unix_secs};
 
 const STORE_VERSION: u32 = 1;
+/// Default first-run lookback window (14 days) so recently added unplayed tracks show the
+/// unplayed dot immediately without cluttering older legacy library songs.
+pub const FIRST_RUN_BASELINE_WINDOW_SECS: u64 = 14 * 86_400;
 
 static STORE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static STORE_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -297,9 +300,10 @@ impl Default for PlayStats {
 }
 
 impl PlayStats {
-    /// Creates an in-memory engine (used for `--mock`, headless renders, and unit tests).
+    /// Creates an in-memory engine (used for `--mock`, headless renders, and unit tests),
+    /// initializing the first-run baseline to 14 days prior to now.
     pub fn in_memory() -> Self {
-        Self::in_memory_at(now_unix_secs())
+        Self::in_memory_at(now_unix_secs().saturating_sub(FIRST_RUN_BASELINE_WINDOW_SECS))
     }
 
     /// Creates an in-memory engine with an explicit baseline timestamp.
@@ -329,7 +333,7 @@ impl PlayStats {
         Self::load_from_at(path, now_unix_secs())
     }
 
-    /// Loads from `path`, initializing `baseline_unix` to `now_unix` on first launch.
+    /// Loads from `path`, initializing `baseline_unix` to 14 days before `now_unix` on first launch.
     pub fn load_from_at(path: PathBuf, now_unix: u64) -> Self {
         if let Some(dir) = path.parent() {
             tighten_existing_private(dir, &path);
@@ -347,7 +351,7 @@ impl PlayStats {
         };
         store.version = STORE_VERSION;
         if store.baseline_unix == 0 {
-            store.baseline_unix = now_unix;
+            store.baseline_unix = now_unix.saturating_sub(FIRST_RUN_BASELINE_WINDOW_SECS);
             dirty = true;
         }
         Self {
@@ -705,15 +709,16 @@ mod tests {
         let dir = root.path().join("lyra");
         let path = dir.join("play-stats.json");
 
-        let baseline = 1_767_225_600; // 2026-01-01T00:00:00Z
-        let mut stats = PlayStats::load_from_at(path.clone(), baseline);
-        assert_eq!(stats.baseline_unix(), baseline);
+        let first_launch: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+        let expected_baseline = first_launch.saturating_sub(FIRST_RUN_BASELINE_WINDOW_SECS);
+        let mut stats = PlayStats::load_from_at(path.clone(), first_launch);
+        assert_eq!(stats.baseline_unix(), expected_baseline);
 
         let played = sample_track("697195462", "One More Time", "Daft Punk");
         let added = sample_track("697195738", "Digital Love", "Daft Punk");
-        stats.record_play(&played, baseline + 100);
-        stats.record_play(&played, baseline + 500);
-        stats.note_added_to_library(&added, baseline + 200);
+        stats.record_play(&played, first_launch + 100);
+        stats.record_play(&played, first_launch + 500);
+        stats.note_added_to_library(&added, first_launch + 200);
         stats.save().unwrap();
 
         // Atomic write left no temporary files behind.
@@ -733,10 +738,10 @@ mod tests {
         }
 
         // Reloading later preserves original baseline, play counts, timestamps, and added marks.
-        let reloaded = PlayStats::load_from_at(path, baseline + 999_999);
-        assert_eq!(reloaded.baseline_unix(), baseline);
+        let reloaded = PlayStats::load_from_at(path, first_launch + 999_999);
+        assert_eq!(reloaded.baseline_unix(), expected_baseline);
         assert_eq!(reloaded.play_count(&played), 2);
-        assert_eq!(reloaded.last_played(&played), Some(baseline + 500));
+        assert_eq!(reloaded.last_played(&played), Some(first_launch + 500));
         assert!(!reloaded.is_unplayed(&played));
         assert!(reloaded.is_unplayed(&added));
         assert_eq!(reloaded.play_counts_snapshot().get("697195462"), Some(&2));
@@ -842,5 +847,52 @@ mod tests {
         stats.record_play(&library_copy, baseline + 900);
         assert_eq!(stats.play_count(&catalog_copy), 2);
         assert_eq!(stats.play_count(&library_copy), 2);
+    }
+
+    #[test]
+    fn first_run_baseline_covers_recent_fourteen_days_and_excludes_legacy_tracks() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lyra").join("play-stats.json");
+        let now = parse_iso8601_unix("2026-06-15T12:00:00Z").unwrap();
+        let mut stats = PlayStats::load_from_at(path, now);
+        assert_eq!(
+            stats.baseline_unix(),
+            now.saturating_sub(FIRST_RUN_BASELINE_WINDOW_SECS)
+        );
+
+        let added_7d_ago = Track {
+            in_library: true,
+            date_added: Some("2026-06-08T12:00:00Z".into()),
+            ..sample_track("recent-7d", "Recent Track", "Artist")
+        };
+        let added_14d_ago = Track {
+            in_library: true,
+            date_added: Some("2026-06-01T12:00:00Z".into()),
+            ..sample_track("recent-14d", "Boundary Track", "Artist")
+        };
+        let added_15d_ago = Track {
+            in_library: true,
+            date_added: Some("2026-05-31T11:59:59Z".into()),
+            ..sample_track("legacy-15d", "Legacy Track", "Artist")
+        };
+
+        assert!(stats.is_unplayed(&added_7d_ago));
+        assert!(stats.is_unplayed(&added_14d_ago));
+        assert!(!stats.is_unplayed(&added_15d_ago));
+
+        // Recently-played seeding and direct playback clear the unplayed dot cleanly.
+        assert!(stats.seed_recently_played(std::slice::from_ref(&added_7d_ago), now));
+        assert!(!stats.is_unplayed(&added_7d_ago));
+        assert_eq!(stats.play_count(&added_7d_ago), 1);
+
+        stats.record_play(&added_14d_ago, now + 30);
+        assert!(!stats.is_unplayed(&added_14d_ago));
+        assert_eq!(stats.play_count(&added_14d_ago), 1);
+
+        // Default in_memory() also applies the 14-day first-run window.
+        let before = now_unix_secs().saturating_sub(FIRST_RUN_BASELINE_WINDOW_SECS);
+        let mem = PlayStats::in_memory();
+        let after = now_unix_secs().saturating_sub(FIRST_RUN_BASELINE_WINDOW_SECS);
+        assert!(mem.baseline_unix() >= before && mem.baseline_unix() <= after);
     }
 }

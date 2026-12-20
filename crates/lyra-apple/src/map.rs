@@ -140,36 +140,62 @@ fn into_library_artist_item(mut res: RawResource) -> Option<Artist> {
 }
 
 pub(crate) fn into_album(mut res: RawResource, include_full: bool) -> Option<Album> {
-    if res.kind == "library-albums"
-        && let Some(catalog) = res
+    if res.kind == "library-albums" {
+        let has_catalog_id = res
             .relationships
-            .as_mut()
-            .and_then(|r| r.catalog.data.drain(..).next())
-    {
-        if catalog.attributes.is_some() {
-            if let Some(mut album) = into_album(catalog, include_full) {
+            .as_deref()
+            .and_then(|r| r.catalog.data.first())
+            .is_some_and(|c| c.id.is_some());
+        if has_catalog_id
+            && let Some(catalog) = res
+                .relationships
+                .as_mut()
+                .and_then(|r| r.catalog.data.drain(..).next())
+        {
+            if catalog.attributes.is_some() {
+                if let Some(mut album) = into_album(catalog, include_full) {
+                    album.in_library = true;
+                    if let Some(outer_attrs) = res.attributes.as_mut() {
+                        if album.date_added.is_none() {
+                            album.date_added = outer_attrs.date_added.take();
+                        }
+                        if album.title.is_empty()
+                            && let Some(name) = outer_attrs.name.take()
+                        {
+                            album.title = name;
+                        }
+                        if album.artist.is_empty()
+                            && let Some(artist) = outer_attrs.artist_name.take()
+                        {
+                            album.artist = artist;
+                        }
+                        if !album.traits.lossless
+                            && !album.traits.hi_res_lossless
+                            && !album.traits.atmos
+                            && !outer_attrs.audio_traits.is_empty()
+                        {
+                            album.traits = map_traits_slice(&outer_attrs.audio_traits);
+                        }
+                    }
+                    if include_full
+                        && album.tracks.is_empty()
+                        && let Some(rels) = res.relationships
+                    {
+                        album.tracks = rels
+                            .tracks
+                            .data
+                            .into_iter()
+                            .filter_map(into_track)
+                            .collect();
+                    }
+                    return Some(album);
+                }
+            } else if let Some(id) = catalog.id {
+                let mut album = into_album_body(res, include_full)?;
+                album.id = id;
                 album.in_library = true;
-                if album.date_added.is_none() {
-                    album.date_added = res.attributes.as_mut().and_then(|a| a.date_added.take());
-                }
-                if include_full
-                    && album.tracks.is_empty()
-                    && let Some(rels) = res.relationships
-                {
-                    album.tracks = rels
-                        .tracks
-                        .data
-                        .into_iter()
-                        .filter_map(into_track)
-                        .collect();
-                }
                 return Some(album);
             }
-        } else if let Some(id) = catalog.id {
-            let mut album = into_album_body(res, include_full)?;
-            album.id = id;
-            album.in_library = true;
-            return Some(album);
         }
     }
     into_album_body(res, include_full)
@@ -189,6 +215,18 @@ fn into_album_body(res: RawResource, include_full: bool) -> Option<Album> {
     let artist_id = rels
         .as_mut()
         .and_then(|r| first_ref_id(&mut r.artists.data));
+    let traits = if !attrs.audio_traits.is_empty() {
+        map_traits_slice(&attrs.audio_traits)
+    } else if let Some(cat_traits) = rels
+        .as_ref()
+        .and_then(|r| r.catalog.data.first())
+        .and_then(|c| c.attributes.as_ref())
+        .map(|a| &a.audio_traits)
+    {
+        map_traits_slice(cat_traits)
+    } else {
+        AudioTraits::default()
+    };
     let genre = attrs.genre_names.first().cloned();
     let release = clean_release_date(attrs.release_date.take());
     let release_year = release.as_deref().and_then(parse_release_year);
@@ -224,7 +262,7 @@ fn into_album_body(res: RawResource, include_full: bool) -> Option<Album> {
         editorial_notes: notes_html(attrs.editorial_notes.take()),
         copyright: attrs.copyright.take(),
         artwork: artwork_from_attrs(&mut attrs),
-        traits: map_traits_slice(&attrs.audio_traits),
+        traits,
         tracks,
         explicit: attrs
             .content_rating
@@ -407,18 +445,61 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
     let artist_id =
         track_artist_id(rels.as_mut()).or_else(|| inherited_artist_id(&artist, inherited));
     let album_id = track_album_id(rels.as_mut(), &id).or_else(|| non_empty(inherited.album_id));
-    let composer = attrs.composer_name.take().or_else(|| {
-        let names: Vec<String> = rels
-            .as_mut()?
-            .composers
-            .data
-            .drain(..)
-            .filter_map(|c| c.attributes.name)
-            .collect();
-        (!names.is_empty()).then(|| names.join(", "))
-    });
+    let mut catalog_attrs = rels
+        .as_mut()
+        .and_then(|r| r.catalog.data.first_mut())
+        .and_then(|c| c.attributes.take());
+    let traits = if !attrs.audio_traits.is_empty() {
+        map_traits_slice(&attrs.audio_traits)
+    } else if let Some(cat) = catalog_attrs.as_ref() {
+        map_traits_slice(&cat.audio_traits)
+    } else {
+        AudioTraits::default()
+    };
+    let composer = attrs
+        .composer_name
+        .take()
+        .or_else(|| {
+            let names: Vec<String> = rels
+                .as_mut()?
+                .composers
+                .data
+                .drain(..)
+                .filter_map(|c| c.attributes.name)
+                .collect();
+            (!names.is_empty()).then(|| names.join(", "))
+        })
+        .or_else(|| catalog_attrs.as_mut().and_then(|c| c.composer_name.take()));
     let release_date = clean_release_date(attrs.release_date.take())
+        .or_else(|| {
+            catalog_attrs
+                .as_mut()
+                .and_then(|c| clean_release_date(c.release_date.take()))
+        })
         .or_else(|| inherited.release_date.map(str::to_string));
+    let explicit = attrs
+        .content_rating
+        .as_deref()
+        .or_else(|| {
+            catalog_attrs
+                .as_ref()
+                .and_then(|c| c.content_rating.as_deref())
+        })
+        .is_some_and(|r| r.eq_ignore_ascii_case("explicit"));
+    let genre = attrs
+        .genre_names
+        .drain(..)
+        .next()
+        .or_else(|| {
+            catalog_attrs
+                .as_mut()
+                .and_then(|c| c.genre_names.drain(..).next())
+        })
+        .or_else(|| inherited.genre.map(str::to_string));
+    let isrc = attrs
+        .isrc
+        .take()
+        .or_else(|| catalog_attrs.as_mut().and_then(|c| c.isrc.take()));
     Some(Track {
         cloud_id,
         source: None,
@@ -433,21 +514,14 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
         date_added,
         track_number: positive_u32(attrs.track_number),
         disc_number: positive_u32(attrs.disc_number),
-        explicit: attrs
-            .content_rating
-            .as_deref()
-            .is_some_and(|r| r.eq_ignore_ascii_case("explicit")),
+        explicit,
         artwork: artwork_from_attrs(&mut attrs),
-        traits: map_traits_slice(&attrs.audio_traits),
+        traits,
         is_music_video,
         composer,
-        genre: attrs
-            .genre_names
-            .into_iter()
-            .next()
-            .or_else(|| inherited.genre.map(str::to_string)),
+        genre,
         release_date,
-        isrc: attrs.isrc.take(),
+        isrc,
         in_library,
         popular: attrs.is_popular,
     })
@@ -2104,5 +2178,161 @@ mod tests {
         assert_eq!(upload.id, "i.upload1");
         assert_eq!(upload.date_added.as_deref(), Some("2025-11-01T00:00:00Z"));
         assert_eq!(upload.album_id.as_deref(), Some("l.uploadAlb"));
+    }
+
+    #[test]
+    fn library_song_inherits_audio_traits_and_metadata_from_catalog_relationship() {
+        let live_library_song = serde_json::json!({
+            "id": "i.libSong1",
+            "type": "library-songs",
+            "attributes": {
+                "name": "Random Access",
+                "artistName": "Daft Punk",
+                "albumName": "Random Access Memories",
+                "durationInMillis": 250000,
+                "trackNumber": 3,
+                "playParams": {
+                    "id": "i.libSong1",
+                    "kind": "song",
+                    "catalogId": "617154367"
+                }
+            },
+            "relationships": {
+                "albums": {
+                    "data": [{
+                        "id": "l.alb1",
+                        "type": "library-albums",
+                        "attributes": { "dateAdded": "2026-04-10T10:00:00Z" }
+                    }]
+                },
+                "catalog": {
+                    "data": [{
+                        "id": "617154367",
+                        "type": "songs",
+                        "attributes": {
+                            "audioTraits": ["lossless", "hi-res-lossless", "atmos"],
+                            "composerName": "Thomas Bangalter & Guy-Manuel de Homem-Christo",
+                            "isrc": "USQX91300108",
+                            "releaseDate": "2013-05-17",
+                            "contentRating": "explicit",
+                            "genreNames": ["Electronic", "Music"]
+                        }
+                    }]
+                }
+            }
+        });
+        let mapped = map_track(&live_library_song).expect("library song");
+        assert_eq!(mapped.id, "617154367");
+        assert_eq!(mapped.cloud_id.as_deref(), Some("i.libSong1"));
+        assert!(mapped.traits.lossless);
+        assert!(mapped.traits.hi_res_lossless);
+        assert!(mapped.traits.atmos);
+        assert_eq!(
+            mapped.composer.as_deref(),
+            Some("Thomas Bangalter & Guy-Manuel de Homem-Christo")
+        );
+        assert_eq!(mapped.isrc.as_deref(), Some("USQX91300108"));
+        assert_eq!(mapped.release_date.as_deref(), Some("2013-05-17"));
+        assert!(mapped.explicit);
+        assert_eq!(mapped.genre.as_deref(), Some("Electronic"));
+        assert_eq!(mapped.date_added.as_deref(), Some("2026-04-10T10:00:00Z"));
+
+        // Explicit empty outer audioTraits also falls back to catalog traits,
+        // while present outer metadata fields take precedence over catalog values.
+        let with_empty_outer_traits = serde_json::json!({
+            "id": "i.libSong2",
+            "type": "library-songs",
+            "attributes": {
+                "name": "Clean Cut",
+                "artistName": "Artist",
+                "audioTraits": [],
+                "contentRating": "clean",
+                "genreNames": ["Jazz"],
+                "playParams": { "id": "i.libSong2", "catalogId": "999888777" }
+            },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "id": "999888777",
+                        "type": "songs",
+                        "attributes": {
+                            "audioTraits": ["lossless", "spatial"],
+                            "contentRating": "explicit",
+                            "genreNames": ["Pop"]
+                        }
+                    }]
+                }
+            }
+        });
+        let mapped2 = map_track(&with_empty_outer_traits).expect("library song 2");
+        assert!(mapped2.traits.lossless);
+        assert!(!mapped2.traits.hi_res_lossless);
+        assert!(mapped2.traits.atmos);
+        assert!(
+            !mapped2.explicit,
+            "outer contentRating must win over catalog"
+        );
+        assert_eq!(mapped2.genre.as_deref(), Some("Jazz"));
+    }
+
+    #[test]
+    fn library_album_inherits_audio_traits_from_catalog_relationship() {
+        let full_catalog_rel = serde_json::json!({
+            "id": "l.libAlb1",
+            "type": "library-albums",
+            "attributes": {
+                "name": "Random Access Memories",
+                "artistName": "Daft Punk",
+                "dateAdded": "2026-04-12T08:30:00Z",
+                "audioTraits": []
+            },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "id": "617154241",
+                        "type": "albums",
+                        "attributes": {
+                            "name": "Random Access Memories",
+                            "artistName": "Daft Punk",
+                            "audioTraits": ["lossless", "hi-res-lossless", "atmos"]
+                        }
+                    }]
+                }
+            }
+        });
+        let album = map_album_resource(&full_catalog_rel).expect("library album");
+        assert_eq!(album.id, "617154241");
+        assert!(album.in_library);
+        assert_eq!(album.date_added.as_deref(), Some("2026-04-12T08:30:00Z"));
+        assert!(album.traits.lossless);
+        assert!(album.traits.hi_res_lossless);
+        assert!(album.traits.atmos);
+
+        // Partial catalog entry without id still feeds audioTraits into into_album_body.
+        let catalog_traits_only = serde_json::json!({
+            "id": "l.libAlb2",
+            "type": "library-albums",
+            "attributes": {
+                "name": "Discovery",
+                "artistName": "Daft Punk",
+                "dateAdded": "2026-04-13T09:00:00Z"
+            },
+            "relationships": {
+                "catalog": {
+                    "data": [{
+                        "type": "albums",
+                        "attributes": {
+                            "audioTraits": ["lossless", "hi-res-lossless", "atmos"]
+                        }
+                    }]
+                }
+            }
+        });
+        let album2 = map_album_resource(&catalog_traits_only).expect("library album 2");
+        assert_eq!(album2.id, "l.libAlb2");
+        assert!(album2.in_library);
+        assert!(album2.traits.lossless);
+        assert!(album2.traits.hi_res_lossless);
+        assert!(album2.traits.atmos);
     }
 }

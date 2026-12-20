@@ -19,7 +19,12 @@ impl Lyra {
             match lyra_mpris::Mpris::start(move |cmd| match cmd {
                 lyra_mpris::Command::Raise => cb.open(),
                 lyra_mpris::Command::Quit => cb.quit(),
-                other => cb.update(move |s, _| s.handle_mpris(other)),
+                other => cb.update(move |s, tx| {
+                    s.handle_mpris(other);
+                    if s.prefs_save_at.is_some() {
+                        tx.wake_after(Duration::from_millis(650));
+                    }
+                }),
             }) {
                 Ok(mpris) => handle.update_if(move |s, _| {
                     s.mpris = Some(mpris);
@@ -54,6 +59,7 @@ impl Lyra {
             lyra_mpris::Command::SetVolume(vol) => {
                 self.set_volume(vol as f32);
                 self.save_soon();
+                self.dirty = true;
             }
             lyra_mpris::Command::PlayTrack(id) => self.play_track_from_control(id),
             lyra_mpris::Command::Raise | lyra_mpris::Command::Quit => {}
@@ -331,5 +337,42 @@ impl Lyra {
         }
         self.last_notified_track = Some(track.id.clone());
         self.notifier.send(&self.be, notice_for(track));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Saved;
+    use crate::backend::Backend;
+
+    #[test]
+    fn mpris_set_volume_and_nudge_volume_schedule_prefs_saving() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        assert!(app.prefs_save_at.is_none());
+        assert!(!app.dirty);
+
+        app.handle_mpris(lyra_mpris::Command::SetVolume(0.42));
+        assert!((app.volume - 0.42).abs() < 1e-6);
+        assert!(
+            app.prefs_save_at.is_some(),
+            "MPRIS SetVolume must schedule a prefs.json write"
+        );
+        assert!(app.dirty, "MPRIS SetVolume must mark state dirty");
+
+        app.handle_mpris(lyra_mpris::Command::SetVolume(1.5));
+        assert!((app.volume - 1.0).abs() < 1e-6);
+        app.handle_mpris(lyra_mpris::Command::SetVolume(-0.25));
+        assert!(app.volume.abs() < 1e-6);
+
+        app.prefs_save_at = None;
+        app.dirty = false;
+        app.nudge_volume(0.15);
+        assert!((app.volume - 0.15).abs() < 1e-6);
+        assert!(
+            app.prefs_save_at.is_some(),
+            "nudge_volume must schedule a prefs.json write"
+        );
+        assert!(app.dirty, "nudge_volume must mark state dirty");
     }
 }

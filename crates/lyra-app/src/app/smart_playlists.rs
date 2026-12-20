@@ -146,9 +146,28 @@ impl SmartPlaylistEditor {
     }
 }
 
+fn smart_playlist_uses_favorites(sp: &SmartPlaylist) -> bool {
+    sp.rules.iter().any(|r| r.field == RuleField::Favorite)
+}
+
 impl Lyra {
     pub fn smart_playlist(&self, id: &str) -> Option<&SmartPlaylist> {
         self.smart_playlists.iter().find(|sp| sp.id == id)
+    }
+
+    pub(super) fn ensure_smart_playlist_sources(&mut self, id: &str) {
+        self.load_library_songs();
+        self.backfill_song_dates_from_albums();
+        self.backfill_song_traits_from_albums();
+        if let Some(sp) = self.smart_playlist(id).cloned() {
+            self.ensure_favorites_for_smart_playlist(&sp);
+        }
+    }
+
+    pub(super) fn ensure_favorites_for_smart_playlist(&mut self, sp: &SmartPlaylist) {
+        if smart_playlist_uses_favorites(sp) && self.favorites.is_empty() {
+            self.ensure_favorites_seeded();
+        }
     }
 
     /// Evaluates `sp` against loaded library songs plus any session-favorited tracks in memory,
@@ -168,16 +187,44 @@ impl Lyra {
                 }
             }
         }
+        let extra_favs: Vec<String> = if self.favorites.is_empty() {
+            Vec::new()
+        } else {
+            pool.iter()
+                .filter(|tr| {
+                    let id = tr.id.trim();
+                    !id.is_empty()
+                        && !self.favorites.contains(id)
+                        && tr
+                            .cloud_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|cid| !cid.is_empty() && self.favorites.contains(cid))
+                })
+                .map(|tr| tr.id.trim().to_string())
+                .collect()
+        };
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let ctx = EvalContext {
-            favorites: &self.favorites,
-            play_counts: &play_counts,
-            now_unix,
-        };
-        sp.evaluate(&pool, &ctx)
+        if extra_favs.is_empty() {
+            let ctx = EvalContext {
+                favorites: &self.favorites,
+                play_counts: &play_counts,
+                now_unix,
+            };
+            sp.evaluate(&pool, &ctx)
+        } else {
+            let mut merged = self.favorites.clone();
+            merged.extend(extra_favs);
+            let ctx = EvalContext {
+                favorites: &merged,
+                play_counts: &play_counts,
+                now_unix,
+            };
+            sp.evaluate(&pool, &ctx)
+        }
     }
 
     fn smart_playlist_track_pool(&self) -> Vec<Track> {
@@ -209,10 +256,13 @@ impl Lyra {
                         .flat_map(|alb| alb.tracks.iter()),
                 );
             for tr in extras {
-                if !tr.id.is_empty()
-                    && self.favorites.contains(tr.id.trim())
-                    && seen.insert(tr.id.as_str())
-                {
+                let is_fav = self.favorites.contains(tr.id.trim())
+                    || tr
+                        .cloud_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|cid| !cid.is_empty() && self.favorites.contains(cid));
+                if !tr.id.is_empty() && is_fav && seen.insert(tr.id.as_str()) {
                     pool.push(tr.clone());
                 }
             }
@@ -242,6 +292,7 @@ impl Lyra {
         self.new_playlist = None;
         self.fullscreen = false;
         self.load_library_songs();
+        self.ensure_favorites_for_smart_playlist(&sp);
         self.smart_playlist_editor = Some(SmartPlaylistEditor::from_playlist(&sp));
     }
 
@@ -402,6 +453,7 @@ impl Lyra {
         let Some(sp) = self.smart_playlist(id).cloned() else {
             return;
         };
+        self.ensure_favorites_for_smart_playlist(&sp);
         let tracks = self.evaluate_smart_playlist(&sp);
         if tracks.is_empty() {
             self.show_toast("No library songs match these rules.");
@@ -416,6 +468,7 @@ impl Lyra {
         let Some(sp) = self.smart_playlist(id).cloned() else {
             return;
         };
+        self.ensure_favorites_for_smart_playlist(&sp);
         let tracks = self.evaluate_smart_playlist(&sp);
         if tracks.is_empty() {
             self.show_toast("No matching songs to export.");
@@ -626,5 +679,231 @@ mod tests {
             matched.iter().any(|t| t.id == played.id),
             "SmartPlaylist PlayCount rule must reflect live PlayStats counts"
         );
+    }
+
+    #[test]
+    fn favorite_songs_playlist_seeds_favorites_and_populates_smart_favorites() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use lyra_core::{
+            Album, Artist, BrowseHome, Catalog, Genre, GenreDetail, Item, LibraryAdd, Lyrics,
+            Playlist, RadioHome, SearchResults, Shelf,
+        };
+
+        struct FavTestCatalog {
+            inner: lyra_core::mock::MockCatalog,
+            fav_playlist: Playlist,
+            library_songs: Vec<Track>,
+            fav_fetches: AtomicUsize,
+        }
+
+        impl Catalog for FavTestCatalog {
+            fn home(&self) -> lyra_core::Result<Vec<Shelf>> {
+                self.inner.home()
+            }
+            fn browse(&self) -> lyra_core::Result<BrowseHome> {
+                self.inner.browse()
+            }
+            fn genres(&self) -> lyra_core::Result<Vec<Genre>> {
+                self.inner.genres()
+            }
+            fn genre(&self, id: &str) -> lyra_core::Result<GenreDetail> {
+                self.inner.genre(id)
+            }
+            fn search(&self, q: &str) -> lyra_core::Result<SearchResults> {
+                self.inner.search(q)
+            }
+            fn suggestions(&self, q: &str) -> lyra_core::Result<Vec<String>> {
+                self.inner.suggestions(q)
+            }
+            fn add_to_library(&self, kind: LibraryAdd, id: &str) -> lyra_core::Result<()> {
+                self.inner.add_to_library(kind, id)
+            }
+            fn image(&self, url: &str) -> lyra_core::Result<Vec<u8>> {
+                self.inner.image(url)
+            }
+            fn album(&self, id: &str) -> lyra_core::Result<Album> {
+                self.inner.album(id)
+            }
+            fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
+                if id == self.fav_playlist.id {
+                    self.fav_fetches.fetch_add(1, Ordering::SeqCst);
+                    return Ok(self.fav_playlist.clone());
+                }
+                self.inner.playlist(id)
+            }
+            fn artist(&self, id: &str) -> lyra_core::Result<Artist> {
+                self.inner.artist(id)
+            }
+            fn lyrics(&self, track_id: &str) -> lyra_core::Result<Lyrics> {
+                self.inner.lyrics(track_id)
+            }
+            fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
+                let mut list = self.inner.library_playlists()?;
+                list.retain(|p| p.id != "pl-fav");
+                // Header without embedded tracks, matching Apple's /v1/me/library/playlists.
+                let mut header = self.fav_playlist.clone();
+                header.tracks.clear();
+                list.push(header);
+                Ok(list)
+            }
+            fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
+                self.inner.library_albums()
+            }
+            fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
+                if offset == 0 && !self.library_songs.is_empty() {
+                    return Ok(self.library_songs.clone());
+                }
+                self.inner.library_songs(offset)
+            }
+            fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
+                self.inner.recently_played()
+            }
+            fn recently_added(&self) -> lyra_core::Result<Vec<Item>> {
+                self.inner.recently_added()
+            }
+            fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
+                self.inner.library_artists()
+            }
+            fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
+                self.inner.library_artist(id)
+            }
+            fn made_for_you(&self) -> lyra_core::Result<Vec<Playlist>> {
+                self.inner.made_for_you()
+            }
+            fn heavy_rotation(&self) -> lyra_core::Result<Vec<Item>> {
+                self.inner.heavy_rotation()
+            }
+            fn radio(&self) -> lyra_core::Result<RadioHome> {
+                self.inner.radio()
+            }
+        }
+
+        // 1. Mock-shaped Favorite Songs playlist (`pl-fav`, "Favorite Songs") seeds favorites
+        //    automatically when `lib_playlists` loads and guards against redundant fetches.
+        let mock_cat = lyra_core::mock::MockCatalog::default();
+        let mock_songs = mock_cat.library_songs(0).unwrap();
+        let mock_fav_tracks = vec![mock_songs[0].clone(), mock_songs[1].clone()];
+        let cat1 = Arc::new(FavTestCatalog {
+            inner: mock_cat,
+            fav_playlist: Playlist {
+                id: "pl-fav".into(),
+                title: "Favorite Songs".into(),
+                is_library: true,
+                in_library: true,
+                tracks: mock_fav_tracks.clone(),
+                ..Playlist::default()
+            },
+            library_songs: Vec::new(),
+            fav_fetches: AtomicUsize::new(0),
+        });
+        let mut be1 = Backend::mock();
+        be1.catalog = cat1.clone();
+        let mut app1 = Lyra::new(be1, Saved::default());
+        app1.sync = true;
+        app1.load_library_songs();
+        app1.load_library_playlists();
+
+        assert_eq!(cat1.fav_fetches.load(Ordering::SeqCst), 1);
+        assert!(app1.favorites.contains(&mock_fav_tracks[0].id));
+        assert!(app1.favorites.contains(&mock_fav_tracks[1].id));
+
+        // Calling again when already Load::Ready must not redundantly re-fetch.
+        app1.maybe_load_favorite_songs_playlist();
+        assert_eq!(cat1.fav_fetches.load(Ordering::SeqCst), 1);
+
+        let sp = app1.smart_playlist("smart-favorites").unwrap().clone();
+        let matched = app1.evaluate_smart_playlist(&sp);
+        assert_eq!(matched.len(), 2);
+        assert!(matched.iter().any(|t| t.id == mock_fav_tracks[0].id));
+        assert!(matched.iter().any(|t| t.id == mock_fav_tracks[1].id));
+
+        // 2. Live-shaped UK "Favourite Songs" playlist (`p.06aW...`) with catalog + cloud IDs
+        //    is loaded on demand when opening `Page::SmartPlaylist("smart-favorites")`.
+        let live_track_a = Track {
+            id: "617154367".into(),
+            cloud_id: Some("i.libFav1".into()),
+            title: "Get Lucky".into(),
+            artist: "Daft Punk".into(),
+            in_library: true,
+            ..Track::default()
+        };
+        let live_track_b = Track {
+            id: "617154368".into(),
+            cloud_id: Some("i.libFav2".into()),
+            title: "Instant Crush".into(),
+            artist: "Daft Punk".into(),
+            in_library: true,
+            ..Track::default()
+        };
+        let unfav_track = Track {
+            id: "617154369".into(),
+            title: "Touch".into(),
+            artist: "Daft Punk".into(),
+            in_library: true,
+            ..Track::default()
+        };
+        let cat2 = Arc::new(FavTestCatalog {
+            inner: lyra_core::mock::MockCatalog::default(),
+            fav_playlist: Playlist {
+                id: "p.06aW3b8".into(),
+                title: "Favourite Songs".into(),
+                is_library: true,
+                in_library: true,
+                tracks: vec![live_track_a.clone(), live_track_b.clone()],
+                ..Playlist::default()
+            },
+            library_songs: vec![
+                live_track_a.clone(),
+                live_track_b.clone(),
+                unfav_track.clone(),
+            ],
+            fav_fetches: AtomicUsize::new(0),
+        });
+        let mut be2 = Backend::mock();
+        be2.catalog = cat2.clone();
+        let mut app2 = Lyra::new(be2, Saved::default());
+        app2.sync = true;
+        // Pre-populate startup snapshot header in lib_playlists (no tracks yet).
+        app2.lib_playlists = Load::Ready(vec![Playlist {
+            id: "p.06aW3b8".into(),
+            title: "Favourite Songs".into(),
+            is_library: true,
+            in_library: true,
+            ..Playlist::default()
+        }]);
+        assert!(app2.favorites.is_empty());
+
+        app2.go(Page::SmartPlaylist("smart-favorites".into()));
+        assert_eq!(cat2.fav_fetches.load(Ordering::SeqCst), 1);
+        assert!(app2.favorites.contains("617154367"));
+        assert!(app2.favorites.contains("i.libFav1"));
+        assert!(app2.favorites.contains("617154368"));
+        assert!(app2.favorites.contains("i.libFav2"));
+
+        let sp2 = app2.smart_playlist("smart-favorites").unwrap().clone();
+        let matched2 = app2.evaluate_smart_playlist(&sp2);
+        assert_eq!(matched2.len(), 2);
+        assert!(matched2.iter().any(|t| t.id == "617154367"));
+        assert!(matched2.iter().any(|t| t.id == "617154368"));
+        assert!(!matched2.iter().any(|t| t.id == "617154369"));
+
+        // 3. `p.favorites` ID also seeds favorites even with a localized title.
+        let mut app3 = Lyra::new(Backend::mock(), Saved::default());
+        app3.sync = true;
+        app3.seed_favorites_from_playlist(&Playlist {
+            id: "p.favorites".into(),
+            title: "Canciones favoritas".into(),
+            is_library: true,
+            tracks: vec![Track {
+                id: "999111".into(),
+                cloud_id: Some("i.esFav".into()),
+                ..Track::default()
+            }],
+            ..Playlist::default()
+        });
+        assert!(app3.favorites.contains("999111"));
+        assert!(app3.favorites.contains("i.esFav"));
     }
 }

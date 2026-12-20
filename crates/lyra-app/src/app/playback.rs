@@ -688,6 +688,7 @@ impl Lyra {
     pub fn nudge_volume(&mut self, delta: f32) {
         self.set_volume(self.volume + delta);
         self.save_soon();
+        self.dirty = true;
     }
 
     /// Ctrl/Cmd+L: leave Now Playing and show the playing song in its list.

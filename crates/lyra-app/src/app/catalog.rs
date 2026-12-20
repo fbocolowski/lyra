@@ -13,6 +13,25 @@ const ART_PREFETCH_CAP: usize = 24;
 /// Cap for the in-memory popular track cache so very long sessions stay bounded.
 const MAX_POPULAR_TRACKS: usize = 4_096;
 
+fn has_audio_traits(traits: lyra_core::AudioTraits) -> bool {
+    traits.lossless || traits.hi_res_lossless || traits.atmos
+}
+
+fn merge_audio_traits(
+    a: lyra_core::AudioTraits,
+    b: lyra_core::AudioTraits,
+) -> lyra_core::AudioTraits {
+    lyra_core::AudioTraits {
+        lossless: a.lossless || b.lossless,
+        hi_res_lossless: a.hi_res_lossless || b.hi_res_lossless,
+        atmos: a.atmos || b.atmos,
+    }
+}
+
+fn is_favorite_songs_playlist(p: &Playlist) -> bool {
+    super::is_favorite_songs(p) || p.id == "p.favorites"
+}
+
 fn apply_popular_sets(
     album: &mut Album,
     ids: &HashSet<String>,
@@ -612,7 +631,7 @@ impl Lyra {
             Page::Library(LibTab::Downloaded) => self.load_downloads(),
             Page::Album(id) => self.load_album(id),
             Page::Playlist(id) => self.load_playlist(id),
-            Page::SmartPlaylist(_) => self.load_library_songs(),
+            Page::SmartPlaylist(id) => self.ensure_smart_playlist_sources(id),
             Page::Artist(id) => self.load_artist(id),
             Page::Settings => {
                 self.refresh_media_cache();
@@ -885,15 +904,88 @@ impl Lyra {
                 if let Some(order) = s.track_order.get(id) {
                     p.tracks = apply_track_order(std::mem::take(&mut p.tracks), order);
                 }
-                s.want_art(p.artwork.as_ref(), crate::art::LARGE);
-                s.want_arts(
-                    p.tracks.iter().map(|t| t.artwork.as_ref()),
-                    crate::art::SMALL,
-                    16,
-                );
+                s.seed_favorites_from_playlist(p);
+                if s.sync || matches!(&s.page, Page::Playlist(cur) if cur == id) {
+                    s.want_art(p.artwork.as_ref(), crate::art::LARGE);
+                    s.want_arts(
+                        p.tracks.iter().map(|t| t.artwork.as_ref()),
+                        crate::art::SMALL,
+                        16,
+                    );
+                }
             },
             Self::resume_pending_play,
         );
+    }
+
+    /// Seeds `self.favorites` from the user's Apple-managed Favorite Songs playlist so
+    /// favorite indicators and Smart Playlists (`RuleField::Favorite`) reflect synced favorites.
+    pub(super) fn seed_favorites_from_playlist(&mut self, playlist: &Playlist) -> bool {
+        if !is_favorite_songs_playlist(playlist) {
+            return false;
+        }
+        let mut added = false;
+        for tr in &playlist.tracks {
+            let id = tr.id.trim();
+            if !id.is_empty() {
+                added |= self.favorites.insert(id.to_string());
+            }
+            if let Some(cid) = tr.cloud_id.as_deref().map(str::trim)
+                && !cid.is_empty()
+            {
+                added |= self.favorites.insert(cid.to_string());
+            }
+        }
+        added
+    }
+
+    /// Locates the user's Favorite Songs library playlist in `self.lib_playlists`, seeds
+    /// `self.favorites` from any already-present tracks, and triggers a quiet background
+    /// `load_playlist` if it is not already `Load::Ready` or `Load::Loading`.
+    pub(super) fn maybe_load_favorite_songs_playlist(&mut self) {
+        let found = self
+            .lib_playlists
+            .ready()
+            .and_then(|list| list.iter().find(|p| is_favorite_songs_playlist(p)).cloned());
+        let Some(fav) = found else {
+            return;
+        };
+        if !fav.tracks.is_empty() {
+            self.seed_favorites_from_playlist(&fav);
+        }
+        if let Some(Load::Ready(loaded)) = self.playlists.get(&fav.id).cloned() {
+            self.seed_favorites_from_playlist(&loaded);
+            return;
+        }
+        if self.playlists.get(&fav.id).is_some_and(load_kept) {
+            return;
+        }
+        if !self.offline_mode && (self.sync || self.handle.is_some()) {
+            self.load_playlist(&fav.id);
+        }
+    }
+
+    /// Seeds `self.favorites` from any already-loaded Favorite Songs playlist, or triggers
+    /// loading it via `lib_playlists` when not yet loaded.
+    pub(super) fn ensure_favorites_seeded(&mut self) {
+        let loaded_favs: Vec<Playlist> = self
+            .playlists
+            .values()
+            .filter_map(Load::ready)
+            .filter(|p| is_favorite_songs_playlist(p))
+            .cloned()
+            .collect();
+        for fav in &loaded_favs {
+            self.seed_favorites_from_playlist(fav);
+        }
+        if self.lib_playlists.ready().is_some() {
+            self.maybe_load_favorite_songs_playlist();
+        } else if !load_kept(&self.lib_playlists)
+            && !self.offline_mode
+            && (self.sync || self.handle.is_some())
+        {
+            self.load_library_playlists();
+        }
     }
 
     pub fn load_artist(&mut self, id: &str) {
@@ -994,6 +1086,7 @@ impl Lyra {
             },
             |s| {
                 s.backfill_song_dates_from_albums();
+                s.backfill_song_traits_from_albums();
                 s.lib_view_cache.get_mut().clear();
             },
         );
@@ -1016,6 +1109,7 @@ impl Lyra {
             |s| {
                 s.apply_hidden_library_duplicates();
                 s.backfill_song_dates_from_albums();
+                s.backfill_song_traits_from_albums();
                 s.lib_view_cache.get_mut().clear();
             },
         );
@@ -1115,7 +1209,91 @@ impl Lyra {
         }
     }
 
+    /// Fills missing `Track::traits` on loaded library songs from matching loaded library
+    /// albums so pre-fix cached `songs.json` startup snapshots inherit Lossless / Hi-Res /
+    /// Dolby Atmos traits until the fresh API response arrives.
+    pub(super) fn backfill_song_traits_from_albums(&mut self) {
+        let (Load::Ready(songs), Load::Ready(albums)) = (&mut self.lib_songs, &self.lib_albums)
+        else {
+            return;
+        };
+        if !songs.iter().any(|t| !has_audio_traits(t.traits)) {
+            return;
+        }
+        let mut by_id: HashMap<&str, lyra_core::AudioTraits> = HashMap::new();
+        let mut by_title_artist: HashMap<(String, String), lyra_core::AudioTraits> = HashMap::new();
+        let mut by_title_unique: HashMap<String, Option<lyra_core::AudioTraits>> = HashMap::new();
+        for album in albums {
+            if !has_audio_traits(album.traits) {
+                continue;
+            }
+            let id = album.id.trim();
+            if !id.is_empty() {
+                by_id
+                    .entry(id)
+                    .and_modify(|cur| *cur = merge_audio_traits(*cur, album.traits))
+                    .or_insert(album.traits);
+            }
+            let title = crate::sort::music_fold(album.title.trim());
+            if !title.is_empty() {
+                let artist = crate::sort::music_fold(album.artist.trim());
+                if !artist.is_empty() {
+                    by_title_artist
+                        .entry((title.clone(), artist))
+                        .and_modify(|cur| *cur = merge_audio_traits(*cur, album.traits))
+                        .or_insert(album.traits);
+                }
+                by_title_unique
+                    .entry(title)
+                    .and_modify(|slot| {
+                        if *slot != Some(album.traits) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(album.traits));
+            }
+        }
+        if by_id.is_empty() && by_title_artist.is_empty() && by_title_unique.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for track in songs.iter_mut() {
+            if has_audio_traits(track.traits) {
+                continue;
+            }
+            let found = track
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .and_then(|id| by_id.get(id).copied())
+                .or_else(|| {
+                    let title = crate::sort::music_fold(track.album.trim());
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let artist = crate::sort::music_fold(track.artist.trim());
+                    if !artist.is_empty()
+                        && let Some(&traits) = by_title_artist.get(&(title.clone(), artist))
+                    {
+                        return Some(traits);
+                    }
+                    by_title_unique.get(&title).copied().flatten()
+                });
+            if let Some(traits) = found {
+                track.traits = traits;
+                changed = true;
+            }
+        }
+        if changed {
+            self.lib_view_cache.get_mut().clear();
+        }
+    }
+
     pub fn load_library_playlists(&mut self) {
+        if self.lib_playlists.ready().is_some() {
+            self.maybe_load_favorite_songs_playlist();
+        }
         self.spawn_startup_load(
             ("library playlists", "playlists", true),
             |s| &mut s.lib_playlists,
@@ -1129,7 +1307,10 @@ impl Lyra {
                     );
                 }
             },
-            Self::reconcile_library_playlists,
+            |s| {
+                s.reconcile_library_playlists();
+                s.maybe_load_favorite_songs_playlist();
+            },
         );
     }
 
@@ -2001,6 +2182,97 @@ mod tests {
             songs[3].date_added.as_deref(),
             Some("2025-12-25T00:00:00Z"),
             "existing song date_added must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn backfill_song_traits_from_albums_populates_missing_traits_and_preserves_existing() {
+        use lyra_core::AudioTraits;
+
+        let mut app = player();
+        app.lib_albums = Load::Ready(vec![
+            Album {
+                id: "alb-hires".into(),
+                title: "Random Access Memories".into(),
+                artist: "Daft Punk".into(),
+                traits: AudioTraits {
+                    lossless: true,
+                    hi_res_lossless: true,
+                    atmos: true,
+                },
+                ..Album::default()
+            },
+            Album {
+                id: "alb-lossless".into(),
+                title: "Unique Soundtrack".into(),
+                artist: "Various Artists".into(),
+                traits: AudioTraits {
+                    lossless: true,
+                    hi_res_lossless: false,
+                    atmos: false,
+                },
+                ..Album::default()
+            },
+        ]);
+        app.lib_songs = Load::Ready(vec![
+            Track {
+                id: "t-by-id".into(),
+                title: "Give Life Back to Music".into(),
+                artist: "Daft Punk".into(),
+                album: "Other Name".into(),
+                album_id: Some("alb-hires".into()),
+                traits: AudioTraits::default(),
+                ..Track::default()
+            },
+            Track {
+                id: "t-by-title-artist".into(),
+                title: "Get Lucky".into(),
+                artist: "Daft Punk".into(),
+                album: "Random Access Memories".into(),
+                album_id: None,
+                traits: AudioTraits::default(),
+                ..Track::default()
+            },
+            Track {
+                id: "t-by-unique-title".into(),
+                title: "Theme".into(),
+                artist: "Guest Composer".into(),
+                album: "Unique Soundtrack".into(),
+                album_id: None,
+                traits: AudioTraits::default(),
+                ..Track::default()
+            },
+            Track {
+                id: "t-keep".into(),
+                title: "Already Tagged".into(),
+                artist: "Daft Punk".into(),
+                album: "Random Access Memories".into(),
+                traits: AudioTraits {
+                    lossless: true,
+                    hi_res_lossless: false,
+                    atmos: false,
+                },
+                ..Track::default()
+            },
+        ]);
+
+        let gen_before = app.lib_view_cache.borrow().generation();
+        app.backfill_song_traits_from_albums();
+        assert!(app.lib_view_cache.borrow().generation() > gen_before);
+
+        let songs = app.lib_songs.ready().unwrap();
+        assert!(
+            songs[0].traits.lossless && songs[0].traits.hi_res_lossless && songs[0].traits.atmos
+        );
+        assert!(
+            songs[1].traits.lossless && songs[1].traits.hi_res_lossless && songs[1].traits.atmos
+        );
+        assert!(
+            songs[2].traits.lossless && !songs[2].traits.hi_res_lossless && !songs[2].traits.atmos
+        );
+        assert!(
+            songs[3].traits.lossless && !songs[3].traits.hi_res_lossless && !songs[3].traits.atmos,
+            "existing song traits must not be overwritten"
         );
     }
 }

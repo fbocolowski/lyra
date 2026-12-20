@@ -82,6 +82,10 @@ const STATION_GENRES_TTL: Duration = Duration::from_secs(15 * 60);
 const RECOMMENDATIONS_TTL: Duration = Duration::from_secs(2 * 60);
 const ARTIST_ALBUMS_TTL: Duration = Duration::from_secs(10 * 60);
 const ARTIST_ALBUMS_CAP: usize = 64;
+const ARTIST_TOP_SONGS_TTL: Duration = Duration::from_secs(10 * 60);
+const ARTIST_TOP_SONGS_CAP: usize = 64;
+const ARTIST_TOP_SONGS_TRACK_LIMIT: usize = 50;
+const ARTIST_TOP_SONGS_MAX_PAGES: usize = 3;
 const LYRICS_TTL: Duration = Duration::from_secs(30 * 60);
 const LYRICS_CAP: usize = 32;
 
@@ -214,6 +218,7 @@ struct CatalogCache {
     recommendations_epoch: u64,
     recommendations: Option<CachedRecommendations>,
     artist_context: Vec<Timed<(String, String), ArtistContext>>,
+    artist_top_songs: Vec<Timed<(String, String), Vec<Track>>>,
     lyrics: Vec<Timed<(String, String), Lyrics>>,
 }
 
@@ -228,6 +233,7 @@ impl CatalogCache {
         self.station_genres = None;
         self.invalidate_recommendations();
         self.artist_context.clear();
+        self.artist_top_songs.clear();
         self.lyrics.clear();
     }
 }
@@ -651,6 +657,25 @@ impl AppleMusic {
                 top_songs: top_songs.to_vec(),
             },
             ARTIST_ALBUMS_CAP,
+        );
+    }
+
+    fn cached_artist_top_songs(&self, sf: &str, artist_id: &str) -> Option<Vec<Track>> {
+        lru_get(
+            &mut lock(&self.inner.cache).artist_top_songs,
+            sf,
+            artist_id,
+            ARTIST_TOP_SONGS_TTL,
+        )
+    }
+
+    fn cache_artist_top_songs(&self, sf: &str, artist_id: &str, tracks: &[Track]) {
+        lru_put(
+            &mut lock(&self.inner.cache).artist_top_songs,
+            sf,
+            artist_id,
+            tracks.to_vec(),
+            ARTIST_TOP_SONGS_CAP,
         );
     }
 
@@ -1453,6 +1478,89 @@ impl Catalog for AppleMusic {
             self.cache_artist_context(&sf, &artist.id, &artist.albums, &artist.top_songs);
         }
         Ok(artist)
+    }
+
+    fn artist_top_songs(&self, id: &str) -> lyra_core::Result<Vec<Track>> {
+        let raw_id = id.trim();
+        if raw_id.is_empty() || raw_id.starts_with("r.") {
+            return Ok(Vec::new());
+        }
+        let sf = self.storefront()?;
+        let encoded = path_id(raw_id)?;
+        if let Some(cached) = self.cached_artist_top_songs(&sf, &encoded) {
+            return Ok(cached);
+        }
+        let tag = self.locale_tag()?;
+        let pairs = locale::catalog_pairs(&tag, &[("limit", "30")]);
+        let path = format!("/v1/catalog/{sf}/artists/{encoded}/view/top-songs");
+        let page: ApiPage<RawResource> = self.get_query_typed(&path, &pairs)?;
+        let mut out = Vec::with_capacity(page.data.len().min(ARTIST_TOP_SONGS_TRACK_LIMIT));
+        let mut seen = HashSet::with_capacity(page.data.len());
+        let push_resource = |res: RawResource, out: &mut Vec<Track>, seen: &mut HashSet<String>| {
+            if out.len() >= ARTIST_TOP_SONGS_TRACK_LIMIT {
+                return;
+            }
+            let Some(mut track) = map::into_track(res) else {
+                return;
+            };
+            if track.id.is_empty() || !seen.insert(track.id.clone()) {
+                return;
+            }
+            if track
+                .artist_id
+                .as_deref()
+                .is_none_or(|aid| aid.trim().is_empty())
+            {
+                track.artist_id = Some(raw_id.to_string());
+            }
+            track.source = Some(lyra_core::PlaySource::Artist);
+            track.popular = true;
+            out.push(track);
+        };
+        for item in page.data {
+            push_resource(item, &mut out, &mut seen);
+        }
+        let mut next = page.next;
+        let mut seen_urls = HashSet::new();
+        for _ in 1..ARTIST_TOP_SONGS_MAX_PAGES {
+            if out.len() >= ARTIST_TOP_SONGS_TRACK_LIMIT {
+                break;
+            }
+            let Some(candidate) = next.take() else {
+                break;
+            };
+            let url = match accept_page_url_with(
+                &candidate,
+                &mut seen_urls,
+                |u| self.absolute_url(u),
+                |u| self.url_allowed(u),
+            ) {
+                Ok(Some(url)) => url,
+                Ok(None) => break,
+                Err(err) => {
+                    log::warn!("pagination stopped early for {path}: {err}");
+                    break;
+                }
+            };
+            let extra = missing_page_query(&url, &pairs);
+            match self.fetch_typed::<ApiPage<RawResource>>(&url, &extra) {
+                Ok(more) => {
+                    next = more.next;
+                    for item in more.data {
+                        push_resource(item, &mut out, &mut seen);
+                    }
+                }
+                Err(lyra_core::Error::SessionExpired) => {
+                    return Err(lyra_core::Error::SessionExpired);
+                }
+                Err(err) => {
+                    log::warn!("pagination stopped early for {path}: {err}");
+                    break;
+                }
+            }
+        }
+        self.cache_artist_top_songs(&sf, &encoded, &out);
+        Ok(out)
     }
 
     fn lyrics(&self, track_id: &str) -> lyra_core::Result<Lyrics> {
@@ -3831,5 +3939,146 @@ mod network_and_cache_tests {
             Err(lyra_core::Error::SessionExpired)
         ));
         assert_eq!(server_401.count_matching("/v1/me/library/songs"), 1);
+    }
+
+    #[test]
+    fn artist_top_songs_fetches_paginated_view_dedupes_populates_artist_id_and_caches() {
+        let sf_json = fixture("storefront.json");
+        let make_song = |id: &str, title: &str, with_artist_rel: bool| {
+            let mut obj = serde_json::json!({
+                "id": id,
+                "type": "songs",
+                "attributes": {
+                    "name": title,
+                    "artistName": "Daft Punk",
+                    "albumName": "Discovery",
+                    "durationInMillis": 210_000,
+                    "playParams": { "id": id, "kind": "song" }
+                }
+            });
+            if with_artist_rel {
+                obj["relationships"] = serde_json::json!({
+                    "artists": { "data": [{ "id": "5468295", "type": "artists" }] }
+                });
+            }
+            obj
+        };
+        let page1 = serde_json::json!({
+            "data": (0..30)
+                .map(|i| make_song(&format!("s{i}"), &format!("Song {i}"), i == 0))
+                .collect::<Vec<_>>(),
+            "next": "/v1/catalog/us/artists/5468295/view/top-songs?offset=30"
+        })
+        .to_string();
+        let mut page2_items = vec![make_song("s0", "Song 0 Duplicate", false)];
+        page2_items
+            .extend((30..55).map(|i| make_song(&format!("s{i}"), &format!("Song {i}"), false)));
+        let page2 = serde_json::json!({
+            "data": page2_items,
+            "next": "/v1/catalog/us/artists/5468295/view/top-songs?offset=60"
+        })
+        .to_string();
+
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.starts_with("/v1/catalog/us/artists/5468295/view/top-songs") {
+                if path.contains("offset=30") {
+                    Some((200, page2.clone()))
+                } else {
+                    Some((200, page1.clone()))
+                }
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let tracks = client.artist_top_songs("5468295").unwrap();
+        assert_eq!(tracks.len(), ARTIST_TOP_SONGS_TRACK_LIMIT);
+        assert_eq!(tracks[0].id, "s0");
+        assert_eq!(tracks[29].id, "s29");
+        assert_eq!(tracks[30].id, "s30");
+        assert_eq!(tracks[49].id, "s49");
+        assert!(
+            tracks
+                .iter()
+                .all(|t| t.artist_id.as_deref() == Some("5468295"))
+        );
+        assert!(
+            tracks
+                .iter()
+                .all(|t| t.source == Some(lyra_core::PlaySource::Artist) && t.popular)
+        );
+        // Should stop after page 2 once 50 tracks are collected (never requesting offset=60).
+        assert_eq!(server.count_matching("/view/top-songs"), 2);
+        let reqs: Vec<String> = server
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert!(reqs.iter().all(|p| p.contains("limit=30")), "{reqs:?}");
+        assert!(!reqs.iter().any(|p| p.contains("offset=60")), "{reqs:?}");
+
+        // Second call hits in-memory cache with zero HTTP requests.
+        server.clear_requests();
+        let cached = client.artist_top_songs("5468295").unwrap();
+        assert_eq!(cached, tracks);
+        assert_eq!(server.total_requests(), 0);
+    }
+
+    #[test]
+    fn artist_top_songs_handles_empty_library_ids_and_errors_gracefully() {
+        let sf_json = fixture("storefront.json");
+        let fail_first = Arc::new(AtomicBool::new(true));
+        let fail_bg = Arc::clone(&fail_first);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.starts_with("/v1/catalog/us/artists/empty-artist/view/top-songs") {
+                Some((200, r#"{"data":[]}"#.into()))
+            } else if path.starts_with("/v1/catalog/us/artists/flaky-artist/view/top-songs") {
+                if fail_bg.swap(false, Ordering::SeqCst) {
+                    Some((500, "{}".into()))
+                } else {
+                    Some((200, r#"{"data":[]}"#.into()))
+                }
+            } else if path.starts_with("/v1/catalog/us/artists/expired-artist/view/top-songs") {
+                Some((401, "{}".into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        // Library artist IDs and blank IDs return empty without making HTTP requests.
+        assert!(client.artist_top_songs("r.12345").unwrap().is_empty());
+        assert!(client.artist_top_songs("   ").unwrap().is_empty());
+        assert_eq!(server.total_requests(), 0);
+
+        // Empty data response succeeds and is cached.
+        assert!(client.artist_top_songs("empty-artist").unwrap().is_empty());
+        assert_eq!(server.count_matching("/empty-artist/view/top-songs"), 1);
+        assert!(client.artist_top_songs("empty-artist").unwrap().is_empty());
+        assert_eq!(server.count_matching("/empty-artist/view/top-songs"), 1);
+
+        // Error response is surfaced and NOT cached so retry succeeds.
+        forbid_retries_on_this_thread();
+        assert!(client.artist_top_songs("flaky-artist").is_err());
+        assert!(client.artist_top_songs("flaky-artist").unwrap().is_empty());
+        assert_eq!(server.count_matching("/flaky-artist/view/top-songs"), 2);
+
+        // 401 drops user session cleanly.
+        assert!(matches!(
+            client.artist_top_songs("expired-artist"),
+            Err(lyra_core::Error::SessionExpired)
+        ));
+        assert!(client.credentials().media_user_token.is_empty());
     }
 }

@@ -143,6 +143,75 @@ fn traits_for(i: usize) -> AudioTraits {
 
 const MOCK_POPULAR_TRACK_INDICES: [usize; 3] = [0, 1, 5];
 
+/// Distinct titles for additional mock artist top songs (disjoint from `SONG_WORDS` so
+/// album popular-track enrichment tests still match only `MOCK_POPULAR_TRACK_INDICES`).
+const EXTRA_TOP_SONG_TITLES: &[&str] = &[
+    "Harbour Lights",
+    "Glass Horizon",
+    "Nightfall",
+    "Silver Pulse",
+    "Velvet Sky",
+    "Polar Drift",
+    "Mirage Line",
+    "Copper Wire",
+    "Solar Flare",
+    "Blue Hour",
+    "Tidal Lock",
+    "Amber Coast",
+];
+
+const MOCK_ARTIST_INLINE_TOP_SONGS: usize = 9;
+const MOCK_ARTIST_FULL_TOP_SONGS: usize = 15;
+
+fn artist_extra_top_song(i: usize, k: usize) -> Track {
+    let idx = i % ALBUMS.len();
+    let (_, artist, year) = ALBUMS[idx];
+    let genre = MOCK_GENRE_NAMES[idx % MOCK_GENRE_NAMES.len()];
+    let word = SONG_WORDS[idx % SONG_WORDS.len()];
+    let (album_id, album_title, rel_year) = match k % 3 {
+        0 => (
+            format!("album-{i}-lp2"),
+            format!("{artist} — Northwater"),
+            2019,
+        ),
+        1 => (format!("album-{i}-lp3"), "Open Channel".to_string(), 2016),
+        _ => (
+            format!("single-{i}-0"),
+            format!("{word} - Single"),
+            year.saturating_sub(1),
+        ),
+    };
+    Track {
+        id: format!("{}{:02}", 1_710_000_000 + i * 100, k),
+        title: EXTRA_TOP_SONG_TITLES[(i + k) % EXTRA_TOP_SONG_TITLES.len()].into(),
+        artist: artist.into(),
+        album: album_title,
+        album_id: Some(album_id),
+        source: Some(PlaySource::Artist),
+        artist_id: Some(format!("artist-{i}")),
+        duration_ms: 165_000 + ((i * 11 + k * 17) % 110) as u64 * 1000,
+        track_number: Some((k as u32 % 10) + 1),
+        disc_number: Some(1),
+        explicit: k % 5 == 4,
+        artwork: art((idx + 1 + (k % 3)) % ALBUMS.len()),
+        traits: traits_for(idx),
+        genre: Some(genre.into()),
+        release_date: Some(format!("{rel_year}-04-12")),
+        popular: true,
+        ..Track::default()
+    }
+}
+
+fn mock_artist_top_songs(i: usize, total: usize) -> Vec<Track> {
+    let mut songs: Vec<Track> = MOCK_POPULAR_TRACK_INDICES
+        .into_iter()
+        .map(|n| album_track(i, n))
+        .collect();
+    let extra = total.saturating_sub(songs.len());
+    songs.extend((0..extra).map(|k| artist_extra_top_song(i, k)));
+    songs
+}
+
 fn album_track(i: usize, n: usize) -> Track {
     let (title, artist, year) = ALBUMS[i % ALBUMS.len()];
     let genre = MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()];
@@ -322,10 +391,7 @@ fn mock_artist(i: usize) -> Artist {
         origin: Some(city.into()),
         born_or_formed: Some(FORMED[i % FORMED.len()].into()),
         is_group: i % 3 != 1,
-        top_songs: MOCK_POPULAR_TRACK_INDICES
-            .into_iter()
-            .map(|n| album_track(i, n))
-            .collect(),
+        top_songs: mock_artist_top_songs(i, MOCK_ARTIST_INLINE_TOP_SONGS),
         latest_release: Some(Box::new(primary.clone())),
         albums: vec![
             primary,
@@ -916,6 +982,14 @@ impl Catalog for MockCatalog {
                 .parse()
                 .map_err(|_| Error::NotFound)?,
         ))
+    }
+
+    fn artist_top_songs(&self, id: &str) -> Result<Vec<Track>> {
+        let i: usize = id
+            .trim_start_matches("artist-")
+            .parse()
+            .map_err(|_| Error::NotFound)?;
+        Ok(mock_artist_top_songs(i, MOCK_ARTIST_FULL_TOP_SONGS))
     }
 
     fn lyrics(&self, _: &str) -> Result<Lyrics> {
@@ -1659,7 +1733,18 @@ mod tests {
         assert_eq!(popular_ids.len(), 3);
         let artist0 = cat.artist("artist-0").unwrap();
         let top_ids: Vec<&str> = artist0.top_songs.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(popular_ids, top_ids);
+        assert_eq!(top_ids.len(), MOCK_ARTIST_INLINE_TOP_SONGS);
+        assert_eq!(&top_ids[..popular_ids.len()], popular_ids.as_slice());
+        let full_top = cat.artist_top_songs("artist-0").unwrap();
+        assert_eq!(full_top.len(), MOCK_ARTIST_FULL_TOP_SONGS);
+        let full_ids: Vec<&str> = full_top.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(&full_ids[..top_ids.len()], top_ids.as_slice());
+        assert_eq!(
+            full_ids.iter().copied().collect::<HashSet<_>>().len(),
+            full_ids.len(),
+            "artist_top_songs must return unique track ids"
+        );
+        assert!(cat.artist_top_songs("unknown").is_err());
         assert!(cat.album("album-1").unwrap().more_by.is_empty());
 
         let artist = cat.artist("artist-2").unwrap();

@@ -19,6 +19,7 @@ use crate::ui::{BOTTOM_CLEAR, TOP};
 const HERO_NAME: TextStyle = TextStyle::new(44.0, 650.0).tracking(-0.9).lh(48.0);
 const HERO_NAME_NARROW: TextStyle = TextStyle::new(32.0, 650.0).tracking(-0.6).lh(36.0);
 const LATEST_W: f32 = 208.0;
+const TOP_SONGS_SHELF: &str = "artist-top-songs";
 
 /// Section titles that the page will actually draw, in order.
 #[cfg(test)]
@@ -324,14 +325,15 @@ fn top_block(
     show_latest: bool,
     t: Theme,
 ) -> El {
-    let beside = show_songs && show_latest && w >= 860.0;
+    let expanded = s.expanded_shelf.as_deref() == Some(TOP_SONGS_SHELF);
+    let beside = !expanded && show_songs && show_latest && w >= 860.0;
     let songs = show_songs.then(|| {
         let width = if beside {
             (w - LATEST_W - 28.0).max(200.0)
         } else {
             w
         };
-        song_list(s, artist, width, !beside, t)
+        song_list(s, artist, width, !beside, expanded, t)
     });
     let latest = artist
         .latest_release
@@ -358,10 +360,26 @@ fn top_block(
     }
 }
 
-fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, t: Theme) -> El {
-    let two = two_col && width >= 620.0;
+fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, expanded: bool, t: Theme) -> El {
+    let two = !expanded && two_col && width >= 620.0;
     let artist_id: Rc<str> = Rc::from(artist.id.as_str());
-    let limit = if two { 8 } else { 6 };
+    let collapsed_limit = if two {
+        8
+    } else if width < 520.0 {
+        5
+    } else {
+        6
+    };
+    let is_catalog_artist = !artist.id.trim().is_empty() && !artist.id.starts_with("r.");
+    let show_toggle = expanded
+        || artist.top_songs.len() > collapsed_limit
+        || (artist.top_songs.len() >= collapsed_limit && is_catalog_artist);
+    let limit = if expanded {
+        artist.top_songs.len()
+    } else {
+        collapsed_limit
+    };
+    let album_col_w = expanded.then(|| pages::album_col_width(width)).flatten();
     let build_row = |track: &Track, i: usize| {
         let aid = Rc::clone(&artist_id);
         pages::song_row(
@@ -369,8 +387,8 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, t: Theme) -> 
             track,
             i,
             true,
-            None,
-            false,
+            album_col_w,
+            expanded,
             None,
             t,
             move |s: &mut Lyra| s.play_artist_top_songs(&aid, false, Start::Track(i)),
@@ -378,8 +396,8 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, t: Theme) -> 
     };
     let list = if two {
         let half = ((width - 24.0) / 2.0).floor();
-        let mut left = col().w(half).min_w(0.0).gap(0.0);
-        let mut right = col().w(half).min_w(0.0).gap(0.0);
+        let mut left = col().key("col-left").w(half).min_w(0.0).gap(0.0);
+        let mut right = col().key("col-right").w(half).min_w(0.0).gap(0.0);
         for (i, track) in artist.top_songs.iter().take(limit).enumerate() {
             let row = build_row(track, i);
             if i.is_multiple_of(2) {
@@ -388,20 +406,69 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, t: Theme) -> 
                 right = right.child(row);
             }
         }
-        row().w_full().gap(24.0).child(left).child(right)
+        row()
+            .key("artist-songs-preview-two")
+            .w_full()
+            .gap(24.0)
+            .child(left)
+            .child(right)
     } else {
-        let mut single = col().w_full().min_w(0.0).gap(0.0);
+        let mut single = col()
+            .key(if expanded {
+                "artist-songs-expanded"
+            } else {
+                "artist-songs-preview"
+            })
+            .w_full()
+            .min_w(0.0)
+            .gap(0.0);
         for (i, track) in artist.top_songs.iter().take(limit).enumerate() {
             single = single.child(build_row(track, i));
         }
         single
     };
+    let mut hdr = row()
+        .key("artist-songs-head")
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(
+            section_title("Top Songs", t)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if show_toggle {
+        let toggle_id = Rc::clone(&artist_id);
+        let label = if expanded { "Show Less" } else { "See All" };
+        let mut btn = row()
+            .key("artist-top-songs-toggle")
+            .gap(3.0)
+            .center_y()
+            .px(6.0)
+            .py(3.0)
+            .radius(5.0)
+            .cursor(Cursor::Pointer)
+            .hover(t.hover)
+            .press(t.press)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .on_press(move |s: &mut Lyra| s.toggle_artist_top_songs(&toggle_id))
+            .child(text(label).font(theme::SMALL).color(t.text2));
+        if !expanded {
+            btn = btn.child(ic(&icons::CHEVRON_RIGHT, 12.0, t.text3));
+        }
+        hdr = hdr.child(btn);
+    }
     col()
         .key("artist-songs")
         .w(width)
         .min_w(0.0)
         .gap(10.0)
-        .child(section_title("Top Songs", t))
+        .child(hdr)
         .child(list)
 }
 
@@ -859,6 +926,134 @@ mod tests {
         assert!(
             more_rect[0] > shuffle_rect[0] + shuffle_rect[2],
             "artist-more should sit to the right of Shuffle: shuffle={shuffle_rect:?}, more={more_rect:?}"
+        );
+    }
+
+    #[test]
+    fn artist_top_songs_expands_fetches_more_plays_expanded_track_and_collapses() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Artist("artist-2".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 1600.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        // Collapsed preview shows compact 6-row slice beside Latest Release, with See All toggle.
+        let initial_tracks = rt
+            .state
+            .artists
+            .get("artist-2")
+            .and_then(Load::ready)
+            .unwrap()
+            .top_songs
+            .clone();
+        assert_eq!(initial_tracks.len(), 9);
+        for (i, tr) in initial_tracks.iter().take(6).enumerate() {
+            assert!(
+                rt.find(&format!("row-{}-{i}", tr.id)).is_some(),
+                "expected collapsed row {i}"
+            );
+        }
+        assert!(
+            rt.find(&format!("row-{}-6", initial_tracks[6].id))
+                .is_none(),
+            "collapsed view must cap at 6 rows on wide screen beside Latest Release"
+        );
+        assert!(rt.find("artist-top-songs-toggle").is_some());
+
+        // Click "See All" toggle -> expands and fetches full 15 top songs via artist_top_songs.
+        rt.click("artist-top-songs-toggle");
+        rt.frame(0.2);
+
+        assert_eq!(rt.state.expanded_shelf.as_deref(), Some(TOP_SONGS_SHELF));
+        let expanded_tracks = rt
+            .state
+            .artists
+            .get("artist-2")
+            .and_then(Load::ready)
+            .unwrap()
+            .top_songs
+            .clone();
+        assert_eq!(expanded_tracks.len(), 15);
+        for (i, tr) in expanded_tracks.iter().enumerate() {
+            assert!(
+                rt.find(&format!("row-{}-{i}", tr.id)).is_some(),
+                "expected expanded row {i}"
+            );
+        }
+
+        // Playing a newly fetched expanded track (index 12) plays and queues the full list.
+        let target_idx = 12;
+        let target_track = expanded_tracks[target_idx].clone();
+        rt.click(&format!("row-{}-{target_idx}", target_track.id));
+        rt.frame(0.3);
+        assert_eq!(
+            rt.state.now.as_ref().map(|t| t.id.as_str()),
+            Some(target_track.id.as_str())
+        );
+
+        // Click "Show Less" -> collapses back cleanly to the compact preview.
+        rt.click("artist-top-songs-toggle");
+        rt.frame(0.4);
+        assert_eq!(rt.state.expanded_shelf, None);
+        assert!(
+            rt.find(&format!("row-{}-5", expanded_tracks[5].id))
+                .is_some()
+        );
+        assert!(
+            rt.find(&format!("row-{}-6", expanded_tracks[6].id))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tiny_artist_hides_top_songs_expand_toggle() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.artists.insert(
+            "artist-tiny".into(),
+            Load::Ready(Artist {
+                id: "artist-tiny".into(),
+                name: "Tiny Duo".into(),
+                top_songs: vec![
+                    Track {
+                        id: "t1".into(),
+                        title: "First".into(),
+                        artist: "Tiny Duo".into(),
+                        ..Track::default()
+                    },
+                    Track {
+                        id: "t2".into(),
+                        title: "Second".into(),
+                        artist: "Tiny Duo".into(),
+                        ..Track::default()
+                    },
+                ],
+                ..Artist::default()
+            }),
+        );
+        app.go(Page::Artist("artist-tiny".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert!(rt.find("row-t1-0").is_some());
+        assert!(rt.find("row-t2-1").is_some());
+        assert!(
+            rt.find("artist-top-songs-toggle").is_none(),
+            "artists with fewer tracks than the collapsed preview must not show See All"
         );
     }
 }

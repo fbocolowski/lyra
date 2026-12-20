@@ -1078,6 +1078,10 @@ pub trait Catalog: Send + Sync {
     fn album(&self, id: &str) -> Result<Album>;
     fn playlist(&self, id: &str) -> Result<Playlist>;
     fn artist(&self, id: &str) -> Result<Artist>;
+    /// Full Top Songs list for an artist (used when expanding Top Songs on an artist page).
+    fn artist_top_songs(&self, _id: &str) -> Result<Vec<Track>> {
+        Ok(Vec::new())
+    }
     fn lyrics(&self, track_id: &str) -> Result<Lyrics>;
     fn library_playlists(&self) -> Result<Vec<Playlist>>;
     fn library_albums(&self) -> Result<Vec<Album>>;

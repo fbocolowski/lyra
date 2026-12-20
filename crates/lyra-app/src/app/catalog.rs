@@ -12,6 +12,14 @@ const PAGE_CACHE: usize = 24;
 const ART_PREFETCH_CAP: usize = 24;
 /// Cap for the in-memory popular track cache so very long sessions stay bounded.
 const MAX_POPULAR_TRACKS: usize = 4_096;
+/// `expanded_shelf` value when the artist page's Top Songs section is expanded.
+const ARTIST_TOP_SONGS_SHELF: &str = "artist-top-songs";
+/// Skip remote `/view/top-songs` fetch when an artist already holds at least this many top songs.
+const ARTIST_TOP_SONGS_ENOUGH: usize = 25;
+
+fn artist_top_songs_marker(artist_id: &str) -> String {
+    format!("top-songs:{artist_id}")
+}
 
 fn has_audio_traits(traits: lyra_core::AudioTraits) -> bool {
     traits.lossless || traits.hi_res_lossless || traits.atmos
@@ -994,8 +1002,10 @@ impl Lyra {
             id,
             page_slot!(artists, artists),
             |be, k| be.catalog.artist(k),
-            |s, _, a| {
+            |s, key, a| {
                 s.popular_artists_fetched.insert(a.id.clone());
+                s.popular_artists_fetched
+                    .remove(&artist_top_songs_marker(key));
                 if s.record_popular_tracks(&a.top_songs) {
                     s.propagate_popular_to_loaded_albums();
                 }
@@ -1022,6 +1032,114 @@ impl Lyra {
             },
             |_| {},
         );
+    }
+
+    /// Toggles the Top Songs section on an artist page between its compact preview and full
+    /// expanded list. When expanding a catalog artist, kicks off a deduplicated background fetch
+    /// for the artist's full Top Songs catalog and merges any additional tracks into cache.
+    pub fn toggle_artist_top_songs(&mut self, artist_id: &str) {
+        let expanding = self.expanded_shelf.as_deref() != Some(ARTIST_TOP_SONGS_SHELF);
+        self.expanded_shelf = expanding.then(|| ARTIST_TOP_SONGS_SHELF.to_string());
+        if !expanding {
+            return;
+        }
+        let aid = artist_id.trim();
+        if aid.is_empty() || aid.starts_with("r.") || self.offline_mode {
+            return;
+        }
+        let already_full = self
+            .artists
+            .get(aid)
+            .and_then(Load::ready)
+            .is_none_or(|artist| artist.top_songs.len() >= ARTIST_TOP_SONGS_ENOUGH);
+        if already_full {
+            return;
+        }
+        let marker = artist_top_songs_marker(aid);
+        if self.popular_artists_fetched.contains(&marker) {
+            return;
+        }
+        if !self.sync && self.handle.is_none() {
+            return;
+        }
+        self.popular_artists_fetched.insert(marker.clone());
+        let id = aid.to_string();
+        let epoch = self.catalog_gen;
+        self.spawn(
+            "artist top songs",
+            {
+                let id = id.clone();
+                move |be| be.catalog.artist_top_songs(&id)
+            },
+            move |s, res| s.finish_artist_top_songs(epoch, &id, &marker, res),
+        );
+    }
+
+    fn finish_artist_top_songs(
+        &mut self,
+        epoch: u64,
+        artist_id: &str,
+        marker: &str,
+        res: lyra_core::Result<Vec<Track>>,
+    ) -> bool {
+        if epoch != self.catalog_gen {
+            return false;
+        }
+        let tracks = match res {
+            Ok(tracks) => tracks,
+            Err(err) => {
+                self.popular_artists_fetched.remove(marker);
+                self.note_session_error(&err);
+                log::warn!("artist top songs unavailable for {artist_id}: {err}");
+                return false;
+            }
+        };
+        if tracks.is_empty() {
+            return false;
+        }
+        let Some(Load::Ready(artist)) = self.artists.get_mut(artist_id) else {
+            return false;
+        };
+        let mut existing: HashSet<String> = artist
+            .top_songs
+            .iter()
+            .filter(|t| !t.id.trim().is_empty())
+            .map(|t| t.id.trim().to_string())
+            .collect();
+        let mut added = Vec::new();
+        for mut track in tracks {
+            let tid = track.id.trim();
+            if tid.is_empty() || !existing.insert(tid.to_string()) {
+                continue;
+            }
+            if track
+                .artist_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                track.artist_id = Some(artist_id.to_string());
+            }
+            if track.source.is_none() {
+                track.source = Some(lyra_core::PlaySource::Artist);
+            }
+            track.popular = true;
+            added.push(track);
+        }
+        if added.is_empty() {
+            return false;
+        }
+        artist.top_songs.extend(added.iter().cloned());
+        if self.record_popular_tracks(&added) {
+            self.propagate_popular_to_loaded_albums();
+        }
+        if self.sync || matches!(&self.page, Page::Artist(cur) if cur == artist_id) {
+            self.want_arts(
+                added.iter().map(|t| t.artwork.as_ref()),
+                crate::art::SMALL,
+                ART_PREFETCH_CAP,
+            );
+        }
+        true
     }
 
     fn store_startup<T>(
@@ -2274,5 +2392,80 @@ mod tests {
             songs[3].traits.lossless && !songs[3].traits.hi_res_lossless && !songs[3].traits.atmos,
             "existing song traits must not be overwritten"
         );
+    }
+
+    #[test]
+    fn toggle_artist_top_songs_expands_merges_popular_tracks_dedupes_and_collapses() {
+        let mut app = player();
+        app.go(Page::Artist("artist-2".into()));
+        let initial_len = app
+            .artists
+            .get("artist-2")
+            .and_then(Load::ready)
+            .unwrap()
+            .top_songs
+            .len();
+        assert_eq!(initial_len, 9);
+        assert_eq!(app.expanded_shelf, None);
+
+        // First toggle expands and merges additional non-duplicate songs from artist_top_songs.
+        app.toggle_artist_top_songs("artist-2");
+        assert_eq!(app.expanded_shelf.as_deref(), Some(ARTIST_TOP_SONGS_SHELF));
+        let expanded_tracks = app
+            .artists
+            .get("artist-2")
+            .and_then(Load::ready)
+            .unwrap()
+            .top_songs
+            .clone();
+        assert_eq!(expanded_tracks.len(), 15);
+        let unique_ids: HashSet<&str> = expanded_tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), expanded_tracks.len());
+        assert!(expanded_tracks.iter().all(|t| app.is_popular_track(t)));
+        assert!(
+            app.popular_artists_fetched
+                .contains(&artist_top_songs_marker("artist-2"))
+        );
+
+        // Collapsing resets expanded_shelf without losing the merged top songs.
+        app.toggle_artist_top_songs("artist-2");
+        assert_eq!(app.expanded_shelf, None);
+        assert_eq!(
+            app.artists
+                .get("artist-2")
+                .and_then(Load::ready)
+                .unwrap()
+                .top_songs
+                .len(),
+            15
+        );
+
+        // Re-expanding does not duplicate songs or spam fetches.
+        app.toggle_artist_top_songs("artist-2");
+        assert_eq!(app.expanded_shelf.as_deref(), Some(ARTIST_TOP_SONGS_SHELF));
+        assert_eq!(
+            app.artists
+                .get("artist-2")
+                .and_then(Load::ready)
+                .unwrap()
+                .top_songs
+                .len(),
+            15
+        );
+
+        // Failed fetch clears the dedupe marker so a subsequent expand can retry.
+        let marker = artist_top_songs_marker("artist-9");
+        app.popular_artists_fetched.insert(marker.clone());
+        assert!(!app.finish_artist_top_songs(
+            app.catalog_gen,
+            "artist-9",
+            &marker,
+            Err(lyra_core::Error::Network("timeout".into())),
+        ));
+        assert!(!app.popular_artists_fetched.contains(&marker));
+
+        // Navigating away resets expanded_shelf automatically.
+        app.go(Page::Home);
+        assert_eq!(app.expanded_shelf, None);
     }
 }

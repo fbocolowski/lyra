@@ -33,7 +33,8 @@ pub(super) fn settings_card(key: &str, t: Theme) -> El {
         .box_shadow(Shadow::core_animation(0.0, 1.0, 3.0, lift_c))
 }
 
-pub(super) fn page(s: &Lyra, w: f32, t: Theme) -> El {
+/// `own_frame`: Rune drew its own frame for this window (`ui::view`).
+pub(super) fn page(s: &Lyra, w: f32, own_frame: bool, t: Theme) -> El {
     let inner_w = w.min(780.0);
     col()
         .key("settings-frame")
@@ -71,7 +72,7 @@ pub(super) fn page(s: &Lyra, w: f32, t: Theme) -> El {
                 .child(rise(quality_card(s, t), 1))
                 .child(rise(super::sound::playback_card(s, t), 2))
                 .child(rise(appearance_card(s, t), 3))
-                .child(rise(desktop_card(s, t), 4))
+                .child(rise(desktop_card(s, own_frame, t), 4))
                 .child(rise(super::scrobble::card(s, inner_w, t), 5))
                 .child(rise(update_card(s, t), 6)),
         )
@@ -770,40 +771,57 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     )
 }
 
-fn desktop_card(s: &Lyra, t: Theme) -> El {
+fn desktop_card(s: &Lyra, own_frame: bool, t: Theme) -> El {
+    let mut items = vec![
+        toggle_row(
+            "notify-switch",
+            "Track change notifications",
+            "Show a desktop notification with artwork when a new song starts while Lyra is in the background.",
+            s.notifications,
+            t,
+            |s| {
+                s.notifications = !s.notifications;
+                s.save_soon();
+            },
+        ),
+        toggle_row(
+            "discord-presence",
+            "Discord Rich Presence",
+            "Show the song, artist, artwork and progress on your Discord profile while playing. Requires the Discord desktop app.",
+            s.discord_presence,
+            t,
+            Lyra::toggle_discord,
+        ),
+        toggle_row(
+            "mini-ontop-switch",
+            "Keep MiniPlayer on top",
+            "Float the MiniPlayer above other windows where supported.",
+            s.mini.on_top,
+            t,
+            Lyra::toggle_mini_on_top,
+        ),
+    ];
+    if s.frame_choice(own_frame) {
+        let on = s.wants_own_frame();
+        let subtitle = if on == s.frame_launch.own_frame {
+            "Put the window buttons in Lyra's top bar in place of your desktop's titlebar."
+        } else {
+            "Restart Lyra to apply this change."
+        };
+        items.push(toggle_row(
+            "own-frame-switch",
+            "Draw Lyra's own window frame",
+            subtitle,
+            on,
+            t,
+            Lyra::toggle_own_frame,
+        ));
+    }
     card_sections(
         "desktop",
         "Desktop & MiniPlayer",
         "Track notifications and compact floating playback.",
-        [
-            toggle_row(
-                "notify-switch",
-                "Track change notifications",
-                "Show a desktop notification with artwork when a new song starts while Lyra is in the background.",
-                s.notifications,
-                t,
-                |s| {
-                    s.notifications = !s.notifications;
-                    s.save_soon();
-                },
-            ),
-            toggle_row(
-                "discord-presence",
-                "Discord Rich Presence",
-                "Show the song, artist, artwork and progress on your Discord profile while playing. Requires the Discord desktop app.",
-                s.discord_presence,
-                t,
-                Lyra::toggle_discord,
-            ),
-            toggle_row(
-                "mini-ontop-switch",
-                "Keep MiniPlayer on top",
-                "Float the MiniPlayer above other windows where supported.",
-                s.mini.on_top,
-                t,
-                Lyra::toggle_mini_on_top,
-            ),
-        ],
+        items,
         t,
     )
 }

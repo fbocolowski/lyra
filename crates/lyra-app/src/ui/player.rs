@@ -1457,9 +1457,20 @@ pub(super) fn volume_slider(
 
 // ── Inspector (Lyrics / Playing next) ────────────────────────────────────────
 
-/// A floating glass inspector on the right, above the player capsule.
-pub fn inspector(s: &Lyra, w: f32, t: Theme) -> El {
+/// The inspector header's close button, and the least room its title needs.
+const INSPECTOR_CLOSE: f32 = 32.0;
+const INSPECTOR_TITLE: f32 = 120.0;
+
+/// A floating glass inspector on the right, full height above the player capsule, as Music's side
+/// panels are. `trail` is the room the window's own buttons take from the window's right edge,
+/// over the panel's top-right corner: the header keeps its title and close button clear of them.
+pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
     let (title, body) = drawer_body(s, s.panel, w, 18.0, t);
+    // Clear of the window buttons by the header's own 10-point margin. Where that leaves too
+    // little room for the title, the header moves down below the buttons instead.
+    let clear = (trail - INSET).max(0.0);
+    let header_below = clear > 0.0 && w - 18.0 - 10.0 - clear - INSPECTOR_CLOSE < INSPECTOR_TITLE;
+    let head_pr = if header_below { 10.0 } else { 10.0 + clear };
     glass(
         el().key(format!("inspector-{title}"))
             .pin(
@@ -1477,12 +1488,14 @@ pub fn inspector(s: &Lyra, w: f32, t: Theme) -> El {
                     .w_full()
                     .h_full()
                     .min_h(0.0)
+                    .child_opt(header_below.then(|| el().h(TOP - INSET).a11y_hidden()))
                     .child(
                         row()
+                            .key("inspector-head")
                             .h(TOP - INSET)
                             .w_full()
                             .pl(18.0)
-                            .pr(10.0)
+                            .pr(head_pr)
                             .center_y()
                             .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
                             .child(text(title).font(theme::H3).color(t.text).grow(1.0))

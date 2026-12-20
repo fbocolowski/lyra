@@ -94,20 +94,29 @@ mod tests {
 
         app.toggle_shuffle();
         assert!(!app.queue.shuffle(), "a station does not shuffle");
-        let queued = app.queue.track_ids().len();
-        app.play_next(vec![track("intruder")]);
+        let station_next = app.queue.upcoming(2);
+        app.play_next(vec![track("u1")]);
+        app.play_last(vec![track("u2")]);
+        app.play_next(vec![track("u3")]);
+        let up_ids: Vec<String> = app.queue.upcoming(5).into_iter().map(|t| t.id).collect();
         assert_eq!(
-            app.queue.track_ids().len(),
-            queued,
-            "Playing Next cannot insert into a station"
+            up_ids,
+            vec![
+                "u3".to_string(),
+                "u1".to_string(),
+                "u2".to_string(),
+                station_next[0].id.clone(),
+                station_next[1].id.clone(),
+            ],
+            "track stations accept Play Next and Play Last ahead of station tracks"
         );
 
-        while app.queue.upcoming(64).len() > 2 {
+        while app.queue.station_remaining() > 2 {
             app.next();
         }
         assert!(
-            app.queue.track_ids().len() > 8,
-            "the queue should gain a page once two songs remain, len {}",
+            app.queue.track_ids().len() > 11,
+            "the queue should gain a page once two station songs remain, len {}",
             app.queue.track_ids().len()
         );
         assert!(app.queue.station().is_some_and(|s| s.next_offset > 8));
@@ -219,6 +228,13 @@ mod tests {
         assert!(app.now.is_none());
         assert_eq!(app.queue.track_ids().len(), 0);
         assert_eq!(app.station_notice.as_deref(), Some(LIVE_NOTICE));
+        app.play_next(vec![track("intruder-next")]);
+        app.play_last(vec![track("intruder-last")]);
+        assert_eq!(
+            app.queue.track_ids().len(),
+            0,
+            "live stream stations must reject Play Next and Play Last"
+        );
         app.next();
         app.toggle_play();
         assert!(

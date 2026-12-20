@@ -215,18 +215,19 @@ impl Lyra {
                 crate::art::SMALL,
                 8,
             );
-            self.queue.play_last(tracks);
+            self.queue.append_station_tracks(tracks);
             if self.status.state == lyra_core::PlayerState::Ended && self.now.is_none() {
                 self.next();
             } else {
                 self.prefetch();
+                self.sync_mpris();
             }
         }
         true
     }
 
     pub(super) fn maybe_refill_station(&mut self) {
-        let upcoming = self.queue.remaining();
+        let upcoming = self.queue.station_remaining();
         let Some(session) = self.queue.station_mut() else {
             return;
         };
@@ -420,6 +421,90 @@ mod tests {
         assert!(!app.finish_station(second, Ok((station, page))));
         assert!(app.queue.station().is_none());
         assert!(!app.station_loading("ra.pop"));
+    }
+
+    #[test]
+    fn station_refill_appends_after_user_queued_tracks_and_refills_on_station_remaining() {
+        use lyra_core::Track;
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let song = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        };
+        let station = Station {
+            id: "ra.pop".into(),
+            name: "Pop Station".into(),
+            is_live: false,
+            format: lyra_core::StationFormat::Tracks,
+            ..Station::default()
+        };
+        app.activate_station(
+            station,
+            StationTracks {
+                tracks: vec![song("s0"), song("s1"), song("s2"), song("s3")],
+                has_more: true,
+            },
+        );
+        assert_eq!(app.queue.station_remaining(), 3);
+
+        // User queues songs ahead of station tracks.
+        app.play_next(vec![song("u1")]);
+        app.play_last(vec![song("u2")]);
+        app.play_next(vec![song("u3")]);
+        assert_eq!(
+            app.queue
+                .upcoming(10)
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec!["u3", "u1", "u2", "s1", "s2", "s3"]
+        );
+
+        // Simulate a station refill page containing a duplicate of a user-queued track.
+        let generation = app.queue.station().unwrap().generation;
+        app.queue.station_mut().unwrap().loading = true;
+        assert!(app.apply_station_refill(
+            generation,
+            Ok(StationTracks {
+                tracks: vec![song("u1"), song("s4"), song("s5")],
+                has_more: true,
+            }),
+        ));
+        assert_eq!(
+            app.queue
+                .upcoming(10)
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec!["u3", "u1", "u2", "s1", "s2", "s3", "s4", "s5"]
+        );
+        assert_eq!(app.queue.station_user_queued(), 3);
+        assert_eq!(app.queue.station_remaining(), 5);
+
+        // Even with several user-queued songs pending, refill still triggers once remaining
+        // station tracks reach REFILL_AT.
+        app.sync = false;
+        // Advance past u3, u1, u2, s1, s2, s3 -> now on s3 with [s4, s5] left (2 station tracks).
+        // First queue 4 more user tracks while on s2 so total remaining > REFILL_AT when s3 starts.
+        for _ in 0..5 {
+            app.next();
+        }
+        assert_eq!(app.now.as_ref().unwrap().id, "s2");
+        assert!(!app.queue.station().unwrap().loading);
+        app.play_last(vec![song("u4"), song("u5"), song("u6")]);
+        assert_eq!(app.queue.station_remaining(), 3);
+        // Advancing from s2 to u4 still has 3 station tracks left.
+        app.next();
+        assert_eq!(app.now.as_ref().unwrap().id, "u4");
+        assert!(!app.queue.station().unwrap().loading);
+        // Advance through u5, u6, into s3 (leaving [s4, s5] => station_remaining == 2 -> triggers refill).
+        app.next();
+        app.next();
+        app.next();
+        assert_eq!(app.now.as_ref().unwrap().id, "s3");
+        assert!(app.queue.station().unwrap().loading);
     }
 }
 

@@ -40,6 +40,9 @@ pub enum Start {
 #[derive(Clone, Debug, Default)]
 pub struct Queue {
     tracks: Vec<Track>,
+    /// Tracks inserted by the user (`play_next` / `play_last`) while a track station is active.
+    /// Kept aligned 1:1 with `tracks`.
+    user_queued: Vec<bool>,
     // Suggestions become history only when reached. Manual additions always precede them.
     suggested: VecDeque<Track>,
     /// Play order: indices into `tracks`.
@@ -78,6 +81,9 @@ impl Queue {
         }
         let mut keep = remap.iter();
         self.tracks.retain(|_| keep.next().unwrap().is_some());
+        let mut keep_user = remap.iter();
+        self.user_queued
+            .retain(|_| keep_user.next().unwrap().is_some());
         for index in &mut self.order {
             *index = remap[*index].unwrap();
         }
@@ -94,10 +100,43 @@ impl Queue {
     /// Only edit actual entries, never the preview of a future repeat cycle.
     pub fn edit_upcoming(&mut self, k: usize, id: &str, edit: QueueEdit) -> bool {
         let Some(p) = self.pos else { return false };
-        if self.station.is_some() {
+        if self.is_live_station() {
             return false;
         }
         let first = p + 1;
+        if self.is_track_station() {
+            let user_queued = self.station_user_queued();
+            if k >= user_queued {
+                return false;
+            }
+            let at = first + k;
+            if self.tracks[self.order[at]].id != id {
+                return false;
+            }
+            let destination = match edit {
+                QueueEdit::MoveTo(to) => Some(to),
+                QueueEdit::Up if k == 0 => return false,
+                QueueEdit::Up => Some(k - 1),
+                QueueEdit::Down => Some(k.saturating_add(1)),
+                _ => None,
+            };
+            if let Some(to) = destination {
+                if to >= user_queued {
+                    return false;
+                }
+                let entry = self.order.remove(at);
+                self.order.insert(first + to, entry);
+                return true;
+            }
+            let index = self.order.remove(at);
+            match edit {
+                QueueEdit::Up | QueueEdit::Down | QueueEdit::MoveTo(_) => unreachable!(),
+                QueueEdit::Remove => self.compact(),
+                QueueEdit::Next => self.order.insert(first, index),
+                QueueEdit::Last => self.order.insert(first + user_queued - 1, index),
+            }
+            return true;
+        }
         let remaining = self.remaining();
         // Reorders stay within the manual or AutoPlay section.
         let destination = match edit {
@@ -142,6 +181,7 @@ impl Queue {
                 return true;
             }
             self.tracks.push(song);
+            self.user_queued.push(false);
             self.tracks.len() - 1
         };
         match edit {
@@ -164,6 +204,46 @@ impl Queue {
 
     pub fn station_mut(&mut self) -> Option<&mut StationSession> {
         self.station.as_mut()
+    }
+
+    pub fn is_live_station(&self) -> bool {
+        self.station
+            .as_ref()
+            .is_some_and(|session| session.station.is_stream())
+    }
+
+    pub fn is_track_station(&self) -> bool {
+        self.station
+            .as_ref()
+            .is_some_and(|session| !session.station.is_stream())
+    }
+
+    /// Number of user-queued upcoming tracks sitting ahead of a track station's own upcoming songs.
+    pub fn station_user_queued(&self) -> usize {
+        if !self.is_track_station() {
+            return 0;
+        }
+        let first = self.pos.map_or(0, |p| p + 1);
+        self.order.get(first..).map_or(0, |upcoming| {
+            upcoming
+                .iter()
+                .take_while(|&&i| self.user_queued.get(i).copied().unwrap_or(false))
+                .count()
+        })
+    }
+
+    /// Number of station-owned upcoming tracks still waiting after the current song.
+    pub fn station_remaining(&self) -> usize {
+        if !self.is_track_station() {
+            return 0;
+        }
+        let first = self.pos.map_or(0, |p| p + 1);
+        self.order.get(first..).map_or(0, |upcoming| {
+            upcoming
+                .iter()
+                .filter(|&&i| !self.user_queued.get(i).copied().unwrap_or(false))
+                .count()
+        })
     }
 
     pub fn shuffle(&self) -> bool {
@@ -210,6 +290,7 @@ impl Queue {
 
     fn replace_tracks(&mut self, tracks: Vec<Track>, selected: Option<usize>) {
         self.suggested.clear();
+        self.user_queued = vec![false; tracks.len()];
         self.tracks = tracks;
         self.reset_order(selected);
     }
@@ -322,7 +403,7 @@ impl Queue {
             }
         } else {
             let track = self.suggested.pop_front()?;
-            self.insert_at(self.order.len(), vec![track]);
+            self.insert_at(self.order.len(), vec![track], false);
             self.pos = Some(next);
         }
         self.current()
@@ -428,6 +509,9 @@ impl Queue {
     /// Jumps to the `k`th upcoming track (0 = the next one). `None` when `k` is not in
     /// [`Self::upcoming`], so a click cannot restart the song that is already playing.
     pub fn jump_upcoming(&mut self, k: usize) -> Option<&Track> {
+        if self.station.is_some() {
+            return None;
+        }
         let p = self.pos?;
         let len = self.order.len();
         if len == 0 {
@@ -445,7 +529,7 @@ impl Queue {
                     return None;
                 }
                 let reached = self.suggested.drain(..=into).collect();
-                self.insert_at(self.order.len(), reached);
+                self.insert_at(self.order.len(), reached, false);
                 self.pos = Some(p + 1 + k);
                 self.current()
             }
@@ -491,34 +575,65 @@ impl Queue {
     /// be queued: each copy is its own entry.
     pub fn play_next(&mut self, mut tracks: Vec<Track>) {
         tracks.retain(Track::playable);
-        let at = self.pos.map_or(self.order.len(), |p| p + 1);
+        if tracks.is_empty() || self.is_live_station() {
+            return;
+        }
+        let is_track_station = self.is_track_station();
+        let at = if is_track_station {
+            self.pos.map_or(0, |p| p + 1)
+        } else {
+            self.pos.map_or(self.order.len(), |p| p + 1)
+        };
         if self.shuffle() {
             self.manual_end = self.manual_end.max(at) + tracks.len();
         }
-        self.insert_at(at, tracks);
+        self.insert_at(at, tracks, is_track_station);
     }
 
     pub fn track_ids(&self) -> Vec<String> {
         self.tracks.iter().map(|track| track.id.clone()).collect()
     }
 
-    /// Append to the manual queue before resuming the shuffled collection.
+    /// Append to the manual queue before resuming the shuffled collection or a track station's
+    /// own upcoming songs.
     pub fn play_last(&mut self, mut tracks: Vec<Track>) {
         tracks.retain(Track::playable);
-        let at = if self.shuffle() {
+        if tracks.is_empty() || self.is_live_station() {
+            return;
+        }
+        let is_track_station = self.is_track_station();
+        let at = if is_track_station {
+            self.pos.map_or(0, |p| p + 1) + self.station_user_queued()
+        } else if self.shuffle() {
             let end = self.manual_end.max(self.pos.map_or(0, |p| p + 1));
             self.manual_end = end + tracks.len();
             end
         } else {
             self.order.len()
         };
-        self.insert_at(at, tracks);
+        self.insert_at(at, tracks, is_track_station);
     }
 
-    fn insert_at(&mut self, at: usize, tracks: Vec<Track>) {
+    /// Appends refilled station tracks to the tail of a track station queue, skipping IDs already
+    /// present in the queue (including user-queued songs).
+    pub fn append_station_tracks(&mut self, tracks: Vec<Track>) -> usize {
+        if !self.is_track_station() {
+            return 0;
+        }
+        let fresh = crate::station::unseen(&self.track_ids(), tracks);
+        let added = fresh.len();
+        if added > 0 {
+            self.insert_at(self.order.len(), fresh, false);
+        }
+        added
+    }
+
+    fn insert_at(&mut self, at: usize, tracks: Vec<Track>, user_queued: bool) {
         self.remove_promoted(&tracks);
         let start = self.tracks.len();
+        let added = tracks.len();
         self.tracks.extend(tracks);
+        self.user_queued.resize(start + added, user_queued);
         self.order.splice(at..at, start..self.tracks.len());
     }
 
@@ -962,5 +1077,195 @@ mod tests {
             (0..5).map(|i| format!("t{i}")).collect::<Vec<_>>(),
             "shuffle repeat skipped a song: {played:?}"
         );
+    }
+
+    fn track_station_session() -> StationSession {
+        StationSession {
+            station: lyra_core::Station {
+                id: "ra.pop".into(),
+                name: "Pop Station".into(),
+                is_live: false,
+                format: lyra_core::StationFormat::Tracks,
+                ..Default::default()
+            },
+            generation: 1,
+            next_offset: 3,
+            has_more: true,
+            loading: false,
+        }
+    }
+
+    fn live_station_session() -> StationSession {
+        StationSession {
+            station: lyra_core::Station {
+                id: "ra.am1".into(),
+                name: "Apple Music 1".into(),
+                is_live: true,
+                format: lyra_core::StationFormat::Stream,
+                ..Default::default()
+            },
+            generation: 2,
+            next_offset: 0,
+            has_more: false,
+            loading: false,
+        }
+    }
+
+    fn track(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn track_station_play_next_and_play_last_order_and_advance() {
+        let mut q = Queue::default();
+        q.set_station(
+            track_station_session(),
+            vec![track("s0"), track("s1"), track("s2")],
+        );
+        assert!(q.is_track_station());
+        assert!(!q.is_live_station());
+        assert_eq!(q.station_user_queued(), 0);
+        assert_eq!(q.station_remaining(), 2);
+
+        q.play_next(vec![track("u1")]);
+        assert_eq!(up_ids(&q, 10), ["u1", "s1", "s2"]);
+        assert_eq!(q.station_user_queued(), 1);
+        assert_eq!(q.station_remaining(), 2);
+
+        q.play_last(vec![track("u2")]);
+        assert_eq!(up_ids(&q, 10), ["u1", "u2", "s1", "s2"]);
+        assert_eq!(q.station_user_queued(), 2);
+
+        q.play_next(vec![track("u3")]);
+        assert_eq!(id(&q), "s0");
+        assert_eq!(up_ids(&q, 10), ["u3", "u1", "u2", "s1", "s2"]);
+        assert_eq!(q.station_user_queued(), 3);
+        assert_eq!(q.station_remaining(), 2);
+
+        assert_eq!(q.next().unwrap().id, "u3");
+        assert_eq!(q.station_user_queued(), 2);
+        assert_eq!(q.station_remaining(), 2);
+        assert!(q.is_track_station());
+
+        assert_eq!(q.next().unwrap().id, "u1");
+        assert_eq!(q.station_user_queued(), 1);
+        assert_eq!(q.next().unwrap().id, "u2");
+        assert_eq!(q.station_user_queued(), 0);
+        assert_eq!(q.next().unwrap().id, "s1");
+        assert_eq!(q.station_user_queued(), 0);
+        assert_eq!(q.station_remaining(), 1);
+        assert_eq!(q.next().unwrap().id, "s2");
+        assert_eq!(q.station_remaining(), 0);
+        assert!(q.is_track_station());
+    }
+
+    #[test]
+    fn track_station_play_last_alone_inserts_before_station_tracks() {
+        let mut q = Queue::default();
+        q.set_station(
+            track_station_session(),
+            vec![track("s0"), track("s1"), track("s2")],
+        );
+        q.play_last(vec![track("u1"), track("u2")]);
+        assert_eq!(up_ids(&q, 10), ["u1", "u2", "s1", "s2"]);
+        assert_eq!(q.station_user_queued(), 2);
+        q.play_last(vec![track("u3")]);
+        assert_eq!(up_ids(&q, 10), ["u1", "u2", "u3", "s1", "s2"]);
+        assert_eq!(q.station_user_queued(), 3);
+    }
+
+    #[test]
+    fn track_station_removing_and_reordering_user_queued_tracks_keeps_bounds() {
+        let mut q = Queue::default();
+        q.set_station(
+            track_station_session(),
+            vec![track("s0"), track("s1"), track("s2")],
+        );
+        q.play_next(vec![track("u1")]);
+        q.play_last(vec![track("u2"), track("u3")]);
+        assert_eq!(up_ids(&q, 10), ["u1", "u2", "u3", "s1", "s2"]);
+        assert_eq!(q.station_user_queued(), 3);
+
+        // Removing a user-queued track updates insertion point for subsequent Play Last.
+        assert!(q.edit_upcoming(1, "u2", QueueEdit::Remove));
+        assert_eq!(q.station_user_queued(), 2);
+        assert_eq!(up_ids(&q, 10), ["u1", "u3", "s1", "s2"]);
+
+        q.play_last(vec![track("u4")]);
+        assert_eq!(q.station_user_queued(), 3);
+        assert_eq!(up_ids(&q, 10), ["u1", "u3", "u4", "s1", "s2"]);
+
+        // Reordering stays within the user-queued slice; station tracks cannot be edited.
+        assert!(q.edit_upcoming(0, "u1", QueueEdit::Down));
+        assert_eq!(up_ids(&q, 10), ["u3", "u1", "u4", "s1", "s2"]);
+        assert!(!q.edit_upcoming(2, "u4", QueueEdit::Down));
+        assert!(!q.edit_upcoming(3, "s1", QueueEdit::Remove));
+        assert!(!q.edit_upcoming(3, "s1", QueueEdit::Up));
+        assert_eq!(q.station_user_queued(), 3);
+
+        // Clearing upcoming resets station_user_queued cleanly.
+        q.clear_upcoming();
+        assert_eq!(q.station_user_queued(), 0);
+        assert_eq!(q.station_remaining(), 0);
+        assert_eq!(id(&q), "s0");
+    }
+
+    #[test]
+    fn track_station_append_refill_and_skip_unavailable_preserve_user_queue() {
+        let mut q = Queue::default();
+        q.set_station(
+            track_station_session(),
+            vec![track("s0"), track("s1"), track("s2")],
+        );
+        q.play_next(vec![track("u1")]);
+        q.play_last(vec![track("u2")]);
+
+        // Appending station tracks goes after existing station tracks and skips duplicates.
+        let added =
+            q.append_station_tracks(vec![track("u1"), track("s1"), track("s3"), track("s4")]);
+        assert_eq!(added, 2);
+        assert_eq!(up_ids(&q, 10), ["u1", "u2", "s1", "s2", "s3", "s4"]);
+        assert_eq!(q.station_user_queued(), 2);
+        assert_eq!(q.station_remaining(), 4);
+
+        // Skipping an unavailable track keeps remaining user-queued count accurate.
+        assert_eq!(q.skip_unavailable().unwrap().id, "u1");
+        assert_eq!(q.station_user_queued(), 1);
+        assert_eq!(q.station_remaining(), 4);
+        assert_eq!(up_ids(&q, 10), ["u2", "s1", "s2", "s3", "s4"]);
+
+        // Starting a new station or non-station queue resets station_user_queued.
+        q.set(tracks(3), Start::Play);
+        assert_eq!(q.station_user_queued(), 0);
+        assert!(!q.is_track_station());
+    }
+
+    #[test]
+    fn live_station_rejects_queueing_and_station_modes_stay_disabled() {
+        let mut q = Queue::default();
+        q.set_station(live_station_session(), Vec::new());
+        assert!(q.is_live_station());
+        assert!(!q.is_track_station());
+        q.play_next(vec![track("u1")]);
+        q.play_last(vec![track("u2")]);
+        assert!(q.current().is_none());
+        assert!(q.track_ids().is_empty());
+
+        // On a track station, shuffle, repeat, and jumping directly remain disabled.
+        q.set_station(
+            track_station_session(),
+            vec![track("s0"), track("s1"), track("s2")],
+        );
+        q.play_next(vec![track("u1")]);
+        q.set_shuffle(true);
+        q.repeat = Repeat::All;
+        assert!(!q.shuffle());
+        assert_eq!(q.repeat(), Repeat::Off);
+        assert!(q.jump_upcoming(0).is_none());
+        assert!(q.jump_upcoming(1).is_none());
+        assert_eq!(id(&q), "s0");
     }
 }

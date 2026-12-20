@@ -26,7 +26,7 @@ mod sound;
 
 use std::hash::{Hash, Hasher};
 
-use rune::{Color, Cx, El, Transition, col, el, memo, row, text};
+use rune::{Align, Color, Cursor, Cx, El, Side, Transition, col, el, memo, row, text};
 
 use crate::app::{LibTab, Lyra, Page, Panel, SidebarLogo};
 use crate::icons;
@@ -115,7 +115,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         .clip_soft(0.0);
     if s.mini.active {
         cx.set_titlebar(rune::Titlebar::new(28.0).controls(false));
-        return overlays(root.child(mini::view(s, w, h, t)), s, w, false, t);
+        return overlays(root.child(mini::view(s, w, h, t)), s, w, false, false, t);
     }
     cx.set_titlebar(rune::Titlebar::new(TOP));
     if first_run::shows(s) {
@@ -136,7 +136,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             cx.is_reduced_motion(),
             t,
         );
-        return overlays(root.child(fs), s, w, false, t);
+        return overlays(root.child(fs), s, w, false, false, t);
     }
 
     let sh = shell_layout(w, s.sidebar_open, s.sidebar_overlay);
@@ -228,7 +228,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     root = root
         .child(player::bar(s, sh.bar_lead, bar_w, t).raise())
         .child_opt(show_inspector.then(|| player::inspector(s, panel_w, t).raise()));
-    overlays(root, s, w, bar_w >= 720.0, t)
+    overlays(root, s, w, bar_w >= 720.0, sh.sidebar_docked, t)
 }
 
 fn sidebar_version(
@@ -295,58 +295,97 @@ fn sidebar_version(
     h.finish()
 }
 
-fn overlays(root: El, s: &Lyra, w: f32, bar_has_quality: bool, t: Theme) -> El {
+fn search_overlay(s: &Lyra, win_w: f32, sidebar_docked: bool, t: Theme) -> Option<El> {
+    if s.page != Page::Search || !s.search_focused || s.fullscreen || s.mini.active {
+        return None;
+    }
+    let query = s.query.text.trim();
+    let anchor = if sidebar_docked {
+        "sidebar-search-box"
+    } else {
+        "search-field"
+    };
+    let panel_w = if sidebar_docked {
+        340.0_f32.min((win_w - INSET * 2.0).max(200.0))
+    } else {
+        540.0_f32.min((win_w - 40.0).max(200.0))
+    };
+    let panel = if query.is_empty() {
+        (!s.recent_searches.is_empty()).then(|| browse::recent_searches_panel(s, t))
+    } else {
+        (!s.suggestions_dismissed && browse::has_visible_suggestions(s))
+            .then(|| browse::suggestion_panel(s, t))
+    }?;
+    Some(
+        panel
+            .w(panel_w)
+            .anchored(anchor.to_string(), Side::Bottom, Align::Start, 6.0)
+            .raise(),
+    )
+}
+
+fn overlays(
+    root: El,
+    s: &Lyra,
+    w: f32,
+    bar_has_quality: bool,
+    sidebar_docked: bool,
+    t: Theme,
+) -> El {
     let show_pl_menu = (s.sidebar_open || s.sidebar_overlay) && !s.fullscreen && !s.mini.active;
     let show_quality_popover = s.quality_popover_open
         && s.quality.is_some()
         && !s.mini.active
         && (s.fullscreen || bar_has_quality);
-    root.child_opt(
-        show_pl_menu
-            .then_some(s.playlist_menu.as_ref())
-            .flatten()
-            .map(|m| playlists::menu(s, m, t).raise()),
-    )
-    .child_opt(s.menu.as_ref().map(|m| menu::popover(s, m, t).raise()))
-    .child_opt(
-        s.output_picker_open
-            .then(|| sound::output_popover(s, t).raise()),
-    )
-    .child_opt(show_quality_popover.then(|| sound::quality_popover(s, t).raise()))
-    .child_opt(s.eq_open.then(|| sound::equalizer_sheet(s, w, t).raise()))
-    .child_opt(
-        s.info_sheet
-            .as_ref()
-            .map(|sh| info::info_sheet(s, sh, w, t).raise()),
-    )
-    .child_opt(
-        s.duplicates
-            .as_ref()
-            .map(|d| duplicates::sheet(s, d, w, t).raise()),
-    )
-    .child_opt(
-        s.add_playlist
-            .as_ref()
-            .map(|add| add_playlist::menu(s, add, t).raise()),
-    )
-    .child_opt(
-        s.new_playlist
-            .as_ref()
-            .map(|ed| new_playlist::sheet(s, ed, t).raise()),
-    )
-    .child_opt(
-        s.smart_playlist_editor
-            .as_ref()
-            .map(|ed| smart_playlist::editor_sheet(s, ed, w, t).raise()),
-    )
-    .child_opt(s.toast.as_ref().map(|toast| {
-        el().key("toast-slot")
-            .pin(Some(0.0), None, Some(0.0), Some(BAR_H + INSET + 8.0))
-            .h(36.0)
-            .center()
-            .raise()
-            .child(kit::toast_capsule(&toast.text, t))
-    }))
+    root.child_opt(search_overlay(s, w, sidebar_docked, t))
+        .child_opt(library::sort_popover(s, t).map(El::raise))
+        .child_opt(pages::playlist_sort_popover(s, t).map(El::raise))
+        .child_opt(
+            show_pl_menu
+                .then_some(s.playlist_menu.as_ref())
+                .flatten()
+                .map(|m| playlists::menu(s, m, t).raise()),
+        )
+        .child_opt(s.menu.as_ref().map(|m| menu::popover(s, m, t).raise()))
+        .child_opt(
+            s.output_picker_open
+                .then(|| sound::output_popover(s, t).raise()),
+        )
+        .child_opt(show_quality_popover.then(|| sound::quality_popover(s, t).raise()))
+        .child_opt(s.eq_open.then(|| sound::equalizer_sheet(s, w, t).raise()))
+        .child_opt(
+            s.info_sheet
+                .as_ref()
+                .map(|sh| info::info_sheet(s, sh, w, t).raise()),
+        )
+        .child_opt(
+            s.duplicates
+                .as_ref()
+                .map(|d| duplicates::sheet(s, d, w, t).raise()),
+        )
+        .child_opt(
+            s.add_playlist
+                .as_ref()
+                .map(|add| add_playlist::menu(s, add, t).raise()),
+        )
+        .child_opt(
+            s.new_playlist
+                .as_ref()
+                .map(|ed| new_playlist::sheet(s, ed, t).raise()),
+        )
+        .child_opt(
+            s.smart_playlist_editor
+                .as_ref()
+                .map(|ed| smart_playlist::editor_sheet(s, ed, w, t).raise()),
+        )
+        .child_opt(s.toast.as_ref().map(|toast| {
+            el().key("toast-slot")
+                .pin(Some(0.0), None, Some(0.0), Some(BAR_H + INSET + 8.0))
+                .h(36.0)
+                .center()
+                .raise()
+                .child(kit::toast_capsule(&toast.text, t))
+        }))
 }
 
 pub fn now_palette(s: &Lyra) -> Palette {
@@ -439,6 +478,29 @@ fn top_controls(
                 ),
             );
     }
+    let offline_pill = s.offline_mode.then(|| {
+        let pill = row()
+            .key("top-offline-pill")
+            .h(34.0)
+            .px(11.0)
+            .gap(6.0)
+            .center_y()
+            .role("button")
+            .label("Offline Mode")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover(t.glass.hover)
+            .press(t.press)
+            .press_scale(0.96)
+            .motion(theme::SNAP)
+            .on_press(|s: &mut Lyra| {
+                s.sidebar_overlay = false;
+                s.go(Page::Library(LibTab::Downloaded));
+            })
+            .child(el().size(7.0, 7.0).radius(3.5).fill(t.amber).a11y_hidden())
+            .child(kit::label("Offline", theme::SMALL_STRONG, t.text));
+        glass(pill, 17.0, Tint::Button, t)
+    });
     let page_pad = if avail_w < 700.0 { 20.0 } else { 32.0 };
     let leading = if docked {
         lead + page_pad
@@ -451,7 +513,7 @@ fn top_controls(
         .h(34.0)
         .center_y()
         .motion(theme::GLIDE)
-        .child(left.child(nav))
+        .child(left.child(nav).child_opt(offline_pill))
 }
 
 const BROWSE_NAV: [(&str, &str, &rune::Icon, Page); 3] = [
@@ -643,17 +705,19 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
         s.search_now(true);
     })
     .on_focus_change(|s: &mut Lyra, f: bool, _| {
-        s.search_focused = f;
         if f {
             s.go(Page::Search);
+            if s.query.text.trim().is_empty() {
+                s.suggestions_dismissed = false;
+            }
         }
+        s.search_focused = f;
     });
     let clear = has_query.then(|| {
         button_box("sidebar-search-clear", 24.0, 24.0, 0.0, "Clear search")
-            .on_press(|s: &mut Lyra| {
-                s.query = rune::TextEdit::new("");
-                s.on_query_changed();
-            })
+            .focusable(false)
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut Lyra| s.clear_search_query())
             .child(
                 el().size(18.0, 18.0)
                     .radius(9.0)
@@ -1132,5 +1196,51 @@ mod tests {
                 "macOS leading=76 must keep wordmark clear of traffic-light 4pt zone (>=80) at {size:?}, got {mac_rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn sidebar_search_clear_stays_on_current_artist_page() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Search);
+        app.query = rune::TextEdit::new("neon");
+        app.on_query_changed();
+        app.go(Page::Artist("artist-0".into()));
+
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert_eq!(rt.state.page, Page::Artist("artist-0".into()));
+        assert!(rt.find("sidebar-search-clear").is_some());
+
+        rt.click("sidebar-search-clear");
+        rt.frame(0.1);
+
+        assert_eq!(
+            rt.state.page,
+            Page::Artist("artist-0".into()),
+            "clearing sidebar search must not hijack navigation away from the current Artist page"
+        );
+        assert!(rt.state.query.text.is_empty());
+        assert!(rt.find("sidebar-search-clear").is_none());
+    }
+
+    #[test]
+    fn offline_mode_shows_persistent_pill_that_navigates_to_downloaded() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.offline_mode = true;
+
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert!(rt.find("top-offline-pill").is_some());
+        rt.click("top-offline-pill");
+        rt.frame(0.1);
+        assert_eq!(rt.state.page, Page::Library(LibTab::Downloaded));
     }
 }

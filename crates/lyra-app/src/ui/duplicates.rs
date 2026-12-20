@@ -79,6 +79,7 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
     let toolbar = row()
         .key("dup-toolbar")
         .w_full()
+        .min_h(28.0)
         .flex_wrap()
         .center_y()
         .gap(8.0)
@@ -97,7 +98,8 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
         let mut groups_col = col()
             .key("dup-groups-scroll")
             .w_full()
-            .max_h(400.0)
+            .min_h(340.0)
+            .max_h(340.0)
             .gap(10.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
@@ -286,9 +288,10 @@ fn empty_body(mode: DuplicateMode, has_hidden: bool, t: Theme) -> El {
     col()
         .key("dup-empty")
         .w_full()
+        .min_h(340.0)
         .py(36.0)
         .gap(10.0)
-        .items_center()
+        .center()
         .child(
             el().size(44.0, 44.0)
                 .radius(22.0)
@@ -766,5 +769,45 @@ mod tests {
         assert_eq!(created.title, "Weekend (Deduplicated)");
         let ids: Vec<&str> = created.tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["11", "20"]);
+    }
+
+    #[test]
+    fn duplicate_toolbar_stays_vertically_stable_when_mode_has_zero_duplicates() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.playlists.insert(
+            "pl-fuzzy-only".into(),
+            Load::Ready(Playlist {
+                id: "pl-fuzzy-only".into(),
+                title: "Remasters".into(),
+                is_library: true,
+                can_edit: true,
+                tracks: vec![
+                    track("200", "Halo (2023 Remaster)", "The Beatles", 190_000, true),
+                    track("201", "Halo [Deluxe]", "Beatles", 192_000, false),
+                    track("300", "Drift", "Sable", 210_000, true),
+                ],
+                ..Playlist::default()
+            }),
+        );
+        app.open_playlist_duplicates("pl-fuzzy-only");
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert!(rt.find("dup-group-0").is_some());
+        let y_with_groups = rt.presented("dup-toolbar").expect("dup-toolbar").0[1];
+
+        rt.click("dup-mode-exact");
+        rt.frame(0.1);
+        assert!(rt.find("dup-empty").is_some());
+        let y_empty = rt.presented("dup-toolbar").expect("dup-toolbar empty").0[1];
+
+        assert!(
+            (y_with_groups - y_empty).abs() < 0.5,
+            "dup-toolbar y must remain stable when switching to 0 duplicates: before={y_with_groups}, after={y_empty}"
+        );
     }
 }

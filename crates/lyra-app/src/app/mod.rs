@@ -300,6 +300,7 @@ pub struct Lyra {
     pub suggest: Latest<(u64, String, SearchSuggestions)>,
     pub searcher: Latest<(u64, String, Result<SearchResults, String>)>,
     pub search_focused: bool,
+    pub suggestions_dismissed: bool,
 
     pub queue: Queue,
     pub now: Option<Track>,
@@ -559,6 +560,7 @@ impl Lyra {
             suggest: Latest::default().debounce(Duration::from_millis(90)),
             searcher: Latest::default().debounce(Duration::from_millis(260)),
             search_focused: false,
+            suggestions_dismissed: false,
             queue: Queue::default(),
             now: None,
             status: PlayerStatus::default(),
@@ -911,6 +913,10 @@ impl Lyra {
         self.sort_menu = None;
         self.playlist_sort_open = false;
         self.quality_popover_open = false;
+        if *entering != Page::Search {
+            self.search_focused = false;
+            self.suggestions_dismissed = true;
+        }
         if leaving != entering {
             self.cancel_stale_art();
             if matches!(leaving, Page::Playlist(_)) || matches!(entering, Page::Playlist(_)) {

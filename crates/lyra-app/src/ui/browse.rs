@@ -8,7 +8,7 @@ use rune::{Color, El, col, el, row, text};
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::ui::kit::{self, ItemRef, artwork, ic, rise, section_title};
+use crate::ui::kit::{self, ItemRef, Tint, artwork, ic, rise, section_title};
 use crate::ui::pages::{self, page_header};
 
 const TILES: [u32; 8] = [
@@ -101,20 +101,37 @@ pub fn categories(s: &Lyra, w: f32, t: Theme) -> El {
         .child(body)
 }
 
-/// Terms and top results under the search field, before a full search lands.
+fn visible_suggestion_terms(s: &Lyra) -> Vec<&str> {
+    let current = s.query.text.trim();
+    s.suggestions
+        .terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| !term.trim().eq_ignore_ascii_case(current))
+        .take(6)
+        .collect()
+}
+
+/// True when there is at least one non-redundant suggestion term or top hit to display.
+pub fn has_visible_suggestions(s: &Lyra) -> bool {
+    !visible_suggestion_terms(s).is_empty() || !s.suggestions.top.is_empty()
+}
+
+fn floating_search_card(list: El, t: Theme) -> El {
+    let mut panel = kit::glass(list.clip_rounded(10.0), 10.0, Tint::Panel, t);
+    if !t.glass.solid {
+        panel = panel.fill(t.glass.bar.alpha((t.glass.bar.a + 0.08).min(0.96)));
+    }
+    panel
+}
+
+/// Terms and top results under the search field, rendered as a floating overlay.
 pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
-    let mut list = col()
-        .key("suggestions")
-        .w_full()
-        .max_w(540.0)
-        .radius(10.0)
-        .fill(t.surface)
-        .border(t.hair, t.sep)
-        .clip_rounded(10.0)
-        .shadow(4.0, 18.0, t.shadow_soft);
-    let split = !s.suggestions.terms.is_empty() && !s.suggestions.top.is_empty();
-    for (index, term) in s.suggestions.terms.iter().take(6).enumerate() {
-        let query = term.clone();
+    let terms = visible_suggestion_terms(s);
+    let mut list = col().key("suggestions").w_full().max_w(540.0);
+    let split = !terms.is_empty() && !s.suggestions.top.is_empty();
+    for (index, term) in terms.into_iter().enumerate() {
+        let query = term.to_string();
         let is_recent = s
             .recent_searches
             .iter()
@@ -132,14 +149,14 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
                 .px(12.0)
                 .gap(8.0)
                 .center_y()
-                .hover(t.hover)
+                .hover(t.glass.hover)
                 .role("button")
-                .label(term.as_str())
+                .label(term)
                 .focusable(true)
                 .on_press(move |s: &mut Lyra| s.pick_suggestion(&query))
                 .child(ic(icon, 13.0, t.text3))
                 .child(
-                    text(term.as_str())
+                    text(term)
                         .font(theme::BODY)
                         .color(t.text)
                         .truncate()
@@ -165,7 +182,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
             .px(10.0)
             .gap(10.0)
             .center_y()
-            .hover(t.hover)
+            .hover(t.glass.hover)
             .child(artwork(s, item.artwork(), 32.0, 32.0, radius, t))
             .child(
                 col()
@@ -187,7 +204,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
             );
         list = list.child(ItemRef::from(item).action(hit, move |s| s.open_suggestion(&saved)));
     }
-    list
+    floating_search_card(list, t)
 }
 
 /// Recent searches dropdown shown when the search field is focused and empty.
@@ -196,11 +213,6 @@ pub fn recent_searches_panel(s: &Lyra, t: Theme) -> El {
         .key("recent-suggestions")
         .w_full()
         .max_w(540.0)
-        .radius(10.0)
-        .fill(t.surface)
-        .border(t.hair, t.sep)
-        .clip_rounded(10.0)
-        .shadow(4.0, 18.0, t.shadow_soft)
         .child(
             row()
                 .key("recent-suggestions-head")
@@ -243,7 +255,7 @@ pub fn recent_searches_panel(s: &Lyra, t: Theme) -> El {
                 .pr(8.0)
                 .gap(8.0)
                 .center_y()
-                .hover(t.hover)
+                .hover(t.glass.hover)
                 .hover_group()
                 .role("button")
                 .label(term.as_str())
@@ -272,7 +284,7 @@ pub fn recent_searches_panel(s: &Lyra, t: Theme) -> El {
                 ),
         );
     }
-    list
+    floating_search_card(list, t)
 }
 
 fn genre_row(genres: &[Genre], t: Theme) -> El {

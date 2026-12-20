@@ -7,13 +7,13 @@ use std::rc::Rc;
 use lyra_core::Playlist;
 use rune::{Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Tx, col, el, row, text};
 
-use crate::app::{Lyra, Page, PlaylistDrag, PlaylistMenu};
+use crate::app::{LibTab, Lyra, Page, PlaylistDrag, PlaylistMenu};
 use crate::icons;
 use crate::smart_playlist::{RuleField, SmartPlaylist};
 use crate::theme::{self, Theme};
 
 use super::kit::{self, ic};
-use super::{apply_active_row, section_header, section_header_with_action};
+use super::{apply_active_row, section_header};
 
 const ART: f32 = 22.0;
 const ART_R: f32 = 5.0;
@@ -252,7 +252,7 @@ pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
         .key("sec-pl-block")
         .w_full()
         .gap(1.0)
-        .child(playlists_header(t));
+        .child(playlists_header(s, t));
     for (i, p) in rest_rows.iter().enumerate() {
         list = list.child(playlist_row(s, p, i, rest_rows.len(), t));
     }
@@ -262,7 +262,62 @@ pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
     (pins, Some(list))
 }
 
-fn playlists_header(t: Theme) -> El {
+fn playlists_header(s: &Lyra, t: Theme) -> El {
+    let on = s.page == Page::Library(LibTab::Playlists);
+    let mut title_btn = row()
+        .key("nav-playlists")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(22.0)
+        .px(4.0)
+        .gap(3.0)
+        .center_y()
+        .radius(6.0)
+        .continuous_corners()
+        .role("tab")
+        .label("Playlists")
+        .checked(on)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_group()
+        .hover(if on {
+            Color::TRANSPARENT
+        } else {
+            t.glass.hover
+        })
+        .press(t.press)
+        .motion(theme::SNAP)
+        .on_press(|s: &mut Lyra| {
+            s.sidebar_overlay = false;
+            s.go(Page::Library(LibTab::Playlists));
+        })
+        .child(
+            text("Playlists")
+                .key("label")
+                .font(theme::SIDEBAR_SECTION)
+                .color(if on { t.accent_text } else { t.text3 })
+                .group_color(if on { t.accent_text } else { t.text })
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(if on {
+            ic(&icons::CHEVRON_RIGHT, 11.0, t.accent_text).a11y_hidden()
+        } else {
+            ic(&icons::CHEVRON_RIGHT, 11.0, t.text2)
+                .group_opacity(0.0, 1.0)
+                .a11y_hidden()
+        });
+    if on {
+        let rim = if t.dark {
+            Color::WHITE.alpha(0.09)
+        } else {
+            Color::BLACK.alpha(0.075)
+        };
+        title_btn = title_btn.fill(t.glass.sel).border(t.hair, rim);
+    }
+
     let actions = row()
         .gap(2.0)
         .center_y()
@@ -288,7 +343,22 @@ fn playlists_header(t: Theme) -> El {
                 tx.focus("new-playlist-name", true);
             },
         ));
-    section_header_with_action("sec-pl", "Playlists", 12.0, Some(actions), t)
+    row()
+        .key("sec-pl")
+        .w_full()
+        .pt(12.0)
+        .pb(2.0)
+        .pl(2.0)
+        .pr(6.0)
+        .child(
+            row()
+                .w_full()
+                .h(22.0)
+                .gap(4.0)
+                .center_y()
+                .child(title_btn)
+                .child(actions),
+        )
 }
 
 fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> El {
@@ -507,5 +577,39 @@ mod tests {
             assert_eq!(lines[1].enabled, index > 0);
             assert_eq!(lines[2].enabled, index + 1 < len);
         }
+    }
+
+    #[test]
+    fn clicking_playlists_sidebar_header_opens_overview_with_view_toggle() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert!(rt.find("nav-playlists").is_some());
+        assert!(rt.find("new-smart-playlist").is_some());
+        assert!(rt.find("playlist-add").is_some());
+
+        rt.click("nav-playlists");
+        rt.frame(0.1);
+        assert_eq!(rt.state.page, Page::Library(LibTab::Playlists));
+        assert!(rt.find("playlists-view-toggle").is_some());
+        assert!(rt.find("playlists-view-grid").is_some());
+        assert!(rt.find("playlists-view-list").is_some());
+
+        // Action buttons on the right of the header remain independently clickable.
+        rt.click("playlist-add");
+        rt.frame(0.1);
+        assert!(rt.state.new_playlist.is_some());
+        assert!(rt.find("new-playlist-close").is_some());
+        rt.click("new-playlist-close");
+        rt.frame(0.1);
+        assert!(rt.state.new_playlist.is_none());
     }
 }

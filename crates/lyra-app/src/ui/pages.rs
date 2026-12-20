@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use lyra_core::{Album, Availability, Item, Track};
 use rune::{
-    Color, Cursor, El, GrowthSpec, ScrollSpec, Transition, VirtualFill, col, el, row, text,
+    Align, Color, Cursor, El, GrowthSpec, ScrollSpec, Side, Transition, VirtualFill, col, el, row,
+    text,
 };
 
 use crate::app::{Load, Lyra, Page};
@@ -340,7 +341,12 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
         )
         .on_input_change(|s: &mut Lyra, _tx: &mut rune::Tx| s.on_query_changed())
         .on_submit(|s: &mut Lyra, _tx: &mut rune::Tx| s.search_now(true))
-        .on_focus_change(|s: &mut Lyra, f: bool, _tx: &mut rune::Tx| s.search_focused = f);
+        .on_focus_change(|s: &mut Lyra, f: bool, _tx: &mut rune::Tx| {
+            s.search_focused = f;
+            if f && s.query.text.trim().is_empty() {
+                s.suggestions_dismissed = false;
+            }
+        });
         let clear = (!query.is_empty()).then(|| {
             icon_btn(
                 "clear-search",
@@ -351,8 +357,9 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
                 t,
             )
             .on_press(|s: &mut Lyra, tx: &mut rune::Tx| {
-                s.query = rune::TextEdit::new("");
-                s.on_query_changed();
+                s.clear_search_query();
+                s.search_focused = true;
+                s.suggestions_dismissed = false;
                 tx.focus("search-input", false);
             })
         });
@@ -376,26 +383,17 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
         .motion(theme::SNAP)
     });
 
-    let show_recent_panel = query.is_empty() && s.search_focused && !s.recent_searches.is_empty();
-    let show_suggestions = !query.is_empty()
-        && (s.results_for != query || s.search_focused)
-        && (!s.suggestions.terms.is_empty() || !s.suggestions.top.is_empty());
     let head = col()
         .key("search-head")
         .w_full()
         .gap(14.0)
         .child(page_header("Search", None, t))
-        .child_opt(field)
-        .child_opt(show_suggestions.then(|| browse::suggestion_panel(s, t)))
-        .child_opt(show_recent_panel.then(|| browse::recent_searches_panel(s, t)));
+        .child_opt(field);
 
     let mut c = col().key("search").w_full().gap(28.0).child(head);
     if query.is_empty() {
         return c
-            .child_opt(
-                (!show_recent_panel && !s.recent_searches.is_empty())
-                    .then(|| recent_searches(s, t)),
-            )
+            .child_opt((!s.recent_searches.is_empty()).then(|| recent_searches(s, t)))
             .child(browse::categories(s, w, t));
     }
     match &s.results {
@@ -506,9 +504,42 @@ fn recent_searches(s: &Lyra, t: Theme) -> El {
         .child(list)
 }
 
+fn play_top_result(s: &mut Lyra, item: &Item, fallback_songs: &[Track]) {
+    match item {
+        Item::Album(a) => s.play_album(&a.id, Start::Play),
+        Item::Playlist(p) => s.play_playlist(&p.id, Start::Play),
+        Item::Station(st) => s.open_station(st.clone()),
+        Item::Track(tr) => s.play_tracks(vec![tr.clone()], Start::Track(0)),
+        Item::Artist(a) => {
+            if s.artists
+                .get(&a.id)
+                .and_then(Load::ready)
+                .is_some_and(|ar| !ar.top_songs.is_empty())
+            {
+                s.play_artist_top_songs(&a.id, false, Start::Play);
+            } else {
+                let matching: Vec<Track> = fallback_songs
+                    .iter()
+                    .filter(|tr| {
+                        tr.playable()
+                            && (tr.artist_id.as_deref() == Some(a.id.as_str())
+                                || tr.artist.eq_ignore_ascii_case(&a.name))
+                    })
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    s.play_tracks(matching, Start::Play);
+                } else {
+                    s.create_station_from_artist(&a.id);
+                }
+            }
+        }
+    }
+}
+
 fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El {
     let stacked = w < 690.0;
-    let left_w = if stacked { w } else { 300.0f32.min(w * 0.4) };
+    let left_w = if stacked { w } else { 320.0f32.min(w * 0.42) };
     let mut r = if stacked { col() } else { row() }
         .key("top-results")
         .w_full()
@@ -527,49 +558,122 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             Item::Track(_) => "Song",
         };
         let round = matches!(first, Item::Artist(_));
-        let card = ItemRef::from(first).action(row().key("top-card"), move |s| {
-            s.open_item(&it, mid2.clone())
+        let disabled = ItemRef::from(first).disabled();
+        let play_btn = (!disabled).then(|| {
+            let play_item = first.clone();
+            let play_songs: Vec<Track> = songs.iter().take(5).cloned().collect();
+            row()
+                .key("top-card-play")
+                .h(32.0)
+                .px(13.0)
+                .gap(6.0)
+                .center()
+                .radius(16.0)
+                .fill(t.accent)
+                .role("button")
+                .label(format!("Play {}", first.title()))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover(Color::WHITE.alpha(0.12))
+                .press(Color::BLACK.alpha(0.14))
+                .press_scale(0.95)
+                .motion(theme::SNAP)
+                .on_press(move |s: &mut Lyra| play_top_result(s, &play_item, &play_songs))
+                .child(ic(&icons::PLAY, 11.5, Color::WHITE).offset(0.5, 0.0))
+                .child(text("Play").font(theme::SMALL_STRONG).color(Color::WHITE))
         });
+        let meta = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(3.0)
+            .child(kit::label_trunc(first.title(), theme::H3, t.text))
+            .child(kit::label_trunc(first.subtitle(), theme::BODY, t.text2))
+            .child(kit::label(kind, theme::SMALL, t.text3));
+        let card = if stacked {
+            let art = artwork(
+                s,
+                first.artwork(),
+                76.0,
+                76.0,
+                if round { 38.0 } else { 7.0 },
+                t,
+            )
+            .matched(mid)
+            .matched_motion(theme::FLIGHT);
+            ItemRef::from(first)
+                .action(row().key("top-card"), move |s| {
+                    s.open_item(&it, mid2.clone())
+                })
+                .w_full()
+                .padding(14.0)
+                .gap(14.0)
+                .center_y()
+                .radius(10.0)
+                .continuous_corners()
+                .fill(t.surface)
+                .border(t.hair, t.sep)
+                .hover(t.hover)
+                .press_scale(0.99)
+                .motion(theme::SNAP)
+                .child(art)
+                .child(meta)
+                .child_opt(play_btn)
+        } else {
+            let target_h = if !songs.is_empty() {
+                (songs.len().min(5) as f32 * 48.0).clamp(168.0, 240.0)
+            } else {
+                180.0
+            };
+            let art = el()
+                .size(96.0, 96.0)
+                .radius(if round { 48.0 } else { 8.0 })
+                .shadow(4.0, 14.0, t.shadow_soft)
+                .child(
+                    artwork(
+                        s,
+                        first.artwork(),
+                        96.0,
+                        96.0,
+                        if round { 48.0 } else { 8.0 },
+                        t,
+                    )
+                    .matched(mid)
+                    .matched_motion(theme::FLIGHT),
+                );
+            ItemRef::from(first)
+                .action(col().key("top-card"), move |s| {
+                    s.open_item(&it, mid2.clone())
+                })
+                .w_full()
+                .min_h(target_h)
+                .padding(18.0)
+                .gap(14.0)
+                .justify_between()
+                .radius(12.0)
+                .continuous_corners()
+                .fill(t.surface)
+                .border(t.hair, t.sep)
+                .hover(t.hover)
+                .press_scale(0.99)
+                .motion(theme::SNAP)
+                .child(art)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_end()
+                        .child(meta)
+                        .child_opt(play_btn),
+                )
+        };
         r = r.child(
             col()
                 .key("top-col")
                 .w(left_w)
                 .gap(10.0)
                 .child(section_title("Top result", t))
-                .child(
-                    card.w_full()
-                        .padding(14.0)
-                        .gap(14.0)
-                        .center_y()
-                        .radius(10.0)
-                        .fill(t.surface)
-                        .border(t.hair, t.sep)
-                        .hover(t.hover)
-                        .press_scale(0.99)
-                        .motion(theme::SNAP)
-                        .child(
-                            artwork(
-                                s,
-                                first.artwork(),
-                                88.0,
-                                88.0,
-                                if round { 44.0 } else { 7.0 },
-                                t,
-                            )
-                            .matched(mid)
-                            .matched_motion(theme::FLIGHT),
-                        )
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .gap(3.0)
-                                .child(kit::label_trunc(first.title(), theme::H3, t.text))
-                                .child(kit::label_trunc(first.subtitle(), theme::BODY, t.text2))
-                                .child(kit::label(kind, theme::SMALL, t.text3)),
-                        ),
-                ),
+                .child(card),
         );
     }
     if songs.is_empty() {
@@ -1552,9 +1656,20 @@ fn playlist_tools(s: &Lyra, shown: usize, total: usize, filtered: bool, t: Theme
 fn playlist_sort_menu(s: &Lyra, t: Theme) -> El {
     let active = s.library_sort.playlist_tracks;
     let desc = s.library_sort.playlist_tracks_desc;
-    let label = active.label();
-    let button = kit::toolbar_sort_btn("playlist-sort-btn", label, desc, t)
-        .on_press(|s: &mut Lyra| s.toggle_playlist_sort_menu());
+    kit::toolbar_sort_btn("playlist-sort-btn", active.label(), desc, t)
+        .on_press(|s: &mut Lyra| s.toggle_playlist_sort_menu())
+}
+
+/// Floating Sort By popover anchored below the playlist page's `playlist-sort-btn`.
+pub fn playlist_sort_popover(s: &Lyra, t: Theme) -> Option<El> {
+    if !s.playlist_sort_open || s.fullscreen || s.mini.active {
+        return None;
+    }
+    let Page::Playlist(id) = &s.page else {
+        return None;
+    };
+    s.playlists.get(id).and_then(Load::ready)?;
+    let active = s.library_sort.playlist_tracks;
 
     const OPTIONS: [(&str, PlaylistSort); 6] = [
         ("playlist-sort-manual", PlaylistSort::Manual),
@@ -1565,54 +1680,54 @@ fn playlist_sort_menu(s: &Lyra, t: Theme) -> El {
         ("playlist-sort-date-added", PlaylistSort::DateAdded),
     ];
 
-    col()
-        .key("playlist-sort-block")
-        .gap(6.0)
-        .child(button)
-        .child_opt(s.playlist_sort_open.then(|| {
-            let mut menu = col()
-                .key("playlist-sort-menu")
-                .min_w(188.0)
-                .padding(4.0)
-                .radius(kit::TOOLBAR_R)
-                .continuous_corners()
-                .fill(t.surface)
-                .border(t.hair, t.sep)
-                .shadow(4.0, 14.0, t.shadow_soft)
-                .on_escape(|s: &mut Lyra, _| s.playlist_sort_open = false);
-            for (key, sort) in OPTIONS {
-                let is_active = active == sort;
-                menu = menu.child(
-                    row()
-                        .key(key)
-                        .w_full()
-                        .h(28.0)
-                        .px(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(6.0)
-                        .role("button")
-                        .label(sort.label())
-                        .focusable(true)
-                        .hover(t.hover)
-                        .on_press(move |s: &mut Lyra| s.set_playlist_track_sort(sort))
-                        .child(
-                            kit::label(
-                                sort.label(),
-                                if is_active {
-                                    theme::SMALL_STRONG
-                                } else {
-                                    theme::SMALL
-                                },
-                                if is_active { t.accent_text } else { t.text },
-                            )
-                            .grow(1.0),
-                        )
-                        .child_opt(is_active.then(|| ic(&icons::CHECK, 12.0, t.accent_text))),
-                );
-            }
-            menu
-        }))
+    let mut menu = col().min_w(188.0).padding(4.0);
+    for (key, sort) in OPTIONS {
+        let is_active = active == sort;
+        menu = menu.child(
+            row()
+                .key(key)
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .role("menuitemradio")
+                .label(sort.label())
+                .checked(is_active)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover(t.glass.hover)
+                .press(t.press)
+                .on_press(move |s: &mut Lyra| s.set_playlist_track_sort(sort))
+                .child(
+                    kit::label(
+                        sort.label(),
+                        if is_active {
+                            theme::SMALL_STRONG
+                        } else {
+                            theme::SMALL
+                        },
+                        if is_active { t.accent_text } else { t.text },
+                    )
+                    .grow(1.0),
+                )
+                .child_opt(is_active.then(|| ic(&icons::CHECK, 12.0, t.accent_text))),
+        );
+    }
+    Some(kit::anchored_popover(
+        menu,
+        "playlist-sort-menu",
+        Some("Sort songs"),
+        10.0,
+        "playlist-sort-btn".to_string(),
+        Side::Bottom,
+        Align::Start,
+        6.0,
+        Some((0.06, 0.95)),
+        t,
+        |s: &mut Lyra| s.playlist_sort_open = false,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

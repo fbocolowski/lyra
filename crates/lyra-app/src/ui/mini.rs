@@ -339,14 +339,26 @@ fn square_control_card(s: &Lyra, t: Theme) -> El {
 
 fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
     let docked = drawer_open && h >= 180.0;
-    let strip_h = if docked { 84.0 } else { h };
-    let pad_x = if w < 360.0 { 10.0 } else { 12.0 };
-    let art_side = if w < 320.0 {
+    let tiled = !docked && h > 96.0;
+    let strip_h = if docked {
+        84.0
+    } else if tiled {
+        80.0
+    } else {
+        h
+    };
+    let card_w = if tiled {
+        (w - 32.0).clamp(w.min(280.0), 560.0)
+    } else {
+        w
+    };
+    let pad_x = if card_w < 360.0 { 10.0 } else { 12.0 };
+    let art_side = if card_w < 320.0 {
         44.0
     } else {
         (strip_h - 24.0).clamp(42.0, 52.0)
     };
-    let wide = w >= 420.0;
+    let wide = card_w >= 420.0;
     let utility_rest = if s.mini.controls_pinned { 1.0 } else { 0.78 };
     let bg_glass = pin_fill(el().key("mini-strip-frost"))
         .fill(if t.glass.solid {
@@ -382,13 +394,13 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .shrink()
         .min_w(0.0)
         .h_full()
-        .gap(if w < 320.0 { 8.0 } else { 10.0 })
+        .gap(if card_w < 320.0 { 8.0 } else { 10.0 })
         .center_y()
         .window_drag()
         .child(thumb)
         .child(strip_meta_block(s, t));
     let controls = if wide {
-        let vol_w = if w >= 480.0 { 56.0 } else { 44.0 };
+        let vol_w = if card_w >= 480.0 { 56.0 } else { 44.0 };
         row()
             .key("mini-strip-controls")
             .gap(10.0)
@@ -408,7 +420,7 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
             .items_end()
             .justify_center()
             .child(
-                strip_utility_cluster(s, w < 320.0, t)
+                strip_utility_cluster(s, card_w < 320.0, t)
                     .group_opacity(utility_rest, 1.0)
                     .motion(theme::SNAP),
             )
@@ -422,6 +434,41 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .center_y()
         .child(identity)
         .child(controls);
+
+    if tiled {
+        let card = glass(
+            el().key("mini-strip-stage")
+                .w(card_w)
+                .h(strip_h)
+                .clip_rounded(14.0)
+                .hover_group()
+                .child(main_row)
+                .child(strip_edge_scrubber(s, t)),
+            14.0,
+            Tint::Bar,
+            t,
+        );
+        return el()
+            .key("mini-strip")
+            .w_full()
+            .h_full()
+            .clip_rounded(0.0)
+            .fill(t.bg)
+            .child(
+                full_bleed_artwork(s, w, h, t)
+                    .blur(if t.glass.solid { 0.0 } else { 44.0 })
+                    .opacity(if t.glass.solid { 0.0 } else { 0.42 })
+                    .a11y_hidden(),
+            )
+            .child(
+                pin_fill(el().key("mini-strip-backdrop-scrim"))
+                    .fill(t.bg.alpha(if t.glass.solid { 1.0 } else { 0.72 }))
+                    .a11y_hidden(),
+            )
+            .child(pin_fill(el().key("mini-drag")).window_drag())
+            .child(pin_fill(el().center().px(16.0)).child(card));
+    }
+
     let stage = el()
         .key("mini-strip-stage")
         .w_full()
@@ -697,5 +744,64 @@ mod tests {
         assert_eq!(st.target_size(), STRIP_DRAWER_SIZE);
         st.panel = Panel::None;
         assert_eq!(st.target_size(), STRIP_SIZE);
+    }
+
+    #[test]
+    fn strip_mode_docks_scrubber_directly_under_bar_on_tall_tiled_windows() {
+        use crate::app::{Lyra, Saved};
+        use crate::backend::Backend;
+        use lyra_core::Track;
+        use rune::{Env, Runtime};
+
+        let make_app = || {
+            let mut s = Lyra::new(Backend::mock(), Saved::default());
+            s.sync = true;
+            s.mini.active = true;
+            s.mini.style = MiniStyle::Strip;
+            s.mini.panel = Panel::None;
+            s.now = Some(Track {
+                id: "t1".into(),
+                title: "Midnight City".into(),
+                artist: "M83".into(),
+                album: "Hurry Up, We're Dreaming".into(),
+                ..Default::default()
+            });
+            s
+        };
+
+        // Tall tiling WM window (540x600): compact strip card is centered and scrubber sits
+        // directly beneath the bar (<= 84px from bar top), NOT 500px lower at window bottom.
+        let mut tall = Runtime::new(make_app(), crate::ui::view, (540.0, 600.0), Env::default());
+        tall.frame(0.0);
+        tall.frame(0.2);
+        let stage = tall.presented("mini-strip-stage").expect("strip stage").0;
+        let row_r = tall.presented("mini-strip-row").expect("strip row").0;
+        let scrub = tall
+            .presented("mini-strip-progress")
+            .expect("strip scrubber")
+            .0;
+        assert!(
+            stage[3] <= 84.0,
+            "tiled strip card height should stay compact, got {stage:?}"
+        );
+        let span = (scrub[1] + scrub[3]) - row_r[1];
+        assert!(
+            (72.0..=84.0).contains(&span),
+            "scrubber must dock directly beneath strip bar (span={span:.1}, row={row_r:?}, scrub={scrub:?})"
+        );
+        assert!(
+            stage[1] > 200.0 && stage[1] + stage[3] < 400.0,
+            "tiled strip card should center vertically in 600px window: {stage:?}"
+        );
+
+        // Normal floating strip window (540x76): fills edge-to-edge cleanly.
+        let mut float = Runtime::new(make_app(), crate::ui::view, (540.0, 76.0), Env::default());
+        float.frame(0.0);
+        float.frame(0.2);
+        let float_stage = float.presented("mini-strip-stage").unwrap().0;
+        let float_scrub = float.presented("mini-strip-progress").unwrap().0;
+        assert!((float_stage[0]).abs() < 0.5 && (float_stage[2] - 540.0).abs() < 0.5);
+        assert!((float_stage[3] - 76.0).abs() < 0.5);
+        assert!(((float_scrub[1] + float_scrub[3]) - 76.0).abs() < 0.5);
     }
 }

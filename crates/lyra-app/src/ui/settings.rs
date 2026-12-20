@@ -4,7 +4,7 @@ use lyra_core::{QualityPref, SpatialMode};
 use rune::{Color, El, Shadow, col, el, row, secret_input, text_input};
 
 use super::pages::page_header;
-use crate::app::{AccountUi, Appearance, DrmUi, Load, Lyra, SidebarLogo, UpdateUi};
+use crate::app::{AccountUi, Appearance, DrmUi, Load, Lyra, PlaybarStyle, SidebarLogo, UpdateUi};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, accent_btn, flex_col, rise, secondary_btn};
@@ -34,28 +34,47 @@ pub(super) fn settings_card(key: &str, t: Theme) -> El {
 }
 
 pub(super) fn page(s: &Lyra, w: f32, t: Theme) -> El {
+    let inner_w = w.min(780.0);
     col()
-        .key("settings")
+        .key("settings-frame")
         .w_full()
-        .max_w(740.0)
-        .gap(16.0)
-        .pb(24.0)
-        .child(page_header("Settings", None, t))
-        .child(rise(account_card(s, w, t), 0))
-        .child(settings_card("listening-history", t).child(toggle_row(
-            "listening-history-switch",
-            "Use listening history",
-            "Update Recently Played and recommendations in Apple Music with what you play in Lyra.",
-            s.listening_history,
-            t,
-            Lyra::toggle_listening_history,
-        )))
-        .child(rise(quality_card(s, t), 1))
-        .child(rise(super::sound::playback_card(s, t), 2))
-        .child(rise(appearance_card(s, t), 3))
-        .child(rise(desktop_card(s, t), 4))
-        .child(rise(super::scrobble::card(s, w, t), 5))
-        .child(rise(update_card(s, t), 6))
+        .items_center()
+        .child(
+            col()
+                .key("settings")
+                .w_full()
+                .max_w(780.0)
+                .gap(16.0)
+                .pb(24.0)
+                .child(page_header("Settings", None, t))
+                .child(rise(account_card(s, inner_w, t), 0))
+                .child(
+                    settings_card("listening-history", t)
+                        .child(toggle_row(
+                            "listening-history-switch",
+                            "Use listening history",
+                            "Update Recently Played and recommendations in Apple Music with what you play in Lyra.",
+                            s.listening_history,
+                            t,
+                            Lyra::toggle_listening_history,
+                        ))
+                        .child(kit::divider_subtle(t))
+                        .child(toggle_row(
+                            "offline-mode-switch",
+                            "Offline Mode",
+                            "Play exclusively from downloads without network requests and preserve cached FairPlay keys.",
+                            s.offline_mode,
+                            t,
+                            Lyra::toggle_offline_mode,
+                        )),
+                )
+                .child(rise(quality_card(s, t), 1))
+                .child(rise(super::sound::playback_card(s, t), 2))
+                .child(rise(appearance_card(s, t), 3))
+                .child(rise(desktop_card(s, t), 4))
+                .child(rise(super::scrobble::card(s, inner_w, t), 5))
+                .child(rise(update_card(s, t), 6)),
+        )
 }
 
 fn card_sections(
@@ -260,6 +279,70 @@ fn segmented_choice<T: Copy + Eq + Send + Sync + 'static>(
                     select(s, a, tx);
                     s.save_soon();
                 })
+                .child(kit::label(
+                    lbl,
+                    if on {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    if on { t.text } else { t.text2 },
+                )),
+        );
+    }
+    el().key(format!("{key}-segmented"))
+        .role("segmented")
+        .size(width, seg_h)
+        .padding(pad)
+        .radius(8.0)
+        .fill(t.surface_alt)
+        .border(1.0, t.sep)
+        .motion(theme::SNAP)
+        .child(
+            el().key(format!("{key}-indicator"))
+                .size(each, seg_h - pad * 2.0)
+                .absolute(pad + idx as f32 * each, pad)
+                .radius(6.0)
+                .fill(if t.dark {
+                    Color::srgb(0x3A3A3D)
+                } else {
+                    Color::WHITE
+                })
+                .shadow(0.5, 2.0, t.shadow_soft)
+                .motion(theme::SNAP)
+                .a11y_hidden(),
+        )
+        .child(segs)
+}
+
+fn segmented_two<T: Copy + Eq + Send + Sync + 'static>(
+    key: &str,
+    value: T,
+    options: [(T, &'static str, &'static str); 2],
+    width: f32,
+    t: Theme,
+    select: fn(&mut Lyra, T),
+) -> El {
+    let (seg_h, pad) = (32.0, 2.0);
+    let each = (width - pad * 2.0) / 2.0;
+    let idx = options
+        .iter()
+        .position(|(a, _, _)| *a == value)
+        .unwrap_or(0);
+    let mut segs = row().key(format!("{key}-segs"));
+    for (i, (a, suffix, lbl)) in options.into_iter().enumerate() {
+        let on = i == idx;
+        segs = segs.child(
+            el().key(format!("{key}-{suffix}"))
+                .size(each, seg_h - pad * 2.0)
+                .center()
+                .radius(6.0)
+                .hover(if on { Color::TRANSPARENT } else { t.hover })
+                .role("segment")
+                .label(lbl)
+                .checked(on)
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| select(s, a))
                 .child(kit::label(
                     lbl,
                     if on {
@@ -609,21 +692,35 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         Lyra::select_appearance,
     )
     .opacity(if active_custom.is_some() { 0.65 } else { 1.0 });
+    let theme_note = match active_custom {
+        Some(p) => kit::label_trunc(
+            format!(
+                "Using {} palette · select System, Light, or Dark to reset.",
+                p.name
+            ),
+            theme::SMALL,
+            t.text3,
+        )
+        .key("theme-custom-note"),
+        None => kit::label_trunc("Follows your desktop colour scheme.", theme::SMALL, t.text3)
+            .key("theme-default-note"),
+    };
     let theme_row = col()
         .w_full()
         .gap(4.0)
         .child(setting_row("Theme", segmented, t))
-        .child_opt(active_custom.map(|p| {
-            kit::label_wrap(
-                format!(
-                    "Using {} palette · choose System, Light, or Dark to return to default.",
-                    p.name
-                ),
-                theme::SMALL,
-                t.text3,
-            )
-            .key("theme-custom-note")
-        }));
+        .child(el().w_full().h(18.0).center_y().child(theme_note));
+    let playbar_style = segmented_two(
+        "playbar-style",
+        s.playbar_style,
+        [
+            (PlaybarStyle::Floating, "Floating", "Floating"),
+            (PlaybarStyle::MacOs, "MacOs", "Apple Music"),
+        ],
+        210.0,
+        t,
+        Lyra::set_playbar_style,
+    );
     let logos = segmented_choice(
         "sidebar-logo",
         s.sidebar_logo,
@@ -644,6 +741,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             theme_row,
             theme_palette_section(s, t),
             accent_color_section(s, t),
+            setting_row("Playback bar", playbar_style, t),
             setting_row("Sidebar logo", logos, t),
             toggle_row(
                 "rm-switch",
@@ -1186,7 +1284,7 @@ mod tests {
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
-        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2200.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2500.0), Env::default());
         rt.frame(0.0);
         rt.frame(0.5);
         assert!(!rt.state.discord_presence);
@@ -1203,7 +1301,7 @@ mod tests {
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
-        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 1800.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2200.0), Env::default());
         rt.frame(0.0);
         rt.frame(0.5);
         let (_, before) = rt.find("sidebar-search-box").unwrap();
@@ -1313,5 +1411,82 @@ mod tests {
         narrow_rt.frame(0.5);
         assert!(narrow_rt.find("theme-palette-catppuccin-mocha").is_some());
         assert!(narrow_rt.find("accent-hex-apply").is_some());
+    }
+
+    #[test]
+    fn playbar_style_toggle_switches_live_and_theme_chips_never_shift_vertically() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 2200.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        // Regression test for Bug 6: clicking custom theme chips must NEVER shift the chip grid vertically.
+        let grid_y = |rt: &Runtime<Lyra>| rt.presented("theme-palette-grid").unwrap().0[1];
+        let initial_y = grid_y(&rt);
+        for target in [
+            "theme-palette-nord",
+            "theme-palette-catppuccin-latte",
+            "theme-palette-catppuccin-mocha",
+            "theme-palette-default",
+            "theme-Dark",
+        ] {
+            rt.click(target);
+            rt.frame(0.3);
+            let now_y = grid_y(&rt);
+            assert!(
+                (now_y - initial_y).abs() < 0.5,
+                "theme-palette-grid shifted after clicking {target}: initial y={initial_y}, now y={now_y}"
+            );
+        }
+
+        // Switching PlaybarStyle in Settings updates the rendered playbar live.
+        assert_eq!(rt.state.playbar_style, PlaybarStyle::Floating);
+        let floating_rect = rt.presented("player").unwrap().0;
+        assert!((floating_rect[3] - crate::ui::BAR_H).abs() < 0.5);
+
+        rt.click("playbar-style-MacOs");
+        rt.frame(0.3);
+        assert_eq!(rt.state.playbar_style, PlaybarStyle::MacOs);
+        let macos_rect = rt.presented("player").unwrap().0;
+        assert!((macos_rect[3] - 56.0).abs() < 0.5);
+        assert!(((macos_rect[1] + macos_rect[3]) - 2200.0).abs() < 0.5);
+
+        rt.click("playbar-style-Floating");
+        rt.frame(0.3);
+        assert_eq!(rt.state.playbar_style, PlaybarStyle::Floating);
+        let back_rect = rt.presented("player").unwrap().0;
+        assert!((back_rect[3] - crate::ui::BAR_H).abs() < 0.5);
+    }
+
+    #[test]
+    fn offline_mode_toggle_works_and_wide_settings_column_is_centered() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (2048.0, 1280.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        let frame = rt.presented("settings-frame").unwrap().0;
+        let col_rect = rt.presented("settings").unwrap().0;
+        assert!((col_rect[2] - 780.0).abs() < 0.5);
+        let left_margin = col_rect[0] - frame[0];
+        let right_margin = (frame[0] + frame[2]) - (col_rect[0] + col_rect[2]);
+        assert!(
+            (left_margin - right_margin).abs() < 1.5,
+            "settings column should be centered on wide windows: left={left_margin}, right={right_margin}"
+        );
+
+        assert!(!rt.state.offline_mode);
+        rt.click("offline-mode-switch");
+        rt.frame(0.2);
+        assert!(rt.state.offline_mode);
+        rt.click("offline-mode-switch");
+        rt.frame(0.2);
+        assert!(!rt.state.offline_mode);
     }
 }

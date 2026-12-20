@@ -52,6 +52,14 @@ pub enum SidebarLogo {
     None,
 }
 
+/// Bottom playback bar visual style.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PlaybarStyle {
+    #[default]
+    Floating,
+    MacOs,
+}
+
 /// Theme preference (`System` follows the OS appearance; default is `Dark`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Appearance {
@@ -107,6 +115,9 @@ pub struct Saved {
     pub custom_theme: Option<String>,
     pub accent: crate::theme::Accent,
     pub sidebar_logo: SidebarLogo,
+    /// Bottom playback bar style: floating Liquid Glass capsule or docked Apple Music macOS bar.
+    #[serde(default)]
+    pub playbar_style: PlaybarStyle,
     /// Window frame: position (x, y) and content size (w, h) in physical pixels, maximized.
     pub window: Option<(i32, i32, u32, u32, bool)>,
     /// Pinned playlist ids, in pin-section order. Missing ids are ignored until they load.
@@ -165,6 +176,7 @@ impl Default for Saved {
             custom_theme: None,
             accent: Default::default(),
             sidebar_logo: SidebarLogo::default(),
+            playbar_style: PlaybarStyle::default(),
             window: None,
             pinned_playlists: Vec::new(),
             playlist_order: Vec::new(),
@@ -215,6 +227,7 @@ impl Lyra {
             custom_theme: self.custom_theme.clone(),
             accent: self.accent,
             sidebar_logo: self.sidebar_logo,
+            playbar_style: self.playbar_style,
             window: self.window,
             pinned_playlists: self.pinned_playlists.clone(),
             playlist_order: self.playlist_order.clone(),
@@ -327,6 +340,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         custom_theme: field!(custom_theme).filter(|id| !id.trim().is_empty()),
         accent: field!(accent),
         sidebar_logo: json_field(value, "sidebar_logo", default_logo),
+        playbar_style: field!(playbar_style),
         window: field!(window),
         pinned_playlists: field!(pinned_playlists),
         playlist_order: field!(playlist_order),
@@ -711,5 +725,31 @@ mod tests {
         assert_eq!(back.library_sort, stored.library_sort);
         let from_val = saved_from_value(&serde_json::to_value(&stored).unwrap());
         assert_eq!(from_val.library_sort, stored.library_sort);
+    }
+
+    #[test]
+    fn playbar_style_defaults_to_floating_and_round_trips() {
+        assert_eq!(
+            saved_from_value(&serde_json::json!({})).playbar_style,
+            PlaybarStyle::Floating
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"playbar_style": "unknown"})).playbar_style,
+            PlaybarStyle::Floating
+        );
+        let bare: Saved = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.playbar_style, PlaybarStyle::Floating);
+
+        for playbar_style in [PlaybarStyle::Floating, PlaybarStyle::MacOs] {
+            let saved = Saved {
+                playbar_style,
+                ..Saved::default()
+            };
+            let json = serde_json::to_string(&saved).unwrap();
+            let back: Saved = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.playbar_style, playbar_style);
+            let from_val = saved_from_value(&serde_json::to_value(&saved).unwrap());
+            assert_eq!(from_val.playbar_style, playbar_style);
+        }
     }
 }

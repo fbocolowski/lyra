@@ -32,6 +32,7 @@ impl Lyra {
     /// The field changed: instant local suggestions immediately, async catalog suggestions
     /// (debounced), and full results (debounced longer).
     pub fn on_query_changed(&mut self) {
+        self.suggestions_dismissed = false;
         let q = self.query.text.trim().to_string();
         if q.is_empty() {
             self.suggestions = SearchSuggestions::default();
@@ -71,7 +72,10 @@ impl Lyra {
         }
         if immediate {
             self.note_search(&q);
+            self.suggest.cancel();
             self.suggestions = SearchSuggestions::default();
+            self.suggestions_dismissed = true;
+            self.search_focused = false;
         }
         if matches!(self.results, Load::Idle) || immediate {
             self.results = Load::Loading;
@@ -149,11 +153,25 @@ impl Lyra {
         true
     }
 
+    /// Clears the search field and pending search work without changing the current page.
+    pub fn clear_search_query(&mut self) {
+        self.query = TextEdit::new("");
+        self.suggestions = SearchSuggestions::default();
+        self.results = Load::Idle;
+        self.results_for.clear();
+        self.suggest.cancel();
+        self.searcher.cancel();
+        self.search_focused = false;
+        self.suggestions_dismissed = true;
+    }
+
     /// Open or play a top-result row from the suggestion dropdown.
     pub fn open_suggestion(&mut self, item: &Item) {
         let q = self.query.text.trim().to_string();
         self.note_search(&q);
+        self.suggest.cancel();
         self.suggestions = SearchSuggestions::default();
+        self.suggestions_dismissed = true;
         self.search_focused = false;
         let matched = format!("art:suggest:{}", item.id());
         self.open_item(item, matched);
@@ -167,6 +185,9 @@ impl Lyra {
     }
 
     fn accept_remote_suggestions(&mut self, q: &str, remote: SearchSuggestions) -> bool {
+        if self.suggestions_dismissed {
+            return false;
+        }
         let local = self.local_search_suggestions(q);
         let blended = blend_suggestions(q, &local, Some(&remote), &self.recent_searches);
         if blended == self.suggestions {
@@ -440,5 +461,66 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.state.recent_searches.is_empty());
         assert!(rt.find("recent-suggestions").is_none());
+    }
+
+    #[test]
+    fn submitting_search_dismisses_floating_suggestions_without_shifting_results() {
+        use rune::{Env, Runtime};
+
+        let mut app = player();
+        app.boot();
+        app.go(Page::Search);
+        app.query = TextEdit::new("neon");
+        app.search_focused = true;
+        app.on_query_changed();
+        // Inject an exact-match suggestion term alongside a distinct one to verify deduplication.
+        app.suggestions.terms.insert(0, "neon".into());
+        app.suggestions.terms.push("Neon Arcade Live".into());
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert!(
+            rt.find("suggestions").is_some(),
+            "focused typing should show floating suggestions overlay"
+        );
+        assert!(
+            !rt.elements().iter().any(|e| {
+                e.key.as_deref().is_some_and(|k| k.starts_with("sug-term-"))
+                    && e.label.as_deref() == Some("neon")
+            }),
+            "exact query term must not be echoed redundantly in suggestions"
+        );
+        let results_y_open = rt.presented("top-results").expect("search results").0[1];
+
+        // Pressing Enter submits immediately, dismisses suggestions, and keeps results y-position stable.
+        rt.update(|s, _| s.search_now(true));
+        rt.frame(0.1);
+        assert!(rt.state.suggestions_dismissed);
+        assert!(!rt.state.search_focused);
+        assert!(rt.find("suggestions").is_none());
+        let results_y_closed = rt
+            .presented("top-results")
+            .expect("search results after submit")
+            .0[1];
+        assert!(
+            (results_y_open - results_y_closed).abs() < 0.5,
+            "floating suggestions overlay must never shift search results: open={results_y_open}, closed={results_y_closed}"
+        );
+
+        // Late remote suggestions arriving after submit are ignored.
+        let late = SearchSuggestions {
+            terms: vec!["Neon Late".into()],
+            top: Vec::new(),
+        };
+        assert!(!rt.state.accept_remote_suggestions("neon", late));
+        assert!(rt.find("suggestions").is_none());
+
+        // Quick Play button on Top result card starts playback.
+        assert!(rt.find("top-card-play").is_some());
+        rt.click("top-card-play");
+        rt.frame(0.1);
+        assert!(rt.state.now.is_some());
     }
 }

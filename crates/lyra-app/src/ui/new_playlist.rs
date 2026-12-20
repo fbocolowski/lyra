@@ -5,6 +5,7 @@ use lyra_core::Track;
 use rune::{Color, El, Tx, col, el, row, text, text_input};
 
 use crate::app::Lyra;
+use crate::icons;
 use crate::theme::{self, Theme};
 
 use super::kit::{self, ChildOpt};
@@ -21,36 +22,74 @@ pub struct NewPlaylistEditor {
 pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, t: Theme) -> El {
     let blank = editor.name.text.trim().is_empty();
     let count = editor.tracks.len();
+    let field_fill = if t.dark {
+        Color::WHITE.alpha(0.06)
+    } else {
+        Color::BLACK.alpha(0.04)
+    };
     let field = |key: &str,
                  label: &str,
                  edit: &rune::TextEdit,
                  single: bool,
                  h: f32,
                  f: fn(&mut Lyra) -> &mut rune::TextEdit| {
-        let mut input = text_input(edit, theme::BODY)
-            .key(key)
-            .label(label)
-            .w_full()
-            .h(h)
-            .placeholder(label, t.text3)
-            .color(t.text)
-            .on_edit(f)
-            .on_submit(|s: &mut Lyra, _: &mut Tx| s.submit_new_playlist());
         if single {
-            input = input.single_line();
+            let input = text_input(edit, theme::BODY)
+                .key(key)
+                .label(label)
+                .grow(1.0)
+                .shrink()
+                .single_line()
+                .placeholder(label, t.text3)
+                .color(t.text)
+                .on_edit(f)
+                .on_submit(|s: &mut Lyra, _: &mut Tx| s.submit_new_playlist());
+            row()
+                .key(format!("{key}-box"))
+                .w_full()
+                .h(h)
+                .px(12.0)
+                .center_y()
+                .radius(10.0)
+                .fill(field_fill)
+                .border(t.hair, t.sep_subtle)
+                .child(input)
+        } else {
+            let input = text_input(edit, theme::BODY)
+                .key(key)
+                .label(label)
+                .w_full()
+                .h(h)
+                .placeholder(label, t.text3)
+                .color(t.text)
+                .on_edit(f)
+                .on_submit(|s: &mut Lyra, _: &mut Tx| s.submit_new_playlist());
+            el().key(format!("{key}-box"))
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(10.0)
+                .fill(field_fill)
+                .border(t.hair, t.sep_subtle)
+                .child(input)
         }
-        el().key(format!("{key}-box"))
-            .w_full()
-            .px(12.0)
-            .py(if single { 0.0 } else { 8.0 })
-            .radius(10.0)
-            .fill(if t.dark {
-                Color::WHITE.alpha(0.06)
-            } else {
-                Color::BLACK.alpha(0.04)
-            })
-            .child(input)
     };
+    let header = row()
+        .key("new-playlist-header")
+        .w_full()
+        .center_y()
+        .child(text("New Playlist").font(theme::H3).color(t.text).grow(1.0))
+        .child(
+            kit::icon_btn(
+                "new-playlist-close",
+                &icons::CLOSE,
+                13.5,
+                t.text2,
+                "Close",
+                t,
+            )
+            .on_press(|s: &mut Lyra| s.cancel_new_playlist()),
+        );
     let create = if blank {
         kit::secondary_btn("new-playlist-create", None, "Create", t)
             .h(32.0)
@@ -67,7 +106,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, t: Theme) -> El {
         .px(22.0)
         .py(20.0)
         .gap(14.0)
-        .child(text("New Playlist").font(theme::H3).color(t.text))
+        .child(header)
         .child_opt((count > 0).then(|| {
             let songs = if count == 1 { "song" } else { "songs" };
             text(format!("{count} {songs}"))

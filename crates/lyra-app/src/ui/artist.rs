@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use lyra_core::{Album, Artist, Track};
 use rune::tok::TextStyle;
-use rune::{Color, El, ScrollSpec, col, el, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, col, el, row, text};
 
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
@@ -51,7 +51,7 @@ pub(crate) fn visible_sections(artist: &Artist) -> Vec<&'static str> {
     if !artist.similar_artists.is_empty() {
         sections.push("Similar Artists");
     }
-    if artist.bio.is_some() || !about_facts(artist).is_empty() {
+    if about_text(&artist.bio).is_some() || !about_facts(artist).is_empty() {
         sections.push("About");
     }
     sections
@@ -61,7 +61,7 @@ pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, w: f32, t: Theme) ->
     let body = match s.artists.get(id) {
         Some(Load::Ready(artist)) => ready(s, artist, pad, w, t),
         Some(Load::Failed(err)) => failed("artist-failed", err, t).pt(TOP),
-        _ => loading(w, t).pt(TOP),
+        _ => loading(pad, w, t).pt(TOP),
     };
     col()
         .key("scroll")
@@ -171,7 +171,7 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, w: f32, t: Theme) -> El {
         );
     }
     let facts = about_facts(artist);
-    if artist.bio.is_some() || !facts.is_empty() {
+    if about_text(&artist.bio).is_some() || !facts.is_empty() {
         push(&mut sections, about(artist, &facts, t));
     }
 
@@ -201,14 +201,75 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, w: f32, t: Theme) ->
                 (0.0, Color::BLACK.alpha(0.18)),
                 (0.38, Color::BLACK.alpha(0.0)),
                 (0.62, Color::BLACK.alpha(0.28)),
-                (1.0, Color::BLACK.alpha(0.74)),
+                (1.0, Color::BLACK.alpha(0.72)),
             ],
+        );
+    let feather = el()
+        .key("artist-hero-feather")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(if t.dark { 130.0 } else { 44.0 })
+        .a11y_hidden()
+        .linear_gradient(
+            std::f32::consts::PI,
+            if t.dark {
+                [
+                    (0.0, t.bg.alpha(0.0)),
+                    (0.35, t.bg.alpha(0.22)),
+                    (0.68, t.bg.alpha(0.62)),
+                    (0.88, t.bg.alpha(0.90)),
+                    (1.0, t.bg),
+                ]
+            } else {
+                [
+                    (0.0, t.bg.alpha(0.0)),
+                    (0.30, t.bg.alpha(0.14)),
+                    (0.62, t.bg.alpha(0.46)),
+                    (0.86, t.bg.alpha(0.82)),
+                    (1.0, t.bg),
+                ]
+            },
         );
     let artist_id: Rc<str> = Rc::from(artist.id.as_str());
     let more_id = Rc::clone(&artist_id);
-    let mut caption = col()
+    let more_btn = kit::icon_btn("artist-more", &icons::MORE, 16.0, Color::WHITE, "More", t)
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .cursor(Cursor::Pointer)
+        .hover(Color::WHITE.alpha(0.14))
+        .press(Color::WHITE.alpha(0.22))
+        .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
+            crate::ui::menu::open(
+                s,
+                tx,
+                crate::ui::menu::MenuTarget::Artist(more_id.to_string()),
+                "artist-more".into(),
+            );
+        });
+    let mut actions = row()
+        .key("artist-actions")
+        .w_full()
+        .flex_wrap()
+        .gap(10.0)
+        .pt(8.0)
+        .center_y();
+    if !artist.top_songs.is_empty() {
+        let play_id = Rc::clone(&artist_id);
+        let shuffle_id = artist_id;
+        actions = actions
+            .child(
+                accent_btn("artist-play", Some(&icons::PLAY), "Play", t).on_press(
+                    move |s: &mut Lyra| s.play_artist_top_songs(&play_id, false, Start::Play),
+                ),
+            )
+            .child(shuffle_btn(t).on_press(move |s: &mut Lyra| {
+                s.play_artist_top_songs(&shuffle_id, false, Start::Shuffle)
+            }));
+    }
+    actions = actions.child(more_btn);
+
+    let caption = col()
         .key("artist-caption")
-        .pin(Some(pad), None, Some(pad), Some(22.0))
+        .pin(Some(pad), None, Some(pad), Some(30.0))
         .gap(6.0)
         .child(
             text(artist.name.as_str())
@@ -223,44 +284,15 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, w: f32, t: Theme) ->
             theme::BODY,
             Color::WHITE.alpha(0.82),
         ))
-        .child(
-            kit::icon_btn("artist-more", &icons::MORE, 16.0, Color::WHITE, "More", t).on_press(
-                move |s: &mut Lyra, tx: &mut rune::Tx| {
-                    crate::ui::menu::open(
-                        s,
-                        tx,
-                        crate::ui::menu::MenuTarget::Artist(more_id.to_string()),
-                        "artist-more".into(),
-                    );
-                },
-            ),
-        );
-    if !artist.top_songs.is_empty() {
-        let play_id = Rc::clone(&artist_id);
-        let shuffle_id = artist_id;
-        caption = caption.child(
-            row()
-                .key("artist-actions")
-                .w_full()
-                .flex_wrap()
-                .gap(10.0)
-                .pt(8.0)
-                .child(
-                    accent_btn("artist-play", Some(&icons::PLAY), "Play", t).on_press(
-                        move |s: &mut Lyra| s.play_artist_top_songs(&play_id, false, Start::Play),
-                    ),
-                )
-                .child(shuffle_btn(t).on_press(move |s: &mut Lyra| {
-                    s.play_artist_top_songs(&shuffle_id, false, Start::Shuffle)
-                })),
-        );
-    }
+        .child(actions);
+
     el().key("artist-hero")
         .w_full()
         .h(banner_h)
         .clip_rounded(0.0)
         .child(image)
         .child(scrim)
+        .child(feather)
         .child(caption)
 }
 
@@ -390,43 +422,56 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
                 .matched(mid)
                 .matched_motion(theme::FLIGHT),
         );
+    let heading = section_title("Latest Release", t).w_full().truncate();
     if vertical {
         col()
             .key("latest-release")
             .w(side)
-            .gap(8.0)
-            .role("button")
-            .label(album.title.as_str())
-            .focusable(true)
-            .on_press(open)
-            .child(kit::label("Latest Release", theme::TINY, t.text3))
-            .child(art)
-            .child(kit::card_meta(&album.title, &meta, side, t.text2, t))
-    } else {
-        row()
-            .key("latest-release")
-            .w_full()
-            .gap(14.0)
-            .center_y()
-            .role("button")
-            .label(album.title.as_str())
-            .focusable(true)
-            .on_press(open)
-            .child(art)
+            .gap(10.0)
+            .child(heading)
             .child(
                 col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(kit::label("Latest Release", theme::TINY, t.text3))
-                    .child(kit::label_trunc(album.title.as_str(), theme::H3, t.text))
-                    .child(kit::label_trunc(meta, theme::SMALL, t.text2))
-                    .child(kit::label_trunc(
-                        album.artist.as_str(),
-                        theme::SMALL,
-                        t.text3,
-                    )),
+                    .w(side)
+                    .gap(8.0)
+                    .role("button")
+                    .label(album.title.as_str())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .on_press(open)
+                    .child(art)
+                    .child(kit::card_meta(&album.title, &meta, side, t.text2, t)),
+            )
+    } else {
+        col()
+            .key("latest-release")
+            .w_full()
+            .gap(10.0)
+            .child(heading)
+            .child(
+                row()
+                    .w_full()
+                    .gap(14.0)
+                    .center_y()
+                    .role("button")
+                    .label(album.title.as_str())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .on_press(open)
+                    .child(art)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(kit::label_trunc(album.title.as_str(), theme::H3, t.text))
+                            .child(kit::label_trunc(meta, theme::SMALL, t.text2))
+                            .child(kit::label_trunc(
+                                album.artist.as_str(),
+                                theme::SMALL,
+                                t.text3,
+                            )),
+                    ),
             )
     }
 }
@@ -527,14 +572,8 @@ fn about(artist: &Artist, facts: &[(&'static str, String)], t: Theme) -> El {
         }
         card = card.child(list);
     }
-    if let Some(bio) = &artist.bio {
-        card = card.child(
-            text(bio.as_str())
-                .font(theme::BODY)
-                .color(t.text2)
-                .w_full()
-                .wrap(),
-        );
+    if let Some(bio) = about_text(&artist.bio) {
+        card = card.child(text(bio).font(theme::BODY).color(t.text2).w_full().wrap());
     }
     card
 }
@@ -580,14 +619,124 @@ fn genre_line(artist: &Artist) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
-fn loading(w: f32, t: Theme) -> El {
+fn loading(pad: f32, w: f32, t: Theme) -> El {
     let h = if w < 700.0 { 240.0 } else { 320.0 };
+    let column_w = w + pad * 2.0;
+
+    let mut song_rows = col().key("sk-songs").w_full().gap(8.0);
+    for (i, (tw, sw)) in [
+        (220.0_f32, 140.0_f32),
+        (180.0, 120.0),
+        (240.0, 150.0),
+        (195.0, 110.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let max_bar = (w - 64.0).max(80.0);
+        song_rows = song_rows.child(
+            row()
+                .key(format!("sk-song-{i}"))
+                .w_full()
+                .h(46.0)
+                .px(8.0)
+                .gap(12.0)
+                .center_y()
+                .child(kit::skeleton(
+                    &format!("sk-song-art-{i}"),
+                    34.0,
+                    34.0,
+                    6.0,
+                    t,
+                ))
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(kit::skeleton(
+                            &format!("sk-song-t-{i}"),
+                            tw.min(max_bar),
+                            13.0,
+                            5.0,
+                            t,
+                        ))
+                        .child(kit::skeleton(
+                            &format!("sk-song-s-{i}"),
+                            sw.min(max_bar),
+                            10.0,
+                            4.0,
+                            t,
+                        )),
+                ),
+        );
+    }
+
+    let gap = 16.0;
+    let count = if w < 460.0 {
+        2
+    } else if w < 720.0 {
+        3
+    } else {
+        4
+    };
+    let card_side = ((w - gap * (count as f32 - 1.0)) / count as f32)
+        .floor()
+        .clamp(110.0, 168.0);
+    let mut album_cards = row().key("sk-albums").w_full().gap(gap);
+    for i in 0..count {
+        album_cards = album_cards.child(
+            col()
+                .key(format!("sk-alb-{i}"))
+                .w(card_side)
+                .gap(8.0)
+                .child(kit::skeleton(
+                    &format!("sk-alb-art-{i}"),
+                    card_side,
+                    card_side,
+                    8.0,
+                    t,
+                ))
+                .child(kit::skeleton(
+                    &format!("sk-alb-t-{i}"),
+                    (card_side * 0.78).max(60.0),
+                    13.0,
+                    4.0,
+                    t,
+                ))
+                .child(kit::skeleton(
+                    &format!("sk-alb-s-{i}"),
+                    (card_side * 0.52).max(48.0),
+                    10.0,
+                    4.0,
+                    t,
+                )),
+        );
+    }
+
     col()
         .key("artist-loading")
         .w_full()
-        .gap(22.0)
-        .child(kit::skeleton("sk-hero", w, h, 0.0, t))
-        .child(kit::skeleton("sk-line", 220.0, 18.0, 5.0, t))
+        .gap(26.0)
+        .child(kit::skeleton("sk-hero", column_w, h, 0.0, t))
+        .child(
+            col()
+                .w_full()
+                .px(pad)
+                .gap(28.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(kit::skeleton("sk-songs-hd", 140.0, 22.0, 6.0, t))
+                        .child(song_rows),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(kit::skeleton("sk-albums-hd", 120.0, 22.0, 6.0, t))
+                        .child(album_cards),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -681,6 +830,35 @@ mod tests {
                 "Similar Artists",
                 "About",
             ]
+        );
+    }
+
+    #[test]
+    fn artist_hero_places_more_button_inline_with_play_and_shuffle_and_feathers_banner() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Artist("artist-2".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert!(rt.find("artist-hero-feather").is_some());
+        let play_rect = rt.presented("artist-play").expect("artist-play").0;
+        let shuffle_rect = rt.presented("artist-shuffle").expect("artist-shuffle").0;
+        let more_rect = rt.presented("artist-more").expect("artist-more").0;
+        assert!(
+            (play_rect[1] - more_rect[1]).abs() < 1.0,
+            "artist-more must sit inline beside Play/Shuffle, not on its own line: play={play_rect:?}, more={more_rect:?}"
+        );
+        assert!(
+            more_rect[0] > shuffle_rect[0] + shuffle_rect[2],
+            "artist-more should sit to the right of Shuffle: shuffle={shuffle_rect:?}, more={more_rect:?}"
         );
     }
 }

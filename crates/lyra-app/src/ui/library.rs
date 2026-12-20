@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use lyra_core::Track;
-use rune::{Color, Cursor, El, GrowthSpec, TextEdit, VirtualFill, col, el, row, text};
+use rune::{Align, Color, Cursor, El, GrowthSpec, Side, TextEdit, VirtualFill, col, el, row, text};
 
 use crate::app::{LibTab, Load, Lyra, Page};
 use crate::icons;
@@ -59,14 +59,12 @@ const fn choice(
 
 #[allow(clippy::too_many_arguments)]
 fn filtered_page<T>(
-    s: &Lyra,
     tab: LibTab,
     title: &str,
     unit: &str,
     load: &Load<Vec<T>>,
     indices: Option<Arc<[usize]>>,
     filter: El,
-    choices: &[Choice],
     sort_label: &str,
     sort_desc: bool,
     keys: (&str, &str),
@@ -91,7 +89,7 @@ fn filtered_page<T>(
         .gap(kit::TOOLBAR_GAP)
         .items_start()
         .child(filter)
-        .child(sort_menu(s, tab, choices, sort_label, sort_desc, t));
+        .child(sort_menu(tab, sort_label, sort_desc, t));
     shell(title, subtitle.as_deref(), Some(tools), body, t)
 }
 
@@ -105,26 +103,6 @@ fn albums(s: &Lyra, w: f32, t: Theme) -> El {
             &s.album_filter.text,
         )
     });
-    let choices = [
-        choice("sort-album-title", "Title", c == AlbumSort::Title, |s| {
-            s.set_album_sort(AlbumSort::Title)
-        }),
-        choice("sort-album-artist", "Artist", c == AlbumSort::Artist, |s| {
-            s.set_album_sort(AlbumSort::Artist)
-        }),
-        choice(
-            "sort-album-added",
-            "Recently Added",
-            c == AlbumSort::RecentlyAdded,
-            |s| s.set_album_sort(AlbumSort::RecentlyAdded),
-        ),
-        choice(
-            "sort-album-released",
-            "Release Date",
-            c == AlbumSort::ReleaseDate,
-            |s| s.set_album_sort(AlbumSort::ReleaseDate),
-        ),
-    ];
     let filter = filter_field(
         "filter-albums",
         &s.album_filter,
@@ -133,14 +111,12 @@ fn albums(s: &Lyra, w: f32, t: Theme) -> El {
         t,
     );
     filtered_page(
-        s,
         LibTab::Albums,
         "Albums",
         "albums",
         &s.lib_albums,
         indices,
         filter,
-        &choices,
         c.label(),
         s.library_sort.albums_desc,
         ("lib-failed", "lib-loading"),
@@ -177,29 +153,6 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
             .borrow_mut()
             .tracks(all, c, s.library_sort.songs_desc, &s.song_filter.text)
     });
-    let choices = [
-        choice("sort-song-title", "Title", c == SongSort::Title, |s| {
-            s.set_song_sort(SongSort::Title)
-        }),
-        choice("sort-song-artist", "Artist", c == SongSort::Artist, |s| {
-            s.set_song_sort(SongSort::Artist)
-        }),
-        choice("sort-song-album", "Album", c == SongSort::Album, |s| {
-            s.set_song_sort(SongSort::Album)
-        }),
-        choice(
-            "sort-song-duration",
-            "Duration",
-            c == SongSort::Duration,
-            |s| s.set_song_sort(SongSort::Duration),
-        ),
-        choice(
-            "sort-song-added",
-            "Date Added",
-            c == SongSort::DateAdded,
-            |s| s.set_song_sort(SongSort::DateAdded),
-        ),
-    ];
     let filter = filter_field(
         "filter-songs",
         &s.song_filter,
@@ -238,9 +191,7 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
         .items_start()
         .child(filter)
         .child(sort_menu(
-            s,
             LibTab::Songs,
-            &choices,
             c.label(),
             s.library_sort.songs_desc,
             t,
@@ -403,9 +354,6 @@ fn artists(s: &Lyra, w: f32, t: Theme) -> El {
             &s.artist_filter.text,
         )
     });
-    let choices = [choice("sort-artist-name", "Name", true, |s| {
-        s.set_artist_sort(ArtistSort::Name)
-    })];
     let filter = filter_field(
         "filter-artists",
         &s.artist_filter,
@@ -414,14 +362,12 @@ fn artists(s: &Lyra, w: f32, t: Theme) -> El {
         t,
     );
     filtered_page(
-        s,
         LibTab::Artists,
         "Artists",
         "artists",
         &s.lib_artists,
         indices,
         filter,
-        &choices,
         s.library_sort.artists.label(),
         s.library_sort.artists_desc,
         ("artists-failed", "artists-loading"),
@@ -445,7 +391,7 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
     let detail_w = if stacked {
         w
     } else {
-        (w - list_w - 20.0).max(180.0)
+        (w - list_w - 21.0).max(180.0)
     };
     let selected = s
         .library_artist_id
@@ -455,7 +401,7 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
     list = if stacked {
         list.w_full()
     } else {
-        list.w(list_w).shrink().pr(8.0)
+        list.w(list_w).shrink().pr(12.0)
     };
     let mut letter = "";
     for &idx in shown {
@@ -513,14 +459,38 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
             .child(list)
             .child(detail)
     } else {
+        let detail_pane = el()
+            .key("artist-detail-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .pl(20.0)
+            .border_sides([0.0, 0.0, 0.0, 1.0], t.sep_subtle)
+            .child(detail);
         row()
             .key("artist-panes")
             .w_full()
-            .gap(20.0)
-            .items_start()
+            .gap(0.0)
             .child(list)
-            .child(detail.grow(1.0).min_w(0.0))
+            .child(detail_pane)
     }
+}
+
+fn catalog_artist_id(artist: &lyra_core::Artist) -> Option<String> {
+    let is_catalog = |id: &str| !id.is_empty() && !id.starts_with("r.");
+    if is_catalog(&artist.id) {
+        return Some(artist.id.clone());
+    }
+    artist
+        .albums
+        .iter()
+        .find_map(|al| al.artist_id.as_deref().filter(|id| is_catalog(id)))
+        .or_else(|| {
+            artist
+                .top_songs
+                .iter()
+                .find_map(|tr| tr.artist_id.as_deref().filter(|id| is_catalog(id)))
+        })
+        .map(str::to_string)
 }
 
 fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
@@ -529,10 +499,61 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
         Some(Load::Failed(err)) => return pages::failed("artist-lib-failed", err, t),
         _ => return pages::loading("artist-lib-loading", t),
     };
-    let mut column = col()
-        .key("artist-detail")
+    let catalog_id = catalog_artist_id(artist);
+    let has_songs = !artist.top_songs.is_empty();
+    let actions = (has_songs || catalog_id.is_some()).then(|| {
+        let mut r = row()
+            .key("lib-artist-actions")
+            .w_full()
+            .flex_wrap()
+            .gap(10.0)
+            .center_y();
+        if has_songs {
+            let play_id: Arc<str> = Arc::from(id);
+            let shuffle_id = Arc::clone(&play_id);
+            r = r
+                .child(
+                    kit::accent_btn("lib-artist-play", Some(&icons::PLAY), "Play", t).on_press(
+                        move |s: &mut Lyra| s.play_artist_top_songs(&play_id, true, Start::Play),
+                    ),
+                )
+                .child(
+                    kit::accent_btn("lib-artist-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
+                        .on_press(move |s: &mut Lyra| {
+                            s.play_artist_top_songs(&shuffle_id, true, Start::Shuffle)
+                        }),
+                );
+        }
+        if let Some(cat_id) = catalog_id {
+            r = r.child(
+                row()
+                    .key("lib-artist-view-page")
+                    .h(34.0)
+                    .px(10.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(7.0)
+                    .role("link")
+                    .label("View Artist Page")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(t.hover)
+                    .press(t.press)
+                    .motion(theme::SNAP)
+                    .on_press(move |s: &mut Lyra| s.go(Page::Artist(cat_id.clone())))
+                    .child(kit::label(
+                        "View Artist Page",
+                        theme::BODY_STRONG,
+                        t.accent_text,
+                    ))
+                    .child(ic(&icons::CHEVRON_RIGHT, 13.0, t.accent_text)),
+            );
+        }
+        r
+    });
+    let header = col()
         .w_full()
-        .gap(16.0)
+        .gap(4.0)
         .child(kit::label_trunc(
             artist.name.as_str(),
             theme::PAGE_TITLE,
@@ -543,6 +564,12 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
             theme::BODY,
             t.text2,
         ));
+    let mut column = col()
+        .key("artist-detail")
+        .w_full()
+        .gap(16.0)
+        .child(header)
+        .child_opt(actions);
     if !artist.albums.is_empty() {
         column = column
             .child(kit::section_title("Albums", t))
@@ -634,26 +661,6 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
     let subtitle = indices
         .as_ref()
         .map(|shown| format!("{} playlists", shown.len()));
-    let choices = [
-        choice(
-            "sort-playlists-default",
-            "Default",
-            c == PlaylistsSort::Default,
-            |s| s.set_playlists_sort(PlaylistsSort::Default),
-        ),
-        choice(
-            "sort-playlists-title",
-            "Title",
-            c == PlaylistsSort::Title,
-            |s| s.set_playlists_sort(PlaylistsSort::Title),
-        ),
-        choice(
-            "sort-playlists-curator",
-            "Curator",
-            c == PlaylistsSort::Curator,
-            |s| s.set_playlists_sort(PlaylistsSort::Curator),
-        ),
-    ];
     let filter = filter_field(
         "filter-playlists",
         &s.playlists_filter,
@@ -668,14 +675,7 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
         .gap(kit::TOOLBAR_GAP)
         .items_start()
         .child(filter)
-        .child(sort_menu(
-            s,
-            LibTab::Playlists,
-            &choices,
-            c.label(),
-            desc,
-            t,
-        ))
+        .child(sort_menu(LibTab::Playlists, c.label(), desc, t))
         .child(playlists_view_toggle(view_mode, t));
 
     let body = match (&s.lib_playlists, indices) {
@@ -972,56 +972,149 @@ fn filter_field(
     .max_w(260.0)
 }
 
-fn sort_menu(s: &Lyra, tab: LibTab, choices: &[Choice], label: &str, desc: bool, t: Theme) -> El {
-    let open = s.sort_menu == Some(tab);
-    let button = kit::toolbar_sort_btn(&format!("sort-btn-{tab:?}"), label, desc, t)
-        .on_press(move |s: &mut Lyra| s.toggle_sort_menu(tab));
-    col()
-        .key(format!("sort-block-{tab:?}"))
-        .gap(6.0)
-        .child(button)
-        .child_opt(open.then(|| {
-            let mut menu = col()
-                .key(format!("sort-menu-{tab:?}"))
-                .min_w(180.0)
-                .padding(4.0)
-                .radius(kit::TOOLBAR_R)
-                .continuous_corners()
-                .fill(t.surface)
-                .border(t.hair, t.sep)
-                .shadow(4.0, 14.0, t.shadow_soft);
-            for c in choices {
-                menu = menu.child(
-                    row()
-                        .key(c.key)
-                        .w_full()
-                        .h(28.0)
-                        .px(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(6.0)
-                        .role("button")
-                        .label(c.label)
-                        .focusable(true)
-                        .hover(t.hover)
-                        .on_press(c.pick)
-                        .child(
-                            kit::label(
-                                c.label,
-                                if c.active {
-                                    theme::SMALL_STRONG
-                                } else {
-                                    theme::SMALL
-                                },
-                                if c.active { t.accent_text } else { t.text },
-                            )
-                            .grow(1.0),
-                        )
-                        .child_opt(c.active.then(|| ic(&icons::CHECK, 12.0, t.accent_text))),
-                );
-            }
-            menu
-        }))
+fn sort_menu(tab: LibTab, label: &str, desc: bool, t: Theme) -> El {
+    kit::toolbar_sort_btn(&format!("sort-btn-{tab:?}"), label, desc, t)
+        .on_press(move |s: &mut Lyra| s.toggle_sort_menu(tab))
+}
+
+fn sort_choices(s: &Lyra, tab: LibTab) -> Vec<Choice> {
+    match tab {
+        LibTab::Albums => {
+            let c = s.library_sort.albums;
+            vec![
+                choice("sort-album-title", "Title", c == AlbumSort::Title, |s| {
+                    s.set_album_sort(AlbumSort::Title)
+                }),
+                choice("sort-album-artist", "Artist", c == AlbumSort::Artist, |s| {
+                    s.set_album_sort(AlbumSort::Artist)
+                }),
+                choice(
+                    "sort-album-added",
+                    "Recently Added",
+                    c == AlbumSort::RecentlyAdded,
+                    |s| s.set_album_sort(AlbumSort::RecentlyAdded),
+                ),
+                choice(
+                    "sort-album-released",
+                    "Release Date",
+                    c == AlbumSort::ReleaseDate,
+                    |s| s.set_album_sort(AlbumSort::ReleaseDate),
+                ),
+            ]
+        }
+        LibTab::Songs => {
+            let c = s.library_sort.songs;
+            vec![
+                choice("sort-song-title", "Title", c == SongSort::Title, |s| {
+                    s.set_song_sort(SongSort::Title)
+                }),
+                choice("sort-song-artist", "Artist", c == SongSort::Artist, |s| {
+                    s.set_song_sort(SongSort::Artist)
+                }),
+                choice("sort-song-album", "Album", c == SongSort::Album, |s| {
+                    s.set_song_sort(SongSort::Album)
+                }),
+                choice(
+                    "sort-song-duration",
+                    "Duration",
+                    c == SongSort::Duration,
+                    |s| s.set_song_sort(SongSort::Duration),
+                ),
+                choice(
+                    "sort-song-added",
+                    "Date Added",
+                    c == SongSort::DateAdded,
+                    |s| s.set_song_sort(SongSort::DateAdded),
+                ),
+            ]
+        }
+        LibTab::Playlists => {
+            let c = s.library_sort.playlists;
+            vec![
+                choice(
+                    "sort-playlists-default",
+                    "Default",
+                    c == PlaylistsSort::Default,
+                    |s| s.set_playlists_sort(PlaylistsSort::Default),
+                ),
+                choice(
+                    "sort-playlists-title",
+                    "Title",
+                    c == PlaylistsSort::Title,
+                    |s| s.set_playlists_sort(PlaylistsSort::Title),
+                ),
+                choice(
+                    "sort-playlists-curator",
+                    "Curator",
+                    c == PlaylistsSort::Curator,
+                    |s| s.set_playlists_sort(PlaylistsSort::Curator),
+                ),
+            ]
+        }
+        LibTab::Artists => vec![choice("sort-artist-name", "Name", true, |s| {
+            s.set_artist_sort(ArtistSort::Name)
+        })],
+        _ => Vec::new(),
+    }
+}
+
+/// Floating Sort By popover anchored below the active library tab's sort button.
+pub fn sort_popover(s: &Lyra, t: Theme) -> Option<El> {
+    let tab = s.sort_menu?;
+    if s.page != Page::Library(tab) || s.fullscreen || s.mini.active {
+        return None;
+    }
+    let choices = sort_choices(s, tab);
+    if choices.is_empty() {
+        return None;
+    }
+    let mut menu = col().min_w(188.0).padding(4.0);
+    for c in choices {
+        menu = menu.child(
+            row()
+                .key(c.key)
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .role("menuitemradio")
+                .label(c.label)
+                .checked(c.active)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover(t.glass.hover)
+                .press(t.press)
+                .on_press(c.pick)
+                .child(
+                    kit::label(
+                        c.label,
+                        if c.active {
+                            theme::SMALL_STRONG
+                        } else {
+                            theme::SMALL
+                        },
+                        if c.active { t.accent_text } else { t.text },
+                    )
+                    .grow(1.0),
+                )
+                .child_opt(c.active.then(|| ic(&icons::CHECK, 12.0, t.accent_text))),
+        );
+    }
+    Some(kit::anchored_popover(
+        menu,
+        &format!("sort-menu-{tab:?}"),
+        Some("Sort options"),
+        10.0,
+        format!("sort-btn-{tab:?}"),
+        Side::Bottom,
+        Align::Start,
+        6.0,
+        Some((0.06, 0.95)),
+        t,
+        |s: &mut Lyra| s.sort_menu = None,
+    ))
 }
 
 fn empty_library(icon: &'static rune::Icon, t: Theme) -> El {
@@ -1481,5 +1574,53 @@ mod tests {
             }),
             "Favorite Songs card should render signature Favorite Songs artwork"
         );
+    }
+
+    #[test]
+    fn sort_by_popover_floats_without_shifting_songs_list() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Songs));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        let y_before = rt.presented("lib-songs").expect("songs list").0[1];
+        rt.click("sort-btn-Songs");
+        rt.frame(0.05);
+        assert!(rt.find("sort-menu-Songs").is_some());
+
+        let y_after = rt.presented("lib-songs").expect("songs list after open").0[1];
+        assert!(
+            (y_before - y_after).abs() < 0.5,
+            "opening Sort By popover must not shift songs list vertically: before={y_before}, after={y_after}"
+        );
+    }
+
+    #[test]
+    fn library_artists_detail_pane_has_actions_and_artist_page_link() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Artists));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert!(rt.find("artist-detail-pane").is_some());
+        assert!(rt.find("lib-artist-play").is_some());
+        assert!(rt.find("lib-artist-shuffle").is_some());
+        assert!(rt.find("lib-artist-view-page").is_some());
+
+        rt.click("lib-artist-play");
+        rt.frame(0.05);
+        assert!(rt.state.now.is_some());
+
+        rt.click("lib-artist-view-page");
+        rt.frame(0.05);
+        assert!(matches!(rt.state.page, Page::Artist(_)));
     }
 }

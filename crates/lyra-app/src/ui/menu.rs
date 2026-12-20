@@ -109,6 +109,22 @@ fn push_nav_links(s: &Lyra, v: &mut Vec<Line>, track: &Track) {
 pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
     let mut lines = match target {
         MenuTarget::Queue { k, .. } => {
+            if s.queue.is_track_station() {
+                let user_queued = s.queue.station_user_queued();
+                let editable = *k < user_queued;
+                return vec![
+                    item_if("move-up", "Move Up", editable && *k > 0),
+                    item_if("move-down", "Move Down", editable && k + 1 < user_queued),
+                    item_if("move-next", "Move to Next", editable && *k > 0),
+                    item_if(
+                        "move-last",
+                        "Move to End of Queue",
+                        editable && k + 1 < user_queued,
+                    ),
+                    Line::Sep,
+                    item_if("remove", "Remove from Queue", editable),
+                ];
+            }
             let remaining = s.queue.remaining();
             let (start, end) = if *k < remaining {
                 (0, remaining)
@@ -131,7 +147,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
         MenuTarget::Track { track, playlist } => {
             let mut v = Vec::with_capacity(14);
             if track.playable() {
-                let queueable = s.queue.station().is_none();
+                let queueable = !s.queue.is_live_station();
                 v.extend([
                     item_if("next", "Play Next", queueable),
                     item_if("last", "Play Last", queueable),
@@ -167,7 +183,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
         }
         MenuTarget::Album(id) => {
             let ready = s.albums.get(id).and_then(Load::ready);
-            let queueable = s.queue.station().is_none();
+            let queueable = !s.queue.is_live_station();
             let mut v = vec![
                 item("play", "Play"),
                 item("shuffle", "Shuffle"),
@@ -184,11 +200,12 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             v
         }
         MenuTarget::Playlist(id) => {
+            let queueable = !s.queue.is_live_station();
             let mut v = vec![
                 item("play", "Play"),
                 item("shuffle", "Shuffle"),
-                item("next", "Play Next"),
-                item("last", "Play Last"),
+                item_if("next", "Play Next", queueable),
+                item_if("last", "Play Last", queueable),
                 Line::Sep,
                 item("find-duplicates", "Find Duplicates…"),
             ];
@@ -872,5 +889,49 @@ mod tests {
             ),
             "Add to New Playlist…"
         );
+    }
+
+    fn enabled(lines: &[Line], target_id: &str) -> bool {
+        lines
+            .iter()
+            .find_map(|line| match line {
+                Line::Item { id, enabled, .. } if *id == target_id => Some(*enabled),
+                _ => None,
+            })
+            .expect("menu item should exist")
+    }
+
+    #[test]
+    fn play_next_and_play_last_enabled_on_track_station_and_disabled_on_live_station() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        s.load_album("album-0");
+        let track_target = MenuTarget::Track {
+            track: Box::new(Track {
+                id: "1".into(),
+                ..Default::default()
+            }),
+            playlist: None,
+        };
+        let album_target = MenuTarget::Album("album-0".into());
+        let playlist_target = MenuTarget::Playlist("pl-0".into());
+
+        // Track station: Play Next and Play Last are enabled for tracks, albums, and playlists.
+        s.play_station("ra.pop");
+        assert!(s.queue.is_track_station());
+        for target in [&track_target, &album_target, &playlist_target] {
+            let menu_lines = lines(&s, target);
+            assert!(enabled(&menu_lines, "next"));
+            assert!(enabled(&menu_lines, "last"));
+        }
+
+        // Live stream station: Play Next and Play Last are disabled for tracks, albums, and playlists.
+        s.play_station("ra.am1");
+        assert!(s.queue.is_live_station());
+        for target in [&track_target, &album_target, &playlist_target] {
+            let menu_lines = lines(&s, target);
+            assert!(!enabled(&menu_lines, "next"));
+            assert!(!enabled(&menu_lines, "last"));
+        }
     }
 }

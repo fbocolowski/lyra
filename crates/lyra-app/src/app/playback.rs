@@ -249,7 +249,7 @@ impl Lyra {
     }
 
     fn enqueue(&mut self, tracks: Vec<Track>, next: bool) {
-        if self.queue.station().is_some() {
+        if self.queue.is_live_station() {
             return;
         }
         let Some(first) = tracks.iter().position(Track::playable) else {
@@ -265,8 +265,7 @@ impl Lyra {
         } else {
             self.queue.play_last(tracks);
         }
-        self.refill_recommendations();
-        self.prefetch();
+        self.after_queue_change();
     }
 
     /// A new queue item can replace a playing song before its final poll,
@@ -1912,5 +1911,125 @@ mod tests {
         assert!(app.tick_play_sinks_at(&st(30), base + Duration::from_secs(30), unix_ms + 30_000,));
         assert!(!app.play_stats.is_unplayed(&track));
         assert_eq!(app.play_stats.play_count(&track), 1);
+    }
+
+    #[test]
+    fn track_station_play_next_and_play_last_update_prefetch_and_keep_station_disabled_controls() {
+        use std::sync::{Arc, Mutex};
+
+        struct PrefetchSpy {
+            inner: lyra_core::mock::MockPlayback,
+            prefetched: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl lyra_core::Playback for PrefetchSpy {
+            fn play(
+                &self,
+                track: &Track,
+                pref: lyra_core::PlaybackPref,
+                start_ms: u64,
+            ) -> lyra_core::Result<StreamQuality> {
+                self.inner.play(track, pref, start_ms)
+            }
+            fn pause(&self) -> lyra_core::Result<()> {
+                self.inner.pause()
+            }
+            fn resume(&self) -> lyra_core::Result<()> {
+                self.inner.resume()
+            }
+            fn stop(&self) -> lyra_core::Result<()> {
+                self.inner.stop()
+            }
+            fn seek(&self, ms: u64) -> lyra_core::Result<()> {
+                self.inner.seek(ms)
+            }
+            fn set_volume(&self, vol: u8) -> lyra_core::Result<()> {
+                self.inner.set_volume(vol)
+            }
+            fn status(&self) -> lyra_core::Result<PlayerStatus> {
+                self.inner.status()
+            }
+            fn prefetch(
+                &self,
+                upcoming: &[Track],
+                pref: lyra_core::PlaybackPref,
+            ) -> lyra_core::Result<()> {
+                self.prefetched
+                    .lock()
+                    .unwrap()
+                    .push(upcoming.iter().map(|t| t.id.clone()).collect());
+                self.inner.prefetch(upcoming, pref)
+            }
+            fn lossless_status(&self) -> lyra_core::Result<lyra_core::LosslessStatus> {
+                self.inner.lossless_status()
+            }
+            fn drm_sign_in(&self, a: &str, p: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+                self.inner.drm_sign_in(a, p)
+            }
+            fn drm_submit_code(&self, c: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+                self.inner.drm_submit_code(c)
+            }
+            fn drm_sign_out(&self) -> lyra_core::Result<()> {
+                self.inner.drm_sign_out()
+            }
+            fn set_credentials(&self, c: &lyra_core::Credentials) -> lyra_core::Result<()> {
+                self.inner.set_credentials(c)
+            }
+        }
+
+        let spy = Arc::new(PrefetchSpy {
+            inner: lyra_core::mock::MockPlayback::default(),
+            prefetched: Mutex::new(Vec::new()),
+        });
+        let mut app = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app.sync = true;
+
+        app.play_station("ra.pop");
+        let current_id = app.now.as_ref().unwrap().id.clone();
+        let station_after: Vec<String> = app.queue.upcoming(2).into_iter().map(|t| t.id).collect();
+        assert_eq!(station_after.len(), 2);
+
+        app.play_next(vec![song("u1", 180_000)]);
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(vec!["u1".to_string(), station_after[0].clone()]),
+            "Play Next on a track station must update prebuffer immediately"
+        );
+
+        app.play_last(vec![song("u2", 180_000)]);
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(vec!["u1".to_string(), "u2".to_string()]),
+            "Play Last on a track station must insert after prior user-queued songs and update prebuffer"
+        );
+
+        app.play_next(vec![song("u3", 180_000)]);
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(vec!["u3".to_string(), "u1".to_string()]),
+        );
+
+        // Shuffle, Repeat, and direct jump stay disabled on track stations.
+        app.toggle_shuffle();
+        app.cycle_repeat();
+        app.jump_upcoming(0);
+        assert!(!app.queue.shuffle());
+        assert_eq!(app.repeat(), Repeat::Off);
+        assert_eq!(app.now.as_ref().unwrap().id, current_id);
+
+        // Advancing plays [u3, u1, u2] and transitions back into station tracks.
+        for expected in ["u3", "u1", "u2", station_after[0].as_str()] {
+            app.next();
+            assert_eq!(app.now.as_ref().unwrap().id, expected);
+            assert!(app.queue.is_track_station());
+        }
+
+        // Live stream station still rejects Play Next and Play Last.
+        app.play_station("ra.am1");
+        assert!(app.queue.is_live_station());
+        app.play_next(vec![song("blocked-next", 180_000)]);
+        app.play_last(vec![song("blocked-last", 180_000)]);
+        assert!(app.now.is_none());
+        assert!(app.queue.track_ids().is_empty());
     }
 }

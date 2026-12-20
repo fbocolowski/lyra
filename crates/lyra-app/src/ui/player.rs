@@ -6,11 +6,11 @@ use std::f32::consts::PI;
 
 use lyra_core::{StreamQuality, Track};
 use rune::{
-    Beat, Color, Cursor, El, Icon, LoopSpec, Phase, Sequence, SurfaceFit, Transition, col, el,
-    memo, row, text,
+    Beat, Color, Cursor, El, Icon, LoopSpec, Phase, Sequence, Shadow, SurfaceFit, Transition, col,
+    el, memo, row, text,
 };
 
-use crate::app::{LibTab, Lyra, Page, Panel};
+use crate::app::{LibTab, Lyra, Page, Panel, PlaybarStyle};
 use crate::icons;
 use crate::progress::Bar;
 use crate::queue::Repeat;
@@ -32,6 +32,10 @@ const BAR_ART_INSET: f32 = 8.0;
 const BAR_ART_R: f32 = BAR_R - BAR_ART_INSET;
 /// Square album/song artwork size in the playback bar (`60 - 16 = 44pt`).
 const BAR_ART_SIDE: f32 = BAR_H - 2.0 * BAR_ART_INSET;
+/// Docked Apple Music macOS bottom playbar height (`56pt`) and recessed LCD dimensions (`44pt`, `6pt` radius).
+const MACOS_BAR_H: f32 = 56.0;
+const MACOS_LCD_H: f32 = 44.0;
+const MACOS_LCD_R: f32 = 6.0;
 
 static HEART_OUTLINE: Icon = Icon {
     name: "heart-outline",
@@ -240,10 +244,30 @@ fn busy_page(s: &Lyra) -> bool {
     )
 }
 
+/// Subtle bottom-edge fade covering the floating gap beneath [`PlaybarStyle::Floating`] so
+/// scrolled page slivers never peek beneath the capsule.
+#[allow(dead_code)] // Wired into `ui/mod.rs` during workstream integration.
+pub fn floating_bottom_mask(lead: f32, t: Theme) -> El {
+    el().key("player-bottom-mask")
+        .pin(Some(lead), None, Some(0.0), Some(0.0))
+        .h(INSET + BAR_H * 0.4)
+        .linear_gradient(0.0, [(0.0, t.bg), (0.38, t.bg), (1.0, t.bg.alpha(0.0))])
+        .a11y_hidden()
+}
+
+/// Bottom playback bar, dispatched between the floating Liquid Glass capsule and the docked
+/// Apple Music macOS toolbar.
+pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
+    match s.playbar_style {
+        PlaybarStyle::Floating => bar_floating(s, lead, width, t),
+        PlaybarStyle::MacOs => bar_macos(s, lead, width, t),
+    }
+}
+
 /// The floating player: artwork, title, artist and quick favourite on the left; primary transport
 /// over a refined scrubber in the middle; precision audio readout, volume and panel controls on
 /// the right.
-pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
+fn bar_floating(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
     let compact = width < 1150.0;
     let show_favorite = width >= 680.0;
     let show_quality = width >= 720.0;
@@ -381,6 +405,467 @@ pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
     }
 }
 
+/// Authentic docked Apple Music macOS bottom playbar: left horizontal transport (bare Play/Pause
+/// glyph, no circle), centered recessed 44pt LCD display with flush-left artwork and edge-to-edge
+/// bottom scrubber, and right macOS volume slider + utility buttons.
+fn bar_macos(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
+    let avail = width + INSET * 2.0;
+    let show_secondary = width >= 660.0;
+    let show_volume = width >= 680.0;
+    let show_quality = width >= 780.0;
+    let show_favorite = width >= 620.0;
+    let show_more = width >= 660.0;
+    let show_panels = width >= 430.0;
+    let compact_controls = width < 900.0;
+    let vol_w = if compact_controls { 58.0 } else { 76.0 };
+    let side_reserve = if !show_volume {
+        230.0
+    } else if compact_controls {
+        390.0
+    } else {
+        440.0
+    };
+    let lcd_w = (avail - side_reserve - 24.0).clamp(220.0, 520.0);
+    let live_stream = s
+        .queue
+        .station()
+        .is_some_and(|session| session.station.is_stream());
+
+    let left = row()
+        .key("bar-left")
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .justify_start()
+        .opacity(if s.now.is_some() || live_stream {
+            1.0
+        } else {
+            0.4
+        })
+        .child(macos_transport(s, show_secondary, compact_controls, t));
+
+    let lcd = macos_lcd(
+        s,
+        lcd_w,
+        live_stream,
+        show_quality,
+        show_favorite,
+        show_more,
+        t,
+    );
+
+    let mut right = row()
+        .key("bar-right")
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .center_y()
+        .justify_end();
+    if show_volume {
+        let vol_fill = if t.dark {
+            Color::WHITE.alpha(0.78)
+        } else {
+            Color::BLACK.alpha(0.68)
+        };
+        right = right
+            .child(volume_slider(s, vol_w, t.text2, t.track, vol_fill, t.dark))
+            .child(
+                el().px(if compact_controls { 3.0 } else { 6.0 })
+                    .center()
+                    .child(kit::v_sep(16.0, t.sep, t)),
+            );
+    }
+    if show_panels {
+        let mut output_btn = super::sound::output_button(s, t).radius(14.0);
+        if s.output_picker_open {
+            output_btn = output_btn
+                .fill(t.accent.alpha(if t.dark { 0.18 } else { 0.11 }))
+                .border(t.hair, t.accent.alpha(if t.dark { 0.32 } else { 0.22 }));
+        }
+        right = right
+            .child(output_btn)
+            .child(bar_panel_btn(
+                "lyrics-toggle",
+                &icons::LYRICS,
+                Panel::Lyrics,
+                s.panel == Panel::Lyrics,
+                "Lyrics",
+                t,
+            ))
+            .child(bar_panel_btn(
+                "queue-toggle",
+                &icons::QUEUE,
+                Panel::Queue,
+                s.panel == Panel::Queue,
+                "Playing next",
+                t,
+            ));
+    }
+
+    let bar_row = row()
+        .key("player")
+        .pin(Some(lead), None, Some(0.0), Some(0.0))
+        .h(MACOS_BAR_H)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .clip_rounded(0.0)
+        .motion(theme::GLIDE)
+        .child(
+            el().key("player-top-hairline")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(1.0)
+                .fill(t.sep)
+                .a11y_hidden(),
+        )
+        .child(left)
+        .child(lcd)
+        .child(right);
+
+    let toolbar = glass(bar_row, 0.0, Tint::Bar, t).border_sides([1.0, 0.0, 0.0, 0.0], t.sep);
+    if busy_page(s) && !t.glass.solid {
+        let boost = if t.dark { 0.07 } else { 0.06 };
+        toolbar.fill(t.glass.bar.alpha((t.glass.bar.a + boost).min(0.94)))
+    } else {
+        toolbar
+    }
+}
+
+fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> El {
+    let has_media = s.now.is_some();
+    let playing = s.is_playing();
+    let ink = if has_media { t.text } else { t.text3 };
+    let repeat = s.repeat();
+    let (rep_icon, rep_label) = repeat_meta(repeat);
+    let play_btn = play_pause_btn(
+        "play-pause",
+        playing,
+        34.0,
+        32.0,
+        8.0,
+        22.0,
+        ink,
+        t.glass.hover,
+        t.press,
+    );
+    row()
+        .key("transport")
+        .gap(if compact { 4.0 } else { 6.0 })
+        .h(34.0)
+        .center_y()
+        .child_opt(show_secondary.then(|| {
+            transport_toggle("shuffle", &icons::SHUFFLE, s.queue.shuffle(), "Shuffle", t)
+                .on_press(|s: &mut Lyra| s.toggle_shuffle())
+        }))
+        .child(
+            icon_btn("prev", &icons::PREV, 16.0, ink, "Previous", t)
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .hover(t.glass.hover)
+                .on_press(|s: &mut Lyra| s.prev()),
+        )
+        .child(play_btn)
+        .child(
+            icon_btn("next", &icons::NEXT, 16.0, ink, "Next", t)
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .hover(t.glass.hover)
+                .on_press(|s: &mut Lyra| s.next()),
+        )
+        .child_opt(show_secondary.then(|| {
+            transport_toggle("repeat", rep_icon, repeat != Repeat::Off, rep_label, t)
+                .on_press(|s: &mut Lyra| s.cycle_repeat())
+        }))
+}
+
+fn macos_lcd(
+    s: &Lyra,
+    lcd_w: f32,
+    live_stream: bool,
+    show_quality: bool,
+    show_favorite: bool,
+    show_more: bool,
+    t: Theme,
+) -> El {
+    let lcd_fill = if t.glass.solid {
+        t.surface_alt
+    } else if t.dark {
+        Color::WHITE.alpha(0.06)
+    } else {
+        Color::BLACK.alpha(0.045)
+    };
+    let lcd_inset = Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur: 2.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(if t.dark { 0.24 } else { 0.08 }),
+        inset: true,
+    };
+    let shell = row()
+        .key("bar-now")
+        .w(lcd_w)
+        .h(MACOS_LCD_H)
+        .shrink()
+        .radius(MACOS_LCD_R)
+        .continuous_corners()
+        .clip_rounded(MACOS_LCD_R)
+        .fill(lcd_fill)
+        .border(t.hair, t.sep)
+        .box_shadow(lcd_inset)
+        .center_y();
+
+    let Some(tr) = s.now.as_ref() else {
+        if let Some(session) = s
+            .queue
+            .station()
+            .filter(|session| session.station.is_stream())
+        {
+            return shell
+                .child(
+                    artwork(
+                        s,
+                        session.station.artwork.as_ref(),
+                        MACOS_LCD_H,
+                        MACOS_LCD_H,
+                        0.0,
+                        t,
+                    )
+                    .key("station-art"),
+                )
+                .child(
+                    el().w(t.hair.max(1.0))
+                        .h(MACOS_LCD_H)
+                        .fill(t.sep)
+                        .a11y_hidden(),
+                )
+                .child(
+                    flex_col()
+                        .px(10.0)
+                        .gap(1.0)
+                        .items_center()
+                        .justify_center()
+                        .child(kit::label_trunc(
+                            session.station.name.as_str(),
+                            theme::SMALL_STRONG,
+                            t.text,
+                        ))
+                        .child(
+                            kit::label_trunc("Station · Live", theme::TINY, t.text2)
+                                .key("station-unplayable"),
+                        ),
+                );
+        }
+        return shell.child(
+            el().key("macos-lcd-idle")
+                .w_full()
+                .h_full()
+                .center()
+                .child(ic(&icons::NOTE, 18.0, t.text3)),
+        );
+    };
+
+    let art = el()
+        .key("bar-art")
+        .size(MACOS_LCD_H, MACOS_LCD_H)
+        .shrink()
+        .hover_group()
+        .role("button")
+        .label("Open Now Playing")
+        .focusable(true)
+        .on_press(|s: &mut Lyra| s.open_fullscreen())
+        .child(
+            artwork(s, tr.artwork.as_ref(), MACOS_LCD_H, MACOS_LCD_H, 0.0, t)
+                .matched(NP_ART)
+                .matched_motion(theme::FLIGHT),
+        )
+        .child(
+            pin_fill(el())
+                .center()
+                .fill(Color::BLACK.alpha(0.45))
+                .group_opacity(0.0, 1.0)
+                .child(ic(&icons::EXPAND, 13.0, Color::WHITE)),
+        );
+
+    let dur = s.progress.duration_ms();
+    let el_live = s.progress.elapsed.get();
+    let rem_live = s.progress.remaining.get();
+    let elapsed = clock_sample(&el_live, dur, false);
+    let remaining = clock_sample(&rem_live, dur, true);
+
+    let can_fav = show_favorite && s.can_favorite(tr);
+    let quality_opt = show_quality
+        .then_some(s.quality.as_ref())
+        .flatten()
+        .map(|q| bar_quality_badge(q, s.quality_popover_open, true, t));
+    let has_inline_actions = quality_opt.is_some() || can_fav || show_more;
+
+    let inline_actions = has_inline_actions.then(|| {
+        row()
+            .key("macos-lcd-actions")
+            .gap(2.0)
+            .center_y()
+            .child_opt(quality_opt)
+            .child_opt(can_fav.then(|| bar_favorite_btn_sized(s, tr, 20.0, 12.5, t)))
+            .child_opt(show_more.then(|| {
+                menu::more_button(
+                    "bar-more".into(),
+                    "Player options",
+                    20.0,
+                    MenuTarget::Player,
+                    t.text2,
+                    t,
+                )
+            }))
+    });
+
+    let right_col = if live_stream {
+        inline_actions.map(|actions| col().h_full().items_end().justify_center().child(actions))
+    } else if let Some(actions) = inline_actions {
+        Some(
+            col()
+                .h_full()
+                .items_end()
+                .justify_between()
+                .py(1.0)
+                .child(actions)
+                .child(clock_label(
+                    "bar-remaining",
+                    &remaining,
+                    &s.progress.remaining,
+                    t.text3,
+                )),
+        )
+    } else {
+        Some(
+            col()
+                .h_full()
+                .items_end()
+                .justify_end()
+                .pb(1.0)
+                .child(clock_label(
+                    "bar-remaining",
+                    &remaining,
+                    &s.progress.remaining,
+                    t.text3,
+                )),
+        )
+    };
+
+    let track_meta = col()
+        .key("bar-meta")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(0.5)
+        .items_center()
+        .justify_center()
+        .role("button")
+        .label("Open Now Playing")
+        .focusable(true)
+        .on_press(|s: &mut Lyra| s.open_fullscreen())
+        .child(
+            kit::title_with_explicit(
+                &tr.title,
+                theme::SMALL_STRONG,
+                t.text,
+                5.0,
+                tr.explicit,
+                false,
+                t,
+            )
+            .key("bar-title")
+            .justify_center(),
+        )
+        .child(bar_subtitle_styled(s, tr, theme::TINY, true, t));
+
+    let readout = row()
+        .key("macos-lcd-readout")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .child_opt((!live_stream).then(|| {
+            col().h_full().justify_end().pb(1.0).child(clock_label(
+                "bar-elapsed",
+                &elapsed,
+                &s.progress.elapsed,
+                t.text3,
+            ))
+        }))
+        .child(track_meta)
+        .child_opt(right_col);
+
+    let right_body = col()
+        .key("macos-lcd-body")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .child(readout)
+        .child(if live_stream {
+            el().key("bar-live").w_full().h(6.0).a11y_hidden().child(
+                el().pin(Some(0.0), None, Some(0.0), Some(0.0))
+                    .h(3.0)
+                    .fill(t.accent.alpha(0.55)),
+            )
+        } else {
+            macos_lcd_scrubber(s, t)
+        });
+
+    shell
+        .child(art)
+        .child(
+            el().w(t.hair.max(1.0))
+                .h(MACOS_LCD_H)
+                .fill(t.sep)
+                .a11y_hidden(),
+        )
+        .child(right_body)
+}
+
+fn macos_lcd_scrubber(s: &Lyra, t: Theme) -> El {
+    let fill = live_progress_fill(
+        s,
+        el().key("bar-fill")
+            .w_full()
+            .h_full()
+            .origin(0.0, 0.5)
+            .fill(t.accent),
+    );
+    let dur = s.progress.duration_ms();
+    let frac = s.progress.fraction(s.clock);
+    let rail_hover = if t.dark {
+        Color::WHITE.alpha(0.26)
+    } else {
+        Color::BLACK.alpha(0.24)
+    };
+    el().key("np-progress")
+        .w_full()
+        .h(6.0)
+        .hover_group()
+        .role("slider")
+        .label("Song position")
+        .range_value((frac * 100.0) as f64, 0.0, 100.0)
+        .focusable(true)
+        .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
+            scrub_drag(s, d, tx, dur);
+        })
+        .child(
+            el().key("bar-track")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(3.0)
+                .fill(t.track)
+                .group_fill(rail_hover)
+                .motion(theme::SNAP)
+                .child(fill),
+        )
+}
+
 fn bar_quality_badge(q: &StreamQuality, active: bool, compact: bool, t: Theme) -> El {
     let title = kit::format_stream_quality(q);
     let glyph = if q.is_lossless() {
@@ -471,13 +956,17 @@ fn bar_panel_btn(
 }
 
 fn bar_favorite_btn(s: &Lyra, tr: &Track, t: Theme) -> El {
+    bar_favorite_btn_sized(s, tr, 28.0, 14.5, t)
+}
+
+fn bar_favorite_btn_sized(s: &Lyra, tr: &Track, side: f32, icon_size: f32, t: Theme) -> El {
     let fav = s.is_favorite(tr);
     let track = tr.clone();
     button_box(
         "bar-favorite",
-        28.0,
-        28.0,
-        14.0,
+        side,
+        side,
+        side / 2.0,
         if fav { "Undo Favourite" } else { "Favourite" },
     )
     .checked(fav)
@@ -488,7 +977,7 @@ fn bar_favorite_btn(s: &Lyra, tr: &Track, t: Theme) -> El {
     .on_press(move |s: &mut Lyra| s.toggle_favorite(&track))
     .child(ic(
         if fav { &HEART_FILLED } else { &HEART_OUTLINE },
-        14.5,
+        icon_size,
         if fav { t.accent } else { t.text3 },
     ))
 }
@@ -584,17 +1073,28 @@ fn station_subtitle(s: &Lyra) -> Option<String> {
 }
 
 fn bar_subtitle(s: &Lyra, tr: &Track, t: Theme) -> El {
+    bar_subtitle_styled(s, tr, theme::CARD_SUB, false, t)
+}
+
+fn bar_subtitle_styled(
+    s: &Lyra,
+    tr: &Track,
+    font: rune::tok::TextStyle,
+    centered: bool,
+    t: Theme,
+) -> El {
     if let Some(label) = station_subtitle(s) {
-        return text(label)
-            .font(theme::CARD_SUB)
-            .color(t.text2)
-            .w_full()
-            .truncate();
+        let lbl = text(label).font(font).color(t.text2).w_full().truncate();
+        return if centered {
+            row().w_full().justify_center().child(lbl)
+        } else {
+            lbl
+        };
     }
     let link = |key: &str, label: &str, enabled: bool, want_artist: bool| {
         let shrink_factor = if want_artist { 1.0 } else { 1000.0 };
         let txt = text(label)
-            .font(theme::CARD_SUB)
+            .font(font)
             .color(t.text2)
             .shrink_by(shrink_factor)
             .min_w(0.0)
@@ -628,6 +1128,9 @@ fn bar_subtitle(s: &Lyra, tr: &Track, t: Theme) -> El {
         .min_w(0.0)
         .gap(5.0)
         .center_y();
+    if centered {
+        sub = sub.justify_center();
+    }
     if !tr.artist.is_empty() {
         sub = sub.child(link(
             "bar-artist-link",
@@ -637,7 +1140,7 @@ fn bar_subtitle(s: &Lyra, tr: &Track, t: Theme) -> El {
         ));
     }
     if !tr.artist.is_empty() && !tr.album.is_empty() {
-        sub = sub.child(text("·").font(theme::CARD_SUB).color(t.text3).shrink());
+        sub = sub.child(text("·").font(font).color(t.text3).shrink());
     }
     if !tr.album.is_empty() {
         sub = sub.child(link(
@@ -2307,5 +2810,155 @@ mod tests {
         );
         assert!((art.rect[2] - BAR_ART_SIDE).abs() < 0.5);
         assert!((art.rect[3] - BAR_ART_SIDE).abs() < 0.5);
+
+        let mask = floating_bottom_mask(238.0, Theme::resolve(true, 1.0, Default::default()));
+        let _ = mask;
+    }
+
+    #[test]
+    fn macos_playbar_renders_cleanly_across_widths_with_clickable_quality_and_no_circle_play() {
+        let intersects = |a: [f32; 4], b: [f32; 4]| {
+            a[0] + 0.5 < b[0] + b[2]
+                && b[0] + 0.5 < a[0] + a[2]
+                && a[1] + 0.5 < b[1] + b[3]
+                && b[1] + 0.5 < a[1] + a[3]
+        };
+
+        for (w, h, expect_quality) in [
+            (1440.0, 900.0, true),
+            (800.0, 600.0, true),
+            (560.0, 520.0, false),
+        ] {
+            let mut s = fullscreen_player();
+            s.fullscreen = false;
+            s.playbar_style = PlaybarStyle::MacOs;
+            s.quality = Some(StreamQuality {
+                codec: "alac".into(),
+                bit_depth: Some(24),
+                sample_rate: Some(96_000),
+                bitrate_kbps: None,
+                channels: Some(2),
+                spatial: false,
+            });
+            s.progress.sync(72_000.0, 215_000.0, false, 0.0);
+
+            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
+            rt.frame(0.0);
+            rt.frame(0.2);
+
+            let elems = rt.elements();
+            let find_rect = |key: &str| {
+                elems
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                    .unwrap_or_else(|| panic!("{key} missing at {w}x{h}"))
+                    .rect
+            };
+
+            let bar_r = find_rect("player");
+            assert!(
+                (bar_r[3] - MACOS_BAR_H).abs() < 0.5,
+                "macOS bar height at {w}x{h}: {bar_r:?}"
+            );
+            assert!(
+                ((bar_r[1] + bar_r[3]) - h).abs() < 0.5,
+                "macOS bar should dock flush to bottom at {w}x{h}: {bar_r:?}"
+            );
+
+            let left_r = find_rect("bar-left");
+            let lcd_r = find_rect("bar-now");
+            let right_r = find_rect("bar-right");
+            assert!(!intersects(left_r, lcd_r), "left/lcd overlap at {w}x{h}");
+            assert!(!intersects(lcd_r, right_r), "lcd/right overlap at {w}x{h}");
+            assert!(
+                !intersects(left_r, right_r),
+                "left/right overlap at {w}x{h}"
+            );
+            assert!((lcd_r[3] - MACOS_LCD_H).abs() < 0.5);
+
+            let art_r = find_rect("bar-art");
+            assert!((art_r[2] - MACOS_LCD_H).abs() < 0.5);
+            assert!((art_r[3] - MACOS_LCD_H).abs() < 0.5);
+            assert!((art_r[0] - lcd_r[0]).abs() < 1.5);
+
+            for key in [
+                "play-pause",
+                "prev",
+                "next",
+                "bar-title",
+                "bar-artist-link",
+                "bar-album-link",
+                "np-progress",
+                "bar-elapsed",
+                "bar-remaining",
+                "output-toggle",
+                "lyrics-toggle",
+                "queue-toggle",
+            ] {
+                let r = find_rect(key);
+                assert!(
+                    r[0] >= -0.5
+                        && r[0] + r[2] <= w + 0.5
+                        && r[1] >= bar_r[1] - 0.5
+                        && r[1] + r[3] <= h + 0.5,
+                    "{key} out of bounds at {w}x{h}: {r:?} vs bar {bar_r:?}"
+                );
+            }
+
+            // Bare Play/Pause button has rectangular non-circular geometry (34x32, no circle).
+            let play_r = find_rect("play-pause");
+            assert!((play_r[2] - 34.0).abs() < 0.5 && (play_r[3] - 32.0).abs() < 0.5);
+
+            // Pairwise overlap check across all interactive/text leaves inside root/player.
+            let leaves: Vec<_> = elems
+                .iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.path.starts_with("root/player/")
+                        && (matches!(e.role, "button" | "slider" | "status") || e.text.is_some())
+                        && e.rect[2] > 0.0
+                        && e.rect[3] > 0.0
+                })
+                .collect();
+            for i in 0..leaves.len() {
+                for j in (i + 1)..leaves.len() {
+                    let (a, b) = (leaves[i], leaves[j]);
+                    if b.path.starts_with(&format!("{}/", a.path))
+                        || a.path.starts_with(&format!("{}/", b.path))
+                    {
+                        continue;
+                    }
+                    assert!(
+                        !intersects(a.rect, b.rect),
+                        "player child overlap at {w}x{h}: {} {:?} vs {} {:?}",
+                        a.path,
+                        a.rect,
+                        b.path,
+                        b.rect
+                    );
+                }
+            }
+
+            if expect_quality {
+                assert!(rt.find("bar-quality").is_some(), "bar-quality at {w}x{h}");
+                rt.click("bar-quality");
+                rt.frame(0.1);
+                assert!(rt.state.quality_popover_open);
+                assert!(
+                    rt.find("quality-popover").is_some(),
+                    "quality-popover opened from macOS bar at {w}x{h}"
+                );
+            } else {
+                assert!(rt.find("bar-quality").is_none());
+            }
+        }
+
+        // Idle macOS playbar renders the quiet centered Apple Music note emblem inside the LCD.
+        let mut idle = Lyra::new(Backend::mock(), Saved::default());
+        idle.sync = true;
+        idle.playbar_style = PlaybarStyle::MacOs;
+        let mut rt = Runtime::new(idle, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("macos-lcd-idle").is_some());
     }
 }

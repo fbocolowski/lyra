@@ -47,7 +47,7 @@ mod updates;
 pub use account::{AccountUi, DrmUi, SettingsState};
 pub use duplicates::DuplicateState;
 pub use playlists::{PlaylistDrag, PlaylistMenu, apply_track_order, is_favorite_songs};
-pub use prefs::{Appearance, Saved, SidebarLogo, load_saved};
+pub use prefs::{Appearance, PlaybarStyle, Saved, SidebarLogo, load_saved};
 pub use scrobble::{LastFmState, LastFmStatus};
 pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 pub use sound::TrackInfoSheet;
@@ -394,6 +394,7 @@ pub struct Lyra {
     pub accent_hex_input: TextEdit,
     pub accent_hex_error: Option<String>,
     pub sidebar_logo: SidebarLogo,
+    pub playbar_style: PlaybarStyle,
     pub saved: Saved,
     /// Earliest `clock` time to flush coalesced prefs changes (`None` when clean).
     pub(super) prefs_save_at: Option<f64>,
@@ -625,6 +626,7 @@ impl Lyra {
             accent_hex_input: TextEdit::new(&accent_hex_initial),
             accent_hex_error: None,
             sidebar_logo: saved.sidebar_logo,
+            playbar_style: saved.playbar_style,
             window: saved.window,
             mini: MiniState {
                 active: saved.miniplayer,
@@ -670,6 +672,15 @@ impl Lyra {
         } else {
             crate::theme::Theme::resolve(dark, scale, self.accent)
         }
+    }
+
+    /// Switches between the floating Liquid Glass capsule and docked Apple Music macOS playbar.
+    pub fn set_playbar_style(&mut self, style: PlaybarStyle) {
+        if self.playbar_style == style {
+            return;
+        }
+        self.playbar_style = style;
+        self.save_soon();
     }
 
     /// Switches to standard System / Light / Dark appearance and clears any active custom theme.

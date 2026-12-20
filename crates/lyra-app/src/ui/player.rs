@@ -1664,19 +1664,28 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
             .pt(14.0)
             .pb(if is_station { 0.0 } else { 6.0 })
     };
+    let station_user_queued = if is_station {
+        s.queue.station_user_queued()
+    } else {
+        0
+    };
     if is_station {
-        c = c.child(section("Playing next")).child(
-            text("This station plays in order.")
-                .key("station-queue-note")
-                .font(theme::SMALL)
-                .color(hdr_color)
-                .px(8.0)
-                .pb(6.0),
-        );
+        c = c
+            .child(section("Playing next"))
+            .child_opt((station_user_queued == 0).then(|| {
+                text("This station plays in order.")
+                    .key("station-queue-note")
+                    .font(theme::SMALL)
+                    .color(hdr_color)
+                    .px(8.0)
+                    .pb(6.0)
+            }));
     }
     for (k, tr) in up.iter().enumerate() {
         if suggestions && explicit > 0 && k == explicit {
             c = c.child(section("Autoplay · Similar songs"));
+        } else if is_station && station_user_queued > 0 && k == station_user_queued {
+            c = c.child(section("Station · Up next"));
         }
         c = c.child(queue_row(s, tr, Some(k), w, false, t, on_dark));
     }
@@ -2567,7 +2576,7 @@ mod tests {
     }
 
     #[test]
-    fn now_playing_station_keeps_its_subtitle_and_blocks_queueing() {
+    fn now_playing_station_keeps_its_subtitle_and_allows_track_station_queueing() {
         let mut s = Lyra::new(Backend::mock(), Saved::default());
         s.sync = true;
         s.go(Page::Radio);
@@ -2594,9 +2603,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} is in the menu"))
                 .disabled
         };
-        assert!(disabled(&rt, "menu-next"));
-        assert!(disabled(&rt, "menu-last"));
+        // Track stations allow Play Next / Play Last ahead of station tracks (Issue #39).
+        assert!(!disabled(&rt, "menu-next"));
+        assert!(!disabled(&rt, "menu-last"));
         assert!(!disabled(&rt, "menu-info"));
+
+        // Live stream stations still disable queueing.
+        let mut live = Lyra::new(Backend::mock(), Saved::default());
+        live.sync = true;
+        live.go(Page::Radio);
+        live.play_station("ra.am1");
+        assert!(live.queue.is_live_station());
+        live.now = Some(lyra_core::Track {
+            id: "t-live".into(),
+            title: "Live Track".into(),
+            artist: "Host".into(),
+            ..Default::default()
+        });
+        live.fullscreen = true;
+        let mut rt_live = Runtime::new(live, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt_live.frame(0.0);
+        rt_live.click("fs-more");
+        rt_live.frame(0.1);
+        assert!(disabled(&rt_live, "menu-next"));
+        assert!(disabled(&rt_live, "menu-last"));
     }
 
     #[test]

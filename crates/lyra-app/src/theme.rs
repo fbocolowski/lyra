@@ -4,7 +4,7 @@
 use std::fmt;
 
 use lyra_core::Artwork;
-use rune::tok::TextStyle;
+use rune::tok::{Family, TextStyle};
 use rune::{Color, Spring, oklch};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -600,6 +600,196 @@ pub const NUM_TINY: TextStyle = TextStyle::new(10.5, 500.0).features("'tnum' 1")
 pub const LYRIC: TextStyle = TextStyle::new(32.0, 750.0).tracking(-0.5).lh(42.0);
 pub const LYRIC_DRAWER: TextStyle = TextStyle::new(18.0, 680.0).tracking(-0.25).lh(24.0);
 
+/// Serif fallback stack covering macOS (`New York`, `Charter`, `Georgia`) and Linux desktops
+/// (`Source Serif 4`, `Noto Serif`, `Liberation Serif`, `DejaVu Serif`, `Nimbus Roman`, `P052`).
+const LYRICS_SERIF_FAMILIES: &str = "New York, Georgia, Charter, Palatino, Source Serif 4, Noto Serif, Liberation Serif, DejaVu Serif, Nimbus Roman, P052, C059, serif";
+/// Soft / rounded sans fallback stack covering macOS (`SF Pro Rounded`) and Linux desktops.
+const LYRICS_ROUNDED_FAMILIES: &str = "SF Pro Rounded, Nunito, Quicksand, Rubik, Varela Round, Comfortaa, Cantarell, Ubuntu, URW Gothic, Noto Sans, DejaVu Sans";
+
+/// User-selectable typography preset for the Lyrics sidebar drawer and full-screen Now Playing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LyricsFont {
+    /// Clean modern sans-serif (default Apple Music look).
+    #[default]
+    Sans,
+    /// Warm editorial serif.
+    Serif,
+    /// Expressive italic serif for a poetic liner-notes feel.
+    Italic,
+    /// Soft rounded geometric sans.
+    Rounded,
+    /// Monospace studio lyric-sheet style (`Family::SystemMono`).
+    Mono,
+}
+
+impl LyricsFont {
+    pub const OPTIONS: [Self; 5] = [
+        Self::Sans,
+        Self::Serif,
+        Self::Italic,
+        Self::Rounded,
+        Self::Mono,
+    ];
+
+    pub const fn key_suffix(self) -> &'static str {
+        match self {
+            Self::Sans => "Sans",
+            Self::Serif => "Serif",
+            Self::Italic => "Italic",
+            Self::Rounded => "Rounded",
+            Self::Mono => "Mono",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sans => "Sans",
+            Self::Serif => "Serif",
+            Self::Italic => "Poetic",
+            Self::Rounded => "Rounded",
+            Self::Mono => "Mono",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Sans => "Clean sans-serif",
+            Self::Serif => "Editorial serif",
+            Self::Italic => "Italic serif",
+            Self::Rounded => "Soft rounded",
+            Self::Mono => "Monospace",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Sans => Self::Serif,
+            Self::Serif => Self::Italic,
+            Self::Italic => Self::Rounded,
+            Self::Rounded => Self::Mono,
+            Self::Mono => Self::Sans,
+        }
+    }
+
+    /// Style for the `Aa` specimen glyph in Settings.
+    pub const fn specimen_style(self) -> TextStyle {
+        match self {
+            Self::Sans => TextStyle::new(19.0, 700.0).tracking(-0.3).lh(22.0),
+            Self::Serif => TextStyle::new(20.0, 650.0)
+                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .tracking(-0.15)
+                .lh(22.0),
+            Self::Italic => TextStyle::new(20.0, 580.0)
+                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .italic()
+                .tracking(-0.1)
+                .lh(22.0),
+            Self::Rounded => TextStyle::new(19.0, 680.0)
+                .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
+                .tracking(0.1)
+                .lh(22.0),
+            Self::Mono => TextStyle::new(17.5, 620.0)
+                .family(Family::SystemMono)
+                .tracking(-0.2)
+                .lh(22.0),
+        }
+    }
+
+    /// Style for the live sample lyric line inside Settings → Appearance.
+    pub const fn preview_style(self) -> TextStyle {
+        match self {
+            Self::Sans => TextStyle::new(15.0, 650.0).tracking(-0.2).lh(21.0),
+            Self::Serif => TextStyle::new(15.5, 600.0)
+                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .tracking(-0.05)
+                .lh(22.0),
+            Self::Italic => TextStyle::new(15.5, 550.0)
+                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .italic()
+                .lh(22.0),
+            Self::Rounded => TextStyle::new(15.0, 620.0)
+                .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
+                .tracking(0.1)
+                .lh(21.5),
+            Self::Mono => TextStyle::new(13.5, 560.0)
+                .family(Family::SystemMono)
+                .tracking(-0.15)
+                .lh(20.5),
+        }
+    }
+
+    /// Style for the Lyrics inspector drawer (and MiniPlayer lyrics panel).
+    pub const fn drawer_style(self) -> TextStyle {
+        match self {
+            Self::Sans => LYRIC_DRAWER,
+            Self::Serif => TextStyle::new(18.5, 620.0)
+                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .tracking(-0.1)
+                .lh(25.0),
+            Self::Italic => TextStyle::new(18.5, 560.0)
+                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .italic()
+                .tracking(-0.05)
+                .lh(25.0),
+            Self::Rounded => TextStyle::new(18.0, 640.0)
+                .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
+                .tracking(0.1)
+                .lh(25.0),
+            Self::Mono => TextStyle::new(16.0, 600.0)
+                .family(Family::SystemMono)
+                .tracking(-0.2)
+                .lh(23.5),
+        }
+    }
+
+    /// Style for full-screen Now Playing lyrics (`compact` for narrow/short windows).
+    pub const fn fullscreen_style(self, compact: bool) -> TextStyle {
+        if compact {
+            match self {
+                Self::Sans => TextStyle::new(24.0, 750.0).tracking(-0.4).lh(32.0),
+                Self::Serif => TextStyle::new(25.0, 660.0)
+                    .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                    .tracking(-0.2)
+                    .lh(33.5),
+                Self::Italic => TextStyle::new(25.0, 580.0)
+                    .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                    .italic()
+                    .tracking(-0.1)
+                    .lh(33.5),
+                Self::Rounded => TextStyle::new(24.0, 680.0)
+                    .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
+                    .tracking(0.15)
+                    .lh(33.0),
+                Self::Mono => TextStyle::new(21.0, 620.0)
+                    .family(Family::SystemMono)
+                    .tracking(-0.25)
+                    .lh(30.0),
+            }
+        } else {
+            match self {
+                Self::Sans => LYRIC,
+                Self::Serif => TextStyle::new(33.0, 680.0)
+                    .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                    .tracking(-0.25)
+                    .lh(44.0),
+                Self::Italic => TextStyle::new(33.0, 600.0)
+                    .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                    .italic()
+                    .tracking(-0.15)
+                    .lh(44.0),
+                Self::Rounded => TextStyle::new(31.5, 700.0)
+                    .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
+                    .tracking(0.2)
+                    .lh(43.0),
+                Self::Mono => TextStyle::new(27.0, 640.0)
+                    .family(Family::SystemMono)
+                    .tracking(-0.3)
+                    .lh(39.0),
+            }
+        }
+    }
+}
+
 // ── Motion ───────────────────────────────────────────────────────────────────
 
 /// Hover lift and small control transitions.
@@ -918,6 +1108,97 @@ mod tests {
                 serde_json::from_str::<Accent>(invalid).is_err(),
                 "expected error for {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn lyrics_font_presets_are_distinct_and_round_trip() {
+        let mut cur = LyricsFont::default();
+        assert_eq!(cur, LyricsFont::Sans);
+        for expected in LyricsFont::OPTIONS {
+            assert_eq!(cur, expected);
+            let json = serde_json::to_string(&expected).unwrap();
+            let back: LyricsFont = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, expected);
+            assert!(expected.drawer_style().line_height > expected.drawer_style().size);
+            assert!(
+                expected.fullscreen_style(false).line_height
+                    > expected.fullscreen_style(false).size
+            );
+            cur = cur.next();
+        }
+        assert_eq!(cur, LyricsFont::Sans);
+        assert_ne!(
+            LyricsFont::Sans.drawer_style(),
+            LyricsFont::Serif.drawer_style()
+        );
+        assert_ne!(
+            LyricsFont::Serif.drawer_style(),
+            LyricsFont::Italic.drawer_style()
+        );
+        assert_ne!(
+            LyricsFont::Rounded.drawer_style(),
+            LyricsFont::Mono.drawer_style()
+        );
+    }
+
+    #[test]
+    fn subtle_control_pills_clear_wcag_aa_contrast_in_dark_and_light() {
+        fn composite_srgb(fg: Color, bg: Color) -> Color {
+            let a = fg.a.clamp(0.0, 1.0);
+            let enc = |c: f32| {
+                let c = c.clamp(0.0, 1.0);
+                if c <= 0.0031308 {
+                    12.92 * c
+                } else {
+                    1.055 * c.powf(1.0 / 2.4) - 0.055
+                }
+            };
+            let dec = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let mix = |f: f32, b: f32| dec(enc(f) * a + enc(b) * (1.0 - a));
+            Color {
+                r: mix(fg.r, bg.r),
+                g: mix(fg.g, bg.g),
+                b: mix(fg.b, bg.b),
+                a: 1.0,
+            }
+        }
+        for dark in [true, false] {
+            for accent in [
+                Accent::Red,
+                Accent::Custom(0x707070),
+                Accent::Custom(0x909090),
+                Accent::Custom(0x000000),
+                Accent::Custom(0xFFFFFF),
+            ] {
+                let t = Theme::resolve(dark, 1.0, accent);
+                let summary_bg = composite_srgb(t.control, t.bg);
+                let limit_bg = composite_srgb(t.control.alpha(t.control.a * 0.65), t.bg);
+
+                let summary_cr = contrast_ratio(t.text2, summary_bg);
+                let limit_cr = contrast_ratio(t.text2, limit_bg);
+                // `recent-searches-clear` is a transparent bordered ghost pill over `t.bg`.
+                let clear_cr = contrast_ratio(t.accent_text, t.bg);
+
+                assert!(
+                    summary_cr >= WCAG_AA_TEXT,
+                    "dark={dark} accent={accent:?} sp-summary contrast {summary_cr:.2} < {WCAG_AA_TEXT}"
+                );
+                assert!(
+                    limit_cr >= WCAG_AA_TEXT,
+                    "dark={dark} accent={accent:?} sp-limit-chip contrast {limit_cr:.2} < {WCAG_AA_TEXT}"
+                );
+                assert!(
+                    clear_cr >= WCAG_AA_TEXT,
+                    "dark={dark} accent={accent:?} recent-searches-clear contrast {clear_cr:.2} < {WCAG_AA_TEXT}"
+                );
+            }
         }
     }
 }

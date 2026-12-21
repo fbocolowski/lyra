@@ -32,10 +32,12 @@ const BAR_ART_INSET: f32 = 8.0;
 const BAR_ART_R: f32 = BAR_R - BAR_ART_INSET;
 /// Square album/song artwork size in the playback bar (`60 - 16 = 44pt`).
 const BAR_ART_SIDE: f32 = BAR_H - 2.0 * BAR_ART_INSET;
-/// Docked Apple Music macOS bottom playbar height (`56pt`) and recessed LCD dimensions (`44pt`, `6pt` radius).
-const MACOS_BAR_H: f32 = 56.0;
-const MACOS_LCD_H: f32 = 44.0;
-const MACOS_LCD_R: f32 = 6.0;
+/// Floating macOS 26 Tahoe Liquid Glass Apple Music playback capsule dimensions (`56pt` pill).
+const TAHOE_BAR_H: f32 = 56.0;
+const TAHOE_BAR_R: f32 = TAHOE_BAR_H / 2.0;
+const TAHOE_MAX_W: f32 = 980.0;
+const TAHOE_ART_SIDE: f32 = 40.0;
+const TAHOE_ART_R: f32 = 9.0;
 
 static HEART_OUTLINE: Icon = Icon {
     name: "heart-outline",
@@ -202,9 +204,11 @@ pub(super) fn drawer_body(
     let mut scroll = kit::scroll_col("drawer-scroll", fade);
     if panel == Panel::Lyrics {
         let hand = s.lyric_hand.clone();
-        scroll = scroll.on_scroll_offset(move |pos| {
-            crate::ui::lyrics::note_scroll(&hand, pos);
-        });
+        scroll = scroll
+            .on_scroll_offset(move |pos| {
+                crate::ui::lyrics::note_scroll(&hand, pos);
+            })
+            .on_layout_tx(|app: &mut Lyra, rect, tx| app.note_drawer_lyric_box(rect[2], tx));
     }
     let content = scroll.child(body);
     if panel == Panel::Lyrics {
@@ -259,12 +263,12 @@ pub fn floating_bottom_mask(lead: f32, t: Theme) -> El {
 pub const fn bar_clear_bottom(style: PlaybarStyle) -> f32 {
     match style {
         PlaybarStyle::Floating => BAR_H + INSET * 2.0,
-        PlaybarStyle::MacOs => MACOS_BAR_H + INSET,
+        PlaybarStyle::MacOs => TAHOE_BAR_H + INSET * 2.0,
     }
 }
 
-/// Bottom playback bar, dispatched between the floating Liquid Glass capsule and the docked
-/// Apple Music macOS toolbar.
+/// Bottom playback bar, dispatched between Lyra's full-width Liquid Glass capsule and the
+/// centered floating macOS 26 Tahoe Apple Music Liquid Glass pill.
 pub fn bar(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
     match s.playbar_style {
         PlaybarStyle::Floating => bar_floating(s, lead, width, t),
@@ -413,27 +417,22 @@ fn bar_floating(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
     }
 }
 
-/// Authentic docked Apple Music macOS bottom playbar: left horizontal transport (bare Play/Pause
-/// glyph, no circle), centered recessed 44pt LCD display with flush-left artwork and edge-to-edge
-/// bottom scrubber, and right macOS volume slider + utility buttons.
+/// Floating macOS 26 Tahoe Apple Music Liquid Glass playback capsule: centered detached full-pill
+/// surface hovering above the bottom edge of the content pane with transport on the left (bare
+/// Play/Pause glyph, no circle), open Liquid Glass Now Playing block + sleek scrubber in the
+/// center (no boxed pre-Tahoe LCD cutout), and volume + utility controls on the right.
 fn bar_macos(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
-    let avail = width + INSET * 2.0;
-    let show_secondary = width >= 660.0;
-    let show_volume = width >= 680.0;
-    let show_quality = width >= 780.0;
-    let show_favorite = width >= 620.0;
-    let show_more = width >= 660.0;
-    let show_panels = width >= 430.0;
-    let compact_controls = width < 900.0;
-    let vol_w = if compact_controls { 58.0 } else { 76.0 };
-    let side_reserve = if !show_volume {
-        230.0
-    } else if compact_controls {
-        390.0
-    } else {
-        440.0
-    };
-    let lcd_w = (avail - side_reserve - 24.0).clamp(220.0, 520.0);
+    let pill_w = width.min(TAHOE_MAX_W);
+    let side_margin = ((width - pill_w) * 0.5).max(0.0);
+    let compact = pill_w < 840.0;
+    let show_secondary = pill_w >= 690.0;
+    let show_volume = pill_w >= 660.0;
+    let show_quality = pill_w >= 760.0;
+    let show_favorite = pill_w >= 580.0;
+    let show_more = pill_w >= 640.0;
+    let show_panels = pill_w >= 430.0;
+    let show_dividers = pill_w >= 720.0;
+    let vol_w = if compact { 54.0 } else { 72.0 };
     let live_stream = s
         .queue
         .station()
@@ -441,46 +440,36 @@ fn bar_macos(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
 
     let left = row()
         .key("bar-left")
-        .w(0.0)
-        .grow(1.0)
-        .min_w(0.0)
+        .shrink()
         .center_y()
-        .justify_start()
         .opacity(if s.now.is_some() || live_stream {
             1.0
         } else {
-            0.4
+            0.42
         })
-        .child(macos_transport(s, show_secondary, compact_controls, t));
+        .child(macos_transport(s, show_secondary, compact, t));
 
-    let lcd = macos_lcd(
+    let center = tahoe_now_playing(
         s,
-        lcd_w,
         live_stream,
         show_quality,
         show_favorite,
         show_more,
+        pill_w < 640.0,
         t,
     );
 
-    let mut right = row()
-        .key("bar-right")
-        .w(0.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .center_y()
-        .justify_end();
+    let mut right = row().key("bar-right").shrink().gap(2.0).center_y();
     if show_volume {
         let vol_fill = if t.dark {
-            Color::WHITE.alpha(0.78)
+            Color::WHITE.alpha(0.82)
         } else {
-            Color::BLACK.alpha(0.68)
+            Color::BLACK.alpha(0.72)
         };
         right = right
             .child(volume_slider(s, vol_w, t.text2, t.track, vol_fill, t.dark))
             .child(
-                el().px(if compact_controls { 3.0 } else { 6.0 })
+                el().px(if compact { 3.0 } else { 5.0 })
                     .center()
                     .child(kit::v_sep(16.0, t.sep, t)),
             );
@@ -512,32 +501,52 @@ fn bar_macos(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
             ));
     }
 
-    let bar_row = row()
+    let mut bar_row = row()
         .key("player")
-        .pin(Some(lead), None, Some(0.0), Some(0.0))
-        .h(MACOS_BAR_H)
-        .px(12.0)
-        .gap(10.0)
-        .center_y()
-        .clip_rounded(0.0)
-        .motion(theme::GLIDE)
-        .child(
-            el().key("player-top-hairline")
-                .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .h(1.0)
-                .fill(t.sep)
-                .a11y_hidden(),
+        .pin(
+            Some(lead + INSET + side_margin),
+            None,
+            Some(INSET + side_margin),
+            Some(INSET),
         )
-        .child(left)
-        .child(lcd)
-        .child(right);
+        .h(TAHOE_BAR_H)
+        .pl(if compact { 12.0 } else { 16.0 })
+        .pr(if compact { 10.0 } else { 14.0 })
+        .gap(if compact { 8.0 } else { 12.0 })
+        .center_y()
+        .clip_rounded(TAHOE_BAR_R)
+        .motion(theme::GLIDE)
+        .child(left);
+    if show_dividers {
+        bar_row = bar_row.child(kit::v_sep(22.0, t.sep, t));
+    }
+    bar_row = bar_row.child(center);
+    if show_volume || show_panels {
+        if show_dividers {
+            bar_row = bar_row.child(kit::v_sep(22.0, t.sep, t));
+        }
+        bar_row = bar_row.child(right);
+    }
 
-    let toolbar = glass(bar_row, 0.0, Tint::Bar, t).border_sides([1.0, 0.0, 0.0, 0.0], t.sep);
-    if busy_page(s) && !t.glass.solid {
-        let boost = if t.dark { 0.07 } else { 0.06 };
-        toolbar.fill(t.glass.bar.alpha((t.glass.bar.a + boost).min(0.94)))
+    let capsule = glass(bar_row, TAHOE_BAR_R, Tint::Bar, t).box_shadow(Shadow::core_animation(
+        0.0,
+        12.0,
+        28.0,
+        Color::BLACK.alpha(if t.dark { 0.40 } else { 0.16 }),
+    ));
+    if !t.glass.solid {
+        // Tahoe Liquid Glass tint: luminous translucent frost that preserves legibility over
+        // bright album covers and scrolling grids without washing out.
+        let boost = if busy_page(s) {
+            if t.dark { 0.08 } else { 0.07 }
+        } else if t.dark {
+            0.03
+        } else {
+            0.04
+        };
+        capsule.fill(t.glass.bar.alpha((t.glass.bar.a + boost).min(0.94)))
     } else {
-        toolbar
+        capsule
     }
 }
 
@@ -552,15 +561,15 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
         playing,
         34.0,
         32.0,
-        8.0,
-        22.0,
+        16.0,
+        21.0,
         ink,
         t.glass.hover,
         t.press,
     );
     row()
         .key("transport")
-        .gap(if compact { 4.0 } else { 6.0 })
+        .gap(if compact { 2.0 } else { 4.0 })
         .h(34.0)
         .center_y()
         .child_opt(show_secondary.then(|| {
@@ -568,7 +577,7 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
                 .on_press(|s: &mut Lyra| s.toggle_shuffle())
         }))
         .child(
-            icon_btn("prev", &icons::PREV, 16.0, ink, "Previous", t)
+            icon_btn("prev", &icons::PREV, 15.5, ink, "Previous", t)
                 .size(28.0, 28.0)
                 .radius(14.0)
                 .hover(t.glass.hover)
@@ -576,7 +585,7 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
         )
         .child(play_btn)
         .child(
-            icon_btn("next", &icons::NEXT, 16.0, ink, "Next", t)
+            icon_btn("next", &icons::NEXT, 15.5, ink, "Next", t)
                 .size(28.0, 28.0)
                 .radius(14.0)
                 .hover(t.glass.hover)
@@ -588,41 +597,23 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
         }))
 }
 
-fn macos_lcd(
+fn tahoe_now_playing(
     s: &Lyra,
-    lcd_w: f32,
     live_stream: bool,
     show_quality: bool,
     show_favorite: bool,
     show_more: bool,
+    narrow: bool,
     t: Theme,
 ) -> El {
-    let lcd_fill = if t.glass.solid {
-        t.surface_alt
-    } else if t.dark {
-        Color::WHITE.alpha(0.06)
-    } else {
-        Color::BLACK.alpha(0.045)
-    };
-    let lcd_inset = Shadow {
-        x: 0.0,
-        y: 1.0,
-        blur: 2.0,
-        spread: 0.0,
-        color: Color::BLACK.alpha(if t.dark { 0.24 } else { 0.08 }),
-        inset: true,
-    };
     let shell = row()
         .key("bar-now")
-        .w(lcd_w)
-        .h(MACOS_LCD_H)
+        .w(0.0)
+        .grow(1.0)
         .shrink()
-        .radius(MACOS_LCD_R)
-        .continuous_corners()
-        .clip_rounded(MACOS_LCD_R)
-        .fill(lcd_fill)
-        .border(t.hair, t.sep)
-        .box_shadow(lcd_inset)
+        .min_w(0.0)
+        .h(TAHOE_BAR_H)
+        .gap(10.0)
         .center_y();
 
     let Some(tr) = s.now.as_ref() else {
@@ -636,24 +627,16 @@ fn macos_lcd(
                     artwork(
                         s,
                         session.station.artwork.as_ref(),
-                        MACOS_LCD_H,
-                        MACOS_LCD_H,
-                        0.0,
+                        TAHOE_ART_SIDE,
+                        TAHOE_ART_SIDE,
+                        TAHOE_ART_R,
                         t,
                     )
                     .key("station-art"),
                 )
                 .child(
-                    el().w(t.hair.max(1.0))
-                        .h(MACOS_LCD_H)
-                        .fill(t.sep)
-                        .a11y_hidden(),
-                )
-                .child(
                     flex_col()
-                        .px(10.0)
                         .gap(1.0)
-                        .items_center()
                         .justify_center()
                         .child(kit::label_trunc(
                             session.station.name.as_str(),
@@ -666,42 +649,57 @@ fn macos_lcd(
                         ),
                 );
         }
-        return shell.child(
-            el().key("macos-lcd-idle")
-                .w_full()
-                .h_full()
-                .center()
-                .child(ic(&icons::NOTE, 18.0, t.text3)),
+        return shell.justify_center().child(
+            row()
+                .key("macos-lcd-idle")
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().size(28.0, 28.0)
+                        .radius(7.0)
+                        .continuous_corners()
+                        .center()
+                        .fill(t.control)
+                        .border(t.hair, t.art_border)
+                        .child(ic(&icons::NOTE, 14.0, t.text3)),
+                )
+                .child(kit::label("Not Playing", theme::SMALL, t.text3)),
         );
     };
 
     let art = el()
         .key("bar-art")
-        .size(MACOS_LCD_H, MACOS_LCD_H)
+        .size(TAHOE_ART_SIDE, TAHOE_ART_SIDE)
         .shrink()
+        .radius(TAHOE_ART_R)
+        .continuous_corners()
+        .shadow(1.5, 5.0, t.shadow_soft)
         .hover_group()
         .role("button")
         .label("Open Now Playing")
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(
-            artwork(s, tr.artwork.as_ref(), MACOS_LCD_H, MACOS_LCD_H, 0.0, t)
-                .matched(NP_ART)
-                .matched_motion(theme::FLIGHT),
+            artwork(
+                s,
+                tr.artwork.as_ref(),
+                TAHOE_ART_SIDE,
+                TAHOE_ART_SIDE,
+                TAHOE_ART_R,
+                t,
+            )
+            .matched(NP_ART)
+            .matched_motion(theme::FLIGHT),
         )
         .child(
             pin_fill(el())
+                .radius(TAHOE_ART_R)
+                .continuous_corners()
                 .center()
-                .fill(Color::BLACK.alpha(0.45))
+                .fill(Color::BLACK.alpha(0.42))
                 .group_opacity(0.0, 1.0)
                 .child(ic(&icons::EXPAND, 13.0, Color::WHITE)),
         );
-
-    let dur = s.progress.duration_ms();
-    let el_live = s.progress.elapsed.get();
-    let rem_live = s.progress.remaining.get();
-    let elapsed = clock_sample(&el_live, dur, false);
-    let remaining = clock_sample(&rem_live, dur, true);
 
     let can_fav = show_favorite && s.can_favorite(tr);
     let quality_opt = show_quality
@@ -712,55 +710,24 @@ fn macos_lcd(
 
     let inline_actions = has_inline_actions.then(|| {
         row()
-            .key("macos-lcd-actions")
-            .gap(2.0)
+            .key("tahoe-inline-actions")
+            .shrink()
+            .gap(3.0)
             .center_y()
             .child_opt(quality_opt)
-            .child_opt(can_fav.then(|| bar_favorite_btn_sized(s, tr, 20.0, 12.5, t)))
+            .child_opt(can_fav.then(|| bar_favorite_btn_sized(s, tr, 22.0, 13.0, t)))
             .child_opt(show_more.then(|| {
                 menu::more_button(
                     "bar-more".into(),
                     "Player options",
-                    20.0,
+                    22.0,
                     MenuTarget::Player,
                     t.text2,
                     t,
                 )
+                .radius(11.0)
             }))
     });
-
-    let right_col = if live_stream {
-        inline_actions.map(|actions| col().h_full().items_end().justify_center().child(actions))
-    } else if let Some(actions) = inline_actions {
-        Some(
-            col()
-                .h_full()
-                .items_end()
-                .justify_between()
-                .py(1.0)
-                .child(actions)
-                .child(clock_label(
-                    "bar-remaining",
-                    &remaining,
-                    &s.progress.remaining,
-                    t.text3,
-                )),
-        )
-    } else {
-        Some(
-            col()
-                .h_full()
-                .items_end()
-                .justify_end()
-                .pb(1.0)
-                .child(clock_label(
-                    "bar-remaining",
-                    &remaining,
-                    &s.progress.remaining,
-                    t.text3,
-                )),
-        )
-    };
 
     let track_meta = col()
         .key("bar-meta")
@@ -768,8 +735,6 @@ fn macos_lcd(
         .shrink()
         .min_w(0.0)
         .gap(0.5)
-        .items_center()
-        .justify_center()
         .role("button")
         .label("Open Now Playing")
         .focusable(true)
@@ -784,94 +749,49 @@ fn macos_lcd(
                 false,
                 t,
             )
-            .key("bar-title")
-            .justify_center(),
+            .key("bar-title"),
         )
-        .child(bar_subtitle_styled(s, tr, theme::TINY, true, t));
+        .child(bar_subtitle_styled(s, tr, theme::TINY, false, t));
 
-    let readout = row()
-        .key("macos-lcd-readout")
+    let top_row = row()
+        .key("tahoe-top-row")
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .px(8.0)
+        .min_w(0.0)
         .gap(6.0)
         .center_y()
-        .child_opt((!live_stream).then(|| {
-            col().h_full().justify_end().pb(1.0).child(clock_label(
-                "bar-elapsed",
-                &elapsed,
-                &s.progress.elapsed,
-                t.text3,
-            ))
-        }))
         .child(track_meta)
-        .child_opt(right_col);
+        .child_opt(inline_actions);
 
-    let right_body = col()
-        .key("macos-lcd-body")
+    let scrub = if live_stream {
+        row()
+            .key("bar-live")
+            .w_full()
+            .h(12.0)
+            .gap(6.0)
+            .center_y()
+            .child(kit::label("Live", theme::NUM_TINY, t.accent_text))
+            .child(
+                el().grow(1.0)
+                    .h(3.0)
+                    .radius(1.5)
+                    .fill(t.accent.alpha(0.55))
+                    .a11y_hidden(),
+            )
+    } else {
+        bar_scrubber(s, narrow, t)
+    };
+
+    let body = col()
+        .key("tahoe-now-body")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h_full()
-        .child(readout)
-        .child(if live_stream {
-            el().key("bar-live").w_full().h(6.0).a11y_hidden().child(
-                el().pin(Some(0.0), None, Some(0.0), Some(0.0))
-                    .h(3.0)
-                    .fill(t.accent.alpha(0.55)),
-            )
-        } else {
-            macos_lcd_scrubber(s, t)
-        });
+        .gap(2.0)
+        .justify_center()
+        .child(top_row)
+        .child(scrub);
 
-    shell
-        .child(art)
-        .child(
-            el().w(t.hair.max(1.0))
-                .h(MACOS_LCD_H)
-                .fill(t.sep)
-                .a11y_hidden(),
-        )
-        .child(right_body)
-}
-
-fn macos_lcd_scrubber(s: &Lyra, t: Theme) -> El {
-    let fill = live_progress_fill(
-        s,
-        el().key("bar-fill")
-            .w_full()
-            .h_full()
-            .origin(0.0, 0.5)
-            .fill(t.accent),
-    );
-    let dur = s.progress.duration_ms();
-    let frac = s.progress.fraction(s.clock);
-    let rail_hover = if t.dark {
-        Color::WHITE.alpha(0.26)
-    } else {
-        Color::BLACK.alpha(0.24)
-    };
-    el().key("np-progress")
-        .w_full()
-        .h(6.0)
-        .hover_group()
-        .role("slider")
-        .label("Song position")
-        .range_value((frac * 100.0) as f64, 0.0, 100.0)
-        .focusable(true)
-        .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
-            scrub_drag(s, d, tx, dur);
-        })
-        .child(
-            el().key("bar-track")
-                .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(3.0)
-                .fill(t.track)
-                .group_fill(rail_hover)
-                .motion(theme::SNAP)
-                .child(fill),
-        )
+    shell.child(art).child(body)
 }
 
 fn bar_quality_badge(q: &StreamQuality, active: bool, compact: bool, t: Theme) -> El {
@@ -2913,29 +2833,34 @@ mod tests {
 
             let bar_r = find_rect("player");
             assert!(
-                (bar_r[3] - MACOS_BAR_H).abs() < 0.5,
-                "macOS bar height at {w}x{h}: {bar_r:?}"
+                (bar_r[3] - TAHOE_BAR_H).abs() < 0.5,
+                "Tahoe bar height at {w}x{h}: {bar_r:?}"
             );
             assert!(
-                ((bar_r[1] + bar_r[3]) - h).abs() < 0.5,
-                "macOS bar should dock flush to bottom at {w}x{h}: {bar_r:?}"
+                ((bar_r[1] + bar_r[3]) - (h - INSET)).abs() < 0.5,
+                "Tahoe bar should float INSET above bottom at {w}x{h}: {bar_r:?}"
             );
+            if w >= 1440.0 {
+                assert!(
+                    (bar_r[2] - TAHOE_MAX_W).abs() < 0.5,
+                    "Tahoe bar should center at max width {TAHOE_MAX_W} on wide windows: {bar_r:?}"
+                );
+            }
 
             let left_r = find_rect("bar-left");
-            let lcd_r = find_rect("bar-now");
+            let now_r = find_rect("bar-now");
             let right_r = find_rect("bar-right");
-            assert!(!intersects(left_r, lcd_r), "left/lcd overlap at {w}x{h}");
-            assert!(!intersects(lcd_r, right_r), "lcd/right overlap at {w}x{h}");
+            assert!(!intersects(left_r, now_r), "left/now overlap at {w}x{h}");
+            assert!(!intersects(now_r, right_r), "now/right overlap at {w}x{h}");
             assert!(
                 !intersects(left_r, right_r),
                 "left/right overlap at {w}x{h}"
             );
-            assert!((lcd_r[3] - MACOS_LCD_H).abs() < 0.5);
 
             let art_r = find_rect("bar-art");
-            assert!((art_r[2] - MACOS_LCD_H).abs() < 0.5);
-            assert!((art_r[3] - MACOS_LCD_H).abs() < 0.5);
-            assert!((art_r[0] - lcd_r[0]).abs() < 1.5);
+            assert!((art_r[2] - TAHOE_ART_SIDE).abs() < 0.5);
+            assert!((art_r[3] - TAHOE_ART_SIDE).abs() < 0.5);
+            assert!((art_r[0] - now_r[0]).abs() < 1.5);
 
             for key in [
                 "play-pause",

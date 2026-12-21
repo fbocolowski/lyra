@@ -266,7 +266,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     let bar_w = w - sh.bar_lead - INSET * 2.0;
     let bar_has_quality = match s.playbar_style {
         crate::app::PlaybarStyle::Floating => bar_w >= 720.0,
-        crate::app::PlaybarStyle::MacOs => bar_w >= 780.0,
+        crate::app::PlaybarStyle::MacOs => bar_w >= 760.0,
     };
     // The window buttons' glass, where they sit over the page rather than over the sidebar's or
     // the inspector's glass. Rune draws its own buttons over the whole view.
@@ -280,10 +280,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             .then(|| caption::round_backdrop(s, room, leading, t).raise())
     };
     root = root
-        .child_opt(
-            (s.playbar_style == crate::app::PlaybarStyle::Floating)
-                .then(|| player::floating_bottom_mask(sh.bar_lead, t)),
-        )
+        .child(player::floating_bottom_mask(sh.bar_lead, t))
         .child(player::bar(s, sh.bar_lead, bar_w, t).raise())
         .child_opt(show_inspector.then(|| player::inspector(s, panel_w, top_trail, t).raise()))
         .child_opt(round_glass(insets.leading, true))

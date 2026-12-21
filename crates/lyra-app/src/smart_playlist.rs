@@ -487,17 +487,41 @@ impl SmartPlaylist {
     }
 
     /// Human-readable one-line summary of the active rules and optional limit.
-    pub fn summary(&self) -> String {
-        let mut text = if self.rules.is_empty() {
-            "All library songs".to_string()
+    fn format_rules(&self, include_single_prefix: bool) -> String {
+        if self.rules.is_empty() {
+            return "All library songs".to_string();
+        }
+        let parts: Vec<String> = self.rules.iter().map(SmartRule::summary).collect();
+        if !include_single_prefix && parts.len() == 1 {
+            parts.into_iter().next().unwrap_or_default()
         } else {
-            let parts: Vec<String> = self.rules.iter().map(SmartRule::summary).collect();
             format!(
                 "{}: {}",
                 self.match_mode.summary_prefix(),
                 parts.join(" · ")
             )
-        };
+        }
+    }
+
+    /// Concise human-readable description of just the rule conditions (omits redundant
+    /// `All of:` / `Any of:` prefix for single-rule playlists).
+    pub fn rules_summary(&self) -> String {
+        self.format_rules(false)
+    }
+
+    /// Concise description of the optional track cap and sort order (`Limit 100 · Date Added ↓`).
+    pub fn limit_summary(&self) -> Option<String> {
+        let limit = self.limit.as_ref()?;
+        let arrow = if limit.descending { "↓" } else { "↑" };
+        Some(format!(
+            "Limit {} · {} {arrow}",
+            limit.max_tracks,
+            limit.sort_by.label()
+        ))
+    }
+
+    pub fn summary(&self) -> String {
+        let mut text = self.format_rules(true);
         if let Some(limit) = &self.limit {
             let dir = if limit.descending { "desc" } else { "asc" };
             text.push_str(&format!(

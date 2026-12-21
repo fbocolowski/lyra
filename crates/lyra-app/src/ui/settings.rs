@@ -1,7 +1,7 @@
 //! Settings page: Apple Music account, audio quality, playback, appearance, and desktop integration.
 
 use lyra_core::{QualityPref, SpatialMode};
-use rune::{Color, El, Shadow, col, el, row, secret_input, text_input};
+use rune::{Color, El, Shadow, col, el, row, secret_input, text, text_input};
 
 use super::pages::page_header;
 use crate::app::{AccountUi, Appearance, DrmUi, Load, Lyra, PlaybarStyle, SidebarLogo, UpdateUi};
@@ -401,34 +401,37 @@ fn compact_secondary_btn(key: &str, title: &str, t: Theme) -> El {
         .child(kit::label(title, theme::SMALL_STRONG, t.text))
 }
 
-fn palette_preview_dot(left: Color, right: Color, t: Theme) -> El {
+fn palette_preview_dot(bg: Color, surface: Color, accent: Color, t: Theme) -> El {
     row()
-        .size(18.0, 18.0)
-        .radius(9.0)
-        .clip_rounded(9.0)
+        .size(20.0, 20.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
         .border(1.0, t.sep)
         .a11y_hidden()
-        .child(el().size(9.0, 18.0).fill(left))
-        .child(el().size(9.0, 18.0).fill(right))
+        .child(el().size(8.0, 20.0).fill(bg))
+        .child(el().size(6.0, 20.0).fill(surface))
+        .child(el().size(6.0, 20.0).fill(accent))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn palette_chip(
     key: String,
     name: &str,
-    left: Color,
-    right: Color,
+    tone: Option<&str>,
+    bg: Color,
+    surface: Color,
+    accent: Color,
     active: bool,
     t: Theme,
     on_press: impl Fn(&mut Lyra, &mut rune::Tx) + Send + Sync + 'static,
 ) -> El {
     row()
         .key(key)
-        .h(32.0)
+        .h(34.0)
         .px(11.0)
-        .gap(8.0)
+        .gap(7.0)
         .center_y()
-        .radius(16.0)
+        .radius(17.0)
         .fill(if active {
             t.accent.alpha(0.16)
         } else if t.dark {
@@ -450,7 +453,7 @@ fn palette_chip(
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .on_press(on_press)
-        .child(palette_preview_dot(left, right, t))
+        .child(palette_preview_dot(bg, surface, accent, t))
         .child(kit::label(
             name,
             if active {
@@ -460,6 +463,13 @@ fn palette_chip(
             },
             if active { t.text } else { t.text2 },
         ))
+        .child_opt(tone.map(|tag| {
+            el().px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(t.hover)
+                .child(kit::label(tag, theme::TINY, t.text3))
+        }))
         .child_opt(active.then(|| kit::ic(&icons::CHECK, 11.5, t.accent_text)))
 }
 
@@ -473,9 +483,9 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
         .child(
             flex_col()
                 .gap(2.0)
-                .child(kit::label("Theme palette", theme::BODY, t.text))
+                .child(kit::label("Color theme", theme::BODY, t.text))
                 .child(kit::label_wrap(
-                    "Built-in palettes and custom JSON files in ~/.config/lyra/themes.",
+                    "Standard follows your mode above; curated and JSON palettes (~/.config/lyra/themes) set their own colors.",
                     theme::SMALL,
                     t.text3,
                 )),
@@ -500,12 +510,14 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
         .flex_wrap()
         .gap(8.0)
         .role("radiogroup")
-        .label("Theme palette")
+        .label("Color theme")
         .child(palette_chip(
             "theme-palette-default".into(),
-            "Default",
+            "Standard",
+            None,
             Color::srgb(0x1E1E1E),
-            Color::srgb(0xFFFFFF),
+            Color::srgb(0xF5F5F7),
+            t.accent,
             default_active,
             t,
             |s, tx| s.select_custom_theme(None, tx),
@@ -514,11 +526,19 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
     for palette in &s.available_themes {
         let on = s.custom_theme.as_deref() == Some(palette.id.as_str());
         let id = palette.id.clone();
+        let accent_preview = Color::srgb(palette.default_accent.unwrap_or(palette.text));
+        let tone = if palette.dark {
+            (!palette.name.to_ascii_lowercase().contains("dark")).then_some("Dark")
+        } else {
+            (!palette.name.to_ascii_lowercase().contains("light")).then_some("Light")
+        };
         chips = chips.child(palette_chip(
             format!("theme-palette-{}", palette.id),
             &palette.name,
+            tone,
             Color::srgb(palette.bg),
             Color::srgb(palette.surface),
+            accent_preview,
             on,
             t,
             move |s, tx| s.select_custom_theme(Some(id.clone()), tx),
@@ -619,7 +639,7 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
     let has_error = s.accent_hex_error.is_some();
     let hex_field = row()
         .key("accent-hex-box")
-        .w(120.0)
+        .w(116.0)
         .h(32.0)
         .px(10.0)
         .center_y()
@@ -649,28 +669,85 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
                 .on_submit(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_accent_hex(tx)),
         );
 
-    let custom_row = row()
+    let suggested_accent = s.active_custom_theme().and_then(|p| {
+        let rgb = p.default_accent?;
+        (s.accent != theme::Accent::custom(rgb)).then_some((p.name.as_str(), rgb))
+    });
+
+    let accent_header = row()
+        .w_full()
+        .flex_wrap()
+        .gap(10.0)
+        .center_y()
+        .child(
+            flex_col()
+                .gap(2.0)
+                .child(kit::label("Accent color", theme::BODY, t.text))
+                .child(kit::label_wrap(
+                    "Highlights buttons, active tabs, and progress bars (contrast-checked automatically).",
+                    theme::SMALL,
+                    t.text3,
+                )),
+        )
+        .child_opt(suggested_accent.map(|(theme_name, rgb)| {
+            row()
+                .key("accent-match-theme")
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(14.0)
+                .fill(t.control)
+                .border(t.hair, t.sep)
+                .hover(t.hover)
+                .press(t.press)
+                .motion(theme::SNAP)
+                .role("button")
+                .label(format!("Match {theme_name} accent"))
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(Lyra::apply_theme_default_accent)
+                .child(
+                    el().size(10.0, 10.0)
+                        .radius(5.0)
+                        .fill(Color::srgb(rgb))
+                        .a11y_hidden(),
+                )
+                .child(kit::label(
+                    format!("Match {theme_name}"),
+                    theme::SMALL_STRONG,
+                    t.text,
+                ))
+        }));
+
+    let controls_row = row()
         .key("accent-custom-row")
         .w_full()
         .min_h(32.0)
         .flex_wrap()
-        .gap(8.0)
+        .gap(10.0)
         .center_y()
-        .child(kit::label("Custom hex", theme::SMALL, t.text3).grow(1.0))
-        .child(swatch)
-        .child(hex_field)
+        .child(colors)
+        .child(el().px(2.0).center().child(kit::v_sep(18.0, t.sep, t)))
         .child(
-            compact_secondary_btn("accent-hex-apply", "Apply", t)
-                .px(14.0)
-                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_accent_hex(tx)),
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(swatch)
+                .child(hex_field)
+                .child(
+                    compact_secondary_btn("accent-hex-apply", "Apply", t)
+                        .px(12.0)
+                        .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_accent_hex(tx)),
+                ),
         );
 
     col()
         .key("accent-section")
         .w_full()
         .gap(10.0)
-        .child(setting_row("Accent color", colors, t))
-        .child(custom_row)
+        .child(accent_header)
+        .child(controls_row)
         .child_opt(
             s.accent_hex_error
                 .as_deref()
@@ -678,38 +755,190 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
         )
 }
 
+fn lyrics_font_section(s: &Lyra, t: Theme) -> El {
+    let mut cards = row()
+        .key("lyrics-font-grid")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .role("radiogroup")
+        .label("Lyrics font");
+    for font in theme::LyricsFont::OPTIONS {
+        let on = s.lyrics_font == font;
+        cards = cards.child(
+            col()
+                .key(format!("lyrics-font-{}", font.key_suffix()))
+                .min_w(96.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(2.0)
+                .items_center()
+                .radius(10.0)
+                .continuous_corners()
+                .fill(if on {
+                    t.accent.alpha(if t.dark { 0.16 } else { 0.11 })
+                } else if t.dark {
+                    t.surface_alt
+                } else {
+                    t.bg
+                })
+                .border(
+                    if on { 1.5 } else { 1.0 },
+                    if on { t.accent_text } else { t.sep },
+                )
+                .hover(if on { Color::TRANSPARENT } else { t.hover })
+                .press(t.press)
+                .press_scale(0.98)
+                .motion(theme::SNAP)
+                .role("radio")
+                .label(format!("{} lyrics font", font.label()))
+                .checked(on)
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.set_lyrics_font_tx(font, tx))
+                .child(text("Aa").font(font.specimen_style()).color(if on {
+                    t.accent_text
+                } else {
+                    t.text
+                }))
+                .child(kit::label(
+                    font.label(),
+                    if on {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    if on { t.text } else { t.text2 },
+                )),
+        );
+    }
+
+    let preview = row()
+        .key("lyrics-font-preview")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(if t.dark { t.surface_alt } else { t.bg })
+        .border(t.hair, t.sep_subtle)
+        .child(kit::ic(&icons::LYRICS, 15.0, t.accent_text))
+        .child(
+            text("Turn the lights down low and let the music carry you.")
+                .font(s.lyrics_font.preview_style())
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(kit::label(
+            s.lyrics_font.description(),
+            theme::TINY,
+            t.text3,
+        ));
+
+    col()
+        .key("lyrics-font-section")
+        .w_full()
+        .gap(10.0)
+        .child(
+            col()
+                .gap(2.0)
+                .child(kit::label("Lyrics font", theme::BODY, t.text))
+                .child(kit::label_wrap(
+                    "Typography for the Lyrics drawer and full-screen Now Playing.",
+                    theme::SMALL,
+                    t.text3,
+                )),
+        )
+        .child(cards)
+        .child(preview)
+}
+
 fn appearance_card(s: &Lyra, t: Theme) -> El {
     let active_custom = s.active_custom_theme();
-    let segmented = segmented_choice(
-        "theme",
-        s.appearance,
-        [
-            (Appearance::System, "System"),
-            (Appearance::Light, "Light"),
-            (Appearance::Dark, "Dark"),
-        ],
-        210.0,
-        t,
-        Lyra::select_appearance,
-    )
-    .opacity(if active_custom.is_some() { 0.65 } else { 1.0 });
+    let mode_opts = [
+        (Appearance::System, "System"),
+        (Appearance::Light, "Light"),
+        (Appearance::Dark, "Dark"),
+    ];
+    // Visually highlight System/Light/Dark ONLY when the Standard theme is active so the
+    // user never sees two contradictory themes selected at once.
+    let mut mode_seg = row()
+        .w(216.0)
+        .h(32.0)
+        .padding(3.0)
+        .gap(2.0)
+        .radius(9.0)
+        .fill(if t.dark { t.surface_alt } else { t.control })
+        .border(t.hair, t.sep)
+        .role("radiogroup")
+        .label("Color mode");
+    for (val, label) in mode_opts {
+        let on = active_custom.is_none() && s.appearance == val;
+        let fill = if on {
+            if t.dark { t.surface } else { t.bg }
+        } else {
+            Color::TRANSPARENT
+        };
+        let mut cell = el()
+            .key(format!("theme-{val:?}"))
+            .grow(1.0)
+            .h_full()
+            .radius(6.5)
+            .center()
+            .fill(fill)
+            .hover(if on { Color::TRANSPARENT } else { t.hover })
+            .motion(theme::SNAP)
+            .role("radio")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.select_appearance(val, tx))
+            .child(kit::label(
+                label,
+                if on {
+                    theme::SMALL_STRONG
+                } else {
+                    theme::SMALL
+                },
+                if on { t.text } else { t.text2 },
+            ));
+        if on {
+            cell = cell.shadow(1.0, 3.0, t.shadow_soft);
+        }
+        mode_seg = mode_seg.child(cell);
+    }
     let theme_note = match active_custom {
         Some(p) => kit::label_trunc(
             format!(
-                "Using {} palette · select System, Light, or Dark to reset.",
-                p.name
+                "Using {} ({} palette) · pick System, Light, or Dark to return to Standard.",
+                p.name,
+                if p.dark { "dark" } else { "light" }
             ),
             theme::SMALL,
             t.text3,
         )
         .key("theme-custom-note"),
-        None => kit::label_trunc("Follows your desktop colour scheme.", theme::SMALL, t.text3)
-            .key("theme-default-note"),
+        None => kit::label_trunc(
+            match s.appearance {
+                Appearance::System => "Standard theme · follows your desktop light/dark mode.",
+                Appearance::Light => "Standard theme · always Light.",
+                Appearance::Dark => "Standard theme · always Dark.",
+            },
+            theme::SMALL,
+            t.text3,
+        )
+        .key("theme-default-note"),
     };
     let theme_row = col()
         .w_full()
         .gap(4.0)
-        .child(setting_row("Theme", segmented, t))
+        .child(setting_row("Appearance mode", mode_seg, t))
         .child(el().w_full().h(18.0).center_y().child(theme_note));
     let playbar_style = segmented_two(
         "playbar-style",
@@ -718,10 +947,19 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             (PlaybarStyle::Floating, "Floating", "Floating"),
             (PlaybarStyle::MacOs, "MacOs", "Apple Music"),
         ],
-        210.0,
+        216.0,
         t,
         Lyra::set_playbar_style,
     );
+    let playbar_row = col()
+        .w_full()
+        .gap(4.0)
+        .child(setting_row("Playback bar", playbar_style, t))
+        .child(kit::label_wrap(
+            "Choose Lyra's full-width capsule or Apple Music's centered macOS Tahoe Liquid Glass pill.",
+            theme::SMALL,
+            t.text3,
+        ));
     let logos = segmented_choice(
         "sidebar-logo",
         s.sidebar_logo,
@@ -737,12 +975,13 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     card_sections(
         "appearance",
         "Appearance",
-        "Choose light, dark, a theme palette, or a custom accent color.",
+        "Customize color themes, accents, lyrics typography, and interface chrome.",
         [
             theme_row,
             theme_palette_section(s, t),
             accent_color_section(s, t),
-            setting_row("Playback bar", playbar_style, t),
+            lyrics_font_section(s, t),
+            playbar_row,
             setting_row("Sidebar logo", logos, t),
             toggle_row(
                 "rm-switch",
@@ -1470,13 +1709,29 @@ mod tests {
         assert_eq!(rt.state.playbar_style, PlaybarStyle::MacOs);
         let macos_rect = rt.presented("player").unwrap().0;
         assert!((macos_rect[3] - 56.0).abs() < 0.5);
-        assert!(((macos_rect[1] + macos_rect[3]) - 2200.0).abs() < 0.5);
+        assert!(((macos_rect[1] + macos_rect[3]) - (2200.0 - crate::ui::INSET)).abs() < 0.5);
 
         rt.click("playbar-style-Floating");
         rt.frame(0.3);
         assert_eq!(rt.state.playbar_style, PlaybarStyle::Floating);
         let back_rect = rt.presented("player").unwrap().0;
         assert!((back_rect[3] - crate::ui::BAR_H).abs() < 0.5);
+
+        // Selecting a lyrics font updates state and keeps the live preview rendered.
+        assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Sans);
+        rt.click("lyrics-font-Serif");
+        rt.frame(0.2);
+        assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Serif);
+        assert!(rt.find("lyrics-font-preview").is_some());
+
+        // Picking a custom palette offers the 1-click "Match <Theme>" accent action.
+        rt.click("theme-palette-nord");
+        rt.frame(0.2);
+        assert!(rt.find("accent-match-theme").is_some());
+        rt.click("accent-match-theme");
+        rt.frame(0.2);
+        assert_eq!(rt.state.accent, theme::Accent::Custom(0x88C0D0));
+        assert!(rt.find("accent-match-theme").is_none());
     }
 
     #[test]

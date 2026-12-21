@@ -208,6 +208,7 @@ fn song_table(s: &Lyra, all: &[Track], indices: Arc<[usize]>, w: f32, t: Theme) 
         s.library_sort.songs_desc,
         s.song_filter.text.as_str(),
         s.lib_view_cache.borrow().generation(),
+        album_w.map(f32::to_bits),
         all.as_ptr() as usize,
         all.len(),
         all.first().map(|t| t.id.as_str()),
@@ -329,6 +330,7 @@ fn songs_head(s: &Lyra, album_w: Option<f32>, t: Theme) -> El {
         .px(10.0)
         .gap(12.0)
         .center_y()
+        .motion(rune::Spring::NONE)
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep)
         .child(
             el().w(28.0)
@@ -475,33 +477,15 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
     }
 }
 
-fn catalog_artist_id(artist: &lyra_core::Artist) -> Option<String> {
-    let is_catalog = |id: &str| !id.is_empty() && !id.starts_with("r.");
-    if is_catalog(&artist.id) {
-        return Some(artist.id.clone());
-    }
-    artist
-        .albums
-        .iter()
-        .find_map(|al| al.artist_id.as_deref().filter(|id| is_catalog(id)))
-        .or_else(|| {
-            artist
-                .top_songs
-                .iter()
-                .find_map(|tr| tr.artist_id.as_deref().filter(|id| is_catalog(id)))
-        })
-        .map(str::to_string)
-}
-
 fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
     let artist = match s.lib_artist_detail.get(id) {
         Some(Load::Ready(artist)) => artist,
         Some(Load::Failed(err)) => return pages::failed("artist-lib-failed", err, t),
         _ => return pages::loading("artist-lib-loading", t),
     };
-    let catalog_id = catalog_artist_id(artist);
     let has_songs = !artist.top_songs.is_empty();
-    let actions = (has_songs || catalog_id.is_some()).then(|| {
+    let can_open_artist_page = s.can_open_library_artist_page(id, artist);
+    let actions = (has_songs || can_open_artist_page).then(|| {
         let mut r = row()
             .key("lib-artist-actions")
             .w_full()
@@ -524,7 +508,9 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                         }),
                 );
         }
-        if let Some(cat_id) = catalog_id {
+        if can_open_artist_page {
+            let lib_id = id.to_string();
+            let artist_name = artist.name.clone();
             r = r.child(
                 row()
                     .key("lib-artist-view-page")
@@ -540,7 +526,9 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                     .hover(t.hover)
                     .press(t.press)
                     .motion(theme::SNAP)
-                    .on_press(move |s: &mut Lyra| s.go(Page::Artist(cat_id.clone())))
+                    .on_press(move |s: &mut Lyra| {
+                        s.open_library_artist_page(&lib_id, &artist_name);
+                    })
                     .child(kit::label(
                         "View Artist Page",
                         theme::BODY_STRONG,
@@ -1622,5 +1610,196 @@ mod tests {
         rt.click("lib-artist-view-page");
         rt.frame(0.05);
         assert!(matches!(rt.state.page, Page::Artist(_)));
+    }
+
+    #[test]
+    fn library_artist_with_r_scoped_id_shows_view_artist_page_via_catalog_id_and_fallback() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let lib_artist = lyra_core::Artist {
+            id: "r.de27G5s".into(),
+            catalog_id: Some("artist-0".into()),
+            name: "Neon Tides".into(),
+            ..Default::default()
+        };
+        app.lib_artists = Load::Ready(vec![lib_artist.clone()]);
+        app.lib_artist_detail
+            .insert("r.de27G5s".into(), Load::Ready(lib_artist));
+        app.library_artist_id = Some("r.de27G5s".into());
+        app.go(Page::Library(LibTab::Artists));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("lib-artist-view-page").is_some());
+        rt.click("lib-artist-view-page");
+        rt.frame(0.1);
+        assert_eq!(rt.state.page, Page::Artist("artist-0".into()));
+
+        // Even when catalog_id is absent (e.g. cached pre-fix snapshot), View Artist Page
+        // still renders and resolves via catalog search fallback.
+        let mut app2 = Lyra::new(Backend::mock(), Saved::default());
+        app2.sync = true;
+        app2.boot();
+        let bare_artist = lyra_core::Artist {
+            id: "r.BiDYkLr".into(),
+            catalog_id: None,
+            name: "Neon Tides".into(),
+            ..Default::default()
+        };
+        app2.lib_artists = Load::Ready(vec![bare_artist.clone()]);
+        app2.lib_artist_detail
+            .insert("r.BiDYkLr".into(), Load::Ready(bare_artist));
+        app2.library_artist_id = Some("r.BiDYkLr".into());
+        app2.go(Page::Library(LibTab::Artists));
+
+        let mut rt2 = Runtime::new(app2, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt2.frame(0.0);
+        rt2.frame(0.1);
+        assert!(rt2.find("lib-artist-view-page").is_some());
+        rt2.click("lib-artist-view-page");
+        rt2.frame(0.2);
+        assert_eq!(rt2.state.page, Page::Artist("artist-0".into()));
+
+        // Ambiguous / non-matching artist name must NOT navigate to or cache an unrelated artist.
+        let mut app3 = Lyra::new(Backend::mock(), Saved::default());
+        app3.sync = true;
+        app3.boot();
+        let unmatched = lyra_core::Artist {
+            id: "r.unmatched".into(),
+            catalog_id: None,
+            name: "Nonexistent Artist Name".into(),
+            ..Default::default()
+        };
+        app3.lib_artists = Load::Ready(vec![unmatched.clone()]);
+        app3.lib_artist_detail
+            .insert("r.unmatched".into(), Load::Ready(unmatched));
+        app3.library_artist_id = Some("r.unmatched".into());
+        app3.go(Page::Library(LibTab::Artists));
+        app3.open_library_artist_page("r.unmatched", "Nonexistent Artist Name");
+        assert_eq!(app3.page, Page::Library(LibTab::Artists));
+        assert!(app3.library_artist_catalog_id("r.unmatched").is_none());
+
+        // Offline mode hides unresolved network-dependent View Artist Page actions and rejects r.* track IDs.
+        let mut offline = Lyra::new(Backend::mock(), Saved::default());
+        offline.sync = true;
+        offline.boot();
+        offline.offline_mode = true;
+        let off_artist = lyra_core::Artist {
+            id: "r.off".into(),
+            catalog_id: None,
+            name: "Neon Tides".into(),
+            top_songs: vec![Track {
+                id: "1700000100".into(),
+                artist: "Neon Tides".into(),
+                artist_id: Some("r.off".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!offline.can_open_track_artist(&off_artist.top_songs[0]));
+        assert!(!offline.can_open_library_artist_page("r.off", &off_artist));
+    }
+
+    #[test]
+    fn songs_header_stays_aligned_on_every_frame_when_queue_and_lyrics_drawers_open() {
+        let check_alignment = |rt: &mut Runtime<Lyra>, label: &str, expect_inspector: bool| {
+            for step in 0..8 {
+                rt.frame(0.04);
+                let elems = rt.elements();
+                let hdr = elems
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("tl-head") && !e.exiting)
+                    .expect("tl-head")
+                    .rect;
+                let alb_h = elems
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("sort-col-album") && !e.exiting)
+                    .map(|e| e.rect);
+                let alb_r = elems
+                    .iter()
+                    .find(|e| {
+                        e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("row-album-"))
+                            && !e.exiting
+                    })
+                    .map(|e| e.rect);
+                assert_eq!(
+                    alb_h.is_some(),
+                    alb_r.is_some(),
+                    "{label} frame {step}: Album header presence ({:?}) disagreed with row ({:?})",
+                    alb_h.is_some(),
+                    alb_r.is_some()
+                );
+                if let (Some(h), Some(r)) = (alb_h, alb_r) {
+                    assert!(
+                        (h[0] - r[0]).abs() < 1.0,
+                        "{label} frame {step}: Album header x ({:.1}) diverged from row x ({:.1})",
+                        h[0],
+                        r[0]
+                    );
+                }
+                if expect_inspector {
+                    let inspector = elems
+                        .iter()
+                        .find(|e| {
+                            e.key
+                                .as_deref()
+                                .is_some_and(|k| k.starts_with("inspector-"))
+                                && !e.exiting
+                        })
+                        .expect("inspector")
+                        .rect;
+                    assert!(
+                        hdr[0] + hdr[2] <= inspector[0] + 1.0,
+                        "{label} frame {step}: tl-head right ({:.1}) overlapped inspector x ({:.1})",
+                        hdr[0] + hdr[2],
+                        inspector[0]
+                    );
+                }
+            }
+        };
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Songs));
+        let mut rt = Runtime::new(app, crate::ui::view, (1365.0, 853.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        // Closed -> Queue -> Closed
+        rt.click("queue-toggle");
+        check_alignment(&mut rt, "closed->queue", true);
+        rt.click("queue-toggle");
+        check_alignment(&mut rt, "queue->closed", false);
+
+        // Closed -> Lyrics -> Closed
+        rt.click("lyrics-toggle");
+        check_alignment(&mut rt, "closed->lyrics", true);
+        rt.click("lyrics-toggle");
+        check_alignment(&mut rt, "lyrics->closed", false);
+
+        // Sidebar collapse -> expand
+        rt.click("toggle-sidebar");
+        check_alignment(&mut rt, "sidebar-collapse", false);
+        rt.click("toggle-sidebar");
+        check_alignment(&mut rt, "sidebar-expand", false);
+
+        // Crossing the 660pt album-column breakpoint: Queue hides Album in BOTH header and rows.
+        let mut narrow = Lyra::new(Backend::mock(), Saved::default());
+        narrow.sync = true;
+        narrow.boot();
+        narrow.go(Page::Library(LibTab::Songs));
+        let mut rt_bp = Runtime::new(narrow, crate::ui::view, (1180.0, 800.0), Env::default());
+        rt_bp.frame(0.0);
+        rt_bp.frame(0.1);
+        check_alignment(&mut rt_bp, "breakpoint-before", false);
+        rt_bp.click("queue-toggle");
+        check_alignment(&mut rt_bp, "breakpoint-queue-open", true);
+        rt_bp.click("queue-toggle");
+        check_alignment(&mut rt_bp, "breakpoint-queue-close", false);
     }
 }

@@ -58,11 +58,11 @@ pub(crate) fn visible_sections(artist: &Artist) -> Vec<&'static str> {
     sections
 }
 
-pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, w: f32, t: Theme) -> El {
+pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Theme) -> El {
     let body = match s.artists.get(id) {
-        Some(Load::Ready(artist)) => ready(s, artist, pad, w, t),
+        Some(Load::Ready(artist)) => ready(s, artist, pad, trail, w, t),
         Some(Load::Failed(err)) => failed("artist-failed", err, t).pt(TOP),
-        _ => loading(pad, w, t).pt(TOP),
+        _ => loading(pad, trail, w, t).pt(TOP),
     };
     col()
         .key("scroll")
@@ -79,13 +79,20 @@ pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, w: f32, t: Theme) ->
                 .w_full()
                 .pl(lead)
                 .pb(BOTTOM_CLEAR)
+                .motion(rune::Spring::NONE)
                 .child(body),
         )
 }
 
-fn ready(s: &Lyra, artist: &Artist, pad: f32, w: f32, t: Theme) -> El {
-    let column_w = w + pad * 2.0;
-    let mut sections = col().key("artist").w_full().px(pad).pt(28.0).gap(32.0);
+fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> El {
+    let column_w = w + pad + trail;
+    let mut sections = col()
+        .key("artist")
+        .w_full()
+        .pl(pad)
+        .pr(trail)
+        .pt(28.0)
+        .gap(32.0);
     let mut n = 0usize;
     let mut push = |sections: &mut El, block: El| {
         let prev = std::mem::replace(sections, el());
@@ -179,11 +186,11 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, w: f32, t: Theme) -> El {
 
     col()
         .w_full()
-        .child(hero(s, artist, column_w, pad, w, t))
+        .child(hero(s, artist, column_w, pad, trail, w, t))
         .child(sections)
 }
 
-fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, w: f32, t: Theme) -> El {
+fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, trail: f32, w: f32, t: Theme) -> El {
     let narrow = w < 700.0;
     let banner_h = if narrow { 300.0 } else { 380.0 };
     let art = artist.banner.as_ref().or(artist.artwork.as_ref());
@@ -271,7 +278,7 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, w: f32, t: Theme) ->
 
     let caption = col()
         .key("artist-caption")
-        .pin(Some(pad), None, Some(pad), Some(30.0))
+        .pin(Some(pad), None, Some(trail), Some(30.0))
         .gap(6.0)
         .child(
             text(artist.name.as_str())
@@ -423,6 +430,9 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, expanded: boo
             .w_full()
             .min_w(0.0)
             .gap(0.0);
+        if expanded && album_col_w.is_some() {
+            single = single.child(pages::tracklist_head(album_col_w, false, t));
+        }
         for (i, track) in artist.top_songs.iter().take(limit).enumerate() {
             single = single.child(build_row(track, i));
         }
@@ -687,9 +697,9 @@ fn genre_line(artist: &Artist) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
-fn loading(pad: f32, w: f32, t: Theme) -> El {
+fn loading(pad: f32, trail: f32, w: f32, t: Theme) -> El {
     let h = if w < 700.0 { 240.0 } else { 320.0 };
-    let column_w = w + pad * 2.0;
+    let column_w = w + pad + trail;
 
     let mut song_rows = col().key("sk-songs").w_full().gap(8.0);
     for (i, (tw, sw)) in [
@@ -788,7 +798,8 @@ fn loading(pad: f32, w: f32, t: Theme) -> El {
         .child(
             col()
                 .w_full()
-                .px(pad)
+                .pl(pad)
+                .pr(trail)
                 .gap(28.0)
                 .child(
                     col()

@@ -4,6 +4,8 @@
 //! Word-timed lines sweep across glyphs with a soft feathered edge; inactive lines are memoized.
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -148,16 +150,40 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
             theme::SMALL_STRONG,
             if active { Color::WHITE } else { t.text },
         ));
+    let font_btn = row()
+        .key("drawer-lyrics-font")
+        .h(26.0)
+        .px(9.0)
+        .gap(5.0)
+        .center_y()
+        .radius(13.0)
+        .fill(t.control)
+        .border(t.hair, t.sep)
+        .hover(t.hover)
+        .press(t.press)
+        .press_scale(0.96)
+        .motion(theme::SNAP)
+        .role("button")
+        .label(format!(
+            "Lyrics font: {} (click to cycle)",
+            s.lyrics_font.label()
+        ))
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(Lyra::cycle_lyrics_font)
+        .child(kit::label("Aa", theme::SMALL_STRONG, t.accent_text))
+        .child(kit::label(s.lyrics_font.label(), theme::SMALL, t.text2));
     row()
         .key("drawer-sing-along-bar")
         .w_full()
         .px(16.0)
         .py(8.0)
-        .gap(10.0)
+        .gap(8.0)
         .flex_wrap()
         .center_y()
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
         .child(pill)
+        .child(font_btn)
         .child_opt(active.then(|| {
             row()
                 .key("drawer-sing-along-level-row")
@@ -222,7 +248,43 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
         .on_press(Lyra::toggle_sing_along)
         .child(ic(&icons::MIC, 13.5, Color::WHITE))
         .child(kit::label("Sing-Along", theme::SMALL_STRONG, Color::WHITE));
-    let slider_w = if w >= 380.0 { 116.0 } else { 84.0 };
+    let slider_w = if w >= 500.0 {
+        104.0
+    } else if w >= 420.0 {
+        76.0
+    } else {
+        56.0
+    };
+    let show_font_name = !(active && w < 460.0);
+    let font_pill = row()
+        .key("fs-lyrics-font")
+        .h(28.0)
+        .px(if show_font_name { 10.0 } else { 8.0 })
+        .gap(5.0)
+        .center_y()
+        .radius(14.0)
+        .fill(Color::WHITE.alpha(0.12))
+        .border(1.0, Color::WHITE.alpha(0.18))
+        .hover(Color::WHITE.alpha(0.20))
+        .press(Color::WHITE.alpha(0.24))
+        .press_scale(0.96)
+        .motion(theme::SNAP)
+        .role("button")
+        .label(format!(
+            "Lyrics font: {} (click to cycle)",
+            s.lyrics_font.label()
+        ))
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(Lyra::cycle_lyrics_font)
+        .child(kit::label("Aa", theme::SMALL_STRONG, Color::WHITE))
+        .child_opt(show_font_name.then(|| {
+            kit::label(
+                s.lyrics_font.label(),
+                theme::SMALL,
+                Color::WHITE.alpha(0.84),
+            )
+        }));
     row()
         .key("fs-sing-along-bar")
         .w(w)
@@ -230,7 +292,7 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
         .pb(4.0)
         .center_y()
         .justify_end()
-        .gap(10.0)
+        .gap(8.0)
         .child_opt(active.then(|| {
             row()
                 .key("fs-sing-along-controls")
@@ -251,6 +313,7 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
                     dark_theme,
                 ))
         }))
+        .child(font_pill)
         .child(pill)
 }
 
@@ -365,6 +428,12 @@ fn lyrics_meta(ly: &Lyrics, fp: u64) -> LyricsMeta {
     meta
 }
 
+fn style_hash(style: rune::TextStyle) -> u64 {
+    let mut h = DefaultHasher::new();
+    style.hash(&mut h);
+    h.finish()
+}
+
 fn column_layout(
     ly: &Lyrics,
     fp: u64,
@@ -378,8 +447,7 @@ fn column_layout(
         fp,
         w.to_bits() as u64,
         blank_h.to_bits() as u64,
-        style.line_height.to_bits() as u64,
-        style.size.to_bits() as u64,
+        style_hash(style),
         gap.to_bits() as u64,
         u64::from(synced),
     ]
@@ -501,33 +569,28 @@ pub fn lead_pad(heights: &[f32], anchor: f32) -> f32 {
     (anchor - heights.first().copied().unwrap_or(0.0) * 0.5).max(0.0)
 }
 
-fn fs_metrics(w: f32, h: f32) -> (rune::TextStyle, f32, f32) {
-    if h < 360.0 || w < 440.0 {
-        (
-            rune::tok::TextStyle::new(24.0, 750.0)
-                .tracking(-0.4)
-                .lh(32.0),
-            16.0,
-            0.42,
-        )
+fn fs_metrics(w: f32, h: f32, font: theme::LyricsFont) -> (rune::TextStyle, f32, f32) {
+    let compact = h < 360.0 || w < 440.0;
+    if compact {
+        (font.fullscreen_style(true), 16.0, 0.42)
     } else {
-        (theme::LYRIC, BIG_GAP, BIG_ANCHOR)
+        (font.fullscreen_style(false), BIG_GAP, BIG_ANCHOR)
     }
 }
 
-pub fn fs_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize) -> f32 {
-    let (style, gap, _) = fs_metrics(w, h);
+pub fn fs_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize, font: theme::LyricsFont) -> f32 {
+    let (style, gap, _) = fs_metrics(w, h, font);
     let fp = lyrics_fingerprint(ly);
     let (heights, tops) = column_layout(ly, fp, style, w, gap, big_blank_h(), true);
     centered_scroll(&tops, &heights, i)
 }
 
-pub fn drawer_scroll_y(ly: &Lyrics, w: f32, i: usize) -> f32 {
+pub fn drawer_scroll_y(ly: &Lyrics, w: f32, i: usize, font: theme::LyricsFont) -> f32 {
     let fp = lyrics_fingerprint(ly);
     let (_, tops) = column_layout(
         ly,
         fp,
-        theme::LYRIC_DRAWER,
+        font.drawer_style(),
         w,
         DRAWER_GAP,
         drawer_blank_h(),
@@ -718,8 +781,7 @@ impl Ink {
             self.line_idx as u64,
             word_idx as u64,
             self.width.to_bits() as u64,
-            self.style.size.to_bits() as u64,
-            self.style.line_height.to_bits() as u64,
+            style_hash(self.style),
             u64::from(self.end),
         ]
         .into_iter()
@@ -913,6 +975,7 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
         s.progress.position_ms(s.clock),
         s.is_playing() && !s.reduce_motion,
     );
+    let drawer_style = s.lyrics_font.drawer_style();
     let fp = lyrics_fingerprint(ly);
     let meta = lyrics_meta(ly, fp);
     let mut c = col()
@@ -947,10 +1010,10 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
         if !ly.synced {
             c = c.child(memo(
                 format!("l{i}"),
-                (fp, i, w.to_bits(), kit::color_bits(t.text2)),
+                (fp, i, w.to_bits(), s.lyrics_font, kit::color_bits(t.text2)),
                 || {
                     text(l.text.as_str())
-                        .font(theme::LYRIC_DRAWER)
+                        .font(drawer_style)
                         .color(t.text2)
                         .w(w)
                         .wrap()
@@ -972,6 +1035,7 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
                 fp,
                 i,
                 w.to_bits(),
+                s.lyrics_font,
                 end,
                 kit::color_bits(dim),
                 kit::color_bits(t.text),
@@ -982,7 +1046,7 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
                     line_idx: i,
                     lit: t.text,
                     dim,
-                    style: theme::LYRIC_DRAWER,
+                    style: drawer_style,
                     width: w,
                     end,
                 };
@@ -1026,14 +1090,14 @@ fn big_body(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 "Lyrics will appear here when provided for this song.",
             ));
     };
-    let (style, big_gap, anchor_frac) = fs_metrics(w, h);
+    let (style, big_gap, anchor_frac) = fs_metrics(w, h, s.lyrics_font);
     let fp = lyrics_fingerprint(ly);
     if !ly.synced {
         let mut c = col().key("lyric-col").w(w).gap(big_gap).py(h * 0.12);
         for (i, l) in ly.lines.iter().enumerate() {
             c = c.child(memo(
                 format!("L{i}"),
-                (fp, i, w.to_bits(), style.size.to_bits()),
+                (fp, i, w.to_bits(), s.lyrics_font, style.size.to_bits()),
                 || {
                     if l.text.trim().is_empty() {
                         el().h(style.line_height * 0.5)
@@ -1101,6 +1165,7 @@ fn big_body(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 fp,
                 i,
                 w.to_bits(),
+                s.lyrics_font,
                 style.size.to_bits(),
                 opacity.to_bits(),
                 blur.to_bits(),
@@ -1486,5 +1551,18 @@ mod tests {
         assert!(!rt.state.sing_along.enabled);
         assert!(!mock_pb.sing_along().enabled);
         assert!(rt.find("fs-sing-along-slider").is_none());
+
+        // Quick lyrics font switcher cycles cleanly in both full-screen and drawer.
+        assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Sans);
+        assert!(rt.find("fs-lyrics-font").is_some());
+        rt.click("fs-lyrics-font");
+        rt.frame(0.1);
+        assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Serif);
+        rt.update(|s, _| s.fullscreen = false);
+        rt.frame(0.1);
+        assert!(rt.find("drawer-lyrics-font").is_some());
+        rt.click("drawer-lyrics-font");
+        rt.frame(0.1);
+        assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Italic);
     }
 }

@@ -10,16 +10,27 @@ use crate::text::starts_with_ignore_ascii_case;
 use crate::wire::RawResource;
 
 /// Library id stays the library id (so `/v1/me/library/artists/{id}/albums` still works).
-/// Artwork falls back to the `catalog` relationship when the library artist has none.
+/// Preserves the catalog artist id in [`Artist::catalog_id`] and falls back to the `catalog`
+/// relationship artwork when the library artist has none.
 pub(crate) fn into_artist(mut res: RawResource) -> Option<Artist> {
-    let fallback_art = res
+    let catalog_rel = res
         .relationships
         .as_mut()
-        .and_then(|r| r.catalog.data.first_mut())
+        .and_then(|r| r.catalog.data.first_mut());
+    let catalog_id = catalog_rel
+        .as_ref()
+        .and_then(|c| c.id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.starts_with("r."))
+        .map(str::to_string);
+    let fallback_art = catalog_rel
         .and_then(|c| c.attributes.as_mut())
         .and_then(|a| a.artwork.take())
         .and_then(map::into_artwork);
     let mut artist = map::into_artist(res)?;
+    if artist.catalog_id.is_none() {
+        artist.catalog_id = catalog_id;
+    }
     if artist.artwork.is_none() {
         artist.artwork = fallback_art;
     }
@@ -191,6 +202,7 @@ mod tests {
             .collect();
         assert_eq!(artists.len(), 2);
         assert_eq!(artists[0].id, "r.noart");
+        assert_eq!(artists[0].catalog_id.as_deref(), Some("136975"));
         assert_eq!(artists[0].name, "The Beatles");
         assert!(
             artists[0]
@@ -202,6 +214,7 @@ mod tests {
         );
         assert_ne!(artists[0].id, "136975");
         assert_eq!(artists[1].id, "r.bjork");
+        assert_eq!(artists[1].catalog_id.as_deref(), Some("999"));
         let own = artists[1].artwork.as_ref().expect("library artwork");
         assert!(own.url_template.contains("bjork"));
         assert!(!own.url_template.contains("should-not-win"));

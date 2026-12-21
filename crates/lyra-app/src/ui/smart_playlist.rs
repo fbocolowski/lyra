@@ -99,23 +99,61 @@ fn smart_hero(
         .center()
         .child(ic(&icons::SLIDERS, side * 0.38, Color::WHITE.alpha(0.95)));
 
+    let summary_edit_id = sp.id.clone();
     let summary_pill = row()
         .key("sp-summary")
+        .min_h(26.0)
         .px(10.0)
         .py(4.0)
         .gap(6.0)
         .center_y()
-        .radius(999.0)
+        .radius(8.0)
+        .continuous_corners()
         .fill(t.control)
-        .border(t.hair, t.sep)
+        .border(t.hair, t.sep_subtle)
+        .hover(t.hover)
+        .press(t.press)
+        .motion(theme::SNAP)
+        .role("button")
+        .label(format!("Rules: {} (click to edit)", sp.summary()))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut Lyra, tx: &mut Tx| {
+            s.open_edit_smart_playlist_editor(&summary_edit_id);
+            tx.focus("sp-name-input", true);
+        })
         .child(ic(&icons::SLIDERS, 11.5, t.accent_text))
         .child(
-            text(sp.summary())
+            text(sp.rules_summary())
                 .font(theme::SMALL)
                 .color(t.text2)
                 .shrink()
                 .wrap(),
         );
+
+    let limit_fill = t.control.alpha(t.control.a * 0.65);
+    let limit_chip = sp.limit_summary().map(|lim| {
+        row()
+            .key("sp-limit-chip")
+            .min_h(26.0)
+            .px(9.0)
+            .py(4.0)
+            .center_y()
+            .radius(8.0)
+            .continuous_corners()
+            .fill(limit_fill)
+            .border(t.hair, t.sep_subtle)
+            .child(text(lim).font(theme::SMALL).color(t.text2))
+    });
+
+    let summary_row = row()
+        .key("sp-summary-row")
+        .w_full()
+        .flex_wrap()
+        .gap(6.0)
+        .center_y()
+        .child(summary_pill)
+        .child_opt(limit_chip);
 
     let meta_text = if !ready {
         "Loading library songs…".to_string()
@@ -222,7 +260,7 @@ fn smart_hero(
                 .wrap()
                 .max_lines(2)
         }))
-        .child(summary_pill)
+        .child(summary_row)
         .child(meta_row)
         .child(el().pt(4.0).child(actions));
 
@@ -243,6 +281,7 @@ fn track_list(s: &Lyra, sp: &SmartPlaylist, tracks: Vec<Track>, w: f32, t: Theme
     let version = (
         sp.clone(),
         count,
+        album_w.map(f32::to_bits),
         tracks.first().map(|tr| tr.id.clone()),
         tracks.last().map(|tr| tr.id.clone()),
         s.now.as_ref().map(|tr| tr.id.clone()),
@@ -261,13 +300,25 @@ fn track_list(s: &Lyra, sp: &SmartPlaylist, tracks: Vec<Track>, w: f32, t: Theme
         .px(10.0)
         .gap(12.0)
         .center_y()
+        .motion(rune::Spring::NONE)
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep)
-        .child(text("#").font(theme::SMALL).color(t.text3).w(28.0))
+        .child(
+            el().w(28.0)
+                .center()
+                .child(text("#").font(theme::SMALL).color(t.text3)),
+        )
         .child(text("Song").font(theme::SMALL).color(t.text3).grow(1.0))
-        .child_opt(album_w.map(|aw| text("Album").font(theme::SMALL).color(t.text3).w(aw)))
+        .child_opt(album_w.map(|aw| {
+            text("Album")
+                .key("sp-tl-head-album")
+                .font(theme::SMALL)
+                .color(t.text3)
+                .w(aw)
+        }))
         .child(el().w(64.0))
         .child(
             row()
+                .key("sp-tl-head-time")
                 .w(44.0)
                 .justify_end()
                 .child(text("Time").font(theme::SMALL).color(t.text3)),
@@ -1110,5 +1161,55 @@ mod tests {
         rt.frame(0.3);
         assert!(rt.state.smart_playlist(&created_id).is_none());
         assert!(rt.find(&sidebar_key).is_none());
+    }
+
+    #[test]
+    fn smart_playlist_summary_pill_is_content_sized_and_headers_track_queue_drawer() {
+        let mut rt = mock_runtime();
+
+        // Open Recently Added (30 Days), which now has recent mock tracks + a limit chip.
+        rt.click("smart-pl-smart-recent-30");
+        rt.frame(0.3);
+        assert_eq!(rt.state.page, Page::SmartPlaylist("smart-recent-30".into()));
+        let info_r = rt.presented("sp-hero-info").expect("sp-hero-info").0;
+        let summary_r = rt.presented("sp-summary").expect("sp-summary").0;
+        assert!(
+            summary_r[2] < info_r[2] * 0.65,
+            "sp-summary must be content-sized, not stretched across hero width: summary={summary_r:?} info={info_r:?}"
+        );
+        assert!(rt.find("sp-limit-chip").is_some());
+
+        // Open Queue drawer and verify sp-tl-head stays in lockstep with virtual rows on every frame.
+        rt.click("queue-toggle");
+        for step in 0..8 {
+            rt.frame(0.05);
+            let elems = rt.elements();
+            let alb_h = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some("sp-tl-head-album") && !e.exiting)
+                .expect("sp-tl-head-album")
+                .rect;
+            let alb_r = elems
+                .iter()
+                .find(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("row-album-"))
+                        && !e.exiting
+                })
+                .expect("row-album")
+                .rect;
+            assert!(
+                (alb_h[0] - alb_r[0]).abs() < 1.0,
+                "frame {step}: sp-tl-head-album x ({:.1}) diverged from row album x ({:.1})",
+                alb_h[0],
+                alb_r[0]
+            );
+        }
+
+        // Clicking sp-summary opens the Rule Editor directly.
+        rt.click("sp-summary");
+        rt.frame(0.2);
+        assert!(rt.state.smart_playlist_editor.is_some());
     }
 }

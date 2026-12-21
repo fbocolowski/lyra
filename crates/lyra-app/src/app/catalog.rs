@@ -1484,6 +1484,9 @@ impl Lyra {
     }
 
     pub fn select_library_artist(&mut self, id: &str) {
+        if self.library_artist_id.as_deref() != Some(id) {
+            self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+        }
         self.library_artist_id = Some(id.to_string());
         self.load_library_artist(id);
     }

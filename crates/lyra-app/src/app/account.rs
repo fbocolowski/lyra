@@ -790,6 +790,7 @@ impl Lyra {
         self.lib_view_cache.get_mut().clear();
         self.playlist_order_cache.get_mut().clear();
         self.lib_artist_detail.clear();
+        self.lib_artist_search_ids.clear();
         self.library_artist_id = None;
         self.made_for_you = Load::Idle;
         self.heavy_rotation.clear();

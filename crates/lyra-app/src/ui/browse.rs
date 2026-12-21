@@ -217,8 +217,9 @@ pub fn recent_searches_panel(s: &Lyra, t: Theme) -> El {
             row()
                 .key("recent-suggestions-head")
                 .w_full()
-                .h(34.0)
-                .px(12.0)
+                .h(36.0)
+                .pl(12.0)
+                .pr(8.0)
                 .center_y()
                 .child(
                     text("Recent searches")
@@ -227,14 +228,21 @@ pub fn recent_searches_panel(s: &Lyra, t: Theme) -> El {
                         .grow(1.0),
                 )
                 .child(
-                    text("Clear")
+                    row()
                         .key("recent-suggestions-clear")
-                        .font(theme::SMALL)
-                        .color(t.accent_text)
+                        .h(24.0)
+                        .px(8.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(t.glass.hover)
+                        .press(t.press)
+                        .motion(theme::SNAP)
                         .role("button")
                         .label("Clear recent searches")
                         .focusable(true)
-                        .on_press(|s: &mut Lyra| s.clear_recent_searches()),
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut Lyra| s.clear_recent_searches())
+                        .child(kit::label("Clear", theme::SMALL_STRONG, t.accent_text)),
                 ),
         )
         .child(el().key("recent-sug-rule").w_full().h(1.0).fill(t.sep));

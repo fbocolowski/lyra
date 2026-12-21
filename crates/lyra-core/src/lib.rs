@@ -398,6 +398,9 @@ pub struct StationTracks {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Artist {
     pub id: String,
+    /// Numeric catalog artist ID when `id` is a library-scoped `r.*` ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
     pub name: String,
     pub genre: Option<String>,
     pub bio: Option<String>,

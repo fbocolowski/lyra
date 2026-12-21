@@ -127,9 +127,12 @@ pub struct Saved {
     pub custom_theme: Option<String>,
     pub accent: crate::theme::Accent,
     pub sidebar_logo: SidebarLogo,
-    /// Bottom playback bar style: floating Liquid Glass capsule or docked Apple Music macOS bar.
+    /// Bottom playback bar style: floating Liquid Glass capsule or macOS Tahoe floating pill.
     #[serde(default)]
     pub playbar_style: PlaybarStyle,
+    /// Typography preset for Lyrics sidebar and full-screen Now Playing.
+    #[serde(default)]
+    pub lyrics_font: crate::theme::LyricsFont,
     /// Window frame: position (x, y) and content size (w, h) in physical pixels, maximized.
     pub window: Option<(i32, i32, u32, u32, bool)>,
     /// Pinned playlist ids, in pin-section order. Missing ids are ignored until they load.
@@ -191,6 +194,7 @@ impl Default for Saved {
             accent: Default::default(),
             sidebar_logo: SidebarLogo::default(),
             playbar_style: PlaybarStyle::default(),
+            lyrics_font: crate::theme::LyricsFont::default(),
             window: None,
             pinned_playlists: Vec::new(),
             playlist_order: Vec::new(),
@@ -243,6 +247,7 @@ impl Lyra {
             accent: self.accent,
             sidebar_logo: self.sidebar_logo,
             playbar_style: self.playbar_style,
+            lyrics_font: self.lyrics_font,
             window: self.window,
             pinned_playlists: self.pinned_playlists.clone(),
             playlist_order: self.playlist_order.clone(),
@@ -357,6 +362,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         accent: field!(accent),
         sidebar_logo: json_field(value, "sidebar_logo", default_logo),
         playbar_style: field!(playbar_style),
+        lyrics_font: field!(lyrics_font),
         window: field!(window),
         pinned_playlists: field!(pinned_playlists),
         playlist_order: field!(playlist_order),
@@ -782,6 +788,32 @@ mod tests {
             assert_eq!(back.playbar_style, playbar_style);
             let from_val = saved_from_value(&serde_json::to_value(&saved).unwrap());
             assert_eq!(from_val.playbar_style, playbar_style);
+        }
+    }
+
+    #[test]
+    fn lyrics_font_defaults_to_sans_and_round_trips() {
+        use crate::theme::LyricsFont;
+        assert_eq!(
+            saved_from_value(&serde_json::json!({})).lyrics_font,
+            LyricsFont::Sans
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"lyrics_font": "unknown"})).lyrics_font,
+            LyricsFont::Sans
+        );
+        let bare: Saved = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.lyrics_font, LyricsFont::Sans);
+        for font in LyricsFont::OPTIONS {
+            let saved = Saved {
+                lyrics_font: font,
+                ..Saved::default()
+            };
+            let json = serde_json::to_string(&saved).unwrap();
+            let back: Saved = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.lyrics_font, font);
+            let from_val = saved_from_value(&serde_json::to_value(&saved).unwrap());
+            assert_eq!(from_val.lyrics_font, font);
         }
     }
 }

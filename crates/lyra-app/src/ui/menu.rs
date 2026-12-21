@@ -192,7 +192,11 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 Line::Sep,
                 item("station", "Create Station"),
             ];
-            if ready.is_some_and(|a| a.artist_id.is_some()) {
+            if ready.is_some_and(|a| {
+                a.artist_id
+                    .as_deref()
+                    .is_some_and(|cid| s.can_open_catalog_artist_id(cid))
+            }) {
                 v.extend([Line::Sep, item("artist", "Go to Artist")]);
             }
             v.extend([Line::Sep, item("add", "Add to Playlist")]);
@@ -428,7 +432,9 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
                 .albums
                 .get(a)
                 .and_then(Load::ready)
-                .and_then(|a| a.artist_id.clone())
+                .and_then(|a| a.artist_id.as_deref())
+                .filter(|cid| s.can_open_catalog_artist_id(cid))
+                .map(str::to_string)
             {
                 s.go(Page::Artist(a));
             }

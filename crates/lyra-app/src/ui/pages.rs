@@ -65,7 +65,7 @@ pub fn page(
         Page::Album(id) => return keyed(s, album_page(s, id, lead, pad, trail, w, t)),
         Page::Playlist(id) => return keyed(s, playlist_page(s, id, lead, pad, trail, w, t)),
         Page::SmartPlaylist(id) => super::smart_playlist::page(s, id, w, t),
-        Page::Artist(id) => return keyed(s, artist::page(s, id, lead, pad, w, t)),
+        Page::Artist(id) => return keyed(s, artist::page(s, id, lead, pad, trail, w, t)),
         Page::Settings => super::settings::page(s, w, own_frame, t),
     };
     keyed(s, scroller(s, body, lead, pad, trail))
@@ -80,6 +80,20 @@ fn keyed(s: &Lyra, e: El) -> El {
 }
 
 fn scroller(s: &Lyra, content: El, lead: f32, pad: f32, trail: f32) -> El {
+    let instant_reflow = matches!(
+        s.page,
+        Page::Library(crate::app::LibTab::Songs) | Page::SmartPlaylist(_)
+    );
+    let mut body = col()
+        .key("scroll-body")
+        .w_full()
+        .pl(lead + pad)
+        .pr(trail)
+        .pt(TOP + 8.0)
+        .pb(BOTTOM_CLEAR);
+    if instant_reflow {
+        body = body.motion(rune::Spring::NONE);
+    }
     col()
         .key("scroll")
         .w_full()
@@ -89,16 +103,7 @@ fn scroller(s: &Lyra, content: El, lead: f32, pad: f32, trail: f32) -> El {
             stick_bottom: false,
         })
         .chain_scroll_offset(super::caption::follow_scroll(s))
-        .child(
-            col()
-                .key("scroll-body")
-                .w_full()
-                .pl(lead + pad)
-                .pr(trail)
-                .pt(TOP + 8.0)
-                .pb(BOTTOM_CLEAR)
-                .child(content),
-        )
+        .child(body.child(content))
 }
 
 pub(super) fn page_header(title: &str, subtitle: Option<&str>, t: Theme) -> El {
@@ -498,17 +503,29 @@ fn recent_searches(s: &Lyra, t: Theme) -> El {
         .gap(10.0)
         .child(
             row()
+                .key("recent-searches-head")
                 .w_full()
-                .max_w(640.0)
+                .gap(10.0)
                 .center_y()
-                .child(section_title("Recent searches", t).grow(1.0))
+                .child(section_title("Recent searches", t))
                 .child(
-                    text("Clear")
-                        .font(theme::SMALL)
-                        .color(t.accent_text)
+                    row()
+                        .key("recent-searches-clear")
+                        .h(24.0)
+                        .px(9.0)
+                        .center()
+                        .radius(12.0)
+                        .fill(Color::TRANSPARENT)
+                        .border(t.hair, t.sep)
+                        .hover(t.hover)
+                        .press(t.press)
+                        .motion(theme::SNAP)
                         .role("button")
                         .label("Clear recent searches")
-                        .on_press(|s: &mut Lyra| s.clear_recent_searches()),
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut Lyra| s.clear_recent_searches())
+                        .child(kit::label("Clear", theme::SMALL_STRONG, t.accent_text)),
                 ),
         )
         .child(list)
@@ -881,7 +898,7 @@ fn hero(
         .child(info)
 }
 
-fn tracklist_head(album_col_w: Option<f32>, reorderable: bool, t: Theme) -> El {
+pub(super) fn tracklist_head(album_col_w: Option<f32>, reorderable: bool, t: Theme) -> El {
     // Matches trailing cells in `song_row`: `row_mark(26) + gap(12) + more(26) = 64`, plus
     // `grip(22) + gap(12) = 34` when drag-to-reorder is active.
     let trailing_w = if reorderable { 98.0 } else { 64.0 };
@@ -892,6 +909,7 @@ fn tracklist_head(album_col_w: Option<f32>, reorderable: bool, t: Theme) -> El {
         .px(10.0)
         .gap(12.0)
         .center_y()
+        .motion(rune::Spring::NONE)
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep)
         .child(
             el().w(28.0)
@@ -1261,6 +1279,7 @@ fn track_scroller(
     };
     let version = (
         s.page.key(),
+        album_col_w.map(f32::to_bits),
         tracks.as_ptr() as usize,
         tracks.len(),
         tracks.first().map(|t| t.id.as_str()),
@@ -1315,6 +1334,7 @@ fn track_scroller(
         .pt(TOP + 8.0)
         .pb(BOTTOM_CLEAR)
         .gap(0.0)
+        .motion(rune::Spring::NONE)
         .child(head)
         .child(if album_col_w.is_some() {
             tracklist_head(album_col_w, false, t)
@@ -1488,7 +1508,11 @@ fn album_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Th
                     id: &a.id,
                     title: &a.title,
                     by: &a.artist,
-                    by_page: a.artist_id.clone().map(Page::Artist),
+                    by_page: a
+                        .artist_id
+                        .as_deref()
+                        .filter(|cid| s.can_open_catalog_artist_id(cid))
+                        .map(|cid| Page::Artist(cid.to_string())),
                     meta,
                     notes: a.editorial_notes.as_deref(),
                     art: a.artwork.as_ref(),
@@ -1780,6 +1804,7 @@ fn playlist_track_scroller(
         let order_ver = s.track_order.get(playlist_id).map(|v| v.as_slice());
         let version = (
             s.page.key(),
+            album_col_w.map(f32::to_bits),
             s.library_sort.playlist_tracks as u8,
             s.library_sort.playlist_tracks_desc,
             s.playlist_filter.text.as_str(),
@@ -1846,6 +1871,7 @@ fn playlist_track_scroller(
         .pt(TOP + 8.0)
         .pb(BOTTOM_CLEAR)
         .gap(0.0)
+        .motion(rune::Spring::NONE)
         .child(head)
         .child(tools)
         .child(if !empty_filter && album_col_w.is_some() {
@@ -2546,5 +2572,42 @@ mod tests {
             hdr_album[0],
             row_album[0]
         );
+    }
+
+    #[test]
+    fn recent_searches_clear_pill_sits_beside_heading_and_clears_history() {
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.recent_searches = vec!["Neon Tides".into(), "Ambient".into()];
+        app.go(Page::Search);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        let elems = rt.elements();
+        let heading = elems
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Recent searches"))
+            .expect("Recent searches heading")
+            .rect;
+        let clear = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("recent-searches-clear"))
+            .expect("recent-searches-clear")
+            .rect;
+        let gap = clear[0] - (heading[0] + heading[2]);
+        assert!(
+            (4.0..=32.0).contains(&gap),
+            "Clear pill should sit snugly beside heading, got gap {gap:.1} (heading={heading:?}, clear={clear:?})"
+        );
+
+        rt.click("recent-searches-clear");
+        rt.frame(0.1);
+        assert!(rt.state.recent_searches.is_empty());
+        assert!(rt.find("recent-searches-clear").is_none());
     }
 }

@@ -219,6 +219,17 @@ impl Lyra {
         self.follow_lyrics(tx);
     }
 
+    /// The lyrics drawer viewport changed size (in logical points). Follow once width is known.
+    pub fn note_drawer_lyric_box(&mut self, w: f32, tx: &mut Tx) {
+        if (self.drawer_lyric_w - w).abs() < 0.5 {
+            tx.live_only();
+            return;
+        }
+        self.drawer_lyric_w = w;
+        self.lyric_scroll_pending = true;
+        self.follow_lyrics(tx);
+    }
+
     /// Follow the interpolated line anchor, including during untimed word gaps.
     /// A recent hand scroll leaves the request pending instead.
     pub fn follow_lyrics(&mut self, tx: &mut Tx) {
@@ -261,7 +272,13 @@ impl Lyra {
             return true;
         }
         let y = self.lyric_target(i, |n| {
-            ly::fs_scroll_y(lyrics, self.fs_lyric_w, self.fs_lyric_h, n)
+            ly::fs_scroll_y(
+                lyrics,
+                self.fs_lyric_w,
+                self.fs_lyric_h,
+                n,
+                self.lyrics_font,
+            )
         });
         self.scroll_lyrics(tx, ly::FS_SCROLL, y);
         true
@@ -275,19 +292,15 @@ impl Lyra {
         if !lyrics.synced {
             return true;
         }
-        let win_w = self
-            .window
-            .map(|(_, _, w, _, _)| w as f32)
-            .unwrap_or(if self.mini.active { 340.0 } else { 1440.0 });
-        let w = if self.mini.active {
-            (win_w - 2.0 * ly::DRAWER_PAD_X).max(120.0)
+        let drawer_w = if self.drawer_lyric_w >= 1.0 {
+            self.drawer_lyric_w
+        } else if self.mini.active {
+            340.0
         } else {
-            crate::ui::inspector_width(
-                win_w,
-                self.sidebar_open && win_w >= crate::ui::SIDEBAR_OVERLAY_W,
-            ) - 2.0 * ly::DRAWER_PAD_X
+            crate::ui::INSPECTOR_W
         };
-        let y = self.lyric_target(i, |n| ly::drawer_scroll_y(lyrics, w, n));
+        let w = (drawer_w - 2.0 * ly::DRAWER_PAD_X).max(120.0);
+        let y = self.lyric_target(i, |n| ly::drawer_scroll_y(lyrics, w, n, self.lyrics_font));
         self.scroll_lyrics(tx, "drawer-scroll", y);
         true
     }

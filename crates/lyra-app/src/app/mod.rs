@@ -194,6 +194,12 @@ pub struct Lyra {
     pub keep_awake: crate::keep_awake::KeepAwake,
     /// Headless renders run backend calls inline so snapshots are deterministic.
     pub sync: bool,
+    /// Unit-test hook: capture `spawn()` completion closures so tests can drive arbitrary
+    /// callback arrival orders directly against production guards.
+    #[cfg(test)]
+    defer_spawns: bool,
+    #[cfg(test)]
+    deferred_spawns: Vec<DeferredSpawn>,
     /// Set by inline work so `poll` reports the change.
     pub dirty: bool,
     startup: startup::Snapshots,
@@ -230,12 +236,16 @@ pub struct Lyra {
     track_ids: HashMap<String, (Option<String>, Option<String>)>,
     /// Bumped on every navigation so an in-flight track→artist/album lookup cannot hijack a newer page.
     nav_seq: u64,
+    lib_artist_nav_seq: u64,
     pub(super) lrus: PageLrus,
     pub lib_albums: Load<Vec<Album>>,
     pub lib_songs: Load<Vec<Track>>,
     pub lib_playlists: Load<Vec<Playlist>>,
     pub lib_artists: Load<Vec<Artist>>,
     pub lib_artist_detail: HashMap<String, Load<Artist>>,
+    /// Fallback catalog artist IDs resolved via name search (kept separate from verified
+    /// `Artist::catalog_id` relationships so verified data always takes precedence).
+    pub(super) lib_artist_search_ids: HashMap<String, String>,
     pub library_artist_id: Option<String>,
     pub made_for_you: Load<Vec<Playlist>>,
     /// What the user plays most, shown under the Made for You mixes. Empty until loaded or
@@ -355,6 +365,8 @@ pub struct Lyra {
     /// Full-screen lyric viewport, in points, from its layout. Zero until it has been laid out.
     fs_lyric_w: f32,
     fs_lyric_h: f32,
+    /// Drawer / MiniPlayer lyric viewport width, in logical points, from its layout.
+    drawer_lyric_w: f32,
     pub lyric_hand: crate::ui::lyrics::HandScroll,
     pub art: ArtCache,
     pub(super) art_loader: ArtLoader,
@@ -397,6 +409,7 @@ pub struct Lyra {
     pub accent_hex_error: Option<String>,
     pub sidebar_logo: SidebarLogo,
     pub playbar_style: PlaybarStyle,
+    pub lyrics_font: crate::theme::LyricsFont,
     pub saved: Saved,
     /// Earliest `clock` time to flush coalesced prefs changes (`None` when clean).
     pub(super) prefs_save_at: Option<f64>,
@@ -510,6 +523,10 @@ impl Lyra {
             mpris: None,
             keep_awake: Default::default(),
             sync: false,
+            #[cfg(test)]
+            defer_spawns: false,
+            #[cfg(test)]
+            deferred_spawns: Vec::new(),
             dirty: false,
             downloads: downloads::State::default(),
             media_cache_gib: saved.media_cache_gib,
@@ -534,8 +551,10 @@ impl Lyra {
             artists: HashMap::new(),
             track_ids: HashMap::new(),
             nav_seq: 0,
+            lib_artist_nav_seq: 0,
             lrus: PageLrus::default(),
             lib_artist_detail: HashMap::new(),
+            lib_artist_search_ids: HashMap::new(),
             library_artist_id: None,
             album_filter: TextEdit::new(""),
             song_filter: TextEdit::new(""),
@@ -614,6 +633,7 @@ impl Lyra {
             lyric_was_held: false,
             fs_lyric_w: 0.0,
             fs_lyric_h: 0.0,
+            drawer_lyric_w: 0.0,
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
             art: ArtCache::default(),
             art_loader: ArtLoader::new(saved.offline_mode),
@@ -642,6 +662,7 @@ impl Lyra {
             accent_hex_error: None,
             sidebar_logo: saved.sidebar_logo,
             playbar_style: saved.playbar_style,
+            lyrics_font: saved.lyrics_font,
             window: saved.window,
             mini: MiniState {
                 active: saved.miniplayer,
@@ -694,12 +715,48 @@ impl Lyra {
         }
     }
 
-    /// Switches between the floating Liquid Glass capsule and docked Apple Music macOS playbar.
+    /// Switches between Lyra's floating Liquid Glass capsule and Apple Music's Tahoe floating pill.
     pub fn set_playbar_style(&mut self, style: PlaybarStyle) {
         if self.playbar_style == style {
             return;
         }
         self.playbar_style = style;
+        self.save_soon();
+    }
+
+    /// Sets the font preset used for synced and plain lyrics.
+    pub fn set_lyrics_font(&mut self, font: crate::theme::LyricsFont) {
+        if self.lyrics_font == font {
+            return;
+        }
+        self.lyrics_font = font;
+        self.lyric_scroll_pending = true;
+        self.save_soon();
+    }
+
+    /// Sets the lyrics font preset and immediately recalculates auto-follow scroll target.
+    pub fn set_lyrics_font_tx(&mut self, font: crate::theme::LyricsFont, tx: &mut rune::Tx) {
+        if self.lyrics_font == font {
+            return;
+        }
+        self.set_lyrics_font(font);
+        self.follow_lyrics(tx);
+    }
+
+    /// Cycles to the next lyrics font preset (used by quick `Aa` buttons in lyrics views).
+    pub fn cycle_lyrics_font(&mut self, tx: &mut rune::Tx) {
+        self.set_lyrics_font_tx(self.lyrics_font.next(), tx);
+    }
+
+    /// Applies the active custom theme's suggested accent color when defined.
+    pub fn apply_theme_default_accent(&mut self, tx: &mut rune::Tx) {
+        let Some(rgb) = self.active_custom_theme().and_then(|p| p.default_accent) else {
+            return;
+        };
+        self.accent = crate::theme::Accent::custom(rgb);
+        self.accent_hex_input = TextEdit::new(crate::theme::format_accent_hex(rgb));
+        self.accent_hex_error = None;
+        tx.color_motion(crate::theme::SNAP);
         self.save_soon();
     }
 
@@ -821,6 +878,18 @@ impl Lyra {
     ) {
         let be = self.be.clone();
         install_panic_capture();
+        #[cfg(test)]
+        if self.defer_spawns {
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
+            self.deferred_spawns.push(Box::new(move |s: &mut Lyra| {
+                let changed = match out {
+                    Ok(value) => apply(s, value),
+                    Err(payload) => s.handle_panic(name, payload),
+                };
+                s.dirty |= changed;
+            }));
+            return;
+        }
         if self.sync {
             let changed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)))
             {
@@ -920,6 +989,7 @@ impl Lyra {
     /// even when `page` is already the current one.
     pub fn go(&mut self, page: Page) {
         self.nav_seq = self.nav_seq.wrapping_add(1);
+        self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
         self.fullscreen = false;
         if page == self.page {
             if page == Page::Home {
@@ -963,6 +1033,7 @@ impl Lyra {
     pub fn go_back(&mut self) {
         if let Some(p) = self.back.pop() {
             self.nav_seq = self.nav_seq.wrapping_add(1);
+            self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
             let cur = std::mem::replace(&mut self.page, p.clone());
             self.reset_page_transient(&cur, &p);
             self.fwd.push(cur);
@@ -974,6 +1045,7 @@ impl Lyra {
     pub fn go_forward(&mut self) {
         if let Some(p) = self.fwd.pop() {
             self.nav_seq = self.nav_seq.wrapping_add(1);
+            self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
             let cur = std::mem::replace(&mut self.page, p.clone());
             self.reset_page_transient(&cur, &p);
             push_history(&mut self.back, cur);
@@ -982,28 +1054,216 @@ impl Lyra {
         }
     }
 
+    /// True when `id` is a valid catalog artist ID reachable right now (respecting offline mode).
+    pub fn can_open_catalog_artist_id(&self, id: &str) -> bool {
+        let id = id.trim();
+        is_catalog_artist_id(id)
+            && (!self.offline_mode || self.artists.get(id).and_then(Load::ready).is_some())
+    }
+
     pub fn can_open_track_artist(&self, track: &Track) -> bool {
-        track.artist_id.is_some()
-            || self
-                .track_ids
-                .get(&track.id)
-                .is_some_and(|(artist_id, _)| artist_id.is_some())
-            || (!track.artist.trim().is_empty() && is_catalog_song_id(&track.id))
+        if let Some(id) = track
+            .artist_id
+            .as_deref()
+            .filter(|id| is_catalog_artist_id(id))
+            .or_else(|| {
+                self.track_ids
+                    .get(&track.id)
+                    .and_then(|(artist_id, _)| artist_id.as_deref())
+                    .filter(|id| is_catalog_artist_id(id))
+            })
+        {
+            return self.can_open_catalog_artist_id(id);
+        }
+        !self.offline_mode && !track.artist.trim().is_empty() && is_catalog_song_id(&track.id)
     }
 
     pub fn can_open_track_album(&self, track: &Track) -> bool {
-        track.album_id.is_some()
-            || self
-                .track_ids
+        if let Some(id) = track.album_id.as_deref().or_else(|| {
+            self.track_ids
                 .get(&track.id)
-                .is_some_and(|(_, album_id)| album_id.is_some())
-            || (!track.album.trim().is_empty() && is_catalog_song_id(&track.id))
+                .and_then(|(_, album_id)| album_id.as_deref())
+        }) {
+            return !self.offline_mode || self.albums.get(id).and_then(Load::ready).is_some();
+        }
+        !self.offline_mode && !track.album.trim().is_empty() && is_catalog_song_id(&track.id)
+    }
+
+    /// Resolves a catalog artist ID for a library artist (`r.*` or catalog ID) without
+    /// making any network request. Precedence:
+    /// 1. Direct catalog ID
+    /// 2. Verified `catalog_id` relationship on `lib_artist_detail` or `lib_artists`
+    /// 3. Unambiguous album/track artist ID inference (`Ambiguous` rejects conflicting IDs)
+    /// 4. Separate fallback search cache (`lib_artist_search_ids`)
+    fn resolve_library_artist_catalog_id(&self, id: &str) -> ArtistCatalogResolution {
+        if is_catalog_artist_id(id) {
+            return ArtistCatalogResolution::Resolved(id.trim().to_string());
+        }
+        let detail = self.lib_artist_detail.get(id).and_then(Load::ready);
+        if let Some(cid) = detail
+            .and_then(|d| d.catalog_id.as_deref())
+            .filter(|cid| is_catalog_artist_id(cid))
+        {
+            return ArtistCatalogResolution::Resolved(cid.trim().to_string());
+        }
+        if let Some(cid) = self
+            .lib_artists
+            .ready()
+            .and_then(|list| list.iter().find(|a| a.id == id))
+            .and_then(|a| a.catalog_id.as_deref())
+            .filter(|cid| is_catalog_artist_id(cid))
+        {
+            return ArtistCatalogResolution::Resolved(cid.trim().to_string());
+        }
+        match detail.map_or(ArtistCatalogResolution::Missing, infer_artist_catalog_id) {
+            ArtistCatalogResolution::Resolved(cid) => ArtistCatalogResolution::Resolved(cid),
+            ArtistCatalogResolution::Ambiguous => ArtistCatalogResolution::Ambiguous,
+            ArtistCatalogResolution::Missing => self
+                .lib_artist_search_ids
+                .get(id)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|cid| is_catalog_artist_id(cid))
+                .map_or(ArtistCatalogResolution::Missing, |cid| {
+                    ArtistCatalogResolution::Resolved(cid.to_string())
+                }),
+        }
+    }
+
+    /// Resolves a verified or uniquely inferred catalog artist ID for a library artist (`r.*` or
+    /// catalog ID) without making any network request.
+    #[cfg(test)]
+    pub fn library_artist_catalog_id(&self, id: &str) -> Option<String> {
+        match self.resolve_library_artist_catalog_id(id) {
+            ArtistCatalogResolution::Resolved(cid) => Some(cid),
+            ArtistCatalogResolution::Ambiguous | ArtistCatalogResolution::Missing => None,
+        }
+    }
+
+    /// Whether "View Artist Page" can currently succeed for library artist `id`.
+    /// Offline mode allows only already-cached catalog artist destinations; conflicting local
+    /// evidence (`Ambiguous`) disables navigation rather than falling back to name search.
+    pub fn can_open_library_artist_page(&self, id: &str, artist: &lyra_core::Artist) -> bool {
+        match self.resolve_library_artist_catalog_id(id) {
+            ArtistCatalogResolution::Resolved(cat_id) => {
+                !self.offline_mode || self.artists.get(&cat_id).and_then(Load::ready).is_some()
+            }
+            ArtistCatalogResolution::Ambiguous => false,
+            ArtistCatalogResolution::Missing => {
+                !self.offline_mode && !artist.name.trim().is_empty()
+            }
+        }
     }
 
     /// Navigates to the track's artist page, resolving the catalog artist id on demand
     /// when the track came from a library endpoint that omits it.
     pub fn open_track_artist(&mut self, track: &Track) {
         self.open_track_page(track, true);
+    }
+
+    /// Opens the Apple Music catalog artist page for a library artist (`r.*` or catalog ID).
+    /// Prefers verified `catalog_id` relationships, respects offline mode, rejects conflicting
+    /// local evidence without searching, and requires a unique exact name match for fallback search.
+    pub fn open_library_artist_page(&mut self, id: &str, name: &str) {
+        match self.resolve_library_artist_catalog_id(id) {
+            ArtistCatalogResolution::Resolved(cat_id) => {
+                if self.offline_mode && self.artists.get(&cat_id).and_then(Load::ready).is_none() {
+                    self.show_toast("Artist page isn't available offline.");
+                    return;
+                }
+                self.go(Page::Artist(cat_id));
+                return;
+            }
+            ArtistCatalogResolution::Ambiguous => {
+                let label = name.trim();
+                if label.is_empty() {
+                    self.show_toast("Artist page isn't available.");
+                } else {
+                    self.show_toast(format!("Artist page isn't available for {label}."));
+                }
+                return;
+            }
+            ArtistCatalogResolution::Missing => {}
+        }
+        if self.offline_mode {
+            self.show_toast("Artist page isn't available offline.");
+            return;
+        }
+        let query = name.trim();
+        if query.is_empty() {
+            return;
+        }
+        // Sync selected ID when triggered from a filter-fallback detail pane (`shown[0]`).
+        // Bump BOTH sequence counters so any competing pending track/album or artist lookup is cancelled.
+        self.library_artist_id = Some(id.to_string());
+        self.nav_seq = self.nav_seq.wrapping_add(1);
+        self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+        let nav = self.nav_seq;
+        let seq = self.lib_artist_nav_seq;
+        let epoch = self.catalog_gen;
+        let lib_id = id.to_string();
+        let search_query = query.to_string();
+        self.spawn(
+            "library artist page",
+            move |be| (search_query.clone(), be.catalog.search(&search_query)),
+            move |s, (query, res)| {
+                if epoch != s.catalog_gen
+                    || nav != s.nav_seq
+                    || seq != s.lib_artist_nav_seq
+                    || s.page != Page::Library(LibTab::Artists)
+                    || s.library_artist_id.as_deref() != Some(lib_id.as_str())
+                {
+                    return false;
+                }
+                // Recheck live resolution before applying search results: a verified catalog
+                // relationship or conflicting detail may have arrived while search was in flight.
+                match s.resolve_library_artist_catalog_id(&lib_id) {
+                    ArtistCatalogResolution::Resolved(existing_id) => {
+                        if s.offline_mode
+                            && s.artists.get(&existing_id).and_then(Load::ready).is_none()
+                        {
+                            s.show_toast("Artist page isn't available offline.");
+                            return true;
+                        }
+                        s.go(Page::Artist(existing_id));
+                        return true;
+                    }
+                    ArtistCatalogResolution::Ambiguous => {
+                        s.show_toast(format!("Artist page isn't available for {query}."));
+                        return true;
+                    }
+                    ArtistCatalogResolution::Missing => {}
+                }
+                match res {
+                    Ok(results) => {
+                        if let Some(cat_id) = unique_catalog_artist_match(&results, &query) {
+                            if s.lib_artist_search_ids.len() >= 256
+                                && !s.lib_artist_search_ids.contains_key(&lib_id)
+                            {
+                                s.lib_artist_search_ids.clear();
+                            }
+                            s.lib_artist_search_ids
+                                .insert(lib_id.clone(), cat_id.clone());
+                            if s.offline_mode
+                                && s.artists.get(&cat_id).and_then(Load::ready).is_none()
+                            {
+                                s.show_toast("Artist page isn't available offline.");
+                                return true;
+                            }
+                            s.go(Page::Artist(cat_id));
+                            true
+                        } else {
+                            s.show_toast(format!("Artist page isn't available for {query}."));
+                            true
+                        }
+                    }
+                    Err(e) => {
+                        s.show_toast(format!("Couldn't open artist page: {e}"));
+                        true
+                    }
+                }
+            },
+        );
     }
 
     /// Navigates to the track's album page, resolving the catalog album id on demand
@@ -1014,11 +1274,18 @@ impl Lyra {
 
     fn open_track_page(&mut self, track: &Track, want_artist: bool) {
         let known = if want_artist {
-            track.artist_id.clone().or_else(|| {
-                self.track_ids
-                    .get(&track.id)
-                    .and_then(|(artist_id, _)| artist_id.clone())
-            })
+            track
+                .artist_id
+                .as_deref()
+                .filter(|id| is_catalog_artist_id(id))
+                .map(str::to_string)
+                .or_else(|| {
+                    self.track_ids
+                        .get(&track.id)
+                        .and_then(|(artist_id, _)| artist_id.as_deref())
+                        .filter(|id| is_catalog_artist_id(id))
+                        .map(str::to_string)
+                })
         } else {
             track.album_id.clone().or_else(|| {
                 self.track_ids
@@ -1027,6 +1294,16 @@ impl Lyra {
             })
         };
         if let Some(id) = known {
+            if self.offline_mode {
+                let cached = if want_artist {
+                    self.artists.get(&id).and_then(Load::ready).is_some()
+                } else {
+                    self.albums.get(&id).and_then(Load::ready).is_some()
+                };
+                if !cached {
+                    return;
+                }
+            }
             self.go(if want_artist {
                 Page::Artist(id)
             } else {
@@ -1034,10 +1311,11 @@ impl Lyra {
             });
             return;
         }
-        if !is_catalog_song_id(&track.id) {
+        if self.offline_mode || !is_catalog_song_id(&track.id) {
             return;
         }
         self.nav_seq = self.nav_seq.wrapping_add(1);
+        self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
         let seq = self.nav_seq;
         let epoch = self.catalog_gen;
         let id = track.id.clone();
@@ -1056,8 +1334,11 @@ impl Lyra {
                         }
                         let target = if want_artist {
                             full.artist_id
+                                .filter(|cid| s.can_open_catalog_artist_id(cid))
                         } else {
-                            full.album_id
+                            full.album_id.filter(|aid| {
+                                !s.offline_mode || s.albums.get(aid).and_then(Load::ready).is_some()
+                            })
                         };
                         if let Some(target_id) = target {
                             s.go(if want_artist {
@@ -1245,6 +1526,95 @@ fn redact_panic(input: &str) -> String {
     out
 }
 
+/// True when `id` is a non-empty Apple Music catalog artist ID (rejecting `r.*` library IDs).
+pub(crate) fn is_catalog_artist_id(id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty() && !id.starts_with("r.")
+}
+
+fn same_artist_name(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(test)]
+type DeferredSpawn = Box<dyn FnOnce(&mut Lyra)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArtistCatalogResolution {
+    Resolved(String),
+    Ambiguous,
+    Missing,
+}
+
+/// Infers a catalog artist ID from matching albums/top songs ONLY when all matching items
+/// agree on a single distinct catalog ID. Distinguishes conflicting homonym IDs (`Ambiguous`)
+/// from absent local evidence (`Missing`).
+fn infer_artist_catalog_id(artist: &lyra_core::Artist) -> ArtistCatalogResolution {
+    let mut unique: Option<String> = None;
+    for (name, cid) in artist
+        .albums
+        .iter()
+        .map(|al| (al.artist.as_str(), al.artist_id.as_deref()))
+        .chain(
+            artist
+                .top_songs
+                .iter()
+                .map(|tr| (tr.artist.as_str(), tr.artist_id.as_deref())),
+        )
+    {
+        if !same_artist_name(name, &artist.name) {
+            continue;
+        }
+        let Some(cid) = cid.map(str::trim).filter(|id| is_catalog_artist_id(id)) else {
+            continue;
+        };
+        match unique.as_deref() {
+            None => unique = Some(cid.to_string()),
+            Some(prev) if prev == cid => {}
+            Some(_) => return ArtistCatalogResolution::Ambiguous,
+        }
+    }
+    match unique {
+        Some(id) => ArtistCatalogResolution::Resolved(id),
+        None => ArtistCatalogResolution::Missing,
+    }
+}
+
+/// Returns `Some(id)` ONLY when catalog search yields exactly one distinct catalog artist ID
+/// whose name matches `query` (case-insensitive). Rejects ambiguous homonyms (`>= 2` distinct IDs).
+fn unique_catalog_artist_match(results: &lyra_core::SearchResults, query: &str) -> Option<String> {
+    let mut unique: Option<String> = None;
+    let mut consider = |a: &lyra_core::Artist| -> bool {
+        if !same_artist_name(&a.name, query) || !is_catalog_artist_id(&a.id) {
+            return true;
+        }
+        let id = a.id.trim();
+        match unique.as_deref() {
+            None => {
+                unique = Some(id.to_string());
+                true
+            }
+            Some(prev) if prev == id => true,
+            Some(_) => false,
+        }
+    };
+    for a in &results.artists {
+        if !consider(a) {
+            return None;
+        }
+    }
+    for item in &results.top {
+        if let lyra_core::Item::Artist(a) = item
+            && !consider(a)
+        {
+            return None;
+        }
+    }
+    unique
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,5 +1658,466 @@ mod tests {
         app.go(Page::Album("album-0".into()));
         assert!(!app.fullscreen);
         assert_eq!(app.back.len(), back);
+    }
+
+    #[test]
+    fn unique_catalog_artist_match_rejects_ambiguous_homonyms_and_dedupes_same_id() {
+        let mk = |id: &str, name: &str| lyra_core::Artist {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let deduped = lyra_core::SearchResults {
+            artists: vec![mk("42", "Genesis")],
+            top: vec![lyra_core::Item::Artist(mk("42", "Genesis"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            unique_catalog_artist_match(&deduped, "genesis").as_deref(),
+            Some("42")
+        );
+
+        let ambiguous = lyra_core::SearchResults {
+            artists: vec![mk("42", "Genesis"), mk("99", "Genesis")],
+            ..Default::default()
+        };
+        assert_eq!(unique_catalog_artist_match(&ambiguous, "Genesis"), None);
+
+        let library_only = lyra_core::SearchResults {
+            artists: vec![mk("r.42", "Genesis")],
+            ..Default::default()
+        };
+        assert_eq!(unique_catalog_artist_match(&library_only, "Genesis"), None);
+    }
+
+    #[test]
+    fn select_library_artist_does_not_clobber_unrelated_nav_seq() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let nav_before = app.nav_seq;
+        let lib_before = app.lib_artist_nav_seq;
+        app.select_library_artist("artist-0");
+        assert_eq!(
+            app.nav_seq, nav_before,
+            "background library artist selection must not cancel unrelated page nav_seq"
+        );
+        assert_ne!(app.lib_artist_nav_seq, lib_before);
+    }
+
+    struct NavRaceCatalog {
+        inner: lyra_core::mock::MockCatalog,
+        search_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl NavRaceCatalog {
+        fn new() -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    inner: lyra_core::mock::MockCatalog::default(),
+                    search_calls: std::sync::Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl lyra_core::Catalog for NavRaceCatalog {
+        fn home(&self) -> lyra_core::Result<Vec<lyra_core::Shelf>> {
+            self.inner.home()
+        }
+        fn album(&self, id: &str) -> lyra_core::Result<lyra_core::Album> {
+            self.inner.album(id)
+        }
+        fn playlist(&self, id: &str) -> lyra_core::Result<lyra_core::Playlist> {
+            self.inner.playlist(id)
+        }
+        fn artist(&self, id: &str) -> lyra_core::Result<lyra_core::Artist> {
+            self.inner.artist(id)
+        }
+        fn lyrics(&self, track_id: &str) -> lyra_core::Result<lyra_core::Lyrics> {
+            self.inner.lyrics(track_id)
+        }
+        fn library_playlists(&self) -> lyra_core::Result<Vec<lyra_core::Playlist>> {
+            self.inner.library_playlists()
+        }
+        fn library_albums(&self) -> lyra_core::Result<Vec<lyra_core::Album>> {
+            self.inner.library_albums()
+        }
+        fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
+            self.inner.library_songs(offset)
+        }
+        fn recently_played(&self) -> lyra_core::Result<Vec<lyra_core::Item>> {
+            self.inner.recently_played()
+        }
+        fn recently_added(&self) -> lyra_core::Result<Vec<lyra_core::Item>> {
+            self.inner.recently_added()
+        }
+        fn add_to_library(&self, kind: lyra_core::LibraryAdd, id: &str) -> lyra_core::Result<()> {
+            self.inner.add_to_library(kind, id)
+        }
+        fn library_artists(&self) -> lyra_core::Result<Vec<lyra_core::Artist>> {
+            self.inner.library_artists()
+        }
+        fn library_artist(&self, id: &str) -> lyra_core::Result<lyra_core::Artist> {
+            self.inner.library_artist(id)
+        }
+        fn made_for_you(&self) -> lyra_core::Result<Vec<lyra_core::Playlist>> {
+            self.inner.made_for_you()
+        }
+        fn song(&self, id: &str) -> lyra_core::Result<Track> {
+            if id == "1700000100" {
+                return Ok(Track {
+                    id: id.into(),
+                    title: "Signal".into(),
+                    artist: "Other Band".into(),
+                    artist_id: Some("artist-track".into()),
+                    ..Default::default()
+                });
+            }
+            self.inner.song(id)
+        }
+        fn search(&self, query: &str) -> lyra_core::Result<lyra_core::SearchResults> {
+            self.search_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if query.eq_ignore_ascii_case("Genesis") {
+                return Ok(lyra_core::SearchResults {
+                    artists: vec![lyra_core::Artist {
+                        id: "7777".into(),
+                        name: "Genesis".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+            Ok(lyra_core::SearchResults {
+                artists: vec![lyra_core::Artist {
+                    id: "artist-lib".into(),
+                    name: query.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        }
+        fn suggestions(&self, query: &str) -> lyra_core::Result<Vec<String>> {
+            self.inner.suggestions(query)
+        }
+        fn image(&self, url: &str) -> lyra_core::Result<Vec<u8>> {
+            self.inner.image(url)
+        }
+    }
+
+    #[test]
+    fn explicit_track_and_library_artist_navigations_mutually_cancel_in_both_orders() {
+        let catalog_song = Track {
+            id: "1700000100".into(),
+            title: "Signal".into(),
+            artist: "Other Band".into(),
+            ..Default::default()
+        };
+
+        let make_app = || {
+            let (cat, _) = NavRaceCatalog::new();
+            let mut be = Backend::mock();
+            be.catalog = std::sync::Arc::new(cat);
+            let mut app = Lyra::new(be, Saved::default());
+            app.page = Page::Library(LibTab::Artists);
+            app.lib_artists = Load::Ready(vec![lyra_core::Artist {
+                id: "r.pending".into(),
+                name: "Neon Tides".into(),
+                ..Default::default()
+            }]);
+            app.lib_artist_detail.insert(
+                "r.pending".into(),
+                Load::Ready(lyra_core::Artist {
+                    id: "r.pending".into(),
+                    name: "Neon Tides".into(),
+                    ..Default::default()
+                }),
+            );
+            app.defer_spawns = true;
+            app
+        };
+
+        // Case 1a: Track starts first, LibraryArtist starts second; stale Track completes first,
+        // then winning LibraryArtist completes.
+        let mut app = make_app();
+        app.open_track_artist(&catalog_song);
+        app.open_library_artist_page("r.pending", "Neon Tides");
+        assert_eq!(app.deferred_spawns.len(), 2);
+        let stale_track = app.deferred_spawns.remove(0);
+        let win_lib = app.deferred_spawns.remove(0);
+        stale_track(&mut app);
+        assert_eq!(app.page, Page::Library(LibTab::Artists));
+        win_lib(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-lib".into()));
+
+        // Case 1b: Track starts first, LibraryArtist starts second; winning LibraryArtist completes
+        // first, then stale Track completes.
+        let mut app = make_app();
+        app.open_track_artist(&catalog_song);
+        app.open_library_artist_page("r.pending", "Neon Tides");
+        let stale_track = app.deferred_spawns.remove(0);
+        let win_lib = app.deferred_spawns.remove(0);
+        win_lib(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-lib".into()));
+        stale_track(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-lib".into()));
+
+        // Case 2a: LibraryArtist starts first, Track starts second; stale LibraryArtist completes
+        // first (must not navigate or cache catalog_id), then winning Track completes.
+        let mut app = make_app();
+        app.open_library_artist_page("r.pending", "Neon Tides");
+        app.open_track_artist(&catalog_song);
+        assert_eq!(app.deferred_spawns.len(), 2);
+        let stale_lib = app.deferred_spawns.remove(0);
+        let win_track = app.deferred_spawns.remove(0);
+        stale_lib(&mut app);
+        assert_eq!(app.page, Page::Library(LibTab::Artists));
+        assert_eq!(
+            app.lib_artist_search_ids.get("r.pending"),
+            None,
+            "stale library artist search must not cache search ID"
+        );
+        assert_eq!(
+            app.lib_artist_detail
+                .get("r.pending")
+                .and_then(Load::ready)
+                .and_then(|a| a.catalog_id.as_deref()),
+            None,
+            "stale library artist search must not mutate verified catalog_id"
+        );
+        win_track(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-track".into()));
+
+        // Case 2b: LibraryArtist starts first, Track starts second; winning Track completes first,
+        // then stale LibraryArtist completes (must not hijack or cache).
+        let mut app = make_app();
+        app.open_library_artist_page("r.pending", "Neon Tides");
+        app.open_track_artist(&catalog_song);
+        let stale_lib = app.deferred_spawns.remove(0);
+        let win_track = app.deferred_spawns.remove(0);
+        win_track(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-track".into()));
+        stale_lib(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-track".into()));
+        assert_eq!(app.lib_artist_search_ids.get("r.pending"), None);
+        assert_eq!(
+            app.lib_artist_detail
+                .get("r.pending")
+                .and_then(Load::ready)
+                .and_then(|a| a.catalog_id.as_deref()),
+            None
+        );
+
+        // Case 3: Background select_library_artist does NOT cancel an in-flight track lookup.
+        let mut app = make_app();
+        app.open_track_artist(&catalog_song);
+        let track_cb = app.deferred_spawns.remove(0);
+        app.select_library_artist("r.pending");
+        track_cb(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-track".into()));
+    }
+
+    #[test]
+    fn in_flight_artist_search_prefers_newly_arrived_verified_id_and_rejects_ambiguity() {
+        let make_app = || {
+            let (cat, _) = NavRaceCatalog::new();
+            let mut be = Backend::mock();
+            be.catalog = std::sync::Arc::new(cat);
+            let mut app = Lyra::new(be, Saved::default());
+            app.page = Page::Library(LibTab::Artists);
+            app.lib_artists = Load::Ready(vec![lyra_core::Artist {
+                id: "r.race".into(),
+                catalog_id: None,
+                name: "Neon Tides".into(),
+                ..Default::default()
+            }]);
+            app.lib_artist_detail.insert(
+                "r.race".into(),
+                Load::Ready(lyra_core::Artist {
+                    id: "r.race".into(),
+                    catalog_id: None,
+                    name: "Neon Tides".into(),
+                    ..Default::default()
+                }),
+            );
+            app.defer_spawns = true;
+            app
+        };
+
+        // Case A: A verified catalog relationship arrives on lib_artists while fallback search
+        // (returning "artist-lib") is in flight. Callback must prefer "1001" and never overwrite
+        // catalog_id or cache "artist-lib".
+        let mut app = make_app();
+        app.open_library_artist_page("r.race", "Neon Tides");
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let search_cb = app.deferred_spawns.remove(0);
+        if let Load::Ready(list) = &mut app.lib_artists {
+            list[0].catalog_id = Some("1001".into());
+        }
+        search_cb(&mut app);
+        assert_eq!(app.page, Page::Artist("1001".into()));
+        assert_eq!(app.lib_artist_search_ids.get("r.race"), None);
+        if let Load::Ready(list) = &app.lib_artists {
+            assert_eq!(list[0].catalog_id.as_deref(), Some("1001"));
+        }
+
+        // Case B: Conflicting album artist IDs arrive on lib_artist_detail while search is in
+        // flight. Callback must reject ambiguity, stay put, and cache nothing.
+        let mut app = make_app();
+        app.open_library_artist_page("r.race", "Neon Tides");
+        let search_cb = app.deferred_spawns.remove(0);
+        if let Some(Load::Ready(detail)) = app.lib_artist_detail.get_mut("r.race") {
+            detail.albums = vec![
+                lyra_core::Album {
+                    id: "a1".into(),
+                    artist: "Neon Tides".into(),
+                    artist_id: Some("1001".into()),
+                    ..Default::default()
+                },
+                lyra_core::Album {
+                    id: "a2".into(),
+                    artist: "Neon Tides".into(),
+                    artist_id: Some("2002".into()),
+                    ..Default::default()
+                },
+            ];
+        }
+        search_cb(&mut app);
+        assert_eq!(app.page, Page::Library(LibTab::Artists));
+        assert_eq!(app.lib_artist_search_ids.get("r.race"), None);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("isn't available"))
+        );
+
+        // Case C: Normal search fallback stores only in lib_artist_search_ids (never mutates
+        // verified catalog_id), so a later verified refresh immediately wins.
+        let mut app = make_app();
+        app.open_library_artist_page("r.race", "Neon Tides");
+        let search_cb = app.deferred_spawns.remove(0);
+        search_cb(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-lib".into()));
+        assert_eq!(
+            app.lib_artist_search_ids.get("r.race").map(String::as_str),
+            Some("artist-lib")
+        );
+        assert_eq!(
+            app.lib_artist_detail
+                .get("r.race")
+                .and_then(Load::ready)
+                .and_then(|a| a.catalog_id.as_deref()),
+            None
+        );
+        if let Load::Ready(list) = &mut app.lib_artists {
+            assert_eq!(list[0].catalog_id, None);
+            list[0].catalog_id = Some("1001".into());
+        }
+        assert_eq!(
+            app.library_artist_catalog_id("r.race").as_deref(),
+            Some("1001"),
+            "verified relationship must always override cached fallback search ID"
+        );
+    }
+
+    #[test]
+    fn library_artist_catalog_id_prefers_verified_relationship_and_blocks_ambiguous_search() {
+        let (cat, search_calls) = NavRaceCatalog::new();
+        let mut be = Backend::mock();
+        be.catalog = std::sync::Arc::new(cat);
+        let mut app = Lyra::new(be, Saved::default());
+        app.sync = true;
+        app.page = Page::Library(LibTab::Artists);
+
+        // Verified catalog_id from lib_artists beats inferred detail album artist_id.
+        let list_entry = lyra_core::Artist {
+            id: "r.verified".into(),
+            catalog_id: Some("1001".into()),
+            name: "Genesis".into(),
+            ..Default::default()
+        };
+        let detail_with_different_inferred = lyra_core::Artist {
+            id: "r.verified".into(),
+            catalog_id: None,
+            name: "Genesis".into(),
+            albums: vec![lyra_core::Album {
+                id: "alb-1".into(),
+                artist: "Genesis".into(),
+                artist_id: Some("9999".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.lib_artists = Load::Ready(vec![
+            list_entry,
+            lyra_core::Artist {
+                id: "r.conflict".into(),
+                catalog_id: None,
+                name: "Genesis".into(),
+                ..Default::default()
+            },
+        ]);
+        app.lib_artist_detail.insert(
+            "r.verified".into(),
+            Load::Ready(detail_with_different_inferred),
+        );
+        assert_eq!(
+            app.library_artist_catalog_id("r.verified").as_deref(),
+            Some("1001")
+        );
+
+        // Conflicting inferred IDs across albums/tracks resolve as Ambiguous:
+        // must NOT enable View Artist Page, must NOT trigger name search, and must NOT cache.
+        let conflicting = lyra_core::Artist {
+            id: "r.conflict".into(),
+            catalog_id: None,
+            name: "Genesis".into(),
+            albums: vec![
+                lyra_core::Album {
+                    id: "a1".into(),
+                    artist: "Genesis".into(),
+                    artist_id: Some("1001".into()),
+                    ..Default::default()
+                },
+                lyra_core::Album {
+                    id: "a2".into(),
+                    artist: "Genesis".into(),
+                    artist_id: Some("2002".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.lib_artist_detail
+            .insert("r.conflict".into(), Load::Ready(conflicting.clone()));
+        assert_eq!(
+            app.resolve_library_artist_catalog_id("r.conflict"),
+            ArtistCatalogResolution::Ambiguous
+        );
+        assert_eq!(app.library_artist_catalog_id("r.conflict"), None);
+        assert!(!app.can_open_library_artist_page("r.conflict", &conflicting));
+
+        app.open_library_artist_page("r.conflict", "Genesis");
+        assert_eq!(
+            search_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "conflicting local artist IDs must never trigger fallback name search"
+        );
+        assert_eq!(app.page, Page::Library(LibTab::Artists));
+        assert_eq!(
+            app.lib_artist_detail
+                .get("r.conflict")
+                .and_then(Load::ready)
+                .and_then(|a| a.catalog_id.as_deref()),
+            None
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("isn't available")),
+            "ambiguous artist click should inform user without searching"
+        );
     }
 }

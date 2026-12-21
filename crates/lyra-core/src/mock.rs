@@ -212,6 +212,25 @@ fn mock_artist_top_songs(i: usize, total: usize) -> Vec<Track> {
     songs
 }
 
+fn recent_iso_days_ago(days_ago: u64) -> String {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_767_225_600);
+    let unix_secs = now_secs.saturating_sub(days_ago.saturating_mul(86_400));
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T12:00:00Z")
+}
+
 fn album_track(i: usize, n: usize) -> Track {
     let (title, artist, year) = ALBUMS[i % ALBUMS.len()];
     let genre = MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()];
@@ -228,11 +247,11 @@ fn album_track(i: usize, n: usize) -> Track {
         album_id: Some(format!("album-{i}")),
         artist_id: Some(format!("artist-{i}")),
         duration_ms: 150_000 + ((i * 7 + n * 13) % 120) as u64 * 1000,
-        date_added: Some(format!(
-            "2024-{:02}-{:02}T12:00:00Z",
-            (i % 9) + 1,
-            (n % 27) + 1
-        )),
+        date_added: Some(if i == 9 && n < 4 {
+            recent_iso_days_ago((n as u64 + 1) * 2)
+        } else {
+            format!("2024-{:02}-{:02}T12:00:00Z", (i % 9) + 1, (n % 27) + 1)
+        }),
         track_number: Some(n as u32 + 1),
         disc_number: Some(1),
         explicit: n % 4 == 3,
@@ -265,7 +284,11 @@ fn album_summary(i: usize) -> Album {
         artist_id: Some(format!("artist-{i}")),
         release_year: Some(year),
         release_date: Some(format!("{year}-06-15")),
-        date_added: Some(format!("2024-{:02}-15T12:00:00Z", (i % 12) + 1)),
+        date_added: Some(if i == 9 {
+            recent_iso_days_ago(2)
+        } else {
+            format!("2024-{:02}-15T12:00:00Z", (i % 12) + 1)
+        }),
         genre: Some(MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()].into()),
         editorial_notes: Some(EDITORIAL_NOTES[i % EDITORIAL_NOTES.len()].into()),
         copyright: Some(format!("℗ {year} Lyra Demo Records")),
@@ -380,6 +403,7 @@ fn mock_artist(i: usize) -> Artist {
     };
     Artist {
         id: id.clone(),
+        catalog_id: None,
         name: name.clone(),
         genre: genre.clone(),
         genres: genre.into_iter().collect(),

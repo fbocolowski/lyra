@@ -102,36 +102,47 @@ fn section(
 
 fn station_card(s: &Lyra, station: &Station, w: f32, t: Theme) -> El {
     let id = station.id.clone();
+    let is_live = station.is_stream();
     let playing = s
         .queue
         .station()
         .is_some_and(|session| session.station.id == station.id);
     let subtitle = if s.station_loading(&station.id) {
         "Loading…"
-    } else if station.is_stream() {
-        "Live"
+    } else if is_live {
+        "Live radio · Not yet supported"
     } else if playing {
         "Playing"
     } else {
         station.tagline.as_deref().unwrap_or("Station")
     };
-    let art = el()
+    let mut art = el()
         .key("art-box")
         .size(w, w)
         .radius(8.0)
         .continuous_corners()
-        .hover_scale(1.02)
-        .motion(theme::SNAP)
         .shadow(3.0, 12.0, t.shadow_soft)
-        .child(artwork(s, station.artwork.as_ref(), w, w, 8.0, t).key("art"))
-        .child(kit::card_hover_play(false));
-    col()
+        .child(artwork(s, station.artwork.as_ref(), w, w, 8.0, t).key("art"));
+    if is_live {
+        art = art.opacity(0.66);
+    } else {
+        art = art
+            .hover_scale(1.02)
+            .motion(theme::SNAP)
+            .child(kit::card_hover_play(false));
+    }
+    let card_label = if is_live {
+        format!("{}, Live radio · Not yet supported", station.name)
+    } else {
+        station.name.clone()
+    };
+    let mut card = col()
         .key(format!("station-{id}"))
         .w(w)
         .gap(7.0)
         .hover_group()
         .role("button")
-        .label(station.name.as_str())
+        .label(card_label)
         .focusable(true)
         .on_press(move |s: &mut Lyra| s.play_station(&id))
         .child(art)
@@ -139,11 +150,62 @@ fn station_card(s: &Lyra, station: &Station, w: f32, t: Theme) -> El {
             &station.name,
             subtitle,
             w,
-            if station.is_stream() {
-                t.accent_text
-            } else {
-                t.text2
-            },
+            if is_live { t.text3 } else { t.text2 },
             t,
-        ))
+        ));
+    if is_live {
+        card = card.opacity(0.82);
+    }
+    card
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use crate::app::{Lyra, Page, Saved};
+    use crate::backend::Backend;
+    use crate::queue::Start;
+
+    #[test]
+    fn live_radio_card_omits_play_overlay_and_preserves_playback() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.play_album("album-0", Start::Play);
+        let playing_id = app.now.as_ref().unwrap().id.clone();
+        app.go(Page::Radio);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        let elems = rt.elements();
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Live radio · Not yet supported")),
+            "live station card should show honest unsupported subtitle"
+        );
+        // Live card `station-ra.am1` must NOT contain a hover `play` overlay; track station `station-ra.pop` should.
+        assert!(
+            !elems
+                .iter()
+                .any(|e| e.path.contains("/station-ra.am1/") && e.key.as_deref() == Some("play")),
+            "live radio card must not render misleading hover play overlay"
+        );
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.path.contains("/station-ra.pop/") && e.key.as_deref() == Some("play")),
+            "track station card should keep hover play overlay"
+        );
+
+        rt.click("station-ra.am1");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.now.as_ref().map(|t| t.id.as_str()),
+            Some(playing_id.as_str())
+        );
+    }
 }

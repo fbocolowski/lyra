@@ -219,13 +219,14 @@ impl Lyra {
         self.follow_lyrics(tx);
     }
 
-    /// The lyrics drawer viewport changed size (in logical points). Follow once width is known.
-    pub fn note_drawer_lyric_box(&mut self, w: f32, tx: &mut Tx) {
-        if (self.drawer_lyric_w - w).abs() < 0.5 {
+    /// The lyrics drawer viewport changed size (in logical points). Follow once size is known.
+    pub fn note_drawer_lyric_box(&mut self, w: f32, h: f32, tx: &mut Tx) {
+        if (self.drawer_lyric_w - w).abs() < 0.5 && (self.drawer_lyric_h - h).abs() < 0.5 {
             tx.live_only();
             return;
         }
         self.drawer_lyric_w = w;
+        self.drawer_lyric_h = h;
         self.lyric_scroll_pending = true;
         self.follow_lyrics(tx);
     }
@@ -300,7 +301,9 @@ impl Lyra {
             crate::ui::INSPECTOR_W
         };
         let w = (drawer_w - 2.0 * ly::DRAWER_PAD_X).max(120.0);
-        let y = self.lyric_target(i, |n| ly::drawer_scroll_y(lyrics, w, n, self.lyrics_font));
+        let y = self.lyric_target(i, |n| {
+            ly::drawer_scroll_y(lyrics, w, self.drawer_lyric_h, n, self.lyrics_font)
+        });
         self.scroll_lyrics(tx, "drawer-scroll", y);
         true
     }

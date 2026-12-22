@@ -19,7 +19,8 @@ pub struct NewPlaylistEditor {
     pub tracks: Vec<Track>,
 }
 
-pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, t: Theme) -> El {
+pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: Theme) -> El {
+    let sheet_w = (win_w - 48.0).clamp(320.0, 400.0);
     let blank = editor.name.text.trim().is_empty();
     let count = editor.tracks.len();
     let field_fill = if t.dark {
@@ -102,7 +103,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, t: Theme) -> El {
             .on_press(|s: &mut Lyra| s.submit_new_playlist())
     };
     let body = col()
-        .w(400.0)
+        .w(sheet_w)
         .px(22.0)
         .py(20.0)
         .gap(14.0)
@@ -148,6 +149,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, t: Theme) -> El {
         "new-playlist-dim",
         "new-playlist-card",
         "New Playlist",
+        win_h,
         t,
         Lyra::cancel_new_playlist,
     )

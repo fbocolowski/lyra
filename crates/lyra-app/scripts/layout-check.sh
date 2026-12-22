@@ -29,6 +29,7 @@ QUICK = sys.argv[2] == "--quick"
 ALL_SCENES = [
     "home",
     "home-playing",
+    "home-playing-macos",
     "radio",
     "radio-playing",
     "radio-live",
@@ -240,11 +241,17 @@ def check_one(job):
                     f"text-crushed: {p} w={r[2]:.1f} text_w={ts[0]:.1f} text={txt!r}"
                 )
 
-    # 4. Player capsule internal overlap check
+    # 4. Player capsule internal overlap check (covers both Lyra floating & Tahoe macOS bars)
     player_elems = [
         e for e in elems if not is_hidden(e) and e.get("path", "").startswith("root/player/")
     ]
-    for k1, k2 in [("bar-now", "bar-centre"), ("bar-centre", "bar-right"), ("bar-now", "bar-right")]:
+    for k1, k2 in [
+        ("bar-left", "bar-now"),
+        ("bar-left", "bar-right"),
+        ("bar-now", "bar-centre"),
+        ("bar-centre", "bar-right"),
+        ("bar-now", "bar-right"),
+    ]:
         e1 = by_path.get(f"root/player/{k1}")
         e2 = by_path.get(f"root/player/{k2}")
         if e1 and e2 and intersects(e1["rect"], e2["rect"]):

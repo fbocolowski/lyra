@@ -60,10 +60,11 @@ pub(super) fn page(s: &Lyra, w: f32, own_frame: bool, t: Theme) -> El {
                             Lyra::toggle_listening_history,
                         ))
                         .child(kit::divider_subtle(t))
-                        .child(toggle_row(
+                        .child(toggle_row_badge(
                             "offline-mode-switch",
                             "Offline Mode",
-                            "Play exclusively from downloads without network requests and preserve cached FairPlay keys.",
+                            Some(kit::beta_badge("offline-beta", t)),
+                            "Play from downloads without network requests. Uploaded library tracks play indefinitely offline; Apple Music catalog downloads require periodic online FairPlay key refresh (every ~4 hours).",
                             s.offline_mode,
                             t,
                             Lyra::toggle_offline_mode,
@@ -245,10 +246,22 @@ fn update_card(s: &Lyra, t: Theme) -> El {
 }
 
 pub(super) fn card_head(title: &str, body: &str, t: Theme) -> El {
+    card_head_badge(title, None, body, t)
+}
+
+pub(super) fn card_head_badge(title: &str, badge: Option<El>, body: &str, t: Theme) -> El {
+    let title_row = match badge {
+        Some(b) => row()
+            .gap(8.0)
+            .center_y()
+            .child(kit::label(title, theme::H3, t.text))
+            .child(b),
+        None => kit::label(title, theme::H3, t.text),
+    };
     col()
         .gap(4.0)
         .w_full()
-        .child(kit::label(title, theme::H3, t.text))
+        .child(title_row)
         .child(kit::label_wrap(body, theme::SMALL, t.text2))
 }
 
@@ -304,11 +317,7 @@ fn segmented_choice<T: Copy + Eq + Send + Sync + 'static>(
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
                 .radius(6.0)
-                .fill(if t.dark {
-                    Color::srgb(0x3A3A3D)
-                } else {
-                    Color::WHITE
-                })
+                .fill(t.seg_active)
                 .shadow(0.5, 2.0, t.shadow_soft)
                 .motion(theme::SNAP)
                 .a11y_hidden(),
@@ -368,11 +377,7 @@ fn segmented_two<T: Copy + Eq + Send + Sync + 'static>(
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
                 .radius(6.0)
-                .fill(if t.dark {
-                    Color::srgb(0x3A3A3D)
-                } else {
-                    Color::WHITE
-                })
+                .fill(t.seg_active)
                 .shadow(0.5, 2.0, t.shadow_soft)
                 .motion(theme::SNAP)
                 .a11y_hidden(),
@@ -914,7 +919,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         mode_seg = mode_seg.child(cell);
     }
     let theme_note = match active_custom {
-        Some(p) => kit::label_trunc(
+        Some(p) => kit::label_wrap(
             format!(
                 "Using {} ({} palette) · pick System, Light, or Dark to return to Standard.",
                 p.name,
@@ -924,7 +929,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             t.text3,
         )
         .key("theme-custom-note"),
-        None => kit::label_trunc(
+        None => kit::label_wrap(
             match s.appearance {
                 Appearance::System => "Standard theme · follows your desktop light/dark mode.",
                 Appearance::Light => "Standard theme · always Light.",
@@ -939,12 +944,12 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         .w_full()
         .gap(4.0)
         .child(setting_row("Appearance mode", mode_seg, t))
-        .child(el().w_full().h(18.0).center_y().child(theme_note));
+        .child(el().w_full().min_h(18.0).center_y().child(theme_note));
     let playbar_style = segmented_two(
         "playbar-style",
         s.playbar_style,
         [
-            (PlaybarStyle::Floating, "Floating", "Floating"),
+            (PlaybarStyle::Floating, "Floating", "Lyra"),
             (PlaybarStyle::MacOs, "MacOs", "Apple Music"),
         ],
         216.0,
@@ -1043,13 +1048,14 @@ fn desktop_card(s: &Lyra, own_frame: bool, t: Theme) -> El {
     if s.frame_choice(own_frame) {
         let on = s.wants_own_frame();
         let subtitle = if on == s.frame_launch.own_frame {
-            "Put the window buttons in Lyra's top bar in place of your desktop's titlebar."
+            "Put the window buttons in Lyra's top bar in place of your desktop's titlebar. Custom KDE button layouts aren't mirrored yet."
         } else {
-            "Restart Lyra to apply this change."
+            "Restart Lyra to apply this change. Custom KDE button layouts aren't mirrored yet."
         };
-        items.push(toggle_row(
+        items.push(toggle_row_badge(
             "own-frame-switch",
             "Draw Lyra's own window frame",
+            Some(kit::beta_badge("window-frame-beta", t)),
             subtitle,
             on,
             t,
@@ -1073,16 +1079,36 @@ pub(super) fn toggle_row(
     t: Theme,
     on_press: impl Fn(&mut Lyra) + Send + Sync + 'static,
 ) -> El {
+    toggle_row_badge(key, title, None, subtitle, on, t, on_press)
+}
+
+pub(super) fn toggle_row_badge(
+    key: &str,
+    title: &str,
+    badge: Option<El>,
+    subtitle: &str,
+    on: bool,
+    t: Theme,
+    on_press: impl Fn(&mut Lyra) + Send + Sync + 'static,
+) -> El {
+    let title_el = match badge {
+        Some(b) => row()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(kit::label(title, theme::BODY, t.text))
+            .child(b),
+        None => kit::label(title, theme::BODY, t.text),
+    };
     row()
         .w_full()
         .center_y()
         .gap(14.0)
-        .child(
-            flex_col()
-                .gap(2.0)
-                .child(kit::label(title, theme::BODY, t.text))
-                .child(kit::label_wrap(subtitle, theme::SMALL, t.text3)),
-        )
+        .child(flex_col().gap(2.0).child(title_el).child(kit::label_wrap(
+            subtitle,
+            theme::SMALL,
+            t.text3,
+        )))
         .child(switch(key, title, on, t).on_press(on_press))
 }
 
@@ -1200,7 +1226,18 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
                     .child(
                         flex_col()
                             .gap(2.0)
-                            .child(kit::label("Headphone Spatial Audio", theme::BODY, t.text))
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .center_y()
+                                    .flex_wrap()
+                                    .child(kit::label(
+                                        "Headphone Spatial Audio",
+                                        theme::BODY,
+                                        t.text,
+                                    ))
+                                    .child(kit::beta_badge("spatial-beta", t)),
+                            )
                             .child(kit::label_wrap(
                                 "Virtual 7.1.4 binaural HRTF on 2-channel outputs. Auto enables it on headphones, Bluetooth, and USB DACs.",
                                 theme::SMALL,

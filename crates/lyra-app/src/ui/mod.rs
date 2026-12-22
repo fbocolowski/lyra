@@ -149,7 +149,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         .on_button(|s: &mut Lyra, button, _| crate::keys::on_button(s, button));
     if s.mini.active {
         cx.set_titlebar(rune::Titlebar::new(28.0).controls(false));
-        return overlays(root.child(mini::view(s, w, h, t)), s, w, false, false, t);
+        return overlays(root.child(mini::view(s, w, h, t)), s, w, h, false, false, t);
     }
     cx.set_titlebar(rune::Titlebar::new(TOP).controls(!breeze_frame));
     if first_run::shows(s) {
@@ -172,7 +172,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             t,
         );
         return with_caption(
-            overlays(root.child(fs), s, w, false, false, t),
+            overlays(root.child(fs), s, w, h, false, false, t),
             caption(caption::Place::NowPlaying, false),
         );
     }
@@ -286,7 +286,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         .child_opt(round_glass(insets.leading, true))
         .child_opt(round_glass(insets.trailing, false));
     with_caption(
-        overlays(root, s, w, bar_has_quality, sh.sidebar_docked, t),
+        overlays(root, s, w, h, bar_has_quality, sh.sidebar_docked, t),
         caption(caption::Place::TopBar, !show_inspector),
     )
 }
@@ -404,10 +404,12 @@ fn search_overlay(s: &Lyra, win_w: f32, sidebar_docked: bool, t: Theme) -> Optio
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn overlays(
     root: El,
     s: &Lyra,
     w: f32,
+    h: f32,
     bar_has_quality: bool,
     sidebar_docked: bool,
     t: Theme,
@@ -432,16 +434,19 @@ fn overlays(
                 .then(|| sound::output_popover(s, t).raise()),
         )
         .child_opt(show_quality_popover.then(|| sound::quality_popover(s, t).raise()))
-        .child_opt(s.eq_open.then(|| sound::equalizer_sheet(s, w, t).raise()))
+        .child_opt(
+            s.eq_open
+                .then(|| sound::equalizer_sheet(s, w, h, t).raise()),
+        )
         .child_opt(
             s.info_sheet
                 .as_ref()
-                .map(|sh| info::info_sheet(s, sh, w, t).raise()),
+                .map(|sh| info::info_sheet(s, sh, w, h, t).raise()),
         )
         .child_opt(
             s.duplicates
                 .as_ref()
-                .map(|d| duplicates::sheet(s, d, w, t).raise()),
+                .map(|d| duplicates::sheet(s, d, w, h, t).raise()),
         )
         .child_opt(
             s.add_playlist
@@ -451,25 +456,37 @@ fn overlays(
         .child_opt(
             s.new_playlist
                 .as_ref()
-                .map(|ed| new_playlist::sheet(s, ed, t).raise()),
+                .map(|ed| new_playlist::sheet(s, ed, w, h, t).raise()),
         )
         .child_opt(
             s.smart_playlist_editor
                 .as_ref()
-                .map(|ed| smart_playlist::editor_sheet(s, ed, w, t).raise()),
+                .map(|ed| smart_playlist::editor_sheet(s, ed, w, h, t).raise()),
         )
         .child_opt(s.toast.as_ref().map(|toast| {
-            el().key("toast-slot")
-                .pin(
-                    Some(0.0),
-                    None,
-                    Some(0.0),
-                    Some(player::bar_clear_bottom(s.playbar_style) - 4.0),
-                )
-                .h(36.0)
-                .center()
-                .raise()
-                .child(kit::toast_capsule(&toast.text, toast.kind, t))
+            let slot = if s.mini.active && h < 120.0 {
+                // MiniPlayer strip (84 px tall): center vertically over the strip so the toast
+                // is never pushed off-screen above y = 0.
+                pin_fill(el().key("toast-slot")).center()
+            } else {
+                let bottom = if s.mini.active {
+                    10.0
+                } else if s.fullscreen {
+                    20.0
+                } else {
+                    player::bar_clear_bottom(s.playbar_style) - 4.0
+                };
+                el().key("toast-slot")
+                    .pin(Some(0.0), None, Some(0.0), Some(bottom))
+                    .center()
+            };
+            slot.raise().child(kit::toast_capsule(
+                &toast.text,
+                toast.kind,
+                toast.action,
+                w,
+                t,
+            ))
         }))
 }
 
@@ -789,14 +806,22 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
         s.go(Page::Search);
         s.search_now(true);
     })
-    .on_focus_change(|s: &mut Lyra, f: bool, _| {
+    .on_focus_change(move |s: &mut Lyra, f: bool, tx: &mut rune::Tx| {
         if f {
+            let from_overlay = !primary_key && s.sidebar_overlay;
             s.go(Page::Search);
             if s.query.text.trim().is_empty() {
                 s.suggestions_dismissed = false;
             }
+            s.search_focused = true;
+            if from_overlay {
+                // Closing the narrow sidebar overlay unmounts `"sidebar-search"`;
+                // move focus straight into the Search page's `"search-input"`.
+                tx.focus("search-input", false);
+            }
+        } else if primary_key || s.page != Page::Search {
+            s.search_focused = false;
         }
-        s.search_focused = f;
     });
     let clear = has_query.then(|| {
         button_box("sidebar-search-clear", 24.0, 24.0, 0.0, "Clear search")
@@ -1327,6 +1352,88 @@ mod tests {
         rt.click("top-offline-pill");
         rt.frame(0.1);
         assert_eq!(rt.state.page, Page::Library(LibTab::Downloaded));
+    }
+
+    #[test]
+    fn toast_kinds_wrap_within_narrow_windows_and_stay_visible_in_miniplayer_strip() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.show_error_toast(
+            "Could not connect to Apple Music right now. Check your network connection and try again shortly.",
+        );
+
+        // 1. Narrow 560x520 window: error toast uses alert role and stays within window width.
+        let mut rt = Runtime::new(app, view, (560.0, 520.0), Env::default());
+        rt.frame(0.0);
+        let toast = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("toast"))
+            .expect("error toast mounted");
+        assert_eq!(toast.role, "alert");
+        assert!(
+            toast.rect[0] >= 0.0 && toast.rect[0] + toast.rect[2] <= 560.0,
+            "toast overflowed 560px window: {:?}",
+            toast.rect
+        );
+        assert!(
+            toast.rect[2] <= 441.0,
+            "toast exceeded 440px cap: {:?}",
+            toast.rect
+        );
+
+        // 2. MiniPlayer strip mode (340x84): toast stays completely inside 0..84 vertically!
+        rt.update(|s, _| {
+            s.mini.active = true;
+            s.mini.style = crate::ui::mini::MiniStyle::Strip;
+            s.show_info_toast("Live radio isn't playable yet.");
+        });
+        let mut strip_rt = Runtime::new(rt.state, view, (340.0, 84.0), Env::default());
+        strip_rt.frame(0.0);
+        let strip_toast = strip_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("toast"))
+            .expect("strip toast mounted");
+        assert_eq!(strip_toast.role, "status");
+        assert!(
+            strip_toast.rect[1] >= 0.0 && strip_toast.rect[1] + strip_toast.rect[3] <= 84.0,
+            "toast must stay inside 84px MiniPlayer strip, got {:?}",
+            strip_toast.rect
+        );
+    }
+
+    #[test]
+    fn narrow_sidebar_overlay_closes_on_playlist_click_and_hands_search_focus_to_search_input() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.sidebar_overlay = true;
+
+        let mut rt = Runtime::new(app, view, (640.0, 600.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("sidebar").is_some());
+        assert!(rt.find("nav-pl-pl-0").is_some());
+
+        // Clicking a playlist in narrow overlay closes the overlay and opens the playlist.
+        rt.click("nav-pl-pl-0");
+        rt.frame(0.1);
+        assert!(!rt.state.sidebar_overlay);
+        assert_eq!(rt.state.page, Page::Playlist("pl-0".into()));
+
+        // Focusing search inside the narrow overlay closes it, navigates to Search, and focuses
+        // the Search page's primary `search-input`.
+        rt.update(|s, _| s.sidebar_overlay = true);
+        rt.frame(0.1);
+        assert!(rt.find("sidebar-search").is_some());
+        rt.click("sidebar-search");
+        rt.frame(0.1);
+        rt.frame(0.1);
+        assert!(!rt.state.sidebar_overlay);
+        assert_eq!(rt.state.page, Page::Search);
+        assert!(rt.state.search_focused);
+        assert!(rt.find("search-input").is_some());
     }
 }
 

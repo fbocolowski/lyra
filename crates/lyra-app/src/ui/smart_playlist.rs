@@ -28,7 +28,15 @@ pub fn page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
             "Smart playlist not found",
             "This smart playlist may have been deleted.",
             t,
-        );
+        )
+        .child_opt(s.last_deleted_smart_playlist.is_some().then(|| {
+            el().pt(6.0).child(
+                secondary_btn("sp-missing-undo", None, "Restore Deleted Smart Playlist", t)
+                    .on_press(|s: &mut Lyra| {
+                        s.undo_delete_smart_playlist();
+                    }),
+            )
+        }));
     };
 
     let evaluated = s.evaluate_smart_playlist(sp);
@@ -36,7 +44,16 @@ pub fn page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
     let total_ms: u64 = evaluated.iter().map(|tr| tr.duration_ms).sum();
     let traits = summarize_traits(&evaluated);
 
-    let hero = smart_hero(sp, evaluated.len(), total_ms, traits, ready, w, t);
+    let hero = smart_hero(
+        sp,
+        evaluated.len(),
+        total_ms,
+        traits,
+        ready,
+        s.export_busy,
+        w,
+        t,
+    );
 
     let body = match &s.lib_songs {
         Load::Failed(msg) => pages::failed("sp-failed", msg, t),
@@ -70,12 +87,14 @@ pub fn page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
         .child(body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn smart_hero(
     sp: &SmartPlaylist,
     count: usize,
     total_ms: u64,
     traits: AudioTraits,
     ready: bool,
+    export_busy: bool,
     w: f32,
     t: Theme,
 ) -> El {
@@ -208,11 +227,16 @@ fn smart_hero(
             tx.focus("sp-name-input", true);
         },
     );
-    let export_btn = if has_tracks {
-        secondary_btn("sp-export", Some(&icons::PLAYLIST), "Save as Playlist", t)
+    let export_label = if export_busy {
+        "Saving…"
+    } else {
+        "Save as Playlist"
+    };
+    let export_btn = if has_tracks && !export_busy {
+        secondary_btn("sp-export", Some(&icons::PLAYLIST), export_label, t)
             .on_press(move |s: &mut Lyra| s.export_smart_playlist_to_apple(&export_id))
     } else {
-        secondary_btn("sp-export", Some(&icons::PLAYLIST), "Save as Playlist", t)
+        secondary_btn("sp-export", Some(&icons::PLAYLIST), export_label, t)
             .disabled(true)
             .focusable(false)
             .opacity(0.5)
@@ -239,9 +263,15 @@ fn smart_hero(
         .min_w(0.0)
         .gap(8.0)
         .child(
-            text("SMART PLAYLIST")
-                .font(theme::TINY)
-                .color(t.accent_text),
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text("SMART PLAYLIST")
+                        .font(theme::TINY)
+                        .color(t.accent_text),
+                )
+                .child(kit::beta_badge("sp-hero-beta", t)),
         )
         .child(
             text(&sp.name)
@@ -393,9 +423,20 @@ fn summarize_traits(tracks: &[Track]) -> AudioTraits {
 
 // ── Rule-Builder Modal Sheet ─────────────────────────────────────────────────
 
+fn dismiss_editor_or_picker(s: &mut Lyra) {
+    if let Some(ed) = &mut s.smart_playlist_editor
+        && ed.open_picker.is_some()
+    {
+        ed.open_picker = None;
+    } else {
+        s.close_smart_playlist_editor();
+    }
+}
+
 /// Modal sheet for creating or editing a Smart Playlist's rules and limits.
-pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, t: Theme) -> El {
-    let sheet_w = (win_w - 48.0).clamp(440.0, 620.0);
+pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, t: Theme) -> El {
+    let sheet_w = (win_w - 48.0).clamp(360.0, 620.0);
+    let body_max_h = (win_h - 48.0 - 134.0).clamp(150.0, 560.0);
     let title = if ed.editing_id.is_some() {
         "Edit Smart Playlist"
     } else {
@@ -536,15 +577,6 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, t: Theme) ->
         }
     }
 
-    let rules_scroll = col()
-        .key("sp-rules-scroll")
-        .w_full()
-        .max_h(260.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(rules_list);
-
     let limit_block = limit_section(ed, field_fill, t);
 
     let preview_bar = row()
@@ -560,17 +592,22 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, t: Theme) ->
         .child(ic(&icons::NOTE, 13.0, t.accent_text))
         .child(kit::label(preview_text, theme::SMALL_STRONG, t.text));
 
-    let error_banner = ed.error.as_deref().map(|err| {
-        row()
-            .key("sp-editor-error")
-            .w_full()
-            .px(12.0)
-            .py(7.0)
-            .radius(8.0)
-            .fill(t.accent.alpha(if t.dark { 0.18 } else { 0.10 }))
-            .border(t.hair, t.accent.alpha(0.45))
-            .child(kit::label(err, theme::SMALL, t.accent_text))
-    });
+    let error_banner = ed
+        .validation_error
+        .as_deref()
+        .or(ed.error.as_deref())
+        .map(|err| {
+            row()
+                .key("sp-editor-error")
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .radius(8.0)
+                .role("alert")
+                .fill(t.red.alpha(if t.dark { 0.18 } else { 0.10 }))
+                .border(t.hair, t.red.alpha(0.45))
+                .child(kit::label_wrap(err, theme::SMALL, t.red))
+        });
 
     let blank = ed.name.text.trim().is_empty();
     let save_btn = if blank {
@@ -587,8 +624,18 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, t: Theme) ->
     let header = row()
         .key("sp-editor-header")
         .w_full()
+        .gap(8.0)
         .center_y()
-        .child(kit::label(title, theme::H3, t.text).grow(1.0))
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(kit::label(title, theme::H3, t.text))
+                .child(kit::beta_badge("sp-editor-beta", t)),
+        )
         .child(
             icon_btn("sp-editor-close", &icons::CLOSE, 13.5, t.text2, "Close", t)
                 .on_press(|s: &mut Lyra| s.close_smart_playlist_editor()),
@@ -606,6 +653,24 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, t: Theme) ->
         )
         .child(save_btn);
 
+    let scroll_body = col()
+        .key("sp-rules-scroll")
+        .w_full()
+        .max_h(body_max_h)
+        .gap(12.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(14.0)
+        .child(name_input)
+        .child(desc_input)
+        .child(kit::divider_subtle(t))
+        .child(match_row)
+        .child(rules_list)
+        .child(kit::divider_subtle(t))
+        .child(limit_block)
+        .child(preview_bar);
+
     let inner = col()
         .key("sp-editor-body")
         .w(sheet_w)
@@ -613,14 +678,7 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, t: Theme) ->
         .py(18.0)
         .gap(12.0)
         .child(header)
-        .child(name_input)
-        .child(desc_input)
-        .child(kit::divider_subtle(t))
-        .child(match_row)
-        .child(rules_scroll)
-        .child(kit::divider_subtle(t))
-        .child(limit_block)
-        .child(preview_bar)
+        .child(scroll_body)
         .child_opt(error_banner)
         .child(footer);
 
@@ -630,8 +688,9 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, t: Theme) ->
         "sp-editor-scrim",
         "sp-editor-card",
         title,
+        win_h,
         t,
-        Lyra::close_smart_playlist_editor,
+        dismiss_editor_or_picker,
     )
 }
 
@@ -1211,5 +1270,98 @@ mod tests {
         rt.click("sp-summary");
         rt.frame(0.2);
         assert!(rt.state.smart_playlist_editor.is_some());
+    }
+
+    #[test]
+    fn smart_playlist_beta_badges_escape_picker_order_validation_export_busy_undo_and_560x520() {
+        let mut app = crate::app::Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::SmartPlaylist("smart-atmos".into()));
+
+        let mut rt = Runtime::new(app, view, (560.0, 520.0), Env::default());
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        rt.frame(0.2);
+
+        // Hero Beta badge present; export_busy disables Save as Playlist with "Saving…".
+        assert!(rt.find("sp-hero-beta").is_some());
+        rt.update(|s, _| s.export_busy = true);
+        rt.frame(0.1);
+        let exp = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("sp-export"))
+            .expect("sp-export");
+        assert!(exp.disabled);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Saving…"))
+        );
+        rt.update(|s, _| s.export_busy = false);
+
+        // Delete triggers Undo toast that restores the Smart Playlist.
+        rt.click("sp-delete");
+        rt.frame(0.2);
+        assert!(rt.state.smart_playlist("smart-atmos").is_none());
+        assert!(rt.find("toast-undo").is_some());
+        rt.click("toast-undo");
+        rt.frame(0.2);
+        assert!(rt.state.smart_playlist("smart-atmos").is_some());
+        assert_eq!(rt.state.page, Page::SmartPlaylist("smart-atmos".into()));
+
+        // Open Rule Editor at 560x520: Beta badge renders, footer buttons stay inside viewport.
+        rt.click("sp-edit");
+        rt.frame(0.2);
+        assert!(rt.find("sp-editor-beta").is_some());
+        let save_r = rt.presented("sp-save").expect("sp-save").0;
+        let cancel_r = rt.presented("sp-cancel").expect("sp-cancel").0;
+        assert!(
+            save_r[1] + save_r[3] <= 520.0 && cancel_r[1] + cancel_r[3] <= 520.0,
+            "editor footer buttons clipped at 560x520: save={save_r:?} cancel={cancel_r:?}"
+        );
+
+        // Validation error renders inline when submitting blank rule value.
+        rt.click("sp-add-rule");
+        rt.frame(0.1);
+        rt.click("sp-save");
+        rt.frame(0.1);
+        assert!(rt.state.smart_playlist_editor.is_some());
+        assert!(rt.find("sp-editor-error").is_some());
+
+        // Escape closes open picker BEFORE closing the editor modal.
+        rt.click("sp-rule-0-field");
+        rt.frame(0.1);
+        assert!(
+            rt.state
+                .smart_playlist_editor
+                .as_ref()
+                .unwrap()
+                .open_picker
+                .is_some()
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.1);
+        assert!(rt.state.smart_playlist_editor.is_some());
+        assert!(
+            rt.state
+                .smart_playlist_editor
+                .as_ref()
+                .unwrap()
+                .open_picker
+                .is_none()
+        );
+
+        // Second Escape closes the editor itself.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.1);
+        assert!(rt.state.smart_playlist_editor.is_none());
     }
 }

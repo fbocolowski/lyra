@@ -169,12 +169,20 @@ pub enum ToastKind {
     Error,
 }
 
+/// Optional inline action button offered inside a transient toast capsule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastAction {
+    UndoDeleteSmartPlaylist,
+    UndoHideDuplicates,
+}
+
 /// A short notice, shown until `until` (a [`Lyra::clock`] time).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Toast {
     pub text: String,
     pub kind: ToastKind,
     pub until: f64,
+    pub action: Option<ToastAction>,
 }
 
 #[derive(Default)]
@@ -257,6 +265,9 @@ pub struct Lyra {
     /// `Artist::catalog_id` relationships so verified data always takes precedence).
     pub(super) lib_artist_search_ids: HashMap<String, String>,
     pub library_artist_id: Option<String>,
+    /// On narrow (`< 720 px`) Library Artists layouts, true once the user taps an artist to view
+    /// their detail instead of the artist list.
+    pub lib_artist_detail_open: bool,
     pub made_for_you: Load<Vec<Playlist>>,
     /// What the user plays most, shown under the Made for You mixes. Empty until loaded or
     /// when Apple has none.
@@ -387,8 +398,9 @@ pub struct Lyra {
     /// Full-screen lyric viewport, in points, from its layout. Zero until it has been laid out.
     fs_lyric_w: f32,
     fs_lyric_h: f32,
-    /// Drawer / MiniPlayer lyric viewport width, in logical points, from its layout.
+    /// Drawer / MiniPlayer lyric viewport width & height, in logical points, from its layout.
     drawer_lyric_w: f32,
+    drawer_lyric_h: f32,
     pub lyric_hand: crate::ui::lyrics::HandScroll,
     pub art: ArtCache,
     pub(super) art_loader: ArtLoader,
@@ -582,6 +594,7 @@ impl Lyra {
             lib_artist_detail: HashMap::new(),
             lib_artist_search_ids: HashMap::new(),
             library_artist_id: None,
+            lib_artist_detail_open: false,
             album_filter: TextEdit::new(""),
             song_filter: TextEdit::new(""),
             artist_filter: TextEdit::new(""),
@@ -665,6 +678,7 @@ impl Lyra {
             fs_lyric_w: 0.0,
             fs_lyric_h: 0.0,
             drawer_lyric_w: 0.0,
+            drawer_lyric_h: 0.0,
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
             art: ArtCache::default(),
             art_loader: ArtLoader::new(saved.offline_mode),
@@ -1017,6 +1031,16 @@ impl Lyra {
             text: text.into(),
             kind: ToastKind::Success,
             until: self.clock + 2.2,
+            action: None,
+        });
+    }
+
+    pub fn show_undo_toast(&mut self, text: impl Into<String>, action: ToastAction) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            kind: ToastKind::Success,
+            until: self.clock + 5.5,
+            action: Some(action),
         });
     }
 
@@ -1025,6 +1049,7 @@ impl Lyra {
             text: text.into(),
             kind: ToastKind::Info,
             until: self.clock + 2.6,
+            action: None,
         });
     }
 
@@ -1033,6 +1058,7 @@ impl Lyra {
             text: text.into(),
             kind: ToastKind::Error,
             until: self.clock + 4.5,
+            action: None,
         });
     }
 
@@ -1101,6 +1127,9 @@ impl Lyra {
         if *entering != Page::Search {
             self.search_focused = false;
             self.suggestions_dismissed = true;
+        }
+        if *entering != Page::Library(LibTab::Artists) {
+            self.lib_artist_detail_open = false;
         }
         if leaving != entering {
             self.cancel_stale_art();

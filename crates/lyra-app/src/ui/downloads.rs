@@ -20,7 +20,7 @@ use crate::{
     theme::{self, Theme, fmt_time},
 };
 
-pub fn page(s: &Lyra, width: f32, t: Theme) -> El {
+pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
     let mut body = col()
         .key("downloaded-page")
         .w_full()
@@ -34,7 +34,8 @@ pub fn page(s: &Lyra, width: f32, t: Theme) -> El {
             } else {
                 (p.bytes as f32 / p.total as f32).clamp(0.0, 1.0)
             };
-            let overall = (p.done as f32 + fraction) / p.songs.max(1) as f32;
+            let overall = ((p.done as f32 + fraction) / p.songs.max(1) as f32).clamp(0.0, 1.0);
+            let songs_word = if p.songs == 1 { "song" } else { "songs" };
             kit::surface_card("download-job", t)
                 .child(kit::label_wrap(
                     format!("Downloading {}", job.title),
@@ -43,7 +44,7 @@ pub fn page(s: &Lyra, width: f32, t: Theme) -> El {
                 ))
                 .child(kit::label(
                     format!(
-                        "{} of {} songs · {}%",
+                        "{} of {} {songs_word} · {}%",
                         p.done,
                         p.songs,
                         (overall * 100.0).floor() as u32
@@ -52,20 +53,25 @@ pub fn page(s: &Lyra, width: f32, t: Theme) -> El {
                     t.text2,
                 ))
                 .child(
-                    el().w_full().h(4.0).radius(2.0).fill(t.surface_alt).child(
-                        el().w(width.clamp(1.0, 400.0) * overall)
-                            .h(4.0)
-                            .radius(2.0)
-                            .fill(t.accent),
-                    ),
+                    el().key("download-job-bar")
+                        .w_full()
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(t.surface_alt)
+                        .child(
+                            el().key("download-job-fill")
+                                .w_frac(overall)
+                                .h(4.0)
+                                .radius(2.0)
+                                .fill(t.accent),
+                        ),
                 )
         }))
-        .child_opt(
-            s.downloads
-                .problem
-                .as_ref()
-                .map(|message| kit::label_wrap(message.as_str(), theme::SMALL, t.accent_text)),
-        );
+        .child_opt(s.downloads.problem.as_ref().map(|message| {
+            kit::label_wrap(message.as_str(), theme::SMALL, t.red)
+                .key("download-problem")
+                .role("alert")
+        }));
 
     let items = match &s.downloads.collections {
         Load::Ready(items) => items.as_slice(),
@@ -102,9 +108,9 @@ pub fn page(s: &Lyra, width: f32, t: Theme) -> El {
 fn offline_mode_bar(s: &Lyra, t: Theme) -> El {
     let on = s.offline_mode;
     let subtitle = if on {
-        "Offline Mode is on. Uploaded downloads play with zero network; Apple Music catalog downloads play while their cached FairPlay key lease remains valid."
+        "Offline Mode is on. Uploaded library tracks play indefinitely offline; Apple Music catalog downloads require periodic online FairPlay key refresh (every ~4 hours)."
     } else {
-        "Turn on Offline Mode to play from downloads without network requests and preserve cached FairPlay keys across restarts."
+        "Turn on Offline Mode to play from downloads without network requests. Uploaded library tracks play indefinitely offline; Apple Music catalog downloads require periodic online FairPlay key refresh (every ~4 hours)."
     };
     let toggle_label = if on { "On" } else { "Off" };
     let toggle = row()
@@ -149,7 +155,14 @@ fn offline_mode_bar(s: &Lyra, t: Theme) -> El {
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(3.0)
-                    .child(kit::label("Offline Mode", theme::BODY_STRONG, t.text))
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(kit::label("Offline Mode", theme::BODY_STRONG, t.text))
+                            .child(kit::beta_badge("offline-beta", t)),
+                    )
                     .child(kit::label_wrap(subtitle, theme::SMALL, t.text2)),
             )
             .child(toggle),
@@ -189,18 +202,25 @@ fn collection_row(s: &Lyra, collection: &Collection, index: usize, t: Theme) -> 
     let remove = Rc::clone(&pin);
     let selected = s.downloads.selected.as_ref() == Some(&collection.pin);
     let detail = if collection.complete() {
+        let count = collection.tracks.len();
+        let songs_word = if count == 1 { "song" } else { "songs" };
         match collection.pin.kind {
             Kind::Song => collection
                 .tracks
                 .first()
                 .map(|track| track.artist.clone())
                 .unwrap_or_default(),
-            Kind::Album => format!("Album · {} songs", collection.tracks.len()),
-            Kind::Playlist => format!("Playlist · {} songs", collection.tracks.len()),
+            Kind::Album => format!("Album · {count} {songs_word}"),
+            Kind::Playlist => format!("Playlist · {count} {songs_word}"),
         }
     } else {
+        let songs_word = if collection.expected == 1 {
+            "song"
+        } else {
+            "songs"
+        };
         format!(
-            "{} of {} songs downloaded",
+            "{} of {} {songs_word} downloaded",
             collection.tracks.len(),
             collection.expected
         )
@@ -537,6 +557,41 @@ mod tests {
         assert_eq!(
             rt.state.now.as_ref().map(|t| t.id.as_str()),
             Some("i.LocalDemo1")
+        );
+        assert!(rt.find("offline-beta").is_some());
+    }
+
+    #[test]
+    fn download_progress_bar_fills_full_width_at_100_percent() {
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.page = Page::Library(LibTab::Downloaded);
+        app.downloads.active = Some(crate::app::downloads::Job::for_test(
+            Pin {
+                kind: Kind::Album,
+                id: "alb-1".into(),
+            },
+            "Midnight Arcade",
+            lyra_core::downloads::Progress {
+                done: 1,
+                songs: 1,
+                bytes: 100,
+                total: 100,
+            },
+        ));
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 820.0), Env::default());
+        rt.frame(0.0);
+        let track = rt.presented("download-job-bar").expect("bar").0;
+        let fill = rt.presented("download-job-fill").expect("fill").0;
+        assert!(
+            track[2] > 600.0,
+            "wide page progress track should exceed old 400px cap: {track:?}"
+        );
+        assert!(
+            (fill[2] - track[2]).abs() < 1.0,
+            "100% fill ({:.1}) must fill entire track ({:.1})",
+            fill[2],
+            track[2]
         );
     }
 }

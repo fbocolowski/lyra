@@ -63,6 +63,12 @@ fn vocal_slider_track(
         .label("Sing-Along vocal level")
         .range_value(f64::from(pct), 0.0, 100.0)
         .focusable(true)
+        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+            s.set_sing_along_vocal_level(s.sing_along.vocal_level + delta as f32 * 0.05);
+        })
+        .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut Tx| {
+            s.set_sing_along_vocal_level(if max { 1.0 } else { 0.0 });
+        })
         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
             let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
             if d.phase == Phase::Up {
@@ -117,7 +123,15 @@ fn compact_vocal_slider(
 /// Quick Sing-Along toggle and compact vocal-level slider for the lyrics drawer header.
 pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
     let active = s.sing_along.enabled;
+    let bypassed = active && s.status.sing_along_bypassed;
     let pct = (s.sing_along.vocal_level.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let (pill_fill, pill_border, pill_icon, pill_ink) = if bypassed {
+        (t.control, t.amber.alpha(0.55), t.text2, t.text2)
+    } else if active {
+        (t.accent, Color::TRANSPARENT, Color::WHITE, Color::WHITE)
+    } else {
+        (t.control, t.sep, t.text2, t.text)
+    };
     let pill = row()
         .key("drawer-sing-along-toggle")
         .h(26.0)
@@ -125,9 +139,10 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
         .gap(6.0)
         .center_y()
         .radius(13.0)
-        .fill(if active { t.accent } else { t.control })
-        .border(t.hair, if active { Color::TRANSPARENT } else { t.sep })
-        .hover(if active {
+        .fill(pill_fill)
+        .border(t.hair, pill_border)
+        .opacity(if bypassed { 0.78 } else { 1.0 })
+        .hover(if active && !bypassed {
             Color::WHITE.alpha(0.10)
         } else {
             t.hover
@@ -136,20 +151,17 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
         .press_scale(0.96)
         .motion(theme::SNAP)
         .role("button")
-        .label("Sing-Along")
+        .label(if bypassed {
+            "Sing-Along (bypassed for this track)"
+        } else {
+            "Sing-Along"
+        })
         .checked(active)
         .focusable(true)
         .on_press(Lyra::toggle_sing_along)
-        .child(ic(
-            &icons::MIC,
-            13.0,
-            if active { Color::WHITE } else { t.text2 },
-        ))
-        .child(kit::label(
-            "Sing-Along",
-            theme::SMALL_STRONG,
-            if active { Color::WHITE } else { t.text },
-        ));
+        .child(ic(&icons::MIC, 13.0, pill_icon))
+        .child(kit::label("Sing-Along", theme::SMALL_STRONG, pill_ink))
+        .child_opt((!active).then(|| kit::beta_badge("drawer-sing-along-beta", t)));
     let font_btn = row()
         .key("drawer-lyrics-font")
         .h(26.0)
@@ -184,7 +196,15 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
         .child(pill)
         .child(font_btn)
-        .child_opt(active.then(|| {
+        .child_opt(bypassed.then(|| {
+            kit::label_wrap(
+                "Bypassed for this track (mono / unsupported)",
+                theme::TINY,
+                t.amber,
+            )
+            .key("drawer-sing-along-bypassed")
+        }))
+        .child_opt((active && !bypassed).then(|| {
             row()
                 .key("drawer-sing-along-level-row")
                 .grow(1.0)
@@ -211,8 +231,15 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
 
 fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
     let active = s.sing_along.enabled;
+    let bypassed = active && s.status.sing_along_bypassed;
     let dark_theme = Theme::resolve(true, 1.0, s.accent);
     let accent = dark_theme.accent;
+    let show_beta = w >= 360.0 && !(active && w < 480.0);
+    let pill_ink = if bypassed {
+        Color::WHITE.alpha(0.68)
+    } else {
+        Color::WHITE
+    };
     let pill = row()
         .key("fs-sing-along-toggle")
         .px(12.0)
@@ -220,20 +247,25 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
         .gap(6.0)
         .center_y()
         .radius(14.0)
-        .fill(if active {
+        .fill(if bypassed {
+            Color::WHITE.alpha(0.10)
+        } else if active {
             accent
         } else {
             Color::WHITE.alpha(0.12)
         })
         .border(
             1.0,
-            if active {
+            if bypassed {
+                Color::WHITE.alpha(0.26)
+            } else if active {
                 Color::WHITE.alpha(0.24)
             } else {
                 Color::WHITE.alpha(0.18)
             },
         )
-        .hover(if active {
+        .opacity(if bypassed { 0.80 } else { 1.0 })
+        .hover(if active && !bypassed {
             Color::WHITE.alpha(0.10)
         } else {
             Color::WHITE.alpha(0.20)
@@ -242,12 +274,17 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
         .press_scale(0.96)
         .motion(theme::SNAP)
         .role("button")
-        .label("Sing-Along")
+        .label(if bypassed {
+            "Sing-Along (bypassed for this track)"
+        } else {
+            "Sing-Along"
+        })
         .checked(active)
         .focusable(true)
         .on_press(Lyra::toggle_sing_along)
-        .child(ic(&icons::MIC, 13.5, Color::WHITE))
-        .child(kit::label("Sing-Along", theme::SMALL_STRONG, Color::WHITE));
+        .child(ic(&icons::MIC, 13.5, pill_ink))
+        .child(kit::label("Sing-Along", theme::SMALL_STRONG, pill_ink))
+        .child_opt(show_beta.then(|| kit::beta_badge_on_color("fs-sing-along-beta", dark_theme)));
     let slider_w = if w >= 500.0 {
         104.0
     } else if w >= 420.0 {
@@ -285,6 +322,11 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
                 Color::WHITE.alpha(0.84),
             )
         }));
+    let bypass_text = if w >= 540.0 {
+        "Bypassed for this track (mono / unsupported)"
+    } else {
+        "Bypassed (mono / unsupported)"
+    };
     row()
         .key("fs-sing-along-bar")
         .w(w)
@@ -293,7 +335,29 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
         .center_y()
         .justify_end()
         .gap(8.0)
-        .child_opt(active.then(|| {
+        .child_opt(bypassed.then(|| {
+            row()
+                .key("fs-sing-along-bypassed")
+                .h(28.0)
+                .px(10.0)
+                .shrink()
+                .min_w(0.0)
+                .radius(14.0)
+                .fill(Color::WHITE.alpha(0.09))
+                .border(1.0, Color::WHITE.alpha(0.18))
+                .center_y()
+                .role("status")
+                .label("Bypassed for this track (mono / unsupported)")
+                .child(
+                    text(bypass_text)
+                        .font(theme::TINY)
+                        .color(Color::WHITE.alpha(0.76))
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+        }))
+        .child_opt((active && !bypassed).then(|| {
             row()
                 .key("fs-sing-along-controls")
                 .h(28.0)
@@ -585,7 +649,7 @@ pub fn fs_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize, font: theme::LyricsFon
     centered_scroll(&tops, &heights, i)
 }
 
-pub fn drawer_scroll_y(ly: &Lyrics, w: f32, i: usize, font: theme::LyricsFont) -> f32 {
+pub fn drawer_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize, font: theme::LyricsFont) -> f32 {
     let fp = lyrics_fingerprint(ly);
     let (_, tops) = column_layout(
         ly,
@@ -596,7 +660,12 @@ pub fn drawer_scroll_y(ly: &Lyrics, w: f32, i: usize, font: theme::LyricsFont) -
         drawer_blank_h(),
         ly.synced,
     );
-    (DRAWER_PAD_Y + tops.get(i).copied().unwrap_or(0.0) - DRAWER_ANCHOR).max(0.0)
+    let anchor = if h >= 1.0 {
+        DRAWER_ANCHOR.min(0.35 * h)
+    } else {
+        DRAWER_ANCHOR
+    };
+    (DRAWER_PAD_Y + tops.get(i).copied().unwrap_or(0.0) - anchor).max(0.0)
 }
 
 pub fn centered_scroll(tops: &[f32], heights: &[f32], i: usize) -> f32 {
@@ -1564,5 +1633,47 @@ mod tests {
         rt.click("drawer-lyrics-font");
         rt.frame(0.1);
         assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Italic);
+
+        // Beta badges show on drawer toggle (when off) and fullscreen toggle.
+        assert!(rt.find("drawer-sing-along-beta").is_some());
+
+        // Bypassed Sing-Along dims the pill and displays the bypass note instead of staying lit.
+        rt.update(|s, _| {
+            s.sing_along.enabled = true;
+            s.status.sing_along_bypassed = true;
+        });
+        rt.frame(0.1);
+        assert!(rt.find("drawer-sing-along-bypassed").is_some());
+        assert!(rt.find("drawer-sing-along-slider").is_none());
+
+        rt.update(|s, _| s.fullscreen = true);
+        rt.frame(0.1);
+        assert!(rt.find("fs-sing-along-beta").is_some());
+        assert!(rt.find("fs-sing-along-bypassed").is_some());
+        assert!(rt.find("fs-sing-along-slider").is_none());
+    }
+
+    #[test]
+    fn drawer_lyrics_anchor_caps_for_short_miniplayer_drawer() {
+        let lines: Vec<LyricLine> = (0..12)
+            .map(|i| LyricLine {
+                start_ms: i * 3000,
+                end_ms: i * 3000 + 2500,
+                text: format!("Short lyric line {i}"),
+                agent: None,
+                words: Vec::new(),
+            })
+            .collect();
+        let ly = Lyrics {
+            synced: true,
+            lines,
+        };
+        let tall = drawer_scroll_y(&ly, 260.0, 500.0, 4, theme::LyricsFont::Sans);
+        let short = drawer_scroll_y(&ly, 260.0, 180.0, 4, theme::LyricsFont::Sans);
+        // With height=180 (0.35*180=63 < 96), active line anchors higher so scroll_y is larger.
+        assert!(
+            short > tall + 25.0,
+            "expected short drawer scroll_y ({short}) > tall ({tall}) due to capped anchor"
+        );
     }
 }

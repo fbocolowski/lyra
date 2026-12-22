@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use lyra_core::{StreamQuality, Track, format_release_date};
-use rune::{Cursor, El, col, el, row, text};
+use rune::{Cursor, El, ScrollSpec, col, el, row, text};
 
 use crate::app::{Lyra, TrackInfoSheet};
 use crate::icons;
@@ -12,8 +12,8 @@ use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, accent_btn, artwork, icon_btn};
 
 /// Modal Liquid Glass sheet presenting track details and active stream quality.
-pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, t: Theme) -> El {
-    let sheet_w = (win_w - 48.0).clamp(400.0, 520.0);
+pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, win_h: f32, t: Theme) -> El {
+    let sheet_w = (win_w - 48.0).clamp(320.0, 520.0);
     let tr = &sheet.track;
 
     let artist_el = {
@@ -179,12 +179,16 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, t: Theme) -> El 
         .as_ref()
         .filter(|n| n.id == tr.id)
         .and(s.quality.as_ref());
-    let inner = col()
-        .key("info-sheet-inner")
-        .w(sheet_w)
-        .padding(20.0)
+    let body_max_h = (win_h - 48.0 - 180.0).clamp(140.0, 520.0);
+    let body_scroll = col()
+        .key("info-body-scroll")
+        .w_full()
+        .max_h(body_max_h)
         .gap(14.0)
-        .child(header)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(12.0)
         .child(details)
         .child(stream_section(tr, active_stream, t))
         .child_opt(
@@ -192,7 +196,15 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, t: Theme) -> El 
                 .album_copyright
                 .as_deref()
                 .map(|copy| kit::label_wrap(copy, theme::TINY, t.text3)),
-        )
+        );
+
+    let inner = col()
+        .key("info-sheet-inner")
+        .w(sheet_w)
+        .padding(20.0)
+        .gap(14.0)
+        .child(header)
+        .child(body_scroll)
         .child(
             row().w_full().justify_end().child(
                 accent_btn("info-done", None, "Done", t)
@@ -208,6 +220,7 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, t: Theme) -> El 
         "info-scrim",
         "info-sheet",
         "Get Info",
+        win_h,
         t,
         Lyra::close_track_info,
     )

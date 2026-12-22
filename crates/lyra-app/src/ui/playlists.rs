@@ -328,6 +328,7 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
             "New Smart Playlist",
             t,
             |s: &mut Lyra, tx: &mut Tx| {
+                s.sidebar_overlay = false;
                 s.open_new_smart_playlist_editor();
                 tx.focus("sp-name-input", true);
             },
@@ -339,6 +340,7 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
             "New Playlist",
             t,
             |s: &mut Lyra, tx: &mut Tx| {
+                s.sidebar_overlay = false;
                 s.open_new_playlist(Vec::new());
                 tx.focus("new-playlist-name", true);
             },
@@ -439,6 +441,7 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
         .click_slop(REORDER_SLOP)
         .on_press(move |s: &mut Lyra| {
             s.playlist_menu = None;
+            s.sidebar_overlay = false;
             s.go(Page::Playlist(nav_id.to_string()));
         })
         .on_secondary_press(move |s: &mut Lyra, _press, tx: &mut Tx| {

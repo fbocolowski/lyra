@@ -643,7 +643,10 @@ impl Lyra {
             self.ensure_page(&next);
         }
         match save_res {
-            Ok(()) => self.show_toast(format!("Deleted \u{201c}{}\u{201d}", removed.name)),
+            Ok(()) => self.show_undo_toast(
+                format!("Deleted \u{201c}{}\u{201d}", removed.name),
+                super::ToastAction::UndoDeleteSmartPlaylist,
+            ),
             Err(err) => {
                 log::warn!("smart playlists: {err}");
                 self.show_error_toast(format!(
@@ -655,7 +658,6 @@ impl Lyra {
     }
 
     /// Restores the most recently deleted Smart Playlist at its original index.
-    #[allow(dead_code)]
     pub fn undo_delete_smart_playlist(&mut self) -> bool {
         let Some((pos, sp)) = self.last_deleted_smart_playlist.take() else {
             return false;

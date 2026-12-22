@@ -506,27 +506,74 @@ pub fn search_box(
         .child_opt(clear_btn)
 }
 
-pub fn toast_capsule(title: &str, kind: crate::app::ToastKind, t: Theme) -> El {
+pub fn toast_capsule(
+    title: &str,
+    kind: crate::app::ToastKind,
+    action: Option<crate::app::ToastAction>,
+    win_w: f32,
+    t: Theme,
+) -> El {
     let g = t.glass;
-    let (glyph, border, role) = match kind {
-        crate::app::ToastKind::Success => (Some((&icons::CHECK, t.text)), t.sep, "status"),
-        crate::app::ToastKind::Info => (None, t.sep, "status"),
-        crate::app::ToastKind::Error => (Some((&icons::CLOSE, t.red)), t.red.alpha(0.45), "alert"),
+    let (glyph_icon, glyph_color, border, role) = match kind {
+        crate::app::ToastKind::Success => (&icons::CHECK, t.green, t.sep, "status"),
+        crate::app::ToastKind::Info => (&icons::INFO, t.accent_text, t.sep, "status"),
+        crate::app::ToastKind::Error => (&icons::ALERT, t.red, t.red.alpha(0.48), "alert"),
     };
+    let max_w = (win_w - 32.0).clamp(180.0, 440.0);
+    let undo_reserve = if action.is_some() { 60.0 } else { 0.0 };
+    let text_max_w = (max_w - 28.0 - 14.0 - 8.0 - undo_reserve).max(100.0);
+    let undo_btn = action.map(|act| {
+        el().key("toast-undo")
+            .h(22.0)
+            .px(9.0)
+            .center()
+            .radius(11.0)
+            .fill(t.control)
+            .border(t.hair, t.sep)
+            .hover(t.hover)
+            .press(t.press)
+            .press_scale(0.95)
+            .motion(theme::SNAP)
+            .role("button")
+            .label("Undo")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut Lyra| match act {
+                crate::app::ToastAction::UndoDeleteSmartPlaylist => {
+                    s.undo_delete_smart_playlist();
+                }
+                crate::app::ToastAction::UndoHideDuplicates => {
+                    s.undo_hide_duplicates();
+                }
+            })
+            .child(label("Undo", theme::SMALL_STRONG, t.accent_text))
+    });
     let capsule = row()
         .key("toast")
-        .h(32.0)
+        .min_h(32.0)
+        .max_w(max_w)
         .px(14.0)
+        .py(6.0)
         .gap(8.0)
-        .center()
+        .center_y()
         .radius(16.0)
         .continuous_corners()
         .border(t.hair, border)
         .fill(if g.solid { g.opaque } else { g.button })
         .role(role)
         .label(title)
-        .child_opt(glyph.map(|(i, c)| ic(i, 13.0, c)))
-        .child(label(title, theme::SMALL_STRONG, t.text));
+        .child(ic(glyph_icon, 13.5, glyph_color))
+        .child(
+            text(title)
+                .font(theme::SMALL_STRONG)
+                .color(t.text)
+                .max_w(text_max_w)
+                .shrink()
+                .min_w(0.0)
+                .wrap()
+                .max_lines(2),
+        )
+        .child_opt(undo_btn);
     if g.solid {
         capsule
     } else {
@@ -613,6 +660,37 @@ pub fn monochrome_badge(key: &str, icon_: &'static Icon, title: &str, t: Theme) 
         .label(title)
         .child(ic(icon_, 10.5, t.text2))
         .child(label(title, theme::TINY, t.text2))
+}
+
+const BETA_TEXT: TextStyle = TextStyle::new(9.5, 650.0).tracking(0.4);
+
+fn beta_pill(key: &str, fill: Color, border: Color, ink: Color, t: Theme) -> El {
+    el().key(key)
+        .h(16.0)
+        .px(5.0)
+        .center()
+        .radius(4.0)
+        .fill(fill)
+        .border(t.hair, border)
+        .role("status")
+        .label("Beta")
+        .child(label("BETA", BETA_TEXT, ink))
+}
+
+/// Neutral surface Beta badge (`>= 5.4:1` contrast across Standard Dark/Light and all built-in palettes).
+pub fn beta_badge(key: &str, t: Theme) -> El {
+    beta_pill(key, t.control, t.badge_border, t.text, t)
+}
+
+/// High-contrast Beta badge for accent fills and dark full-screen Now Playing surfaces.
+pub fn beta_badge_on_color(key: &str, t: Theme) -> El {
+    beta_pill(
+        key,
+        Color::BLACK.alpha(0.28),
+        Color::WHITE.alpha(0.24),
+        Color::WHITE,
+        t,
+    )
 }
 
 pub fn trait_badges(key: &str, traits: AudioTraits, t: Theme) -> El {
@@ -1212,17 +1290,25 @@ pub fn loading_strip(key: &str, t: Theme) -> El {
         .child(tiles)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn modal_sheet(
     inner: El,
     overlay_key: &str,
     scrim_key: &str,
     sheet_key: &str,
     title: &str,
+    win_h: f32,
     t: Theme,
     on_dismiss: fn(&mut Lyra),
 ) -> El {
+    let max_h = (win_h - 48.0).max(200.0);
     let mut sheet = glass(
-        inner.key(sheet_key).role("dialog").label(title),
+        inner
+            .key(sheet_key)
+            .max_h(max_h)
+            .clip_rounded(16.0)
+            .role("dialog")
+            .label(title),
         16.0,
         Tint::Panel,
         t,

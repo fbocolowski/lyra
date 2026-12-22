@@ -4,7 +4,7 @@
 
 use std::f32::consts::PI;
 
-use rune::{Color, El, Transition, col, el, row, text};
+use rune::{Color, El, Transition, col, el, row};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{Lyra, Panel};
@@ -14,7 +14,8 @@ use crate::ui::kit::{
     self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill, toggle_btn,
 };
 use crate::ui::player::{
-    drawer_body, live_progress_fill, play_pause_btn, scrub_drag, scrubber_track, volume_slider,
+    clock_label, clock_sample, drawer_body, live_progress_fill, play_pause_btn, scrub_drag,
+    scrubber_track, volume_slider,
 };
 
 pub const SQUARE_SIZE: (f32, f32) = (340.0, 340.0);
@@ -580,6 +581,13 @@ fn strip_edge_scrubber(s: &Lyra, t: Theme) -> El {
         .label("Song position")
         .range_value((frac * 100.0) as f64, 0.0, 100.0)
         .focusable(true)
+        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
+            s.seek_by(f64::from(delta) * 5_000.0);
+        })
+        .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut rune::Tx| {
+            let target = if max { s.progress.duration_ms() } else { 0.0 };
+            s.seek_ms(target);
+        })
         .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
             scrub_drag(s, d, tx, dur);
         })
@@ -657,15 +665,11 @@ fn progress_bar(s: &Lyra, key: &str, fill_key: &str, radius: f32, track: Color, 
 }
 
 fn mini_scrubber(s: &Lyra, t: Theme) -> El {
-    let time = |key: &str, init: &str, live: &rune::LiveText, w: f32, end: bool| {
-        let r = row().key(key).w(w).center_y();
-        (if end { r.justify_end() } else { r }).child(
-            text(init)
-                .font(theme::NUM_TINY)
-                .color(t.text3)
-                .live_text(live),
-        )
-    };
+    let dur = s.progress.duration_ms();
+    let el_live = s.progress.elapsed.get();
+    let rem_live = s.progress.remaining.get();
+    let elapsed = clock_sample(&el_live, dur, false);
+    let remaining = clock_sample(&rem_live, dur, true);
     let track = scrubber_track(
         s,
         "mini-progress",
@@ -684,20 +688,18 @@ fn mini_scrubber(s: &Lyra, t: Theme) -> El {
         .h(14.0)
         .gap(6.0)
         .center_y()
-        .child(time(
+        .child(clock_label(
             "mini-elapsed",
-            "0:00",
+            &elapsed,
             &s.progress.elapsed,
-            30.0,
-            false,
+            t.text3,
         ))
         .child(track)
-        .child(time(
+        .child(clock_label(
             "mini-remaining",
-            "-0:00",
+            &remaining,
             &s.progress.remaining,
-            34.0,
-            true,
+            t.text3,
         ))
 }
 

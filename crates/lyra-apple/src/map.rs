@@ -1183,6 +1183,7 @@ pub(crate) fn inherit_album(
 const POPULAR_EDITION_KEYWORDS: &[&str] = &[
     "deluxe",
     "remaster",
+    "remastered",
     "single",
     "bonus",
     "explicit",
@@ -1194,10 +1195,8 @@ const POPULAR_EDITION_KEYWORDS: &[&str] = &[
     "album version",
     "mono",
     "stereo",
-    "feat.",
-    "feat ",
-    "ft.",
-    "ft ",
+    "feat",
+    "ft",
     "featuring",
     "digital",
     "standard",
@@ -1210,6 +1209,7 @@ const POPULAR_DASH_KEYWORDS: &[&str] = &[
     "ep",
     "deluxe",
     "remaster",
+    "remastered",
     "bonus",
     "radio edit",
     "album version",
@@ -1221,6 +1221,33 @@ const POPULAR_DASH_KEYWORDS: &[&str] = &[
     "mono",
     "stereo",
 ];
+
+fn has_whole_phrase(normalized: &str, phrase: &str) -> bool {
+    if phrase.is_empty() || normalized.len() < phrase.len() {
+        return false;
+    }
+    let bytes = normalized.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = normalized[offset..].find(phrase) {
+        let start = offset + rel;
+        let end = start + phrase.len();
+        let left_ok = start == 0 || bytes[start - 1] == b' ';
+        let right_ok = end == bytes.len() || bytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+        while offset < bytes.len() && !normalized.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    false
+}
+
+fn contains_edition_keyword(text: &str, keywords: &[&str]) -> bool {
+    let normalized = collapse_alnum(text);
+    keywords.iter().any(|kw| has_whole_phrase(&normalized, kw))
+}
 
 fn collapse_alnum(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -1259,7 +1286,7 @@ fn strip_popular_edition_groups(lower: &str) -> String {
             && let Some(rel_end) = lower[i + 1..].find(close_byte as char)
         {
             let inner = &lower[i + 1..i + 1 + rel_end];
-            if POPULAR_EDITION_KEYWORDS.iter().any(|kw| inner.contains(kw)) {
+            if contains_edition_keyword(inner, POPULAR_EDITION_KEYWORDS) {
                 i += rel_end + 2;
                 continue;
             }
@@ -1278,7 +1305,7 @@ fn normalize_popular_title(title: &str) -> String {
     for sep in [" - ", " — ", " – "] {
         if let Some((head, tail)) = trimmed.rsplit_once(sep)
             && !head.trim().is_empty()
-            && POPULAR_DASH_KEYWORDS.iter().any(|kw| tail.contains(kw))
+            && contains_edition_keyword(tail, POPULAR_DASH_KEYWORDS)
         {
             trimmed = head;
             break;
@@ -2054,6 +2081,94 @@ mod tests {
             !album.tracks[4].popular,
             "music video with different ID must not match song by title/artist"
         );
+    }
+
+    #[test]
+    fn popular_title_normalization_uses_whole_word_edition_boundaries() {
+        // Regression: "ep" must not match substrings inside "Deep" or "September".
+        assert_eq!(
+            normalize_popular_title("Midnight - Deep House Remix"),
+            "midnight deep house remix"
+        );
+        assert_eq!(
+            normalize_popular_title("Midnight - Live in September"),
+            "midnight live in september"
+        );
+        // Substrings inside parenthetical titles must not trigger edition stripping.
+        assert_eq!(
+            normalize_popular_title("Midnight (Monologue)"),
+            "midnight monologue"
+        );
+        assert_eq!(
+            normalize_popular_title("Midnight (Cleanse)"),
+            "midnight cleanse"
+        );
+        assert_eq!(
+            normalize_popular_title("Midnight (Left Behind)"),
+            "midnight left behind"
+        );
+
+        // Legitimate whole-word edition tokens still strip cleanly.
+        assert_eq!(normalize_popular_title("Midnight - EP"), "midnight");
+        assert_eq!(normalize_popular_title("Midnight - Single"), "midnight");
+        assert_eq!(
+            normalize_popular_title("Midnight (2021 Remastered)"),
+            "midnight"
+        );
+        assert_eq!(
+            normalize_popular_title("Midnight (Deluxe Edition)"),
+            "midnight"
+        );
+        assert_eq!(
+            normalize_popular_title("Midnight (feat. Guest)"),
+            "midnight"
+        );
+        assert_eq!(normalize_popular_title("Midnight (ft. Guest)"), "midnight");
+
+        // End-to-end mark_popular_tracks must NOT star a remix or live cut when only the studio
+        // track is popular.
+        let mut album = Album {
+            id: "alb-1".into(),
+            title: "Midnight".into(),
+            artist: "Artist".into(),
+            tracks: vec![
+                Track {
+                    id: "t-remix".into(),
+                    title: "Midnight - Deep House Remix".into(),
+                    artist: "Artist".into(),
+                    ..Track::default()
+                },
+                Track {
+                    id: "t-live".into(),
+                    title: "Midnight - Live in September".into(),
+                    artist: "Artist".into(),
+                    ..Track::default()
+                },
+                Track {
+                    id: "t-ep".into(),
+                    title: "Midnight - EP".into(),
+                    artist: "Artist".into(),
+                    ..Track::default()
+                },
+            ],
+            ..Album::default()
+        };
+        let top_songs = vec![Track {
+            id: "t-studio".into(),
+            title: "Midnight".into(),
+            artist: "Artist".into(),
+            ..Track::default()
+        }];
+        mark_popular_tracks(&mut album, &top_songs);
+        assert!(
+            !album.tracks[0].popular,
+            "Deep House Remix must not match EP"
+        );
+        assert!(
+            !album.tracks[1].popular,
+            "Live in September must not match EP"
+        );
+        assert!(album.tracks[2].popular, "whole-word EP suffix should match");
     }
 
     #[test]

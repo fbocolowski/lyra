@@ -11,7 +11,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
 use crate::state::{MetadataSnapshot, PlayerSnapshot, UpdateDiff};
-use crate::{BUS_NAME, Command, MprisError, OBJECT_PATH, RepeatMode};
+use crate::{BUS_NAME, Command, MprisError, OBJECT_PATH, RepeatMode, validate_play_tracks};
 
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
@@ -304,6 +304,16 @@ impl LyraControl {
             ));
         }
         (self.on_command)(Command::PlayTrack(id.to_string()));
+        Ok(())
+    }
+
+    fn play_tracks(&self, track_ids: Vec<String>, start: u32) -> zbus::fdo::Result<()> {
+        let (ids, start_idx) = validate_play_tracks(&track_ids, start)
+            .map_err(|msg| zbus::fdo::Error::InvalidArgs(msg.into()))?;
+        (self.on_command)(Command::PlayTracks {
+            track_ids: ids,
+            start: start_idx,
+        });
         Ok(())
     }
 

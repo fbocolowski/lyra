@@ -84,7 +84,6 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             bitrate_kbps: None,
             channels: Some(2),
             spatial: false,
-            ..Default::default()
         }),
         track_id: None,
         ..Default::default()
@@ -287,7 +286,6 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             bitrate_kbps: None,
             channels: Some(2),
             spatial: false,
-            ..Default::default()
         }),
         track_id: None,
         ..Default::default()
@@ -325,7 +323,6 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             bitrate_kbps: Some(256),
             channels: Some(2),
             spatial: false,
-            ..Default::default()
         }),
         ..seeked_paused_status
     };
@@ -446,7 +443,6 @@ fn dbus_lyra_control_interface_roundtrip() {
             bitrate_kbps: None,
             channels: Some(2),
             spatial: false,
-            ..Default::default()
         }),
         track_id: Some(track.id.clone()),
         ..Default::default()
@@ -521,6 +517,33 @@ fn dbus_lyra_control_interface_roundtrip() {
     assert!(
         control_proxy
             .call::<_, _, ()>("PlayTrack", &("   ",))
+            .is_err()
+    );
+
+    // PlayTracks delivers Command::PlayTracks with full queue and start index, and rejects invalid args.
+    control_proxy
+        .call::<_, _, ()>("PlayTracks", &(vec![" 1440935467 ", "987654321"], 1u32))
+        .unwrap();
+    assert_eq!(
+        recv_cmd(&rx),
+        Command::PlayTracks {
+            track_ids: vec!["1440935467".to_string(), "987654321".to_string()],
+            start: 1,
+        }
+    );
+    assert!(
+        control_proxy
+            .call::<_, _, ()>("PlayTracks", &(Vec::<String>::new(), 0u32))
+            .is_err()
+    );
+    assert!(
+        control_proxy
+            .call::<_, _, ()>("PlayTracks", &(vec!["1440935467", "  "], 0u32))
+            .is_err()
+    );
+    assert!(
+        control_proxy
+            .call::<_, _, ()>("PlayTracks", &(vec!["1440935467"], 1u32))
             .is_err()
     );
 

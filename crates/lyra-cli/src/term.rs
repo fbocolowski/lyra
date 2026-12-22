@@ -104,7 +104,9 @@ fn parse_csi(buf: &[u8]) -> Option<(Key, usize)> {
 
 #[cfg(unix)]
 mod unix {
+    use std::cell::UnsafeCell;
     use std::io::{self, Write};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Mutex, Once};
     use std::time::Duration;
 
@@ -113,10 +115,89 @@ mod unix {
     struct SavedTerminal {
         termios: libc::termios,
         alt_screen: bool,
+        prev_sigterm: Option<libc::sigaction>,
+        prev_sigint: Option<libc::sigaction>,
     }
 
+    struct RawSavedSlot(UnsafeCell<(libc::termios, bool)>);
+
+    // SAFETY: Access is serialized by `SAVED` on the normal path and synchronized with
+    // `RAW_SAVED_READY` (Release write before installing handlers; AcqRel swap on restore).
+    unsafe impl Sync for RawSavedSlot {}
+
     static SAVED: Mutex<Option<SavedTerminal>> = Mutex::new(None);
+    static RAW_SAVED: RawSavedSlot =
+        RawSavedSlot(UnsafeCell::new((unsafe { std::mem::zeroed() }, false)));
+    static RAW_SAVED_READY: AtomicBool = AtomicBool::new(false);
+    static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
     static PANIC_HOOK: Once = Once::new();
+
+    /// Returns the signal number (`SIGTERM`/`SIGINT`) if a termination signal was caught.
+    pub fn termination_signal() -> Option<i32> {
+        let sig = TERMINATION_SIGNAL.load(Ordering::Acquire);
+        (sig != 0).then_some(sig)
+    }
+
+    /// Async-signal-safe emergency restore used only if a second termination signal arrives
+    /// before the event loop exits cleanly.
+    unsafe fn emergency_restore_from_signal() {
+        if !RAW_SAVED_READY.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: `RAW_SAVED_READY` was published with Release after writing `RAW_SAVED`, and
+        // winning the AcqRel swap grants exclusive read access before any future write.
+        let (termios, alt_screen) = unsafe { *RAW_SAVED.0.get() };
+        let seq: &[u8] = if alt_screen {
+            b"\x1b[0m\x1b[?25h\x1b[?1049l"
+        } else {
+            b"\x1b[0m\x1b[?25h"
+        };
+        // SAFETY: `libc::write` and `libc::tcsetattr` are POSIX async-signal-safe.
+        unsafe {
+            let _ = libc::write(libc::STDOUT_FILENO, seq.as_ptr().cast(), seq.len());
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios);
+        }
+    }
+
+    extern "C" fn on_termination_signal(sig: libc::c_int) {
+        // First signal: record flag so poll() wakes with EINTR and the main loop exits cleanly.
+        // Second signal: restore raw mode immediately (async-signal-safe) and terminate via SIG_DFL.
+        let prev = TERMINATION_SIGNAL.swap(sig, Ordering::SeqCst);
+        if prev != 0 {
+            // SAFETY: only async-signal-safe POSIX functions are invoked below.
+            unsafe {
+                emergency_restore_from_signal();
+                let _ = libc::signal(sig, libc::SIG_DFL);
+                let _ = libc::raise(sig);
+            }
+        }
+    }
+
+    fn install_signal_handler(sig: libc::c_int) -> Option<libc::sigaction> {
+        // SAFETY: `sigaction` struct is zero-initialized and populated with a valid C handler
+        // without `SA_RESTART` so blocking `poll()` wakes immediately with `EINTR`.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_termination_signal as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, &sa, &mut prev) == 0 {
+                Some(prev)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn restore_signal_handler(sig: libc::c_int, prev: Option<libc::sigaction>) {
+        if let Some(old) = prev {
+            // SAFETY: `old` was returned by a prior successful `libc::sigaction` call.
+            unsafe {
+                let _ = libc::sigaction(sig, &old, std::ptr::null_mut());
+            }
+        }
+    }
 
     fn install_panic_hook() {
         PANIC_HOOK.call_once(|| {
@@ -128,7 +209,8 @@ mod unix {
         });
     }
 
-    /// Restores the terminal to its original `termios` state and exits alternate screen.
+    /// Restores the terminal to its original `termios` state, exits alternate screen, and
+    /// restores prior `SIGTERM`/`SIGINT` handlers.
     pub fn restore_terminal() {
         let saved = SAVED
             .lock()
@@ -137,6 +219,12 @@ mod unix {
         let Some(saved) = saved else {
             return;
         };
+        restore_signal_handler(libc::SIGTERM, saved.prev_sigterm);
+        restore_signal_handler(libc::SIGINT, saved.prev_sigint);
+        if !RAW_SAVED_READY.swap(false, Ordering::AcqRel) {
+            // Emergency signal path already restored termios & stdout.
+            return;
+        }
         let mut stdout = io::stdout();
         let _ = write!(stdout, "\x1b[0m\x1b[?25h");
         if saved.alt_screen {
@@ -149,7 +237,7 @@ mod unix {
         }
     }
 
-    /// RAII guard that enters raw mode and guarantees restoration on drop or panic.
+    /// RAII guard that enters raw mode and guarantees restoration on drop, panic, or `SIGTERM`.
     pub struct TerminalGuard {
         _private: (),
     }
@@ -157,6 +245,7 @@ mod unix {
     impl TerminalGuard {
         pub fn enter_raw(alt_screen: bool) -> io::Result<Self> {
             install_panic_hook();
+            TERMINATION_SIGNAL.store(0, Ordering::Release);
 
             // SAFETY: `termios` is initialized by `tcgetattr` before any reads.
             let orig = unsafe {
@@ -178,9 +267,21 @@ mod unix {
                 let mut slot = SAVED
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Publish saved termios before installing signal handlers.
+                RAW_SAVED_READY.store(false, Ordering::Release);
+                // SAFETY: `RAW_SAVED_READY` is false and `SAVED` mutex is held, so no signal
+                // handler or concurrent caller can read `RAW_SAVED`.
+                unsafe {
+                    *RAW_SAVED.0.get() = (orig, alt_screen);
+                }
+                RAW_SAVED_READY.store(true, Ordering::Release);
+                let prev_sigterm = install_signal_handler(libc::SIGTERM);
+                let prev_sigint = install_signal_handler(libc::SIGINT);
                 *slot = Some(SavedTerminal {
                     termios: orig,
                     alt_screen,
+                    prev_sigterm,
+                    prev_sigint,
                 });
             }
 
@@ -202,6 +303,20 @@ mod unix {
 
             Ok(Self { _private: () })
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_sigterm_flag_roundtrip() {
+        TERMINATION_SIGNAL.store(0, Ordering::Release);
+        let prev = install_signal_handler(libc::SIGTERM);
+        assert!(prev.is_some(), "expected sigaction(SIGTERM) to succeed");
+        assert_eq!(termination_signal(), None);
+        // SAFETY: `on_termination_signal` is installed for SIGTERM and only sets an atomic flag.
+        let rc = unsafe { libc::raise(libc::SIGTERM) };
+        assert_eq!(rc, 0);
+        assert_eq!(termination_signal(), Some(libc::SIGTERM));
+        restore_signal_handler(libc::SIGTERM, prev);
+        TERMINATION_SIGNAL.store(0, Ordering::Release);
     }
 
     impl Drop for TerminalGuard {
@@ -292,6 +407,10 @@ mod unix {
 
     pub fn restore_terminal() {}
 
+    pub fn termination_signal() -> Option<i32> {
+        None
+    }
+
     pub struct TerminalGuard;
 
     impl TerminalGuard {
@@ -322,7 +441,7 @@ mod unix {
     }
 }
 
-pub use unix::{KeyReader, TerminalGuard, restore_terminal, terminal_size};
+pub use unix::{KeyReader, TerminalGuard, restore_terminal, terminal_size, termination_signal};
 
 /// Writes a full rendered frame to stdout atomically.
 pub fn write_frame(frame: &str) -> io::Result<()> {
@@ -351,5 +470,30 @@ mod tests {
         assert_eq!(parse_key_bytes(b"\x1b[6~"), Some((Key::PageDown, 4)));
         assert_eq!(parse_key_bytes(b"\x1bOH"), Some((Key::Home, 3)));
         assert_eq!(parse_key_bytes(b"\x1bOF"), Some((Key::End, 3)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_handler_records_signal_in_isolated_process() {
+        if std::env::var_os("LYRA_CLI_VERIFY_SIGTERM").is_some() {
+            unix::test_sigterm_flag_roundtrip();
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "term::tests::sigterm_handler_records_signal_in_isolated_process",
+                "--nocapture",
+            ])
+            .env("LYRA_CLI_VERIFY_SIGTERM", "1")
+            .output()
+            .expect("spawn sigterm child test");
+        assert!(
+            out.status.success(),
+            "sigterm child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

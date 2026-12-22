@@ -7,6 +7,30 @@ use lyra_mpris::{ControlStatus, QueueEntry};
 
 use crate::cli::SearchType;
 
+/// Strips ASCII control characters (`< 0x20`, `0x7f`) and Unicode C1 control characters
+/// (`0x80..=0x9f`) from untrusted catalog metadata before printing to a terminal or TUI.
+pub fn sanitize_terminal(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| {
+            let cp = ch as u32;
+            !(cp < 0x20 || cp == 0x7f || (0x80..=0x9f).contains(&cp))
+        })
+        .collect()
+}
+
+/// Like [`sanitize_terminal`], preserving `\n` for multi-line editorial descriptions and bios.
+pub fn sanitize_multiline(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| {
+            if ch == '\n' {
+                return true;
+            }
+            let cp = ch as u32;
+            !(cp < 0x20 || cp == 0x7f || (0x80..=0x9f).contains(&cp))
+        })
+        .collect()
+}
+
 /// Formats milliseconds as `m:ss` or `h:mm:ss`.
 pub fn format_duration_ms(ms: u64) -> String {
     let total_secs = ms / 1_000;
@@ -80,28 +104,28 @@ pub fn state_icon(state: &str) -> &'static str {
     match state {
         "Playing" => "▶",
         "Paused" => "⏸",
+        "Loading" => "…",
+        "Error" => "!",
         _ => "■",
     }
 }
 
 pub fn format_status_human(status: &ControlStatus) -> String {
     let mut out = String::new();
-    let icon = state_icon(&status.state);
+    let state = sanitize_terminal(&status.state);
+    let icon = state_icon(&state);
     let vol_pct = (status.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
 
-    let Some(title) = status.title.as_deref().filter(|s| !s.is_empty()) else {
-        let _ = writeln!(
-            out,
-            "{icon} {} (nothing playing)  Vol: {vol_pct}%",
-            status.state
-        );
+    let Some(raw_title) = status.title.as_deref().filter(|s| !s.is_empty()) else {
+        let _ = writeln!(out, "{icon} {state} (nothing playing)  Vol: {vol_pct}%");
         return out;
     };
 
-    let artist = status.artist.as_deref().unwrap_or("Unknown Artist");
-    let album = status.album.as_deref().unwrap_or("");
+    let title = sanitize_terminal(raw_title);
+    let artist = sanitize_terminal(status.artist.as_deref().unwrap_or("Unknown Artist"));
+    let album = sanitize_terminal(status.album.as_deref().unwrap_or(""));
 
-    let _ = writeln!(out, "{icon} {} — {title}", status.state);
+    let _ = writeln!(out, "{icon} {state} — {title}");
     if album.is_empty() {
         let _ = writeln!(out, "  Artist:   {artist}");
     } else {
@@ -109,7 +133,7 @@ pub fn format_status_human(status: &ControlStatus) -> String {
         let _ = writeln!(out, "  Album:    {album}");
     }
     if let Some(id) = status.track_id.as_deref().filter(|s| !s.is_empty()) {
-        let _ = writeln!(out, "  Track ID: {id}");
+        let _ = writeln!(out, "  Track ID: {}", sanitize_terminal(id));
     }
 
     let bar = format_progress_bar(status.position_ms, status.duration_ms, 28);
@@ -127,7 +151,7 @@ pub fn format_status_human(status: &ControlStatus) -> String {
     if let Some(q) = &status.quality
         && !q.label.is_empty()
     {
-        meta.push(q.label.clone());
+        meta.push(sanitize_terminal(&q.label));
     }
     let _ = writeln!(out, "  Info:     {}", meta.join(" · "));
     out
@@ -145,10 +169,10 @@ pub fn format_queue_human(entries: &[QueueEntry]) -> String {
             out,
             "{marker} {:>2}. {} — {} ({}) [{}]",
             idx + 1,
-            entry.title,
-            entry.artist,
+            sanitize_terminal(&entry.title),
+            sanitize_terminal(&entry.artist),
             dur,
-            entry.id
+            sanitize_terminal(&entry.id)
         );
     }
     out
@@ -168,10 +192,10 @@ pub fn format_search_human(results: &SearchResults, kind: SearchType, limit: usi
                 out,
                 "  {:>2}. {} — {} ({}) [{}]",
                 i + 1,
-                t.title,
-                t.artist,
+                sanitize_terminal(&t.title),
+                sanitize_terminal(&t.artist),
                 format_duration_ms(t.duration_ms),
-                t.id
+                sanitize_terminal(&t.id)
             );
         }
     }
@@ -189,9 +213,9 @@ pub fn format_search_human(results: &SearchResults, kind: SearchType, limit: usi
                 out,
                 "  {:>2}. {} — {}{year} [{}]",
                 i + 1,
-                a.title,
-                a.artist,
-                a.id
+                sanitize_terminal(&a.title),
+                sanitize_terminal(&a.artist),
+                sanitize_terminal(&a.id)
             );
         }
     }
@@ -204,9 +228,15 @@ pub fn format_search_human(results: &SearchResults, kind: SearchType, limit: usi
             let genre = a
                 .genre
                 .as_deref()
-                .map(|g| format!(" · {g}"))
+                .map(|g| format!(" · {}", sanitize_terminal(g)))
                 .unwrap_or_default();
-            let _ = writeln!(out, "  {:>2}. {}{genre} [{}]", i + 1, a.name, a.id);
+            let _ = writeln!(
+                out,
+                "  {:>2}. {}{genre} [{}]",
+                i + 1,
+                sanitize_terminal(&a.name),
+                sanitize_terminal(&a.id)
+            );
         }
     }
     if show_playlists && !results.playlists.is_empty() {
@@ -215,12 +245,19 @@ pub fn format_search_human(results: &SearchResults, kind: SearchType, limit: usi
         }
         let _ = writeln!(out, "Playlists:");
         for (i, p) in results.playlists.iter().take(limit).enumerate() {
-            let curator = if p.curator.is_empty() {
+            let curator = sanitize_terminal(&p.curator);
+            let curator = if curator.is_empty() {
                 String::new()
             } else {
-                format!(" — {}", p.curator)
+                format!(" — {curator}")
             };
-            let _ = writeln!(out, "  {:>2}. {}{curator} [{}]", i + 1, p.title, p.id);
+            let _ = writeln!(
+                out,
+                "  {:>2}. {}{curator} [{}]",
+                i + 1,
+                sanitize_terminal(&p.title),
+                sanitize_terminal(&p.id)
+            );
         }
     }
 
@@ -232,6 +269,7 @@ pub fn format_search_human(results: &SearchResults, kind: SearchType, limit: usi
 }
 
 pub fn format_tracks_human(heading: &str, tracks: &[Track]) -> String {
+    let heading = sanitize_terminal(heading);
     if tracks.is_empty() {
         return format!("{heading}: (empty)\n");
     }
@@ -244,17 +282,18 @@ pub fn format_tracks_human(heading: &str, tracks: &[Track]) -> String {
             out,
             "  {:>2}. {} — {} ({}){} [{}]",
             num,
-            t.title,
-            t.artist,
+            sanitize_terminal(&t.title),
+            sanitize_terminal(&t.artist),
             format_duration_ms(t.duration_ms),
             avail,
-            t.id
+            sanitize_terminal(&t.id)
         );
     }
     out
 }
 
 pub fn format_albums_human(heading: &str, albums: &[Album]) -> String {
+    let heading = sanitize_terminal(heading);
     if albums.is_empty() {
         return format!("{heading}: (empty)\n");
     }
@@ -269,15 +308,16 @@ pub fn format_albums_human(heading: &str, albums: &[Album]) -> String {
             out,
             "  {:>2}. {} — {}{year} [{}]",
             i + 1,
-            a.title,
-            a.artist,
-            a.id
+            sanitize_terminal(&a.title),
+            sanitize_terminal(&a.artist),
+            sanitize_terminal(&a.id)
         );
     }
     out
 }
 
 pub fn format_artists_human(heading: &str, artists: &[Artist]) -> String {
+    let heading = sanitize_terminal(heading);
     if artists.is_empty() {
         return format!("{heading}: (empty)\n");
     }
@@ -287,39 +327,59 @@ pub fn format_artists_human(heading: &str, artists: &[Artist]) -> String {
         let genre = a
             .genre
             .as_deref()
-            .map(|g| format!(" · {g}"))
+            .map(|g| format!(" · {}", sanitize_terminal(g)))
             .unwrap_or_default();
-        let _ = writeln!(out, "  {:>2}. {}{genre} [{}]", i + 1, a.name, a.id);
+        let _ = writeln!(
+            out,
+            "  {:>2}. {}{genre} [{}]",
+            i + 1,
+            sanitize_terminal(&a.name),
+            sanitize_terminal(&a.id)
+        );
     }
     out
 }
 
 pub fn format_playlists_human(heading: &str, playlists: &[Playlist]) -> String {
+    let heading = sanitize_terminal(heading);
     if playlists.is_empty() {
         return format!("{heading}: (empty)\n");
     }
     let mut out = String::new();
     let _ = writeln!(out, "{heading} ({}):", playlists.len());
     for (i, p) in playlists.iter().enumerate() {
-        let curator = if p.curator.is_empty() {
+        let curator = sanitize_terminal(&p.curator);
+        let curator = if curator.is_empty() {
             String::new()
         } else {
-            format!(" — {}", p.curator)
+            format!(" — {curator}")
         };
-        let _ = writeln!(out, "  {:>2}. {}{curator} [{}]", i + 1, p.title, p.id);
+        let _ = writeln!(
+            out,
+            "  {:>2}. {}{curator} [{}]",
+            i + 1,
+            sanitize_terminal(&p.title),
+            sanitize_terminal(&p.id)
+        );
     }
     out
 }
 
 pub fn format_album_detail_human(album: &Album) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "{} — {} [{}]", album.title, album.artist, album.id);
+    let _ = writeln!(
+        out,
+        "{} — {} [{}]",
+        sanitize_terminal(&album.title),
+        sanitize_terminal(&album.artist),
+        sanitize_terminal(&album.id)
+    );
     let mut meta = Vec::new();
     if let Some(rel) = album.release_label() {
-        meta.push(rel);
+        meta.push(sanitize_terminal(&rel));
     }
     if let Some(genre) = &album.genre {
-        meta.push(genre.clone());
+        meta.push(sanitize_terminal(genre));
     }
     if album.traits.hi_res_lossless {
         meta.push("Hi-Res Lossless".into());
@@ -335,7 +395,7 @@ pub fn format_album_detail_human(album: &Album) -> String {
     if let Some(notes) = &album.editorial_notes
         && !notes.trim().is_empty()
     {
-        let _ = writeln!(out, "\n{}", notes.trim());
+        let _ = writeln!(out, "\n{}", sanitize_multiline(notes.trim()));
     }
     out.push('\n');
     out.push_str(&format_tracks_human("Tracks", &album.tracks));
@@ -344,19 +404,18 @@ pub fn format_album_detail_human(album: &Album) -> String {
 
 pub fn format_playlist_detail_human(playlist: &Playlist) -> String {
     let mut out = String::new();
-    if playlist.curator.is_empty() {
-        let _ = writeln!(out, "{} [{}]", playlist.title, playlist.id);
+    let title = sanitize_terminal(&playlist.title);
+    let curator = sanitize_terminal(&playlist.curator);
+    let id = sanitize_terminal(&playlist.id);
+    if curator.is_empty() {
+        let _ = writeln!(out, "{title} [{id}]");
     } else {
-        let _ = writeln!(
-            out,
-            "{} — {} [{}]",
-            playlist.title, playlist.curator, playlist.id
-        );
+        let _ = writeln!(out, "{title} — {curator} [{id}]");
     }
     if let Some(desc) = &playlist.description
         && !desc.trim().is_empty()
     {
-        let _ = writeln!(out, "{}", desc.trim());
+        let _ = writeln!(out, "{}", sanitize_multiline(desc.trim()));
     }
     out.push('\n');
     out.push_str(&format_tracks_human("Tracks", &playlist.tracks));
@@ -365,17 +424,22 @@ pub fn format_playlist_detail_human(playlist: &Playlist) -> String {
 
 pub fn format_artist_detail_human(artist: &Artist) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "{} [{}]", artist.name, artist.id);
+    let _ = writeln!(
+        out,
+        "{} [{}]",
+        sanitize_terminal(&artist.name),
+        sanitize_terminal(&artist.id)
+    );
     let mut meta = Vec::new();
     if let Some(genre) = &artist.genre {
-        meta.push(genre.clone());
+        meta.push(sanitize_terminal(genre));
     }
     if let Some(origin) = &artist.origin {
-        meta.push(origin.clone());
+        meta.push(sanitize_terminal(origin));
     }
     if let Some(born) = &artist.born_or_formed {
         let prefix = if artist.is_group { "Formed" } else { "Born" };
-        meta.push(format!("{prefix} {born}"));
+        meta.push(format!("{prefix} {}", sanitize_terminal(born)));
     }
     if !meta.is_empty() {
         let _ = writeln!(out, "{}", meta.join(" · "));
@@ -383,7 +447,7 @@ pub fn format_artist_detail_human(artist: &Artist) -> String {
     if let Some(bio) = &artist.bio
         && !bio.trim().is_empty()
     {
-        let _ = writeln!(out, "\n{}", bio.trim());
+        let _ = writeln!(out, "\n{}", sanitize_multiline(bio.trim()));
     }
     if !artist.top_songs.is_empty() {
         out.push('\n');
@@ -402,11 +466,12 @@ pub fn format_lyrics_human(lyrics: &Lyrics) -> String {
     }
     let mut out = String::new();
     for line in &lyrics.lines {
-        if lyrics.synced && !line.text.is_empty() {
+        let clean = sanitize_terminal(&line.text);
+        if lyrics.synced && !clean.is_empty() {
             let ts = format_duration_ms(line.start_ms);
-            let _ = writeln!(out, "[{ts}] {}", line.text);
+            let _ = writeln!(out, "[{ts}] {clean}");
         } else {
-            let _ = writeln!(out, "{}", line.text);
+            let _ = writeln!(out, "{clean}");
         }
     }
     out
@@ -500,5 +565,63 @@ mod tests {
         assert!(q.contains("▶  1. First — Artist A (3:00) [1]"));
         assert!(q.contains("   2. Second — Artist B (3:30) [2]"));
         assert_eq!(format_queue_human(&[]), "Queue is empty.\n");
+    }
+
+    #[test]
+    fn sanitizes_ascii_and_c1_control_characters_from_catalog_output() {
+        assert_eq!(
+            sanitize_terminal(
+                "A\x00B\x07C\x1b[31mRed\x1b[0m\r\n\t\x7f\u{0080}\u{0085}\u{009b}2J\u{009f}Sigur Rós"
+            ),
+            "ABC[31mRed[0m2JSigur Rós"
+        );
+        assert_eq!(
+            sanitize_multiline("Line 1\x1b[2J\r\nLine 2\u{009b}0m\x7f"),
+            "Line 1[2J\nLine 20m"
+        );
+
+        let evil_track = Track {
+            id: "1\x1b[2J".into(),
+            title: "\x1b]0;pwned\x07Song\u{009b}31m".into(),
+            artist: "Art\r\nist\x7f".into(),
+            album: "Alb\x00um\u{0085}".into(),
+            duration_ms: 120_000,
+            ..Track::default()
+        };
+        let rendered = format_tracks_human("Tracks", std::slice::from_ref(&evil_track));
+        assert!(!rendered.chars().any(|c| {
+            let cp = c as u32;
+            (cp < 0x20 && c != '\n') || cp == 0x7f || (0x80..=0x9f).contains(&cp)
+        }));
+        assert!(rendered.contains("Song31m"));
+        assert!(rendered.contains("Artist"));
+
+        let evil_status = ControlStatus {
+            state: "Playing".into(),
+            track_id: Some(evil_track.id),
+            title: Some(evil_track.title),
+            artist: Some(evil_track.artist),
+            album: Some(evil_track.album),
+            position_ms: 10_000,
+            duration_ms: 120_000,
+            volume: 0.5,
+            ..ControlStatus::default()
+        };
+        let status_out = format_status_human(&evil_status);
+        assert!(!status_out.contains('\x1b'));
+        assert!(!status_out.contains('\x07'));
+        assert!(!status_out.contains('\u{009b}'));
+        assert!(!status_out.contains('\u{0085}'));
+
+        let evil_playlist = Playlist {
+            id: "pl.1".into(),
+            title: "Mix\x1b[31mTape\u{009d}".into(),
+            curator: "Cur\x08ator".into(),
+            ..Playlist::default()
+        };
+        let pl_out = format_playlists_human("Playlists", &[evil_playlist]);
+        assert!(!pl_out.contains('\x1b'));
+        assert!(!pl_out.contains('\u{009d}'));
+        assert!(!pl_out.contains('\x08'));
     }
 }

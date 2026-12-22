@@ -1,4 +1,4 @@
-//! No-op MPRIS stub for non-Linux targets.
+//! No-op MPRIS2 and `org.lyra.Control` stub for non-Linux targets.
 
 use lyra_core::{PlayerStatus, Track};
 

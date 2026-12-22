@@ -9,7 +9,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/vekhyat/lyra?style=for-the-badge&color=FA233B&label=Download)](https://github.com/vekhyat/lyra/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/vekhyat/lyra/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/vekhyat/lyra/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
-[![Platform](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64-1f2937?style=for-the-badge)](#install)
+[![Platform](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64%20(experimental)-1f2937?style=for-the-badge)](#install)
 [![Support Lyra on Buy Me a Coffee](https://img.shields.io/badge/Support_Lyra-41414A?style=for-the-badge&logo=buymeacoffee&logoColor=FFDD00)](https://buymeacoffee.com/vekhyat)
 
 [Install](#install) · [Getting started](#getting-started) · [Features](#features) ·
@@ -39,9 +39,15 @@ Lyra is a native Rust program, not a website in a browser wrapper or an Electron
 
 ## Install
 
-Lyra runs on 64-bit Linux (`x86_64` and `aarch64`, including 16 KiB-page ARM64 kernels
-such as Apple Silicon Linux) desktops that use PipeWire, such as Ubuntu 24.04 or later,
-Fedora, Arch, CachyOS, Linux Mint and Pop!_OS.
+Prebuilt Lyra releases currently target 64-bit **`x86_64`** Linux desktops that use
+PipeWire, such as Ubuntu 24.04 or later, Fedora, Arch, CachyOS, Linux Mint and Pop!_OS.
+
+> [!NOTE]
+> **Linux ARM64 (`aarch64`) is Experimental / build-from-source only** until CI release
+> artifacts and end-to-end hardware playback are verified. Experimental support includes
+> 16 KiB-page ARM64 kernels such as Apple Silicon Linux — see
+> [`android/aarch64/README.md`](android/aarch64/README.md) and
+> [Building from source](#for-developers).
 
 ### One-line install
 
@@ -72,16 +78,16 @@ curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
 
 The AppImage needs no terminal.
 
-1. Download `Lyra-<version>-x86_64.AppImage` (or the `aarch64` build when published) from
-   the [latest release](https://github.com/vekhyat/lyra/releases/latest) page.
+1. Download `Lyra-<version>-x86_64.AppImage` from the
+   [latest release](https://github.com/vekhyat/lyra/releases/latest) page.
 2. Right-click the file, open Properties and turn on Executable as Program. Some file
    managers call this setting Allow executing file as program.
 3. Double-click the file to open Lyra. You don't need to install `libfuse2`.
 
 ### Arch Linux & CachyOS (AUR)
 
-Ready-to-build AUR packages (`lyra-bin` for prebuilt releases and `lyra-git` for
-building from source, supporting both `x86_64` and `aarch64`) are provided in
+Ready-to-build AUR packages (`lyra-bin` for prebuilt `x86_64` releases and `lyra-git` for
+building from source on `x86_64` and experimental `aarch64`) are provided in
 [`packaging/aur/`](packaging/aur/README.md). See
 [`packaging/aur/README.md`](packaging/aur/README.md) for `makepkg -si` instructions,
 PipeWire runtime dependencies, `lyra-cli`, and FairPlay first-run setup.
@@ -99,8 +105,8 @@ PipeWire runtime dependencies, `lyra-cli`, and FairPlay first-run setup.
 - Lyra streams ALAC at up to 24-bit/192 kHz and Dolby Atmos (7.1.4 Spatial Audio
   binaural HRTF for headphones or discrete 5.1 / 7.1 surround) straight to PipeWire.
   You can choose the audio output, Spatial Audio mode, true gapless playback,
-  adjustable crossfade, AutoMix beat-aligned blending, Sound Check (EBU R128 loudness
-  normalisation), and a 10-band equalizer with presets in Settings.
+  adjustable crossfade, **AutoMix (Beta)** beat-aligned blending, Sound Check (EBU R128
+  loudness normalisation), and a 10-band equalizer with presets in Settings.
 - The interface runs natively on Wayland and X11 and draws on the GPU. It includes
   Light, Dark and System modes, built-in and custom JSON themes
   (`~/.config/lyra/themes/*.json`), OKLCH contrast-clamped custom accent hex colors,
@@ -109,24 +115,25 @@ PipeWire runtime dependencies, `lyra-cli`, and FairPlay first-run setup.
   library & recent suggestions), Artists, Albums (with popular-song star markers),
   Songs (with unplayed dots for newly added library tracks), Made for You, Favorite
   Songs, and Playlists (with inside-playlist sort/filter, Grid/List view toggle,
-  rule-based Smart Playlists, and a Duplicate Finder).
+  rule-based **Smart Playlists (Beta)**, and a **Duplicate Finder (Beta)**).
 - Word-by-word lyrics follow the song in a side drawer or in the full-screen Now Playing
-  view, complete with real-time **Sing-Along** vocal reduction controls right next to
-  synced lyrics. The full-screen view takes its colours from the album art.
+  view, complete with real-time **Sing-Along (Beta)** vocal reduction controls right next
+  to synced lyrics. The full-screen view takes its colours from the album art.
 - Continuous AutoPlay uses persisted recently-heard deduplication, artist diversity
   spacing, skip-triggered re-seeding, and multi-tier fallback suggestions. Optional
-  **Last.fm scrobbling** is built into Settings with keyring storage and offline queuing.
+  **Last.fm scrobbling (Beta)** is built into Settings with keyring storage and offline
+  queuing.
 - On a slow connection, Lyra switches to a lower stream quality instead of stopping, and
   it switches back when the connection recovers. It loads the next track in advance and
   caches streams on disk.
 - You can download songs, albums, playlists, and personal library uploads. Uploaded
   unencrypted tracks, downloaded cover art, and Downloaded library browsing work with
-  zero network connection in **Offline Mode**, and cached FairPlay leases are preserved
-  offline until they expire (see [`OFFLINE_PLAYBACK.md`](OFFLINE_PLAYBACK.md) for full
-  details).
+  zero network connection in **Offline Mode (Beta)**, and cached FairPlay leases are
+  preserved offline for up to ~4 hours until they expire (see
+  [`OFFLINE_PLAYBACK.md`](OFFLINE_PLAYBACK.md) for full details).
 - **Command-line & terminal mode (`lyra-cli`)**: control a running Lyra desktop window
-  over MPRIS2 / `org.lyra.Control` D-Bus or browse, search, and play music headlessly
-  with an interactive terminal UI (`lyra-cli tui`).
+  over MPRIS2 / `org.lyra.Control` D-Bus, or browse, search, and play music headlessly
+  with standalone CLI playback (Beta) and an **Interactive TUI (Beta)** (`lyra-cli tui`).
 - Media keys and lock-screen controls work through MPRIS2. Lyra also has tray controls,
   track notifications, and hardened local permissions/updater/IPC security (documented
   in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md)).
@@ -172,20 +179,20 @@ open a [feature request](https://github.com/vekhyat/lyra/issues/new?template=fea
 - [x] True gapless playback, so live albums, DJ mixes and classical works play with no
   silence between tracks.
 - [x] Crossfade between songs, with an adjustable length.
-- [x] AutoMix, which blends the end of one song into the start of the next.
+- [x] AutoMix (Beta), which blends the end of one song into the start of the next.
 - [x] Loudness normalisation, so every track plays at a similar volume.
 
 ### Listening and discovery
 
 - [x] Better recommendations for autoplay and suggestions.
-- [x] A sing-along mode that lowers the vocals so you can sing to the synced lyrics.
-- [x] Last.fm scrobbling, wired into Settings with keyring storage and offline queuing.
+- [x] Sing-Along (Beta) mode that lowers the vocals so you can sing to the synced lyrics.
+- [x] Last.fm scrobbling (Beta), wired into Settings with keyring storage and offline queuing.
 
 ### Library and playlists
 
-- [x] Smart playlists that fill themselves from rules you set, such as genre, artist,
+- [x] Smart playlists (Beta) that fill themselves from rules you set, such as genre, artist,
   play count or date added.
-- [x] A duplicate finder that shows repeated songs in a playlist or the library and lets
+- [x] Duplicate finder (Beta) that shows repeated songs in a playlist or the library and lets
   you remove them.
 - [x] A dot next to songs you added but haven't played yet.
 - [x] A marker for an album's popular songs, as in Apple Music.
@@ -194,11 +201,12 @@ open a [feature request](https://github.com/vekhyat/lyra/issues/new?template=fea
 
 ### Offline and platforms
 
-- [x] Offline Mode and playing downloads with no network connection (100% zero-network
-  for uploaded library tracks & Downloaded browsing/art, plus cached FairPlay lease
-  retention while valid; see [`OFFLINE_PLAYBACK.md`](OFFLINE_PLAYBACK.md)).
-- [x] A command-line mode (`lyra-cli`) for browsing and controlling playback from a
-  terminal, with no window.
+- [x] Offline Mode (Beta) and playing downloads with no network connection (100% zero-network
+  for uploaded library tracks & Downloaded browsing/art, plus short-term ~4-hour cached
+  FairPlay lease retention while valid; see [`OFFLINE_PLAYBACK.md`](OFFLINE_PLAYBACK.md)).
+- [x] A command-line mode (`lyra-cli`) for D-Bus remote control, standalone playback (Beta),
+  and an Interactive TUI (Beta) from a terminal, with no window.
+- [ ] Prebuilt Linux ARM64 (`aarch64`) CI releases (currently Experimental / build-from-source).
 - [ ] A Windows app.
 
 ### Customisation and security
@@ -313,9 +321,10 @@ crates/
   lyra-stream     Safe-Rust HLS selection, fMP4 parsing, CBCS decryption, media cache
   lyra-fairplay   In-process FairPlay driver over libhybris
   lyra-audio      Symphonia ALAC/AAC decoder, PipeWire output, standalone CLI
-  lyra-mpris      MPRIS2 D-Bus media controls
-  lyra-scrobble   Last.fm scrobbling with offline queue, not yet used by the app
+  lyra-mpris      MPRIS2 and org.lyra.Control D-Bus media controls
+  lyra-scrobble   Last.fm API 2.0 scrobbling with offline queue (integrated in Settings, Beta)
   lyra-app        The `lyra` binary and GPU-accelerated Rune UI
+  lyra-cli        The `lyra-cli` D-Bus controller, headless player, and Interactive TUI (Beta)
 android/          libhybris runtime, linker shim, Android stubs, pinned FairPlay lockfile
 packaging/        Linux desktop entry, scalable SVG icon, and Arch/CachyOS AUR PKGBUILDs
 scripts/          Build, packaging, installation, FairPlay setup, and lint scripts

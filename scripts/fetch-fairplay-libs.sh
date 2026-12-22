@@ -73,7 +73,10 @@ download() { # url file
 mkdir -p -- "$dest" || { fail "cannot create $dest"; exit 1; }
 work=$(mktemp -d "$dest/.fetch-tmp.XXXXXX") || { fail "cannot create temporary directory in $dest"; exit 1; }
 chmod 700 -- "$work"
-trap 'rm -rf -- "${work:-}"' EXIT INT TERM
+cleanup() { rm -rf -- "${work:-}"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 sources=$(awk 'NF == 2 && $1 == "source" && $2 ~ /^https:\/\/[^[:space:]]+$/ { print $2 }' "$lock")
 libs=$(awk 'NF == 2 && $1 ~ /^[0-9a-fA-F]{64}$/ && $2 ~ /^[A-Za-z0-9._+-]+\.so$/ && $2 !~ /\.\./ { print tolower($1) " " $2 }' "$lock")

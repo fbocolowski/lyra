@@ -174,13 +174,13 @@ USAGE:
 
 MODE & OUTPUT OPTIONS:
     --remote              Control a running Lyra GUI over session D-Bus
-    --standalone          Run headlessly without connecting to the Lyra GUI
+    --standalone          Run headlessly without connecting to the Lyra GUI (Beta)
     --mock                Use offline mock catalog and playback (implies standalone)
     --json                Output structured JSON where supported
     -h, --help            Print this help message
     -V, --version         Print version information
 
-PLAYBACK COMMANDS (remote when Lyra GUI is running; `play <id>` also works standalone):
+PLAYBACK COMMANDS (remote when Lyra GUI is running; standalone `play <id>` is Beta):
     play [id]             Resume playback (remote) or play track/album/playlist ID
     pause                 Pause playback
     toggle                Toggle play/pause
@@ -202,8 +202,8 @@ CATALOG & LIBRARY COMMANDS (work offline with --mock or via saved Apple Music cr
     artist <id>           Show artist details, top songs, and albums
     lyrics <track-id>     Display song lyrics
 
-INTERACTIVE TERMINAL UI:
-    tui                   Launch full-terminal browser & player (default on a TTY)
+INTERACTIVE TERMINAL UI (Beta):
+    tui                   Launch full-terminal browser & player (Beta; default on a TTY)
 
 TUI & HEADLESS PLAYER KEYS:
     /                     Search           1-4  Songs / Albums / Playlists / Favorites
@@ -865,5 +865,16 @@ mod tests {
                 "expected `{bad}` to fail seek parsing"
             );
         }
+    }
+
+    #[test]
+    fn help_text_marks_interactive_tui_and_standalone_playback_as_beta() {
+        let help = help_text();
+        assert!(help.contains("INTERACTIVE TERMINAL UI (Beta)"));
+        assert!(help.contains("(Beta; default on a TTY)"));
+        assert!(help.contains(
+            "--standalone          Run headlessly without connecting to the Lyra GUI (Beta)"
+        ));
+        assert!(help.contains("standalone `play <id>` is Beta"));
     }
 }

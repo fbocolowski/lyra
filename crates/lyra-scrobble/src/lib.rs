@@ -29,8 +29,9 @@ use lyra_core::{PlayerStatus, Track};
 
 pub use error::ScrobbleError;
 
-use client::{Client, NowPlaying};
+use client::{Client, NowPlaying, ScrobbleReport};
 use clock::{Clock, SystemClock};
+use error::FailureDisposition;
 use queue::QueueFile;
 
 /// How often a repeated [`Scrobbler::now_playing`] for the same track may hit the network.
@@ -83,7 +84,8 @@ pub struct Scrobbler {
 
 struct Inner {
     config: ScrobbleConfig,
-    session: Mutex<Option<String>>,
+    /// Always acquire `session` before `runtime` whenever both locks are needed.
+    session: Mutex<SessionState>,
     client: Client,
     queue_path: PathBuf,
     clock: Arc<dyn Clock>,
@@ -92,12 +94,24 @@ struct Inner {
     flush_lock: Mutex<()>,
 }
 
+#[derive(Clone, Default)]
+struct SessionState {
+    key: Option<String>,
+    generation: u64,
+}
+
 struct Runtime {
     play: lyra_core::play::PlayTracker,
     queue: QueueFile,
     /// Set on error 9. Cleared by [`Scrobbler::finish_auth`]. Not persisted: a new process
     /// (possibly with a new key) may try once.
     session_invalid: bool,
+    /// Set on permanent API key / signature errors (10, 13, 26) to halt infinite retries.
+    permanent_error: Option<String>,
+    /// Cumulative scrobbles accepted by Last.fm in this session.
+    accepted_count: u64,
+    /// Cumulative scrobbles reported as ignored by Last.fm in this session.
+    ignored_count: u64,
     now_playing_key: Option<String>,
     now_playing_unix: u64,
 }
@@ -155,13 +169,14 @@ impl Scrobbler {
         session_key: Option<String>,
         opts: BuildOptions,
     ) -> Self {
-        let session = session_key.filter(|key| !key.is_empty());
+        let key = session_key.filter(|key| !key.is_empty());
+        let generation = u64::from(key.is_some());
         let queue = queue::load(&opts.queue_path);
         let client = Client::new(opts.api_base, cfg.api_key.clone(), cfg.api_secret.clone());
         Self {
             inner: Arc::new(Inner {
                 config: cfg,
-                session: Mutex::new(session),
+                session: Mutex::new(SessionState { key, generation }),
                 client,
                 queue_path: opts.queue_path,
                 clock: opts.clock,
@@ -169,6 +184,9 @@ impl Scrobbler {
                     play: Default::default(),
                     queue,
                     session_invalid: false,
+                    permanent_error: None,
+                    accepted_count: 0,
+                    ignored_count: 0,
                     now_playing_key: None,
                     now_playing_unix: 0,
                 }),
@@ -205,10 +223,13 @@ impl Scrobbler {
             return Err(ScrobbleError::Other("missing auth token".into()));
         }
         let (key, username) = self.inner.client.get_session_with_user(token)?;
-        *lock(&self.inner.session) = Some(key.clone());
         {
+            let mut session = lock(&self.inner.session);
+            session.key = Some(key.clone());
+            session.generation = session.generation.wrapping_add(1);
             let mut runtime = lock(&self.inner.runtime);
             runtime.session_invalid = false;
+            runtime.permanent_error = None;
             let backoff_dirty = runtime.queue.attempt != 0 || runtime.queue.next_attempt_unix != 0;
             runtime.queue.attempt = 0;
             runtime.queue.next_attempt_unix = 0;
@@ -229,19 +250,43 @@ impl Scrobbler {
         lock(&self.inner.runtime).session_invalid
     }
 
+    /// Permanent Last.fm API credential error (codes 10, 13, 26) that halted automatic retries.
+    pub fn permanent_error(&self) -> Option<String> {
+        lock(&self.inner.runtime).permanent_error.clone()
+    }
+
     /// Number of plays currently waiting in the offline scrobble queue.
     pub fn queued_count(&self) -> usize {
         lock(&self.inner.runtime).queue.scrobbles.len()
     }
 
-    /// Clears the in-memory session key and invalid-session hold. Any queued scrobbles stay on
-    /// disk so they can be submitted after signing in again.
+    /// Cumulative number of scrobbles accepted by Last.fm during this session.
+    pub fn accepted_count(&self) -> u64 {
+        lock(&self.inner.runtime).accepted_count
+    }
+
+    /// Cumulative number of scrobbles ignored by Last.fm during this session.
+    pub fn ignored_count(&self) -> u64 {
+        lock(&self.inner.runtime).ignored_count
+    }
+
+    /// Clears the in-memory session key, invalid-session hold, and queued offline scrobbles
+    /// (both in memory and on disk) so one user's queued plays are never submitted to a
+    /// different user who signs in next.
     pub fn sign_out(&self) {
-        *lock(&self.inner.session) = None;
+        let mut session = lock(&self.inner.session);
+        session.key = None;
+        session.generation = session.generation.wrapping_add(1);
         let mut runtime = lock(&self.inner.runtime);
         runtime.session_invalid = false;
+        runtime.permanent_error = None;
+        runtime.accepted_count = 0;
+        runtime.ignored_count = 0;
         runtime.now_playing_key = None;
         runtime.now_playing_unix = 0;
+        runtime.play = Default::default();
+        runtime.queue = QueueFile::default();
+        self.save_queue(&runtime.queue);
     }
 
     /// Returns the configured Last.fm API credentials (`Debug` redacts both fields).
@@ -327,8 +372,15 @@ impl Scrobbler {
 
     fn active_session(&self) -> Option<String> {
         lock(&self.inner.session)
+            .key
             .clone()
             .filter(|key| !key.is_empty())
+    }
+
+    fn active_session_with_gen(&self) -> Option<(String, u64)> {
+        let state = lock(&self.inner.session);
+        let key = state.key.clone().filter(|k| !k.is_empty())?;
+        Some((key, state.generation))
     }
 
     fn save_queue(&self, queue: &QueueFile) {
@@ -359,28 +411,32 @@ impl Scrobbler {
     }
 
     /// Like [`Self::flush`], bypassing any pending retry backoff window (for an explicit user
-    /// "Sync now" action). Still a no-op when signed out or while [`Self::session_invalid`] is set.
+    /// "Sync now" action). Still a no-op when signed out or while [`Self::session_invalid`] or a
+    /// permanent API key error is set.
     pub fn flush_now(&self) {
         let _guard = lock(&self.inner.flush_lock);
         {
             let mut runtime = lock(&self.inner.runtime);
-            if !runtime.session_invalid && runtime.queue.next_attempt_unix != 0 {
+            if !runtime.session_invalid
+                && runtime.permanent_error.is_none()
+                && runtime.queue.next_attempt_unix != 0
+            {
                 runtime.queue.next_attempt_unix = 0;
             }
         }
         while self.flush_batch() {}
     }
 
-    /// Returns whether another batch may be waiting after a successful submit.
+    /// Returns whether another batch may be waiting after a successful submit or permanent drop.
     fn flush_batch(&self) -> bool {
-        let Some(session) = self.active_session() else {
+        let Some((session, session_gen)) = self.active_session_with_gen() else {
             log::debug!("scrobble flush skipped: not signed in");
             return false;
         };
         let now = self.inner.clock.unix_secs();
         let (batch, expired) = {
             let mut runtime = lock(&self.inner.runtime);
-            if runtime.session_invalid {
+            if runtime.session_invalid || runtime.permanent_error.is_some() {
                 return false;
             }
             let expired = queue::drop_expired(&mut runtime.queue, now);
@@ -400,16 +456,40 @@ impl Scrobbler {
             (batch, expired)
         };
         match self.inner.client.scrobble(&session, &batch) {
-            Ok(()) => self.commit_batch(&batch),
+            Ok(report) => self.commit_batch(session_gen, &session, &batch, &report),
             Err(err) => {
                 log::warn!("scrobble submit failed: {err}");
-                self.note_failure(&err, expired);
-                false
+                self.note_failure(session_gen, &session, &batch, &err, expired)
             }
         }
     }
 
-    fn commit_batch(&self, batch: &[queue::QueuedScrobble]) -> bool {
+    fn commit_batch(
+        &self,
+        attempted_gen: u64,
+        attempted_session: &str,
+        batch: &[queue::QueuedScrobble],
+        report: &ScrobbleReport,
+    ) -> bool {
+        if report.ignored > 0 {
+            let detail = if report.ignored_reasons.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", report.ignored_reasons.join("; "))
+            };
+            log::warn!(
+                "last.fm ignored {} of {} scrobble(s) (accepted {}){detail}",
+                report.ignored,
+                batch.len(),
+                report.accepted
+            );
+        }
+        let session = lock(&self.inner.session);
+        if session.generation != attempted_gen || session.key.as_deref() != Some(attempted_session)
+        {
+            log::debug!("ignoring scrobble commit from superseded session");
+            return false;
+        }
         let mut runtime = lock(&self.inner.runtime);
         let keys: std::collections::HashSet<&str> =
             batch.iter().map(|item| item.key.as_str()).collect();
@@ -420,29 +500,74 @@ impl Scrobbler {
         runtime.queue.attempt = 0;
         runtime.queue.next_attempt_unix = 0;
         runtime.session_invalid = false;
+        runtime.accepted_count = runtime.accepted_count.saturating_add(report.accepted);
+        runtime.ignored_count = runtime.ignored_count.saturating_add(report.ignored);
         let more = !runtime.queue.scrobbles.is_empty();
         self.save_queue(&runtime.queue);
         more
     }
 
-    fn note_failure(&self, err: &ScrobbleError, expired: bool) {
+    fn note_failure(
+        &self,
+        attempted_gen: u64,
+        attempted_session: &str,
+        batch: &[queue::QueuedScrobble],
+        err: &ScrobbleError,
+        expired: bool,
+    ) -> bool {
+        let session = lock(&self.inner.session);
+        if session.generation != attempted_gen || session.key.as_deref() != Some(attempted_session)
+        {
+            log::debug!("ignoring scrobble failure from superseded session");
+            return false;
+        }
         let mut runtime = lock(&self.inner.runtime);
-        match err {
-            ScrobbleError::InvalidSession => {
+        match error::disposition(err) {
+            FailureDisposition::InvalidSession => {
                 // Hold in this process until re-auth. Do not persist the hold, so a restart
                 // with a replacement key can flush.
                 runtime.session_invalid = true;
                 if expired {
                     self.save_queue(&runtime.queue);
                 }
+                false
             }
-            other => {
+            FailureDisposition::DropBatch => {
+                log::warn!(
+                    "dropping {} scrobble(s) permanently rejected by Last.fm ({err})",
+                    batch.len()
+                );
+                let keys: std::collections::HashSet<&str> =
+                    batch.iter().map(|item| item.key.as_str()).collect();
+                runtime
+                    .queue
+                    .scrobbles
+                    .retain(|item| !keys.contains(item.key.as_str()));
+                runtime.queue.attempt = 0;
+                runtime.queue.next_attempt_unix = 0;
+                let more = !runtime.queue.scrobbles.is_empty();
+                self.save_queue(&runtime.queue);
+                more
+            }
+            FailureDisposition::PermanentKeyError => {
+                log::error!("last.fm API credential error, halting scrobble retries: {err}");
+                runtime.permanent_error = Some(err.to_string());
+                let dirty =
+                    expired || runtime.queue.attempt != 0 || runtime.queue.next_attempt_unix != 0;
+                runtime.queue.attempt = 0;
+                runtime.queue.next_attempt_unix = 0;
+                if dirty {
+                    self.save_queue(&runtime.queue);
+                }
+                false
+            }
+            FailureDisposition::Retry { rate_limited } => {
                 let now = self.inner.clock.unix_secs();
-                let wait =
-                    queue::backoff_secs(runtime.queue.attempt, error::is_rate_limited(other));
+                let wait = queue::backoff_secs(runtime.queue.attempt, rate_limited);
                 runtime.queue.attempt = runtime.queue.attempt.saturating_add(1);
                 runtime.queue.next_attempt_unix = now.saturating_add(wait);
                 self.save_queue(&runtime.queue);
+                false
             }
         }
     }
@@ -451,6 +576,7 @@ impl Scrobbler {
 impl std::fmt::Debug for Scrobbler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let signed_in = lock(&self.inner.session)
+            .key
             .as_ref()
             .is_some_and(|key| !key.is_empty());
         let queued = lock(&self.inner.runtime).queue.scrobbles.len();

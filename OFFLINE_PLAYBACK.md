@@ -23,10 +23,11 @@ This document records the verified technical behavior and DRM boundaries of Lyra
      - Background catalog enrichment, lyrics fetches, listening-history/Last.fm now-playing calls, autoplay recommendation fetches, and startup token/catalog refreshes are skipped.
      - `lyra-fairplay` starts with `DrmConfig.offline_only = 1`, skips network lease/token renewal at startup, preserves `mpl_db/kvs.sqlitedb`, and fails fast on missing keys instead of running multi-second network retry loops.
 
-4. **FairPlay-Protected Catalog Downloads While a Cached Lease Is Active**
+4. **FairPlay-Protected Catalog Downloads While a Cached Lease Is Active (Short-Term, ~4 Hours)**
    - Pinned Apple Music catalog tracks store the encrypted fMP4 container (`media.mp4`) and sanitized HLS receipt (`song.json`) with SHA-256 integrity verification on write and read. Lyra never stores decrypted samples or forged key material.
-   - When downloading or playing a catalog download online, Lyra warms its `skd://` keys through `FairPlay::warm_key_sync` so Apple's library caches the key entry in `mpl_db/kvs.sqlitedb`, and records the timestamp in `leases.json`.
-   - On restart in Offline Mode (or while any cached lease in `leases.json` is still within `OFFLINE_LEASE_TTL_SECS`), `lyra-fairplay` preserves `mpl_db/kvs.sqlitedb` (`session::preserve_key_store`) instead of deleting it before `drm_init`, allowing cached keys to decrypt pinned catalog tracks without network traffic until Apple's lease expires.
+   - When downloading or playing a catalog download online, Lyra warms its `skd://` keys through `FairPlay::warm_key_sync` so Apple's library caches the key entry in `mpl_db/kvs.sqlitedb`, and records the local warming timestamp in `leases.json`.
+   - On restart in Offline Mode (or while any cached lease in `leases.json` is still within `OFFLINE_LEASE_TTL_SECS = 4 hours`), `lyra-fairplay` preserves `mpl_db/kvs.sqlitedb` (`session::preserve_key_store`) instead of deleting it before `drm_init`, allowing cached keys to decrypt pinned catalog tracks without network traffic until Apple's lease expires.
+   - **Important limitation:** Unlike uploaded unencrypted library tracks (`i.*`), which play offline indefinitely, FairPlay-protected catalog tracks are **not** backed by multi-day/perpetual offline licenses. The 4-hour `OFFLINE_LEASE_TTL_SECS` window is a conservative local heuristic estimating Apple's short-lived streaming key lease, not a server-guaranteed offline expiration.
 
 ## Verified Apple Android FairPlay `.so` Boundaries
 
@@ -37,11 +38,11 @@ Lyra drives Apple's Android FairPlay libraries (`libstoreservicescore.so`, `liba
   - `SVFootHillSessionCtrl::decryptContext` + `SVFootHillPContext::kdContext()` produce the handle passed to `NfcRKVnxuKZy04KWbdFu71Ou` for CBCS sample decryption.
   - `SVPlaybackLeaseManager` (`requestLease`, `refreshLeaseAutomatically`, `requestAsset`) and `storeservicescore::PurchaseRequest` (`subDownload` bag key when `FairPlay::getSubscriptionStatus` reports state `2` or `3`) handle playback leases and download-eligible HLS manifests.
 - **Short-Lived Key TTL (Hours, Not Perpetual Offline Licenses)**:
-  - The `"simplified"` FPS key exchange used by `SVFootHillSessionCtrl::getPersistentKey` returns time-limited streaming leases that expire within hours. Previously, Lyra unconditionally deleted `mpl_db/kvs.sqlitedb` on every launch because expired cached keys can fail or produce invalid decryption output.
-  - Lyra now tracks cached key freshness conservatively (`OFFLINE_LEASE_TTL_SECS = 4 hours`) in `leases.json`:
-    - Tracks within the cached window show **`Available offline`** (with estimated remaining window).
-    - Tracks without a cached lease or past the window show **`Needs network to refresh key`**.
-    - If a preserved `kvs.sqlitedb` entry fails decryption while back online, `lyra-fairplay` automatically evicts the stale key store (`clear_stale_key_store`), resets FootHill contexts, and re-authorizes seamlessly via Apple's servers.
-    - If a catalog track's key is missing or expired while offline, playback stops cleanly and prompts the user to briefly reconnect (disable Offline Mode while online) to refresh the FairPlay key.
+  - The `"simplified"` FPS key exchange used by `SVFootHillSessionCtrl::getPersistentKey` returns time-limited streaming leases controlled by Apple's servers (typically valid for a few hours, not 30-day perpetual offline licenses). Previously, Lyra unconditionally deleted `mpl_db/kvs.sqlitedb` on every launch because expired cached keys can fail decryption.
+  - Lyra tracks cached key freshness conservatively using a local **4-hour client-side TTL estimate** (`OFFLINE_LEASE_TTL_SECS = 14_400` seconds) stored in `leases.json`. Because Apple's library does not expose an exact expiry timestamp, actual server-enforced expiry can occur earlier or later depending on Apple's FairPlay policy, device state, or clock skew:
+    - Tracks within the 4-hour estimated window show **`Available offline`** (with estimated remaining window).
+    - Tracks without a cached lease or past the 4-hour window show **`Needs network to refresh key`**.
+    - `client.rs::decrypt` checks the non-zero return status from `NfcRKVnxuKZy04KWbdFu71Ou` (`apple.decrypt_sample`) and propagates decryption failures cleanly through `hybris_backend_decrypt` instead of passing through undecrypted bytes. When a preserved `kvs.sqlitedb` entry fails decryption while back online, `lyra-fairplay` safely evicts the stale key store (`clear_stale_key_store` — clearing in-memory key caches, deleting the stale `kvs.sqlitedb`, and resetting FootHill contexts via `SVFootHillSessionCtrl::resetAllContexts()`), and returns `lyra_stream::Error::StaleKey` so `AudioStream` re-opens and re-authorizes cleanly via Apple's servers.
+    - While **Offline Mode** is active, a failed decryption does **not** evict `kvs.sqlitedb` (preserving any other cached track keys that are still valid); instead, playback stops cleanly and prompts the user to briefly reconnect online (disable Offline Mode) to refresh the FairPlay key.
 - **No DRM Bypass**:
   - Lyra never extracts raw content keys from `libCoreFP.so`, never forges CKC responses, and never writes unencrypted Apple Music catalog audio to disk. Every FairPlay-encrypted track continues to be decrypted exclusively inside Apple's unmodified libraries under an active Apple Music account.

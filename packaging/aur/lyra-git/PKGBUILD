@@ -13,6 +13,9 @@ depends=(
     'glibc'
     'gcc-libs'
     'vulkan-icd-loader'
+    'libxkbcommon'
+    'fontconfig'
+    'libx11'
     'hicolor-icon-theme'
 )
 optdepends=(

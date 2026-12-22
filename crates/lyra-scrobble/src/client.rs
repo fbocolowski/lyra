@@ -32,12 +32,21 @@ pub(crate) struct NowPlaying {
     pub track_number: Option<u32>,
 }
 
+/// Summary parsed from a `track.scrobble` JSON response (`@attr` + `ignoredMessage`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScrobbleReport {
+    pub accepted: u64,
+    pub ignored: u64,
+    pub ignored_reasons: Vec<String>,
+}
+
 type Param<'a> = (Cow<'a, str>, Cow<'a, str>);
 
 impl Client {
     pub(crate) fn new(api_base: String, api_key: String, api_secret: String) -> Self {
+        let https_only = requires_https(&api_base);
         Self {
-            agent: agent(),
+            agent: agent(https_only),
             api_base,
             api_key,
             api_secret,
@@ -103,7 +112,7 @@ impl Client {
         &self,
         session_key: &str,
         batch: &[QueuedScrobble],
-    ) -> Result<(), ScrobbleError> {
+    ) -> Result<ScrobbleReport, ScrobbleError> {
         let mut params: Vec<Param<'_>> = Vec::with_capacity(batch.len() * 6 + 5);
         params.push((Cow::Borrowed("sk"), Cow::Borrowed(session_key)));
         for (i, item) in batch.iter().enumerate() {
@@ -138,7 +147,8 @@ impl Client {
                 ));
             }
         }
-        self.post("track.scrobble", params).map(|_| ())
+        let value = self.post("track.scrobble", params)?;
+        Ok(parse_scrobble_report(&value))
     }
 
     fn post<'a>(
@@ -207,8 +217,74 @@ fn env_proxy() -> Option<ureq::Proxy> {
     }
 }
 
-fn agent() -> ureq::Agent {
+fn parse_json_u64(val: Option<&Value>) -> u64 {
+    let Some(val) = val else {
+        return 0;
+    };
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse().ok()))
+        .unwrap_or(0)
+}
+
+fn collect_ignored_reason(item: &Value, reasons: &mut Vec<String>) {
+    let Some(msg) = item.get("ignoredMessage") else {
+        return;
+    };
+    let code = parse_json_u64(msg.get("code"));
+    if code == 0 {
+        return;
+    }
+    let text = msg
+        .get("#text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if text.is_empty() {
+        reasons.push(format!("code {code}"));
+    } else {
+        reasons.push(format!("code {code}: {text}"));
+    }
+}
+
+fn parse_scrobble_report(value: &Value) -> ScrobbleReport {
+    let accepted = parse_json_u64(value.pointer("/scrobbles/@attr/accepted"));
+    let attr_ignored = parse_json_u64(value.pointer("/scrobbles/@attr/ignored"));
+    let mut ignored_reasons = Vec::new();
+    match value.pointer("/scrobbles/scrobble") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                collect_ignored_reason(item, &mut ignored_reasons);
+            }
+        }
+        Some(obj @ Value::Object(_)) => {
+            collect_ignored_reason(obj, &mut ignored_reasons);
+        }
+        _ => {}
+    }
+    let ignored = attr_ignored.max(ignored_reasons.len() as u64);
+    ScrobbleReport {
+        accepted,
+        ignored,
+        ignored_reasons,
+    }
+}
+
+fn requires_https(api_base: &str) -> bool {
+    #[cfg(test)]
+    {
+        !api_base.starts_with("http://127.0.0.1:")
+    }
+    #[cfg(not(test))]
+    {
+        let _ = api_base;
+        true
+    }
+}
+
+fn agent(https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .https_only(https_only)
+        .max_redirects(0)
         .proxy(env_proxy())
         .timeout_resolve(Some(Duration::from_secs(4)))
         .timeout_connect(Some(Duration::from_secs(4)))
@@ -218,6 +294,11 @@ fn agent() -> ureq::Agent {
         .http_status_as_error(false)
         .build()
         .into()
+}
+
+#[cfg(test)]
+pub(crate) fn agent_https_only() -> ureq::Agent {
+    agent(true)
 }
 
 fn map_ureq(err: ureq::Error) -> ScrobbleError {

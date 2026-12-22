@@ -4,8 +4,9 @@
 pkgname=lyra-bin
 pkgver=0.5.0
 pkgrel=1
-pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback and CLI'
-arch=('x86_64' 'aarch64')
+pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback'
+# Add 'aarch64' once GitHub Releases publish prebuilt ARM64 tarballs.
+arch=('x86_64')
 url='https://github.com/vekhyat/lyra'
 license=('MIT')
 depends=(
@@ -13,23 +14,28 @@ depends=(
     'glibc'
     'gcc-libs'
     'vulkan-icd-loader'
+    'libxkbcommon'
+    'fontconfig'
+    'libx11'
     'hicolor-icon-theme'
 )
 optdepends=(
     'libsecret: system keyring storage for Apple Music & Last.fm credentials'
     'xdg-desktop-portal: Wayland file pickers and link opening'
 )
-provides=('lyra' 'lyra-cli')
+# TODO(release): Add 'lyra-cli' to provides=() once the next release tarball ships lyra-cli
+# (v0.5.0 prebuilt tarballs do not bundle lyra-cli).
+provides=('lyra')
 conflicts=('lyra' 'lyra-git')
 options=('!strip' '!debug')
 install="${pkgname}.install"
 
-# NOTE: Update sha256sums_x86_64 / sha256sums_aarch64 from the GitHub Release
-# SHA256SUMS file once the v0.5.0 release tarballs are published.
+# TODO(release): Before publishing to the AUR, bump pkgver to the target release tag,
+# replace 'SKIP' below with the exact SHA-256 from that release's SHA256SUMS asset,
+# add 'lyra-cli' to provides=() once bundled, and regenerate .SRCINFO
+# (`makepkg --printsrcinfo > .SRCINFO`).
 source_x86_64=("Lyra-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/Lyra-${pkgver}-x86_64.tar.gz")
-source_aarch64=("Lyra-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/Lyra-${pkgver}-aarch64.tar.gz")
 sha256sums_x86_64=('SKIP')
-sha256sums_aarch64=('SKIP')
 
 package() {
     local src="$srcdir/lyra"

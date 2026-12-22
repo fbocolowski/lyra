@@ -1,20 +1,22 @@
 # Arch Linux & CachyOS AUR Packaging
 
 This directory contains ready-to-publish Arch User Repository (AUR) packaging files for
-Lyra on Arch Linux, CachyOS, EndeavourOS, and other Arch-based distributions on both
-`x86_64` and `aarch64`.
+Lyra on Arch Linux, CachyOS, EndeavourOS, and other Arch-based distributions (`x86_64`
+prebuilt releases via `lyra-bin`, and `x86_64` / experimental `aarch64` source builds via
+`lyra-git`).
 
 ## Package names
 
 | Directory | AUR package | Installs from |
 | --- | --- | --- |
-| [`lyra-bin/`](lyra-bin/) | `lyra-bin` | Prebuilt GitHub Release tarball (`Lyra-<version>-<arch>.tar.gz`) |
-| [`lyra-git/`](lyra-git/) | `lyra-git` | Builds latest `main` directly from source via `scripts/build-lyra.sh` |
+| [`lyra-bin/`](lyra-bin/) | `lyra-bin` | Prebuilt GitHub Release tarball (`Lyra-<version>-x86_64.tar.gz`, `x86_64` only until ARM64 release assets are published) |
+| [`lyra-git/`](lyra-git/) | `lyra-git` | Builds latest `main` directly from source via `scripts/build-lyra.sh` (`x86_64` and experimental `aarch64`) |
 
 > **Why `lyra-bin` and `lyra-git` (and not `lyra-music-bin`)?**
 > An unrelated project already uses the name `lyra-music-bin` on the AUR. Naming these
-> packages `lyra-bin` and `lyra-git` (both providing `lyra` and `lyra-cli`) avoids any
-> naming collision with unrelated AUR packages.
+> packages `lyra-bin` and `lyra-git` avoids any naming collision with unrelated AUR
+> packages. (`lyra-git` provides both `lyra` and `lyra-cli`; `lyra-bin` will also provide
+> `lyra-cli` starting with the first release tarball that bundles it.)
 
 ## Building and installing locally with `makepkg`
 
@@ -25,10 +27,10 @@ cd packaging/aur/lyra-bin
 makepkg -si
 ```
 
-> **Maintainer note:** Before publishing a new release to the AUR, replace the `'SKIP'`
-> entries in `sha256sums_x86_64` and `sha256sums_aarch64` with the hashes from the
-> release's `SHA256SUMS` asset and regenerate `.SRCINFO` with
-> `makepkg --printsrcinfo > .SRCINFO`.
+> **Maintainer note:** Before publishing a new release to the AUR, bump `pkgver`, replace
+> `'SKIP'` in `sha256sums_x86_64` with the hash from the release's `SHA256SUMS` asset,
+> add `'lyra-cli'` to `provides=()` once the release tarball bundles `lyra-cli`, and
+> regenerate `.SRCINFO` with `makepkg --printsrcinfo > .SRCINFO`.
 
 ### From source (`lyra-git`)
 
@@ -43,7 +45,8 @@ makepkg -si
 
 ## Runtime dependencies
 
-- **Required:** `pipewire`, `glibc`, `gcc-libs`, `vulkan-icd-loader`, `hicolor-icon-theme`
+- **Required:** `pipewire`, `glibc`, `gcc-libs`, `vulkan-icd-loader`, `libxkbcommon`,
+  `fontconfig`, `libx11`, `hicolor-icon-theme`
   - PipeWire is required for direct ALAC/AAC and Dolby Atmos audio output (Arch and
     CachyOS ship PipeWire by default).
   - Vulkan is used by Lyra's GPU-accelerated UI (`vulkan-icd-loader` plus your GPU's

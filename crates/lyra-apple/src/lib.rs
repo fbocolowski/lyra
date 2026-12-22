@@ -1539,7 +1539,7 @@ impl Catalog for AppleMusic {
                 Ok(None) => break,
                 Err(err) => {
                     log::warn!("pagination stopped early for {path}: {err}");
-                    break;
+                    return Err(err);
                 }
             };
             let extra = missing_page_query(&url, &pairs);
@@ -1550,12 +1550,9 @@ impl Catalog for AppleMusic {
                         push_resource(item, &mut out, &mut seen);
                     }
                 }
-                Err(lyra_core::Error::SessionExpired) => {
-                    return Err(lyra_core::Error::SessionExpired);
-                }
                 Err(err) => {
                     log::warn!("pagination stopped early for {path}: {err}");
-                    break;
+                    return Err(err);
                 }
             }
         }
@@ -4080,5 +4077,75 @@ mod network_and_cache_tests {
             Err(lyra_core::Error::SessionExpired)
         ));
         assert!(client.credentials().media_user_token.is_empty());
+    }
+
+    #[test]
+    fn artist_top_songs_does_not_cache_partial_results_when_subsequent_page_fails() {
+        let sf_json = fixture("storefront.json");
+        let make_song = |id: &str, title: &str| {
+            serde_json::json!({
+                "id": id,
+                "type": "songs",
+                "attributes": {
+                    "name": title,
+                    "artistName": "Daft Punk",
+                    "albumName": "Discovery",
+                    "durationInMillis": 210_000,
+                    "playParams": { "id": id, "kind": "song" }
+                }
+            })
+        };
+        let page1 = serde_json::json!({
+            "data": (0..30)
+                .map(|i| make_song(&format!("p{i}"), &format!("Song {i}")))
+                .collect::<Vec<_>>(),
+            "next": "/v1/catalog/us/artists/partial-artist/view/top-songs?offset=30"
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": (30..50)
+                .map(|i| make_song(&format!("p{i}"), &format!("Song {i}")))
+                .collect::<Vec<_>>()
+        })
+        .to_string();
+
+        let fail_page2 = Arc::new(AtomicBool::new(true));
+        let fail_page2_bg = Arc::clone(&fail_page2);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.starts_with("/v1/catalog/us/artists/partial-artist/view/top-songs") {
+                if path.contains("offset=30") {
+                    if fail_page2_bg.swap(false, Ordering::SeqCst) {
+                        Some((500, "{}".into()))
+                    } else {
+                        Some((200, page2.clone()))
+                    }
+                } else {
+                    Some((200, page1.clone()))
+                }
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        forbid_retries_on_this_thread();
+
+        // Page 2 fails -> error is returned and partial page-1 tracks are NOT cached.
+        assert!(client.artist_top_songs("partial-artist").is_err());
+
+        // Subsequent call re-fetches both pages and returns all 50 tracks.
+        let tracks = client.artist_top_songs("partial-artist").unwrap();
+        assert_eq!(tracks.len(), 50);
+        assert_eq!(tracks[0].id, "p0");
+        assert_eq!(tracks[49].id, "p49");
+
+        // Now that all pages succeeded, the complete list is cached.
+        server.clear_requests();
+        let cached = client.artist_top_songs("partial-artist").unwrap();
+        assert_eq!(cached.len(), 50);
+        assert_eq!(server.total_requests(), 0);
     }
 }

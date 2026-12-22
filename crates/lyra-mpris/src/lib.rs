@@ -157,8 +157,38 @@ pub enum Command {
     SetVolume(f64),
     /// Start playback of a track by catalog/library ID (`org.lyra.Control.PlayTrack`).
     PlayTrack(String),
+    /// Start playback of a list of tracks by catalog/library IDs beginning at `start`
+    /// (`org.lyra.Control.PlayTracks`), preserving full queue context.
+    PlayTracks {
+        track_ids: Vec<String>,
+        start: usize,
+    },
     Raise,
     Quit,
+}
+
+/// Validates and trims `org.lyra.Control.PlayTracks` arguments.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn validate_play_tracks(
+    track_ids: &[String],
+    start: u32,
+) -> Result<(Vec<String>, usize), &'static str> {
+    if track_ids.is_empty() {
+        return Err("track_ids must not be empty");
+    }
+    let mut cleaned = Vec::with_capacity(track_ids.len());
+    for raw in track_ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            return Err("track_ids must not contain empty entries");
+        }
+        cleaned.push(id.to_string());
+    }
+    let start_idx = usize::try_from(start).map_err(|_| "start index out of range")?;
+    if start_idx >= cleaned.len() {
+        return Err("start index out of range");
+    }
+    Ok((cleaned, start_idx))
 }
 
 /// Error returned when the MPRIS2 service cannot be registered on the session bus.
@@ -849,5 +879,30 @@ mod tests {
             d3.metadata.as_ref().and_then(|m| m.art_url.as_deref()),
             Some("https://example.com/art2/512x512bb.jpg")
         );
+    }
+
+    #[test]
+    fn validate_play_tracks_accepts_valid_lists_and_rejects_invalid_args() {
+        let raw = vec![" 1440935467 ".to_string(), "987654321".to_string()];
+        let (ids, start) = crate::validate_play_tracks(&raw, 1).expect("valid play_tracks");
+        assert_eq!(ids, vec!["1440935467", "987654321"]);
+        assert_eq!(start, 1);
+
+        let cmd = Command::PlayTracks {
+            track_ids: ids.clone(),
+            start,
+        };
+        assert_eq!(
+            cmd,
+            Command::PlayTracks {
+                track_ids: vec!["1440935467".into(), "987654321".into()],
+                start: 1,
+            }
+        );
+
+        assert!(crate::validate_play_tracks(&[], 0).is_err());
+        assert!(crate::validate_play_tracks(&["123".into(), "   ".into()], 0).is_err());
+        assert!(crate::validate_play_tracks(&["123".into()], 1).is_err());
+        assert!(crate::validate_play_tracks(&["123".into(), "456".into()], 2).is_err());
     }
 }

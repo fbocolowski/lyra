@@ -4,9 +4,27 @@
 //! interface on `org.mpris.MediaPlayer2.lyra` (`/org/mpris/MediaPlayer2`). Falls back cleanly
 //! to standard MPRIS2 properties if `org.lyra.Control` is not exposed.
 
-use crate::cli::Command;
-use crate::format::{format_queue_human, format_status_human};
+use lyra_core::Catalog;
 use lyra_mpris::{ControlStatus, QueueEntry};
+
+use crate::cli::{Command, SeekTarget, VolumeTarget};
+use crate::format::{format_queue_human, format_status_human};
+use crate::standalone::resolve_play_target;
+
+/// Transport & queue interface implemented by [`RemoteClient`] (abstracted for unit testing).
+pub trait RemoteControl {
+    fn play(&self) -> Result<(), String>;
+    fn play_tracks(&self, track_ids: &[String], start: usize) -> Result<(), String>;
+    fn pause(&self) -> Result<(), String>;
+    fn toggle(&self) -> Result<(), String>;
+    fn next(&self) -> Result<(), String>;
+    fn prev(&self) -> Result<(), String>;
+    fn stop(&self) -> Result<(), String>;
+    fn seek(&self, target: SeekTarget) -> Result<(), String>;
+    fn set_volume(&self, target: VolumeTarget) -> Result<u8, String>;
+    fn status(&self) -> Result<ControlStatus, String>;
+    fn queue(&self) -> Result<Vec<QueueEntry>, String>;
+}
 
 #[cfg(target_os = "linux")]
 mod platform {
@@ -41,6 +59,14 @@ mod platform {
         .map_err(|e| format!("failed to contact session D-Bus: {e}"))?;
         dbus.call("NameHasOwner", &(name,))
             .map_err(|e| format!("D-Bus NameHasOwner failed: {e}"))
+    }
+
+    fn is_unknown_method(err: &zbus::Error) -> bool {
+        matches!(
+            err,
+            zbus::Error::MethodError(name, _, _)
+                if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+        )
     }
 
     #[derive(Clone)]
@@ -97,6 +123,32 @@ mod platform {
             self.control_proxy()?
                 .call::<_, _, ()>("PlayTrack", &(track_id,))
                 .map_err(|e| format!("{CONTROL_INTERFACE}.PlayTrack failed: {e}"))
+        }
+
+        pub fn play_tracks(&self, track_ids: &[String], start: usize) -> Result<(), String> {
+            if track_ids.is_empty() {
+                return Err("no playable tracks to queue".to_string());
+            }
+            if start >= track_ids.len() {
+                return Err("selected track index out of range".to_string());
+            }
+            let start_u32 = u32::try_from(start)
+                .map_err(|_| "selected track index exceeds D-Bus u32 limit".to_string())?;
+            match self
+                .control_proxy()?
+                .call::<_, _, ()>("PlayTracks", &(track_ids, start_u32))
+            {
+                Ok(()) => Ok(()),
+                Err(err) if is_unknown_method(&err) && track_ids.len() == 1 => {
+                    // Fallback to legacy PlayTrack only for single-track calls on older daemons.
+                    self.play_track(&track_ids[0])
+                }
+                Err(err) if is_unknown_method(&err) => Err(format!(
+                    "running Lyra GUI does not support {CONTROL_INTERFACE}.PlayTracks \
+                     (update/restart Lyra to play multi-track queues remotely)"
+                )),
+                Err(err) => Err(format!("{CONTROL_INTERFACE}.PlayTracks failed: {err}")),
+            }
         }
 
         pub fn pause(&self) -> Result<(), String> {
@@ -317,6 +369,9 @@ mod platform {
         pub fn play_track(&self, _track_id: &str) -> Result<(), String> {
             Err("D-Bus remote control is only available on Linux".to_string())
         }
+        pub fn play_tracks(&self, _track_ids: &[String], _start: usize) -> Result<(), String> {
+            Err("D-Bus remote control is only available on Linux".to_string())
+        }
         pub fn pause(&self) -> Result<(), String> {
             Err("D-Bus remote control is only available on Linux".to_string())
         }
@@ -352,9 +407,61 @@ mod platform {
 
 pub use platform::{RemoteClient, is_gui_running};
 
+impl RemoteControl for RemoteClient {
+    fn play(&self) -> Result<(), String> {
+        RemoteClient::play(self)
+    }
+    fn play_tracks(&self, track_ids: &[String], start: usize) -> Result<(), String> {
+        RemoteClient::play_tracks(self, track_ids, start)
+    }
+    fn pause(&self) -> Result<(), String> {
+        RemoteClient::pause(self)
+    }
+    fn toggle(&self) -> Result<(), String> {
+        RemoteClient::toggle(self)
+    }
+    fn next(&self) -> Result<(), String> {
+        RemoteClient::next(self)
+    }
+    fn prev(&self) -> Result<(), String> {
+        RemoteClient::prev(self)
+    }
+    fn stop(&self) -> Result<(), String> {
+        RemoteClient::stop(self)
+    }
+    fn seek(&self, target: SeekTarget) -> Result<(), String> {
+        RemoteClient::seek(self, target)
+    }
+    fn set_volume(&self, target: VolumeTarget) -> Result<u8, String> {
+        RemoteClient::set_volume(self, target)
+    }
+    fn status(&self) -> Result<ControlStatus, String> {
+        RemoteClient::status(self)
+    }
+    fn queue(&self) -> Result<Vec<QueueEntry>, String> {
+        RemoteClient::queue(self)
+    }
+}
+
+/// Resolves a track, album, or playlist ID against `catalog` and dispatches the full playable
+/// track list to the running GUI via `org.lyra.Control.PlayTracks`.
+pub fn play_remote_target(
+    client: &dyn RemoteControl,
+    catalog: &dyn Catalog,
+    target: &str,
+) -> Result<(), String> {
+    let (_label, tracks) = resolve_play_target(catalog, target)?;
+    let ids: Vec<String> = tracks.into_iter().map(|t| t.id).collect();
+    if ids.is_empty() {
+        return Err(format!("no playable tracks found for `{target}`"));
+    }
+    client.play_tracks(&ids, 0)
+}
+
 /// Executes a remote control CLI command and returns formatted output.
 pub fn run_remote_command(
-    client: &RemoteClient,
+    client: &dyn RemoteControl,
+    catalog: Option<&dyn Catalog>,
     command: &Command,
     json: bool,
 ) -> Result<String, String> {
@@ -364,7 +471,10 @@ pub fn run_remote_command(
             Ok(String::new())
         }
         Command::Play { target: Some(id) } => {
-            client.play_track(id)?;
+            let cat = catalog.ok_or_else(|| {
+                "catalog access is required to resolve track, album, or playlist IDs".to_string()
+            })?;
+            play_remote_target(client, cat, id)?;
             Ok(String::new())
         }
         Command::Pause => {
@@ -420,5 +530,116 @@ pub fn run_remote_command(
         _ => Err(
             "this command requires catalog access and cannot be forced with `--remote`".to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingRemote {
+        played: Mutex<Vec<(Vec<String>, usize)>>,
+    }
+
+    impl RemoteControl for RecordingRemote {
+        fn play(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn play_tracks(&self, track_ids: &[String], start: usize) -> Result<(), String> {
+            self.played
+                .lock()
+                .unwrap()
+                .push((track_ids.to_vec(), start));
+            Ok(())
+        }
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn toggle(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn next(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn prev(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn seek(&self, _target: SeekTarget) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_volume(&self, _target: VolumeTarget) -> Result<u8, String> {
+            Ok(50)
+        }
+        fn status(&self) -> Result<ControlStatus, String> {
+            Ok(ControlStatus::default())
+        }
+        fn queue(&self) -> Result<Vec<QueueEntry>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn remote_play_resolves_tracks_albums_playlists_and_errors_on_unknown() {
+        let catalog = lyra_core::mock::MockCatalog::default();
+        let remote = RecordingRemote::default();
+
+        // Single track ID -> PlayTracks([id], 0)
+        run_remote_command(
+            &remote,
+            Some(&catalog),
+            &Command::Play {
+                target: Some("170000000000".into()),
+            },
+            false,
+        )
+        .unwrap();
+
+        // Album ID -> PlayTracks([all 8 playable album tracks], 0)
+        run_remote_command(
+            &remote,
+            Some(&catalog),
+            &Command::Play {
+                target: Some("album-0".into()),
+            },
+            false,
+        )
+        .unwrap();
+
+        // Playlist ID -> PlayTracks([all playable playlist tracks], 0)
+        run_remote_command(
+            &remote,
+            Some(&catalog),
+            &Command::Play {
+                target: Some("pl-0".into()),
+            },
+            false,
+        )
+        .unwrap();
+
+        // Unresolvable ID -> clear error, no remote D-Bus call made
+        let err = run_remote_command(
+            &remote,
+            Some(&catalog),
+            &Command::Play {
+                target: Some("does-not-exist".into()),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("could not find"), "unexpected err: {err}");
+
+        let calls = remote.played.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], (vec!["170000000000".to_string()], 0));
+        assert_eq!(calls[1].0.len(), 8);
+        assert_eq!(calls[1].1, 0);
+        assert!(calls[2].0.len() > 1);
+        assert_eq!(calls[2].1, 0);
     }
 }

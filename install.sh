@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — one-line installer and uninstaller for Lyra on Linux (x86_64 and aarch64).
+# install.sh — one-line installer and uninstaller for Lyra on Linux (x86_64).
 #
 # Install latest release into ~/.local (adds Lyra to your application menu):
 #   curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
@@ -23,7 +23,18 @@ die() {
 }
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    cat <<'EOF'
+install.sh — one-line installer and uninstaller for Lyra on Linux (x86_64).
+
+Install latest release into ~/.local (adds Lyra to your application menu):
+  curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
+
+Options:
+  --prefix DIR     Install prefix (default: ~/.local)
+  --version TAG    Install a specific release tag (e.g. v0.1.0)
+  --uninstall      Uninstall Lyra (keeps ~/.config/lyra untouched)
+  -h, --help       Show this help
+EOF
 }
 
 expand_tilde() {
@@ -109,8 +120,11 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 [ "$OS" = "Linux" ] || die "Lyra only supports Linux (detected: $OS)."
 case "$ARCH" in
-    x86_64|aarch64) ;;
-    *) die "Lyra prebuilt packages currently support x86_64 and aarch64 (detected: $ARCH)." ;;
+    x86_64) ;;
+    aarch64|arm64)
+        die "Prebuilt Linux ARM64 (aarch64) releases are not published yet. Experimental ARM64 support is currently build-from-source only — see https://github.com/${REPO}/blob/main/android/aarch64/README.md"
+        ;;
+    *) die "Lyra prebuilt packages currently support x86_64 Linux only (detected: $ARCH)." ;;
 esac
 
 for cmd in curl tar sha256sum awk mktemp; do
@@ -145,7 +159,9 @@ BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 WORK="$(mktemp -d)"
 chmod 700 "$WORK"
-trap 'rm -rf -- "${WORK:-}"' EXIT INT TERM
+trap 'rm -rf -- "${WORK:-}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Downloading Lyra ${VERSION}..."
 curl --proto '=https' --tlsv1.2 -fSL --progress-bar \

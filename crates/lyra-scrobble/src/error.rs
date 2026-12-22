@@ -81,6 +81,27 @@ fn status_only(status: u16) -> ScrobbleError {
     }
 }
 
-pub(crate) fn is_rate_limited(err: &ScrobbleError) -> bool {
-    matches!(err, ScrobbleError::RateLimited)
+pub(crate) enum FailureDisposition {
+    /// Last.fm error 9 — hold retries for this session until re-auth.
+    InvalidSession,
+    /// Last.fm error 6 — permanent bad parameters for this payload; drop batch so queue isn't blocked.
+    DropBatch,
+    /// Last.fm errors 10, 13, 26 — permanent API key/signature problem; halt retries and surface error.
+    PermanentKeyError,
+    /// Transient network/service/rate-limit error — keep batch and retry with exponential backoff.
+    Retry { rate_limited: bool },
+}
+
+pub(crate) fn disposition(err: &ScrobbleError) -> FailureDisposition {
+    match err {
+        ScrobbleError::InvalidSession => FailureDisposition::InvalidSession,
+        ScrobbleError::RateLimited => FailureDisposition::Retry { rate_limited: true },
+        ScrobbleError::Api { code: 6, .. } => FailureDisposition::DropBatch,
+        ScrobbleError::Api {
+            code: 10 | 13 | 26, ..
+        } => FailureDisposition::PermanentKeyError,
+        _ => FailureDisposition::Retry {
+            rate_limited: false,
+        },
+    }
 }

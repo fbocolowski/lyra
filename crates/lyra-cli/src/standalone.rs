@@ -24,9 +24,9 @@ use crate::format::{
     format_album_detail_human, format_albums_human, format_artist_detail_human,
     format_artists_human, format_duration_ms, format_lyrics_human, format_playlist_detail_human,
     format_playlists_human, format_progress_bar, format_search_human, format_tracks_human,
-    state_icon, truncate_text,
+    sanitize_terminal, state_icon, truncate_text,
 };
-use crate::term::{Key, KeyReader, TerminalGuard, terminal_size};
+use crate::term::{Key, KeyReader, TerminalGuard, terminal_size, termination_signal};
 
 const MAX_LIBRARY_SONG_PAGES: usize = 20;
 
@@ -267,10 +267,10 @@ impl Standalone {
                 } else {
                     format!(
                         "▶ Playing {} — {} ({}) [{}]\n",
-                        tracks[0].title,
-                        tracks[0].artist,
-                        first_quality.label(),
-                        tracks[0].id
+                        sanitize_terminal(&tracks[0].title),
+                        sanitize_terminal(&tracks[0].artist),
+                        sanitize_terminal(&first_quality.label()),
+                        sanitize_terminal(&tracks[0].id)
                     )
                 };
                 let _ = pb.stop();
@@ -459,9 +459,9 @@ fn play_non_tty_loop(
             "▶ [{}/{}] {} — {} ({})",
             idx + 1,
             tracks.len(),
-            track.title,
-            track.artist,
-            quality.label()
+            sanitize_terminal(&track.title),
+            sanitize_terminal(&track.artist),
+            sanitize_terminal(&quality.label())
         );
         loop {
             std::thread::sleep(Duration::from_millis(200));
@@ -511,6 +511,9 @@ fn run_live_player_bar(
     }
 
     let result = loop {
+        if termination_signal().is_some() {
+            break Ok(());
+        }
         let status = pb.status().unwrap_or_default();
         if let Some(live_q) = &status.quality {
             quality = live_q.clone();
@@ -619,7 +622,11 @@ fn run_live_player_bar(
                     _ => {}
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if termination_signal().is_some() {
+                    break Ok(());
+                }
+            }
             Err(e) => break Err(format!("terminal input error: {e}")),
         }
     };
@@ -649,19 +656,19 @@ fn draw_inline_bar(
     let max_w = cols.max(40);
     let icon = state_icon(state);
 
+    let title = sanitize_terminal(&track.title);
+    let artist = sanitize_terminal(&track.artist);
+    let album = sanitize_terminal(&track.album);
+    let label = sanitize_terminal(label);
+    let quality_label = sanitize_terminal(quality_label);
     let line1 = if total > 1 {
         format!(
-            "{icon} [{}/{}] {} — {}  ({label})",
+            "{icon} [{}/{}] {title} — {artist}  ({label})",
             idx + 1,
-            total,
-            track.title,
-            track.artist
+            total
         )
     } else {
-        format!(
-            "{icon} {} — {} · {}",
-            track.title, track.artist, track.album
-        )
+        format!("{icon} {title} — {artist} · {album}")
     };
     let time = format!(
         "{} / {}",

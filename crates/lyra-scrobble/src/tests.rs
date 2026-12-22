@@ -72,7 +72,7 @@ fn queue_of(scrobbler: &Scrobbler) -> Vec<QueuedScrobble> {
 }
 
 fn session_of(scrobbler: &Scrobbler) -> Option<String> {
-    lock(&scrobbler.inner.session).clone()
+    lock(&scrobbler.inner.session).key.clone()
 }
 
 struct Harness {
@@ -1038,8 +1038,12 @@ fn accessors_sign_out_and_finish_auth_with_user() {
     assert!(!scrobbler.session_invalid());
     assert_eq!(
         scrobbler.queued_count(),
-        2,
-        "sign_out keeps offline queued scrobbles on disk"
+        0,
+        "sign_out clears queued scrobbles so they are never submitted to a different user"
+    );
+    assert!(
+        !path.exists(),
+        "sign_out removes the persisted queue file from disk"
     );
     let _ = std::fs::remove_file(&path);
 }
@@ -1095,5 +1099,261 @@ fn with_queue_path_uses_custom_queue_file() {
     let scrobbler = Scrobbler::with_queue_path(config(), Some(SESSION.into()), path.clone());
     assert!(scrobbler.is_signed_in());
     assert_eq!(scrobbler.queued_count(), 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn https_only_rejects_plain_http_and_max_redirects_blocks_redirects() {
+    // 1. Production agent enforces https_only(true), refusing plain HTTP before touching the wire.
+    let server = ok_server();
+    let err = crate::client::agent_https_only()
+        .post(&server.base)
+        .send_form([("method", "auth.getToken")])
+        .unwrap_err();
+    assert!(
+        matches!(err, ureq::Error::RequireHttpsOnly(_)),
+        "expected RequireHttpsOnly, got {err:?}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "https_only agent must not connect to plain HTTP endpoint"
+    );
+
+    // 2. max_redirects(0) never follows HTTP 302 redirects to another host/endpoint.
+    let target = ok_server();
+    let target_url = target.base.clone();
+    let redirector = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_port = redirector.local_addr().unwrap().port();
+    let redir_join = thread::spawn(move || {
+        if let Ok((mut stream, _)) = redirector.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = read_http_request(&stream);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let path = temp_queue("redirect");
+    let clock = ManualClock::new(UNIX_BASE);
+    let scrobbler = scrobbler(
+        None,
+        &format!("http://127.0.0.1:{redir_port}/2.0/"),
+        &path,
+        clock,
+    );
+    let err = scrobbler.begin_auth().unwrap_err();
+    assert!(
+        matches!(err, ScrobbleError::Network(_)),
+        "expected Network error on 302 redirect, got {err:?}"
+    );
+    assert!(
+        target.requests().is_empty(),
+        "redirect target must never receive a request when max_redirects(0)"
+    );
+    let _ = redir_join.join();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sign_out_prevents_previous_users_queue_from_submitting_to_next_user() {
+    let server = ok_server();
+    let path = temp_queue("cross_user");
+    let clock = ManualClock::new(UNIX_BASE);
+
+    // User A queues plays and signs out before flushing.
+    let user_a = scrobbler(
+        Some("USER_A_SESSION"),
+        &server.base,
+        &path,
+        Arc::clone(&clock),
+    );
+    seed(&user_a, 3);
+    assert_eq!(user_a.queued_count(), 3);
+    assert!(path.exists());
+    user_a.sign_out();
+    assert_eq!(user_a.queued_count(), 0);
+    assert!(!path.exists());
+    drop(user_a);
+
+    // User B signs in later using the same queue file and flushes.
+    let user_b = scrobbler(Some("USER_B_SESSION"), &server.base, &path, clock);
+    assert_eq!(user_b.queued_count(), 0);
+    user_b.flush();
+    assert!(
+        server.requests().is_empty(),
+        "User A's queued scrobbles must NEVER be submitted to User B"
+    );
+}
+
+#[test]
+fn permanent_error_6_drops_bad_batch_and_flushes_remaining_queue() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_bg = Arc::clone(&calls);
+    let server = FakeLastFm::start(move |_| {
+        let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            (400, error_body(6))
+        } else {
+            (
+                200,
+                r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.into(),
+            )
+        }
+    });
+    let path = temp_queue("err6");
+    let clock = ManualClock::new(UNIX_BASE);
+    let scrobbler = scrobbler(Some(SESSION), &server.base, &path, clock);
+    seed(&scrobbler, queue::BATCH + 1);
+
+    scrobbler.flush();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "batch 1 dropped on error 6 and batch 2 submitted immediately"
+    );
+    assert_eq!(scrobbler.queued_count(), 0);
+    assert_eq!(scrobbler.accepted_count(), 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn permanent_api_key_errors_halt_retries_and_surface_error() {
+    for code in [10_i64, 13, 26] {
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = FakeLastFm::start(move |_| {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            (403, error_body(code))
+        });
+        let path = temp_queue("perm_key");
+        let clock = ManualClock::new(UNIX_BASE);
+        let scrobbler = scrobbler(Some(SESSION), &server.base, &path, Arc::clone(&clock));
+        seed(&scrobbler, 1);
+
+        scrobbler.flush();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let perm = scrobbler
+            .permanent_error()
+            .unwrap_or_else(|| panic!("expected permanent_error for code {code}"));
+        assert!(perm.contains(&code.to_string()), "got: {perm}");
+
+        // Advancing time or calling flush_now must NOT retry permanently rejected API keys forever.
+        clock.advance(Duration::from_secs(3600));
+        scrobbler.flush();
+        scrobbler.flush_now();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "code {code} must not keep retrying"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn stale_session_flush_cannot_invalidate_newer_session() {
+    let (old_arrived_tx, old_arrived_rx) = std::sync::mpsc::channel::<()>();
+    let (release_old_tx, release_old_rx) = std::sync::mpsc::channel::<()>();
+    let old_arrived_tx = Mutex::new(Some(old_arrived_tx));
+    let release_old_rx = Mutex::new(release_old_rx);
+
+    let server = FakeLastFm::start(move |req| {
+        let form = parse_form(&req.body);
+        match form.get("method").map(String::as_str) {
+            Some("auth.getSession") => (
+                200,
+                r#"{"session":{"name":"rj","key":"NEW_SESSION","subscriber":0}}"#.into(),
+            ),
+            Some("track.scrobble") => {
+                if form.get("sk").map(String::as_str) == Some("OLD_SESSION") {
+                    if let Some(tx) = old_arrived_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_old_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    (403, error_body(9))
+                } else {
+                    (
+                        200,
+                        r#"{"scrobbles":{"@attr":{"accepted":1,"ignored":0}}}"#.into(),
+                    )
+                }
+            }
+            _ => (400, error_body(6)),
+        }
+    });
+
+    let path = temp_queue("stale_session");
+    let clock = ManualClock::new(UNIX_BASE);
+    let scrobbler = scrobbler(Some("OLD_SESSION"), &server.base, &path, clock);
+    seed(&scrobbler, 1);
+
+    let bg = scrobbler.clone();
+    let flush_thread = thread::spawn(move || bg.flush());
+
+    // Wait until the OLD_SESSION flush is in flight on the fake server.
+    old_arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("old flush did not reach server");
+
+    // Re-authenticate with a brand-new session key while OLD_SESSION is still in flight.
+    let new_key = scrobbler.finish_auth("tok_new").unwrap();
+    assert_eq!(new_key, "NEW_SESSION");
+
+    // Release OLD_SESSION so it receives error 9 (InvalidSession).
+    let _ = release_old_tx.send(());
+    flush_thread.join().unwrap();
+
+    // The stale error 9 from OLD_SESSION MUST NOT invalidate NEW_SESSION!
+    assert!(
+        !scrobbler.session_invalid(),
+        "flush using OLD_SESSION must not invalidate NEW_SESSION"
+    );
+    scrobbler.flush();
+    assert_eq!(scrobbler.queued_count(), 0);
+    assert_eq!(scrobbler.accepted_count(), 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn ignored_scrobble_responses_are_tracked_instead_of_discarded() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_bg = Arc::clone(&calls);
+    let server = FakeLastFm::start(move |_| {
+        let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Single-scrobble response with stringified @attr counts and object `scrobble`.
+            (
+                200,
+                r##"{"scrobbles":{"@attr":{"accepted":"0","ignored":"1"},"scrobble":{"ignoredMessage":{"code":"1","#text":"Artist was ignored"}}}}"##.into(),
+            )
+        } else {
+            // Batch-scrobble response with array `scrobble`.
+            (
+                200,
+                r##"{"scrobbles":{"@attr":{"accepted":1,"ignored":1},"scrobble":[{"ignoredMessage":{"code":"0","#text":""}},{"ignoredMessage":{"code":"3","#text":"Timestamp was too old"}}]}}"##.into(),
+            )
+        }
+    });
+
+    let path = temp_queue("ignored");
+    let clock = ManualClock::new(UNIX_BASE);
+    let scrobbler = scrobbler(Some(SESSION), &server.base, &path, clock);
+
+    seed(&scrobbler, 1);
+    scrobbler.flush();
+    assert_eq!(scrobbler.queued_count(), 0);
+    assert_eq!(scrobbler.accepted_count(), 0);
+    assert_eq!(scrobbler.ignored_count(), 1);
+
+    seed(&scrobbler, 2);
+    scrobbler.flush();
+    assert_eq!(scrobbler.queued_count(), 0);
+    assert_eq!(scrobbler.accepted_count(), 1);
+    assert_eq!(scrobbler.ignored_count(), 2);
     let _ = std::fs::remove_file(&path);
 }

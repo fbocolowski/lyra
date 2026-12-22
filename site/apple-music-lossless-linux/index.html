@@ -3,28 +3,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>How to play Apple Music lossless on Linux</title>
-<meta name="description" content="Which Linux apps play Apple Music in Lossless and Hi-Res Lossless, why the web player and Cider don&#x27;t, and how to check the sample rate reaching your DAC.">
+<title>Set up lossless Apple Music on Linux</title>
+<meta name="description" content="Set up Apple Music lossless playback in Lyra on Linux. Check the stream format, compare sample rates in PipeWire and see what your audio device receives.">
 <link rel="canonical" href="https://vekhyat.github.io/lyra/apple-music-lossless-linux/">
 <link rel="icon" href="../lyra.svg" type="image/svg+xml">
 <link rel="preload" href="../fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="../style.css">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Lyra">
-<meta property="og:title" content="How to play Apple Music lossless on Linux">
-<meta property="og:description" content="Which Linux apps play Apple Music in Lossless and Hi-Res Lossless, why the web player and Cider don&#x27;t, and how to check the sample rate reaching your DAC.">
+<meta property="og:title" content="Set up lossless Apple Music on Linux">
+<meta property="og:description" content="Set up Apple Music lossless playback in Lyra on Linux. Check the stream format, compare sample rates in PipeWire and see what your audio device receives.">
 <meta property="og:url" content="https://vekhyat.github.io/lyra/apple-music-lossless-linux/">
 <meta property="og:image" content="https://vekhyat.github.io/lyra/og.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="Lyra&#x27;s Home page with the library sidebar, a Hi-Res Lossless song playing and synced lyrics alongside">
+<meta property="og:image:alt" content="Lossless Apple Music for Linux. Lyra in dark mode with playlists and recently played albums.">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
  "@context": "https://schema.org",
  "@type": "TechArticle",
- "headline": "How to play Apple Music lossless on Linux",
- "description": "Which Linux apps play Apple Music in Lossless and Hi-Res Lossless, why the web player and Cider don't, and how to check the sample rate reaching your DAC.",
+ "headline": "Set up lossless Apple Music on Linux",
+ "description": "Set up Apple Music lossless playback in Lyra on Linux. Check the stream format, compare sample rates in PipeWire and see what your audio device receives.",
  "url": "https://vekhyat.github.io/lyra/apple-music-lossless-linux/",
  "image": "https://vekhyat.github.io/lyra/og.png",
  "datePublished": "2026-12-23",
@@ -36,67 +36,82 @@
  }
 }
 </script>
+<script src="../app.js" type="module"></script>
 </head>
 <body>
 <header class="site-head wrap">
-  <a class="brand" href="../" aria-label="Lyra home"><svg viewBox="0 0 82 36" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d=" M1 1H8.5V20H20V26H1Z"/> <path fill="currentColor" fill-rule="evenodd" transform="translate(6 0)" d=" M10 8H17.5L23.2 20.2L28.5 8H36L26.4 28.3C24.4 32.5 22.1 34 16.8 34H12V29H16.1C18.3 29 19 28.5 19.6 26.8Z M37 8H43.7V12C45.2 8.9 48.1 7.4 53 7.6V13.6C47.5 13 44 14.7 44 19.5V26H37Z M53.7 13.5C54.4 9.5 58.1 7.4 64.5 7.4C71.5 7.4 75 9.9 75 15.1V26H68.5V23.5C66.9 25.4 64.2 26.6 60.4 26.6C55.4 26.6 52.5 24.4 52.5 20.9C52.5 17.2 55.4 15.4 61 15L68.2 14.5C68.2 12.6 66.9 11.5 64.1 11.5C61.9 11.5 60.6 12.2 60.2 13.5Z M68.2 18L62.9 18.4C60.4 18.6 59.3 19.2 59.3 20.5C59.3 21.7 60.5 22.4 62.5 22.4C65.7 22.4 68.2 20.9 68.2 18.6Z"/></svg></a>
-  <nav aria-label="Main">
-    <a href="../install-apple-music-linux/">Install</a>
-    <a href="../apple-music-lossless-linux/">Lossless guide</a>
-    <a href="https://github.com/vekhyat/lyra">GitHub</a>
+  <a class="brand" href="../" aria-label="Lyra homepage"><svg viewBox="0 0 82 36" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d=" M1 1H8.5V20H20V26H1Z"/> <path fill="currentColor" fill-rule="evenodd" transform="translate(6 0)" d=" M10 8H17.5L23.2 20.2L28.5 8H36L26.4 28.3C24.4 32.5 22.1 34 16.8 34H12V29H16.1C18.3 29 19 28.5 19.6 26.8Z M37 8H43.7V12C45.2 8.9 48.1 7.4 53 7.6V13.6C47.5 13 44 14.7 44 19.5V26H37Z M53.7 13.5C54.4 9.5 58.1 7.4 64.5 7.4C71.5 7.4 75 9.9 75 15.1V26H68.5V23.5C66.9 25.4 64.2 26.6 60.4 26.6C55.4 26.6 52.5 24.4 52.5 20.9C52.5 17.2 55.4 15.4 61 15L68.2 14.5C68.2 12.6 66.9 11.5 64.1 11.5C61.9 11.5 60.6 12.2 60.2 13.5Z M68.2 18L62.9 18.4C60.4 18.6 59.3 19.2 59.3 20.5C59.3 21.7 60.5 22.4 62.5 22.4C65.7 22.4 68.2 20.9 68.2 18.6Z"/></svg></a>
+  <nav aria-label="Site navigation">
+    <a href="../install-apple-music-linux/">Installation</a>
+    <a href="../apple-music-lossless-linux/" aria-current="page">Lossless audio</a>
+    <a href="https://github.com/vekhyat/lyra">Source</a>
   </nav>
 </header>
-<main class="guide prose">
-  <h1>How to play Apple Music lossless on Linux</h1>
-  <p class="date">Updated 23 December 2026. Written by the developer of Lyra, one of the apps below.</p>
-  <p>Apple has no Linux app, and its web player does not offer lossless on Linux. To hear Apple Music in Lossless or Hi-Res Lossless you need a client that plays Apple's ALAC streams itself. Lyra does this. You need an Apple Music subscription.</p>
-
-  <h2>Which Linux apps play lossless</h2>
-  <div class="table"><table>
-    <thead><tr><th scope="col">App</th><th scope="col">Lossless on Linux</th><th scope="col">How it plays music</th></tr></thead>
-    <tbody>
-      <tr><th scope="row"><a href="../">Lyra</a></th><td>Yes, up to 24-bit/192 kHz</td><td>Its own Rust player, through PipeWire</td></tr>
-      <tr><th scope="row"><a href="https://github.com/wimpysworld/sidra">Sidra</a></th><td><a href="https://github.com/wimpysworld/sidra/wiki/Home#audio-quality">No</a></td><td>Apple's web player in Electron</td></tr>
-      <tr><th scope="row"><a href="https://cider.sh">Cider</a></th><td><a href="https://itch.io/t/4481725/loseless">No</a>, as of the team's 2025 reply</td><td>Apple's MusicKit</td></tr>
-      <tr><th scope="row"><a href="https://music.apple.com">Web player</a></th><td><a href="https://github.com/wimpysworld/sidra/wiki/Home#audio-quality">No</a></td><td>Your browser</td></tr>
-    </tbody>
-  </table></div>
-  <p>Lossless is not the only reason to pick an app. Sidra also runs on macOS and Windows, and it stays with Apple's official web player. Lyra uses Apple's Android playback libraries, which Apple does not support on Linux.</p>
-
-  <h2>Why web-based apps can't do it</h2>
-  <p>Apple encrypts its lossless streams with FairPlay. Web-based clients use MusicKit, Apple's toolkit for third-party apps, and the Cider team says MusicKit does not give them access to those streams. A setting inside such an app cannot change that.</p>
-
-  <h2>Set up lossless in Lyra</h2>
-  <ol>
-    <li>Install Lyra with the command below, or <a href="https://github.com/vekhyat/lyra/releases/latest">download the AppImage</a>. The <a href="../install-apple-music-linux/">install guide</a> covers each distribution.
-      <pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash</code></pre></li>
-    <li>Open Lyra. The first launch downloads about 65 MB of Apple playback libraries.</li>
-    <li>In Settings, open Apple Music account and sign in with your Apple ID.</li>
-    <li>Play a song and click the format badge in the playback bar. It shows the codec, bit depth and sample rate, and lets you change the stream quality.</li>
-  </ol>
-
-  <h2>Check what reaches your DAC</h2>
-  <p>PipeWire sits between the app and your sound card. It can convert a 96 kHz song to 48 kHz on the way. While a song plays, run this and compare the rate of Lyra's stream with the rate of your output:</p>
-  <pre tabindex="0"><code>pw-top</code></pre>
-  <p>You can also ask the sound card directly:</p>
-  <pre tabindex="0"><code>cat /proc/asound/card*/pcm*p/sub*/hw_params</code></pre>
-
-  <h2>Let PipeWire switch sample rates</h2>
-  <p>PipeWire keeps one rate unless you list others, because switching <a href="https://docs.pipewire.org/page_man_pipewire_conf_5.html">causes trouble on some hardware and Bluetooth devices</a>. If your DAC handles these rates, create <code>~/.config/pipewire/pipewire.conf.d/rates.conf</code> with:</p>
-  <pre tabindex="0"><code>context.properties = {
+<main class="guide wrap">
+  <div class="intro">
+    <h1>Set up lossless Apple Music on Linux</h1>
+    <p><a href="../">Lyra</a> plays Apple Music on Linux in Apple Lossless (ALAC) format. On tracks with Hi-Res Lossless, it supports up to <span class="nowrap">24-bit/192 kHz</span>.</p>
+  </div>
+  <nav class="contents" aria-label="On this page">
+    <a href="#quality">Stream quality</a>
+    <a href="#output">Audio output</a>
+    <a href="#pipewire">PipeWire settings</a>
+    <a href="#players">Other players</a>
+  </nav>
+  <div class="prose">
+    <section id="quality">
+      <h2>Choose the stream quality</h2>
+      <p>You'll need an Apple Music subscription. <a href="../install-apple-music-linux/">Install Lyra</a> and sign in under <strong>Apple Music account</strong> in Settings.</p>
+      <ol>
+        <li>Play a song. Click the format label in the playback bar to see the codec, bit depth and sample rate.</li>
+        <li>Open <strong>Audio Quality</strong> and select Lossless or Hi-Res Lossless.</li>
+        <li>Check the label again. If it says ALAC, Lyra is playing a lossless stream.</li>
+      </ol>
+      <img class="shot" src="../images/sound.webp" width="2560" height="1096" alt="The format menu lists ALAC, 24-bit audio and a sample rate of 192 kHz above Audio Quality">
+      <p>Use wired headphones or speakers. According to <a href="https://support.apple.com/en-us/118295">Apple</a>, Bluetooth audio isn't lossless. For rates above 48 kHz, check that your digital-to-analog converter (DAC) supports the track's sample rate.</p>
+    </section>
+    <section id="output">
+      <h2>Check the output sample rate</h2>
+      <p>Lyra can show 96 kHz while your sound card runs at 48 kHz. That happens when PipeWire resamples the audio.</p>
+      <p>Run this command while a song plays. Compare the rates for Lyra and your output device.</p>
+      <pre><code>pw-top</code></pre>
+      <p>For a USB DAC, you can also read the hardware settings directly. Look for the <code>rate</code> entry.</p>
+      <pre><code>cat /proc/asound/card*/pcm*p/sub*/hw_params</code></pre>
+    </section>
+    <section id="pipewire">
+      <h2>Allow PipeWire to switch rates</h2>
+      <p>If the rates differ, stop playback in all apps and restart the song in Lyra. PipeWire only switches rates when the device is idle.</p>
+      <p><a href="https://docs.pipewire.org/page_man_pipewire_conf_5.html">PipeWire disables rate switching by default</a> because it can cause problems with some kernels and Bluetooth devices.</p>
+      <p>To enable it, create <code>~/.config/pipewire/pipewire.conf.d/rates.conf</code> with the following settings. Keep just the rates your DAC supports.</p>
+      <pre><code>context.properties = {
     default.clock.allowed-rates = [ 44100 48000 88200 96000 176400 192000 ]
 }</code></pre>
-  <p>Then restart PipeWire:</p>
-  <pre tabindex="0"><code>systemctl --user restart pipewire pipewire-pulse wireplumber</code></pre>
-  <p>PipeWire switches rates only when the device is idle, so another app playing sound can hold the old rate. Delete the file and restart PipeWire to undo the change.</p>
-
-  <h2>What you need to hear it</h2>
-  <p>Apple's <a href="https://support.apple.com/en-us/118295">lossless page</a> says Bluetooth connections aren't lossless, so use wired headphones or speakers. For Hi-Res Lossless, above 48 kHz, you also need a DAC that supports those rates. Not every song has a Hi-Res version.</p>
+      <p>Restart the audio services, then play the same song and check the output again.</p>
+      <pre><code>systemctl --user restart pipewire pipewire-pulse wireplumber</code></pre>
+      <p>To undo the change, remove the file you created and run the restart command again.</p>
+    </section>
+    <section id="players">
+      <h2>Does the Apple Music web player support lossless on Linux?</h2>
+      <p>No. The <a href="https://music.apple.com">web player</a> uses a <a href="https://github.com/wimpysworld/sidra/wiki/Home#audio-quality">lossy stream on Linux</a>.</p>
+      <table>
+        <thead><tr><th scope="col">Player</th><th scope="col">Apple Music audio on Linux</th></tr></thead>
+        <tbody>
+          <tr><th scope="row"><a href="../">Lyra</a></th><td>Lyra uses Apple's Android playback libraries to stream lossless audio.</td></tr>
+          <tr><th scope="row"><a href="https://github.com/wimpysworld/sidra">Sidra</a></th><td>Sidra plays the same <a href="https://github.com/wimpysworld/sidra/wiki/Home#audio-quality">lossy stream as the web player</a>.</td></tr>
+          <tr><th scope="row"><a href="https://cider.sh">Cider</a></th><td>In 2025, <a href="https://itch.io/t/4481725/loseless">Cider's team said</a> MusicKit didn't give them access to lossless streams.</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
 </main>
 <footer>
   <div class="wrap">
-    <p>Lyra is an independent, unofficial client. Apple Inc. does not make, support or endorse it. Apple Music is a trademark of Apple Inc.</p>
-    <p><a href="https://github.com/vekhyat/lyra">Source code</a> under the MIT License. <a href="https://github.com/vekhyat/lyra/issues">Report a bug</a>. <a href="https://github.com/vekhyat/lyra/blob/main/CHANGELOG.md">Release notes</a>.</p>
+    <p>Lyra is an unofficial Apple Music client. Apple Inc. does not make, support or endorse Lyra. Apple Music is a trademark of Apple Inc.</p>
+    <nav aria-label="Project links">
+      <a href="https://github.com/vekhyat/lyra/blob/main/LICENSE">MIT license</a>
+      <a href="https://github.com/vekhyat/lyra/blob/main/CHANGELOG.md">What's new</a>
+      <a href="https://github.com/vekhyat/lyra/issues">GitHub issues</a>
+    </nav>
   </div>
 </footer>
 </body>

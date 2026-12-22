@@ -7,6 +7,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-22
+
+### Changed
+- Lyra's own window frame (Beta) is now off by default on KDE Plasma, because it leaves the window without a shadow and without a resize area outside its edge. You can still turn it on in Settings. Thanks to @dmitthedazed for testing it (#16).
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

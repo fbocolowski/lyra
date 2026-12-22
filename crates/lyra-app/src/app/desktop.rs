@@ -458,7 +458,7 @@ impl FrameLaunch {
         let kde = is_kde(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref());
         Self {
             kde,
-            own_frame: wants_own_frame(pref, kde),
+            own_frame: wants_own_frame(pref),
             forced: forced_frame(std::env::var("RUNE_LINUX_FRAME").ok().as_deref()),
         }
     }
@@ -474,12 +474,12 @@ impl FrameLaunch {
 impl Lyra {
     /// Whether Settings asks for Lyra's own window frame on this desktop.
     pub fn wants_own_frame(&self) -> bool {
-        wants_own_frame(self.window_frame, self.frame_launch.kde)
+        wants_own_frame(self.window_frame)
     }
 
     /// Flips the window frame setting, for the next launch.
     pub fn toggle_own_frame(&mut self) {
-        self.window_frame = frame_pref(!self.wants_own_frame(), self.frame_launch.kde);
+        self.window_frame = frame_pref(!self.wants_own_frame());
         self.save_soon();
     }
 
@@ -507,28 +507,26 @@ fn is_kde(desktop: Option<&str>) -> bool {
     })
 }
 
-/// Whether Lyra draws its own frame by default: only on KDE Plasma, where KWin's titlebar would
-/// sit above Lyra's top bar. Tiling compositors (Sway, Hyprland, niri) and X11 window managers
-/// keep the frame they draw, or none. GNOME draws none, and Rune draws a frame there whatever
-/// Lyra asks.
-fn own_frame_default(kde: bool) -> bool {
-    kde
-}
+/// Whether Lyra draws its own frame by default. On KDE Plasma it would save a second titlebar
+/// above Lyra's top bar, but Rune's frame has no shadow there and no resize area outside the
+/// window (#16), so it stays opt-in until it does. GNOME draws no titlebar, and Rune draws a
+/// frame there whatever Lyra asks.
+const OWN_FRAME_DEFAULT: bool = false;
 
-/// What Lyra asks Rune for with `pref` on this desktop.
-pub fn wants_own_frame(pref: WindowFrame, kde: bool) -> bool {
+/// What Lyra asks Rune for with `pref`.
+pub fn wants_own_frame(pref: WindowFrame) -> bool {
     match pref {
-        WindowFrame::Auto => own_frame_default(kde),
+        WindowFrame::Auto => OWN_FRAME_DEFAULT,
         WindowFrame::Lyra => true,
         WindowFrame::Desktop => false,
     }
 }
 
-/// The setting that keeps `own` on this desktop: `Auto` when it is the desktop's default, so a
-/// prefs file taken to another desktop follows that desktop.
-pub fn frame_pref(own: bool, kde: bool) -> WindowFrame {
+/// The setting that keeps `own`: `Auto` when it is the default, so it follows the default if
+/// that changes.
+pub fn frame_pref(own: bool) -> WindowFrame {
     match own {
-        _ if own == own_frame_default(kde) => WindowFrame::Auto,
+        _ if own == OWN_FRAME_DEFAULT => WindowFrame::Auto,
         true => WindowFrame::Lyra,
         false => WindowFrame::Desktop,
     }
@@ -548,11 +546,14 @@ mod frame_tests {
     use super::*;
 
     #[test]
-    fn own_frame_defaults_on_only_on_kde() {
-        assert!(wants_own_frame(WindowFrame::Auto, true));
-        assert!(!wants_own_frame(WindowFrame::Auto, false));
-        assert!(wants_own_frame(WindowFrame::Lyra, false));
-        assert!(!wants_own_frame(WindowFrame::Desktop, true));
+    fn own_frame_is_opt_in() {
+        assert!(!wants_own_frame(WindowFrame::Auto));
+        assert!(wants_own_frame(WindowFrame::Lyra));
+        assert!(!wants_own_frame(WindowFrame::Desktop));
+    }
+
+    #[test]
+    fn kde_is_read_from_the_desktop_list() {
         assert!(is_kde(Some("KDE")));
         assert!(!is_kde(Some("ubuntu:GNOME")));
         assert!(!is_kde(Some("Hyprland")));
@@ -560,18 +561,16 @@ mod frame_tests {
     }
 
     #[test]
-    fn frame_pref_keeps_the_desktop_default_as_auto() {
-        assert_eq!(frame_pref(true, true), WindowFrame::Auto);
-        assert_eq!(frame_pref(false, true), WindowFrame::Desktop);
-        assert_eq!(frame_pref(false, false), WindowFrame::Auto);
-        assert_eq!(frame_pref(true, false), WindowFrame::Lyra);
+    fn frame_pref_keeps_the_default_as_auto() {
+        assert_eq!(frame_pref(false), WindowFrame::Auto);
+        assert_eq!(frame_pref(true), WindowFrame::Lyra);
     }
 
     #[test]
     fn frame_choice_follows_runes_decision() {
-        // Hyprland, Sway, niri, X11: the desktop's frame, which Lyra's can replace.
+        // KDE Plasma, Hyprland, Sway, niri, X11: the desktop's frame, which Lyra's can replace.
         assert!(frame_choice(false, false, None));
-        // KDE Plasma by default, or any desktop opted in.
+        // Any desktop opted in to Lyra's frame.
         assert!(frame_choice(true, true, None));
         // GNOME, Pantheon, Phosh: Rune draws a frame Lyra did not ask for.
         assert!(!frame_choice(true, false, None));

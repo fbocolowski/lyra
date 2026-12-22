@@ -409,8 +409,9 @@ pub struct Lyra {
     last_status: f64,
     ended_handled: bool,
     play_seq: u64,
-    /// Last accepted seamless-transition counter from `PlayerStatus::transition_seq`.
-    last_transition_seq: u64,
+    /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
+    /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
+    last_transition_seq: Option<u64>,
     /// Track IDs prefetched during the active song (used to reconcile late queue edits).
     last_prefetched_ids: Vec<String>,
     /// Bumped when the Apple account changes. In-flight catalog calls carry the old
@@ -687,7 +688,7 @@ impl Lyra {
             last_status: -1.0,
             ended_handled: false,
             play_seq: 0,
-            last_transition_seq: 0,
+            last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
             catalog_gen: 0,
             session_expired: false,

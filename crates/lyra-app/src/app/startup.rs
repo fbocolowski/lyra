@@ -161,10 +161,39 @@ pub(super) fn begin<T>(load: &mut Load<T>, force: bool) -> bool {
     true
 }
 
+fn reset_loading<T>(load: &mut Load<T>) {
+    if matches!(load, Load::Loading) {
+        *load = Load::Idle;
+    }
+}
+
+fn reset_loading_map<T>(map: &mut std::collections::HashMap<String, Load<T>>) {
+    map.retain(|_, v| !matches!(v, Load::Loading));
+}
+
 impl Lyra {
     pub(super) fn refresh_startup_catalog(&mut self) {
         self.catalog_gen = self.catalog_gen.wrapping_add(1);
         self.pending_play = None;
+        // Any in-flight loads from the previous `catalog_gen` will drop their responses, so
+        // reset `Loading` slots back to `Idle` before re-evaluating `ensure_page` (preventing
+        // New, Radio, Genres, or detail pages from sticking on a loading skeleton forever).
+        reset_loading(&mut self.home);
+        reset_loading(&mut self.browse);
+        reset_loading(&mut self.radio);
+        reset_loading(&mut self.genres);
+        reset_loading(&mut self.recent);
+        reset_loading(&mut self.made_for_you);
+        reset_loading(&mut self.lib_albums);
+        reset_loading(&mut self.lib_songs);
+        reset_loading(&mut self.lib_playlists);
+        reset_loading(&mut self.lib_artists);
+        reset_loading_map(&mut self.albums);
+        reset_loading_map(&mut self.playlists);
+        reset_loading_map(&mut self.artists);
+        reset_loading_map(&mut self.genre_pages);
+        reset_loading_map(&mut self.lib_artist_detail);
+
         self.startup.force_refresh = true;
         self.load_home();
         if self.settings.creds.signed_in() {

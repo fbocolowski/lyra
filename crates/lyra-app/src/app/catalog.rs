@@ -173,6 +173,8 @@ macro_rules! page_slot {
     };
 }
 
+const OFFLINE_BROWSE_MSG: &str = "Offline Mode is on. Turn it off in Settings to browse online.";
+
 impl Lyra {
     pub(super) fn catalog_load<T>(&mut self, r: lyra_core::Result<T>) -> Load<T> {
         if let Err(err) = &r {
@@ -671,6 +673,9 @@ impl Lyra {
 
     fn load_home_if_needed(&mut self, reported: bool) {
         if self.offline_mode {
+            if self.home.ready().is_none() {
+                self.home = Load::Failed(OFFLINE_BROWSE_MSG.into());
+            }
             return;
         }
         if !startup::begin(&mut self.home, reported || self.startup.force_refresh) {
@@ -713,7 +718,11 @@ impl Lyra {
         fetch: fn(&crate::backend::Backend) -> lyra_core::Result<T>,
         on_ready: fn(&mut Self, &T),
     ) {
-        if self.offline_mode || load_kept(slot(self)) {
+        if load_kept(slot(self)) {
+            return;
+        }
+        if self.offline_mode {
+            *slot(self) = Load::Failed(OFFLINE_BROWSE_MSG.into());
             return;
         }
         let epoch = self.catalog_gen;
@@ -813,6 +822,7 @@ impl Lyra {
                 return;
             }
             if offline {
+                map.insert(id.into(), Load::Failed(OFFLINE_BROWSE_MSG.into()));
                 return;
             }
             map.insert(id.into(), Load::Loading);
@@ -2505,5 +2515,60 @@ mod tests {
         // Navigating away resets expanded_shelf automatically.
         app.go(Page::Home);
         assert_eq!(app.expanded_shelf, None);
+    }
+
+    #[test]
+    fn refresh_startup_catalog_resets_in_flight_loading_slots_so_stale_responses_cannot_strand_them()
+     {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        app.page = Page::Radio;
+
+        // Start loading Radio before startup account restoration bumps `catalog_gen`.
+        app.load_radio();
+        assert!(matches!(app.radio, Load::Loading));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let stale_radio_cb = app.deferred_spawns.remove(0);
+
+        // `refresh_startup_catalog` bumps `catalog_gen`, resets `Loading` slots to `Idle`, and
+        // re-triggers `ensure_page(&Page::Radio)`.
+        app.refresh_startup_catalog();
+        assert!(matches!(app.radio, Load::Loading));
+
+        // Delivering the stale response from the previous epoch must be dropped safely.
+        stale_radio_cb(&mut app);
+        assert!(matches!(app.radio, Load::Loading));
+
+        // Draining the refreshed spawns loads Radio to `Load::Ready` instead of sticking forever!
+        while !app.deferred_spawns.is_empty() {
+            let cb = app.deferred_spawns.remove(0);
+            cb(&mut app);
+        }
+        assert!(
+            matches!(app.radio, Load::Ready(_)),
+            "radio must load after refresh_startup_catalog instead of sticking on Loading"
+        );
+    }
+
+    #[test]
+    fn offline_mode_marks_uncached_pages_failed_instead_of_infinite_loading_skeleton() {
+        let mut app = Lyra::new(
+            Backend::mock(),
+            Saved {
+                offline_mode: true,
+                ..Saved::default()
+            },
+        );
+        app.sync = true;
+
+        app.load_home();
+        app.load_browse();
+        app.load_radio();
+        app.load_album("album-0");
+
+        assert!(matches!(app.home, Load::Failed(_)));
+        assert!(matches!(app.browse, Load::Failed(_)));
+        assert!(matches!(app.radio, Load::Failed(_)));
+        assert!(matches!(app.albums.get("album-0"), Some(Load::Failed(_))));
     }
 }

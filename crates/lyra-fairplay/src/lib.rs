@@ -280,11 +280,26 @@ impl Canceller {
     }
 }
 
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+struct KeyCacheEntry {
+    adam: String,
+    uri: String,
+    ctx: KeyContext,
+    used: u64,
+    /// Unix timestamp (seconds) when this key was opened online (`None` when opened offline).
+    online_acquired_at_unix: Option<u64>,
+}
+
 /// Contiguous zero-alloc-on-hit key cache (capped at [`MAX_CACHED_KEYS`]) with LRU
 /// eviction that always keeps the shared prefetch key pinned.
 #[derive(Default)]
 pub(crate) struct KeyCache {
-    entries: Vec<(String, String, KeyContext, u64)>,
+    entries: Vec<KeyCacheEntry>,
     clock: u64,
 }
 
@@ -292,25 +307,39 @@ impl KeyCache {
     fn find(&self, adam: &str, uri: &str) -> Option<usize> {
         self.entries
             .iter()
-            .position(|(a, u, _, _)| a == adam && u == uri)
+            .position(|e| e.adam == adam && e.uri == uri)
     }
 
-    fn get(&mut self, adam: &str, uri: &str) -> Option<KeyContext> {
+    fn get(&mut self, adam: &str, uri: &str) -> Option<(KeyContext, Option<u64>)> {
         let i = self.find(adam, uri)?;
         self.clock += 1;
-        self.entries[i].3 = self.clock;
-        Some(self.entries[i].2)
+        self.entries[i].used = self.clock;
+        Some((self.entries[i].ctx, self.entries[i].online_acquired_at_unix))
     }
 
     fn contains(&self, adam: &str, uri: &str) -> bool {
         self.find(adam, uri).is_some()
     }
 
-    fn insert(&mut self, adam: String, uri: String, ctx: KeyContext) {
+    fn online_acquired_at(&self, adam: &str, uri: &str) -> Option<Option<u64>> {
+        let i = self.find(adam, uri)?;
+        Some(self.entries[i].online_acquired_at_unix)
+    }
+
+    fn insert(
+        &mut self,
+        adam: String,
+        uri: String,
+        ctx: KeyContext,
+        online_acquired_at_unix: Option<u64>,
+    ) {
         self.clock += 1;
         if let Some(i) = self.find(&adam, &uri) {
-            self.entries[i].2 = ctx;
-            self.entries[i].3 = self.clock;
+            self.entries[i].ctx = ctx;
+            self.entries[i].used = self.clock;
+            if online_acquired_at_unix.is_some() {
+                self.entries[i].online_acquired_at_unix = online_acquired_at_unix;
+            }
             return;
         }
         if self.entries.len() >= MAX_CACHED_KEYS
@@ -318,17 +347,22 @@ impl KeyCache {
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, (a, u, _, _))| !(a == "0" && u.eq_ignore_ascii_case(PREFETCH_KEY_STR)))
-                .min_by_key(|(_, (_, _, _, used))| *used)
+                .filter(|(_, e)| !(e.adam == "0" && e.uri.eq_ignore_ascii_case(PREFETCH_KEY_STR)))
+                .min_by_key(|(_, e)| e.used)
         {
             self.entries.swap_remove(idx);
         }
-        self.entries.push((adam, uri, ctx, self.clock));
+        self.entries.push(KeyCacheEntry {
+            adam,
+            uri,
+            ctx,
+            used: self.clock,
+            online_acquired_at_unix,
+        });
     }
 
     fn evict_stale(&mut self, stale_epoch: c_uint) {
-        self.entries
-            .retain(|(_, _, ctx, _)| ctx.epoch > stale_epoch);
+        self.entries.retain(|e| e.ctx.epoch > stale_epoch);
     }
 
     fn clear(&mut self) {
@@ -493,16 +527,30 @@ pub(crate) struct StartOptions {
     pub(crate) preserve_key_store: bool,
 }
 
-/// Outcome of [`FairPlay::warm_key_sync_fresh`], distinguishing a fresh online key
-/// acquisition from reusing an already-cached in-memory key.
+/// Outcome of [`FairPlay::warm_key_sync_fresh`], carrying the Unix timestamp (seconds)
+/// when the key was actually acquired online so callers can stamp accurate offline leases
+/// without falsely extending aged in-memory keys or refusing valid downloads whose keys
+/// were already warmed online during playback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WarmKeyResult {
-    /// A fresh online FairPlay key acquisition succeeded.
-    AcquiredFresh,
-    /// An existing in-memory cached key was reused (no fresh online acquisition ran).
-    ReusedInMemory,
+    /// A fresh online FairPlay key acquisition succeeded at the given Unix timestamp.
+    AcquiredFresh(u64),
+    /// An existing in-memory cached key was reused; contains `Some(unix_secs)` if that key
+    /// was acquired online earlier in this session, or `None` if it was opened offline.
+    ReusedInMemory(Option<u64>),
     /// Key acquisition failed (offline or rejected by FairPlay).
     Failed,
+}
+
+impl WarmKeyResult {
+    /// Returns the Unix timestamp (seconds) when this key was acquired online, if known.
+    pub const fn online_acquired_at_unix(self) -> Option<u64> {
+        match self {
+            Self::AcquiredFresh(ts) => Some(ts),
+            Self::ReusedInMemory(ts) => ts,
+            Self::Failed => None,
+        }
+    }
 }
 
 type EvictionCallback = Arc<dyn Fn() + Send + Sync>;
@@ -604,13 +652,13 @@ impl FairPlay {
 
     /// Like [`Self::warm_key_sync`], reporting whether a fresh online key acquisition actually
     /// ran ([`WarmKeyResult::AcquiredFresh`]) vs reusing an already-in-memory cached key
-    /// ([`WarmKeyResult::ReusedInMemory`]).
+    /// ([`WarmKeyResult::ReusedInMemory`]) along with the key's original online acquisition time.
     pub fn warm_key_sync_fresh(&self, adam_id: &str, key_uri: &str) -> WarmKeyResult {
         if adam_id.as_bytes().contains(&0) || key_uri.as_bytes().contains(&0) {
             return WarmKeyResult::Failed;
         }
-        if self.has_cached_key(adam_id, key_uri) {
-            return WarmKeyResult::ReusedInMemory;
+        if let Some(online_ts) = lock(&self.keys).online_acquired_at(adam_id, key_uri) {
+            return WarmKeyResult::ReusedInMemory(online_ts);
         }
         if self.offline_mode() {
             return WarmKeyResult::Failed;
@@ -618,9 +666,9 @@ impl FairPlay {
         let cancel = Canceller::default();
         run_ffi(true, "lyra-fairplay-warm-sync", || {
             Ok(match self.open_key_str(adam_id, key_uri, &cancel) {
-                Ok((_, true)) => WarmKeyResult::AcquiredFresh,
-                Ok((_, false)) => WarmKeyResult::ReusedInMemory,
-                Err(_) => WarmKeyResult::Failed,
+                Ok((_, Some(ts), true)) => WarmKeyResult::AcquiredFresh(ts),
+                Ok((_, ts, false)) => WarmKeyResult::ReusedInMemory(ts),
+                Ok((_, None, true)) | Err(_) => WarmKeyResult::Failed,
             })
         })
         .unwrap_or(WarmKeyResult::Failed)
@@ -745,8 +793,10 @@ impl FairPlay {
     /// transient FPS failures (`Invalid CKC`, lease recovery in progress). Gives up at
     /// once while a sign-in owns the library.
     ///
-    /// Returns `(context, acquired_fresh)` where `acquired_fresh` is `true` only when a fresh
-    /// online key open succeeded (never `true` for an in-memory cache hit or offline lookup).
+    /// Returns `(context, online_acquired_at_unix, acquired_fresh)` where `acquired_fresh` is
+    /// `true` only when a fresh online key open succeeded (never `true` for an in-memory cache
+    /// hit or offline lookup) and `online_acquired_at_unix` records the Unix timestamp when the
+    /// key was obtained online.
     /// Never wipes `kvs.sqlitedb` on a generic failed key open (e.g. unavailable track or
     /// dropped network); key store eviction happens ONLY on a confirmed online FairPlay decrypt
     /// rejection in [`Decryptor::decrypt`].
@@ -755,9 +805,9 @@ impl FairPlay {
         adam: &str,
         uri: &str,
         cancel: &Canceller,
-    ) -> Result<(KeyContext, bool), KeyFailure> {
-        if let Some(ctx) = lock(&self.keys).get(adam, uri) {
-            return Ok((ctx, false));
+    ) -> Result<(KeyContext, Option<u64>, bool), KeyFailure> {
+        if let Some((ctx, online_ts)) = lock(&self.keys).get(adam, uri) {
+            return Ok((ctx, online_ts, false));
         }
         let (Ok(adam_c), Ok(uri_c)) = (CString::new(adam), CString::new(uri)) else {
             return Err(KeyFailure::Failed);
@@ -794,8 +844,8 @@ impl FairPlay {
             if cancel.is_cancelled() {
                 return Err(KeyFailure::Cancelled);
             }
-            if let Some(ctx) = lock(&self.keys).get(adam, uri) {
-                return Ok((ctx, false));
+            if let Some((ctx, online_ts)) = lock(&self.keys).get(adam, uri) {
+                return Ok((ctx, online_ts, false));
             }
             if begun.elapsed() >= OPEN_KEY_BUDGET {
                 break;
@@ -807,8 +857,9 @@ impl FairPlay {
             };
             if let Some(handle) = NonNull::new(handle) {
                 let ctx = KeyContext { handle, epoch };
-                lock(&self.keys).insert(adam.to_owned(), uri.to_owned(), ctx);
-                return Ok((ctx, !offline));
+                let online_ts = (!offline).then(now_unix_secs);
+                lock(&self.keys).insert(adam.to_owned(), uri.to_owned(), ctx, online_ts);
+                return Ok((ctx, online_ts, !offline));
             }
         }
         Err(KeyFailure::Failed)
@@ -1182,7 +1233,7 @@ impl lyra_stream::SampleDecryptor for Decryptor {
             }
         }
         self.key = None;
-        let (ctx, _) = self
+        let (ctx, _, _) = self
             .fairplay
             .open_key_str(adam_id, key_uri, &self.cancel)
             .map_err(|e| {

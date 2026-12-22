@@ -248,10 +248,7 @@ impl Standalone {
         let _ = pb.set_volume(volume);
 
         let first_quality = pb.play(&tracks[0], pref, 0).map_err(format_core_err)?;
-        if tracks.len() > 1 {
-            let end = tracks.len().min(3);
-            let _ = pb.prefetch(&tracks[1..end], pref);
-        }
+        prefetch_upcoming(&pb, &tracks, 0, pref);
 
         // Non-TTY execution: in mock mode return immediate structured/text output so scripted runs
         // and unit tests complete deterministically; in real mode stream until the queue finishes.
@@ -444,6 +441,63 @@ pub fn resolve_play_target(
     }
 }
 
+fn prefetch_upcoming(
+    pb: &Arc<dyn Playback>,
+    tracks: &[Track],
+    idx: usize,
+    pref: lyra_core::PlaybackPref,
+) {
+    if idx + 1 >= tracks.len() {
+        let _ = pb.prefetch(&[], pref);
+        return;
+    }
+    // Avoid prefetching an identical consecutive track ID (let `Ended` handle it cleanly).
+    if tracks[idx + 1].id == tracks[idx].id {
+        let _ = pb.prefetch(&[], pref);
+        return;
+    }
+    let end = tracks.len().min(idx + 3);
+    let mut slice_end = idx + 1;
+    while slice_end < end {
+        if slice_end > idx + 1 && tracks[slice_end].id == tracks[slice_end - 1].id {
+            break;
+        }
+        slice_end += 1;
+    }
+    let _ = pb.prefetch(&tracks[idx + 1..slice_end], pref);
+}
+
+/// Detects a seamless backend track advance (`idx -> idx + 1`) from `PlayerStatus` so the
+/// standalone CLI follows gapless/crossfade transitions without looping Track 2 forever.
+fn detect_seamless_advance(
+    idx: &mut usize,
+    last_transition_seq: &mut Option<u64>,
+    tracks: &[Track],
+    st: &lyra_core::PlayerStatus,
+) -> bool {
+    if !matches!(st.state, PlayerState::Playing | PlayerState::Paused) {
+        return false;
+    }
+    let seq_advanced = match *last_transition_seq {
+        None => {
+            *last_transition_seq = Some(st.transition_seq);
+            false
+        }
+        Some(prev) => st.transition_seq > prev,
+    };
+    let Some(next) = tracks.get(*idx + 1) else {
+        return false;
+    };
+    let id_moved_to_next =
+        st.track_id.as_deref() == Some(next.id.as_str()) && tracks[*idx].id != next.id;
+    if id_moved_to_next || (seq_advanced && st.track_id.as_deref() == Some(next.id.as_str())) {
+        *idx += 1;
+        *last_transition_seq = Some(st.transition_seq);
+        return true;
+    }
+    false
+}
+
 fn play_non_tty_loop(
     pb: &Arc<dyn Playback>,
     tracks: &[Track],
@@ -452,6 +506,7 @@ fn play_non_tty_loop(
 ) -> Result<String, String> {
     let mut idx = 0usize;
     let mut quality = initial_quality;
+    let mut last_transition_seq: Option<u64> = None;
     loop {
         let track = &tracks[idx];
         let _ = writeln!(
@@ -463,9 +518,18 @@ fn play_non_tty_loop(
             sanitize_terminal(&track.artist),
             sanitize_terminal(&quality.label())
         );
+        let mut seamless = false;
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let st = pb.status().map_err(format_core_err)?;
+            if let Some(live_q) = &st.quality {
+                quality = live_q.clone();
+            }
+            if detect_seamless_advance(&mut idx, &mut last_transition_seq, tracks, &st) {
+                prefetch_upcoming(pb, tracks, idx, pref);
+                seamless = true;
+                break;
+            }
             match st.state {
                 PlayerState::Ended => break,
                 PlayerState::Error => {
@@ -474,16 +538,17 @@ fn play_non_tty_loop(
                 _ => {}
             }
         }
+        if seamless {
+            continue;
+        }
         if idx + 1 >= tracks.len() {
             let _ = pb.stop();
             return Ok(String::new());
         }
         idx += 1;
+        last_transition_seq = None;
         quality = pb.play(&tracks[idx], pref, 0).map_err(format_core_err)?;
-        if idx + 1 < tracks.len() {
-            let end = tracks.len().min(idx + 3);
-            let _ = pb.prefetch(&tracks[idx + 1..end], pref);
-        }
+        prefetch_upcoming(pb, tracks, idx, pref);
     }
 }
 
@@ -501,6 +566,7 @@ fn run_live_player_bar(
     let mut idx = 0usize;
     let mut quality = initial_quality;
     let mut paused = false;
+    let mut last_transition_seq: Option<u64> = None;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
 
     // Reserve 3 lines for the inline player status block.
@@ -518,17 +584,20 @@ fn run_live_player_bar(
         if let Some(live_q) = &status.quality {
             quality = live_q.clone();
         }
+        if detect_seamless_advance(&mut idx, &mut last_transition_seq, tracks, &status) {
+            paused = status.state == PlayerState::Paused;
+            prefetch_upcoming(pb, tracks, idx, pref);
+            last_draw = Instant::now() - Duration::from_secs(1);
+        }
         if status.state == PlayerState::Ended {
             if idx + 1 < tracks.len() {
                 idx += 1;
+                last_transition_seq = None;
                 match pb.play(&tracks[idx], pref, 0) {
                     Ok(q) => {
                         quality = q;
                         paused = false;
-                        if idx + 1 < tracks.len() {
-                            let end = tracks.len().min(idx + 3);
-                            let _ = pb.prefetch(&tracks[idx + 1..end], pref);
-                        }
+                        prefetch_upcoming(pb, tracks, idx, pref);
                     }
                     Err(e) => break Err(format_core_err(e)),
                 }
@@ -586,9 +655,11 @@ fn run_live_player_bar(
                     Key::Char('n') => {
                         if idx + 1 < tracks.len() {
                             idx += 1;
+                            last_transition_seq = None;
                             if let Ok(q) = pb.play(&tracks[idx], pref, 0) {
                                 quality = q;
                                 paused = false;
+                                prefetch_upcoming(pb, tracks, idx, pref);
                             }
                         }
                     }
@@ -597,9 +668,11 @@ fn run_live_player_bar(
                             let _ = pb.seek(0);
                         } else {
                             idx -= 1;
+                            last_transition_seq = None;
                             if let Ok(q) = pb.play(&tracks[idx], pref, 0) {
                                 quality = q;
                                 paused = false;
+                                prefetch_upcoming(pb, tracks, idx, pref);
                             }
                         }
                     }
@@ -874,5 +947,74 @@ mod tests {
         let human = runner.play_target("170000000000", false).unwrap();
         assert!(human.contains("Playing"));
         assert!(human.contains("170000000000"));
+    }
+
+    #[test]
+    fn standalone_seamless_advance_tracks_queue_without_looping_track_two() {
+        let mk = |id: &str| Track {
+            id: id.into(),
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        let tracks = vec![mk("a"), mk("b"), mk("c")];
+        let mut idx = 0usize;
+        let mut seq_base: Option<u64> = None;
+
+        // First poll with non-zero session counter establishes baseline without advancing.
+        let base_a = lyra_core::PlayerStatus {
+            state: PlayerState::Playing,
+            track_id: Some("a".into()),
+            transition_seq: 5,
+            ..Default::default()
+        };
+        assert!(!detect_seamless_advance(
+            &mut idx,
+            &mut seq_base,
+            &tracks,
+            &base_a
+        ));
+        assert_eq!(idx, 0);
+        assert_eq!(seq_base, Some(5));
+
+        // Seamless engine transition A -> B advances idx to 1.
+        let to_b = lyra_core::PlayerStatus {
+            state: PlayerState::Playing,
+            track_id: Some("b".into()),
+            transition_seq: 6,
+            ..Default::default()
+        };
+        assert!(detect_seamless_advance(
+            &mut idx,
+            &mut seq_base,
+            &tracks,
+            &to_b
+        ));
+        assert_eq!(idx, 1);
+
+        // Subsequent polls on B do not advance again.
+        assert!(!detect_seamless_advance(
+            &mut idx,
+            &mut seq_base,
+            &tracks,
+            &to_b
+        ));
+        assert_eq!(idx, 1);
+
+        // Seamless transition B -> C advances idx to 2.
+        let to_c = lyra_core::PlayerStatus {
+            state: PlayerState::Playing,
+            track_id: Some("c".into()),
+            transition_seq: 7,
+            ..Default::default()
+        };
+        assert!(detect_seamless_advance(
+            &mut idx,
+            &mut seq_base,
+            &tracks,
+            &to_c
+        ));
+        assert_eq!(idx, 2);
     }
 }

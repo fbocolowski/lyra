@@ -85,46 +85,53 @@ pub(super) fn verify_offline_download_lease(
     }
 }
 
-/// Evaluates whether per-key [`WarmKeyResult`] outcomes warrant stamping a new 4-hour lease
-/// in `leases.json`. Requires every key to succeed AND at least one fresh online acquisition
-/// (never stamps a fresh 4-hour lease when all keys were reused from the in-memory cache).
-fn should_stamp_fresh_lease(outcomes: &[WarmKeyResult]) -> bool {
-    !outcomes.is_empty()
-        && outcomes.iter().all(|&r| r != WarmKeyResult::Failed)
-        && outcomes.contains(&WarmKeyResult::AcquiredFresh)
+/// Computes the lease timestamp to record in `leases.json` from per-key [`WarmKeyResult`]
+/// outcomes: requires EVERY key to have a known online acquisition timestamp (either freshly
+/// acquired or previously acquired online in memory) and returns the OLDEST timestamp among
+/// the track's keys so:
+/// - Playing a song online and then downloading it stamps a valid lease at its actual online
+///   acquisition time (never refusing a valid offline download).
+/// - Replaying an already-cached in-memory key never falsely extends its 4-hour TTL.
+/// - Any failed or offline-only key refuses stamping (`None`).
+fn lease_timestamp_from_outcomes(outcomes: &[WarmKeyResult]) -> Option<u64> {
+    if outcomes.is_empty() {
+        return None;
+    }
+    let mut oldest: Option<u64> = None;
+    for outcome in outcomes {
+        let ts = outcome.online_acquired_at_unix()?;
+        oldest = Some(oldest.map_or(ts, |prev| prev.min(ts)));
+    }
+    oldest
 }
 
 /// Pre-authorizes every `skd://` key of a pinned FairPlay track while online so
 /// Apple's `SVFootHillSessionCtrl::getPersistentKey` caches the lease in `kvs.sqlitedb`.
-/// Returns `true` ONLY when every key succeeded AND at least one fresh online key acquisition
-/// actually ran (so already-in-memory key reuse does not falsely stamp a brand-new 4-hour lease).
-pub(super) fn warm_download_lease(fairplay: &Arc<FairPlay>, track: &Track) -> bool {
-    if track.is_library_file() {
-        return true;
+/// Returns `Some(oldest_online_acquired_at_unix)` when every key was acquired online (either
+/// freshly now or earlier in this online session), or `None` on failure / Offline Mode.
+pub(super) fn warm_download_lease(fairplay: &Arc<FairPlay>, track: &Track) -> Option<u64> {
+    if track.is_library_file() || fairplay.offline_mode() {
+        return None;
     }
-    if fairplay.offline_mode() {
-        return false;
-    }
-    let Some(media) = track.media.as_ref() else {
-        return false;
-    };
+    let media = track.media.as_ref()?;
     let keys: Vec<&str> = media
         .keys()
         .into_iter()
         .filter(|k| k.starts_with("skd://"))
         .collect();
     if keys.is_empty() {
-        return false;
+        return None;
     }
     let outcomes: Vec<WarmKeyResult> = keys
         .into_iter()
         .map(|uri| fairplay.warm_key_sync_fresh(hls::key_adam_id(&track.song.id, uri), uri))
         .collect();
-    should_stamp_fresh_lease(&outcomes)
+    lease_timestamp_from_outcomes(&outcomes)
 }
 
 /// Refreshes a downloaded FairPlay track's cached lease timestamp in `leases.json`
-/// after opening it online, ONLY when a fresh online key acquisition actually ran.
+/// after opening it online, stamping the actual oldest online key acquisition time (never
+/// extending an aged in-memory key's TTL).
 pub(super) fn refresh_download_lease_async(
     store: Option<Store>,
     fairplay: Arc<FairPlay>,
@@ -137,8 +144,8 @@ pub(super) fn refresh_download_lease_async(
     let _ = thread::Builder::new()
         .name("lyra-lease-warm".into())
         .spawn(move || {
-            if warm_download_lease(&fairplay, &track) {
-                let _ = store.record_lease(&track.song.id, true, true);
+            if let Some(ts) = warm_download_lease(&fairplay, &track) {
+                let _ = store.record_lease_at(&track.song.id, true, Some(ts));
             }
         });
 }
@@ -215,7 +222,7 @@ impl NativePlayback {
                                     .flatten()
                             })
                         })
-                        .is_some_and(|fp| warm_download_lease(&fp, track))
+                        .and_then(|fp| warm_download_lease(&fp, track))
                 },
             )
             .map_err(stream_err)
@@ -478,23 +485,42 @@ mod tests {
     }
 
     #[test]
-    fn fresh_lease_stamp_requires_actual_online_acquisition_not_in_memory_reuse() {
-        // Fresh track key alongside reused prefetch key -> stamp fresh 4-hour lease.
-        assert!(should_stamp_fresh_lease(&[
-            WarmKeyResult::ReusedInMemory,
-            WarmKeyResult::AcquiredFresh,
-        ]));
-        // All keys reused from in-memory cache -> do NOT stamp a new 4-hour lease!
-        assert!(!should_stamp_fresh_lease(&[
-            WarmKeyResult::ReusedInMemory,
-            WarmKeyResult::ReusedInMemory,
-        ]));
+    fn lease_timestamp_uses_oldest_online_acquisition_and_rejects_offline_or_failed_keys() {
+        // Reused online prefetch key (t=1000) + freshly acquired track key (t=2000) -> stamps
+        // the OLDEST online acquisition time (1000), never falsely extending the older key!
+        assert_eq!(
+            lease_timestamp_from_outcomes(&[
+                WarmKeyResult::ReusedInMemory(Some(1_000)),
+                WarmKeyResult::AcquiredFresh(2_000),
+            ]),
+            Some(1_000)
+        );
+        // All keys already acquired online earlier in this session (e.g. played online, then
+        // pinned/downloaded) -> still stamps a valid lease at their oldest online timestamp!
+        assert_eq!(
+            lease_timestamp_from_outcomes(&[
+                WarmKeyResult::ReusedInMemory(Some(1_500)),
+                WarmKeyResult::ReusedInMemory(Some(1_200)),
+            ]),
+            Some(1_200)
+        );
+        // Key opened while offline (`None`) -> must NOT stamp a lease.
+        assert_eq!(
+            lease_timestamp_from_outcomes(&[
+                WarmKeyResult::ReusedInMemory(None),
+                WarmKeyResult::AcquiredFresh(2_000),
+            ]),
+            None
+        );
         // Any failure -> never stamp a lease.
-        assert!(!should_stamp_fresh_lease(&[
-            WarmKeyResult::AcquiredFresh,
-            WarmKeyResult::Failed,
-        ]));
-        assert!(!should_stamp_fresh_lease(&[]));
+        assert_eq!(
+            lease_timestamp_from_outcomes(&[
+                WarmKeyResult::AcquiredFresh(2_000),
+                WarmKeyResult::Failed,
+            ]),
+            None
+        );
+        assert_eq!(lease_timestamp_from_outcomes(&[]), None);
     }
 
     #[test]

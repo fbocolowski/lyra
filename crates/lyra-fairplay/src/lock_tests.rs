@@ -580,27 +580,50 @@ fn failed_key_open_never_wipes_preserved_key_store_but_confirmed_decrypt_rejecti
 }
 
 #[test]
-fn warm_key_sync_fresh_distinguishes_fresh_online_acquisition_from_in_memory_reuse() {
+fn warm_key_sync_fresh_records_online_timestamp_and_preserves_it_across_in_memory_reuse() {
     with_deadline(|| {
         reset();
         let t = TempDir::new("warm-fresh");
         let fp = mock_fairplay(&t);
 
-        // First call acquires fresh online.
+        // First call acquires fresh online and records a Unix timestamp.
+        let first = fp.warm_key_sync_fresh("42", "skd://itunes.apple.com/42");
+        let ts = match first {
+            crate::WarmKeyResult::AcquiredFresh(ts) => {
+                assert!(ts > 0);
+                ts
+            }
+            other => panic!("expected AcquiredFresh, got {other:?}"),
+        };
+        // Second call reuses the in-memory cached key and returns the SAME original online
+        // acquisition timestamp (neither refusing valid downloads nor falsely extending TTL!).
         assert_eq!(
             fp.warm_key_sync_fresh("42", "skd://itunes.apple.com/42"),
-            crate::WarmKeyResult::AcquiredFresh
+            crate::WarmKeyResult::ReusedInMemory(Some(ts))
         );
-        // Second call reuses the in-memory cached key (must NOT stamp a brand-new 4-hour lease!).
-        assert_eq!(
-            fp.warm_key_sync_fresh("42", "skd://itunes.apple.com/42"),
-            crate::WarmKeyResult::ReusedInMemory
-        );
-        // Offline mode for an uncached key fails without acquiring.
+
+        // Key opened through Decryptor online also carries its online timestamp on subsequent warm!
+        let mut dec = fp.decryptor();
+        use lyra_stream::SampleDecryptor;
+        dec.open_key("77", "skd://itunes.apple.com/77").unwrap();
+        match fp.warm_key_sync_fresh("77", "skd://itunes.apple.com/77") {
+            crate::WarmKeyResult::ReusedInMemory(Some(dec_ts)) => assert!(dec_ts > 0),
+            other => panic!(
+                "expected ReusedInMemory(Some(ts)) after online decryptor open, got {other:?}"
+            ),
+        }
+
+        // Offline mode for an uncached key fails without acquiring; opening offline via decryptor
+        // stores `None` for online acquisition timestamp so offline reuse cannot stamp a lease.
         fp.set_offline_mode(true);
         assert_eq!(
             fp.warm_key_sync_fresh("99", "skd://itunes.apple.com/99"),
             crate::WarmKeyResult::Failed
+        );
+        dec.open_key("88", "skd://itunes.apple.com/88").unwrap();
+        assert_eq!(
+            fp.warm_key_sync_fresh("88", "skd://itunes.apple.com/88"),
+            crate::WarmKeyResult::ReusedInMemory(None)
         );
     });
 }

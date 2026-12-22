@@ -361,6 +361,15 @@ impl Prebuffer {
             });
             bridge.queue.queue_next(queued);
         }
+        // Consume `cache.next` once handed to the audio engine so a caller that hasn't refreshed
+        // `prefetch()` yet (e.g. standalone CLI/TUI) can never re-promote Track B into a B->B loop.
+        {
+            let mut cache = lock(&self.resolver.resolved);
+            if cache.generation == generation && cache.next.as_deref() == Some(id.as_str()) {
+                cache.next = None;
+                cache.next_meta = None;
+            }
+        }
         log::debug!("queued {id} onto active audio engine ({mode:?}, same_album={same_album})");
         None
     }

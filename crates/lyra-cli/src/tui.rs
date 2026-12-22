@@ -140,6 +140,7 @@ pub struct StandaloneTuiBackend {
     quality: Option<StreamQuality>,
     mode_label: &'static str,
     auto_advance_blocked: bool,
+    last_transition_seq: Option<u64>,
     last_error: Option<String>,
 }
 
@@ -161,7 +162,54 @@ impl StandaloneTuiBackend {
             quality: None,
             mode_label: if mock { "MOCK" } else { "STANDALONE" },
             auto_advance_blocked: false,
+            last_transition_seq: None,
             last_error: None,
+        }
+    }
+
+    fn prefetch_from(&self, idx: usize) {
+        if idx + 1 >= self.queue.len() || self.queue[idx + 1].id == self.queue[idx].id {
+            let _ = self.playback.prefetch(&[], self.pref);
+            return;
+        }
+        let end = self.queue.len().min(idx + 3);
+        let mut slice_end = idx + 1;
+        while slice_end < end {
+            if slice_end > idx + 1 && self.queue[slice_end].id == self.queue[slice_end - 1].id {
+                break;
+            }
+            slice_end += 1;
+        }
+        let _ = self
+            .playback
+            .prefetch(&self.queue[idx + 1..slice_end], self.pref);
+    }
+
+    fn sync_seamless_transition(&mut self, st: &lyra_core::PlayerStatus) {
+        if !matches!(st.state, PlayerState::Playing | PlayerState::Paused) {
+            return;
+        }
+        let Some(cur) = self.current else {
+            return;
+        };
+        let seq_advanced = match self.last_transition_seq {
+            None => {
+                self.last_transition_seq = Some(st.transition_seq);
+                false
+            }
+            Some(prev) => st.transition_seq > prev,
+        };
+        let Some(next) = self.queue.get(cur + 1) else {
+            return;
+        };
+        let id_moved_to_next =
+            st.track_id.as_deref() == Some(next.id.as_str()) && self.queue[cur].id != next.id;
+        if id_moved_to_next || (seq_advanced && st.track_id.as_deref() == Some(next.id.as_str())) {
+            let next_idx = cur + 1;
+            self.current = Some(next_idx);
+            self.last_transition_seq = Some(st.transition_seq);
+            self.auto_advance_blocked = false;
+            self.prefetch_from(next_idx);
         }
     }
 
@@ -181,11 +229,9 @@ impl StandaloneTuiBackend {
         self.current = Some(idx);
         self.quality = Some(q);
         self.auto_advance_blocked = false;
+        self.last_transition_seq = None;
         self.last_error = None;
-        if idx + 1 < self.queue.len() {
-            let end = self.queue.len().min(idx + 3);
-            let _ = self.playback.prefetch(&self.queue[idx + 1..end], self.pref);
-        }
+        self.prefetch_from(idx);
         Ok(())
     }
 }
@@ -207,6 +253,7 @@ impl TuiBackend for StandaloneTuiBackend {
         if let Some(live_q) = &st.quality {
             self.quality = Some(live_q.clone());
         }
+        self.sync_seamless_transition(&st);
         let track = self.current.and_then(|i| self.queue.get(i));
         let state = match st.state {
             PlayerState::Playing => {
@@ -382,8 +429,11 @@ impl TuiBackend for StandaloneTuiBackend {
     }
 
     fn tick(&mut self) {
+        let Ok(st) = self.playback.status() else {
+            return;
+        };
+        self.sync_seamless_transition(&st);
         if !self.auto_advance_blocked
-            && let Ok(st) = self.playback.status()
             && st.state == PlayerState::Ended
             && let Some(cur) = self.current
             && cur + 1 < self.queue.len()

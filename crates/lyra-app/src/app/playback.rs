@@ -301,7 +301,7 @@ impl Lyra {
                 || matches!(self.settings.lossless, Load::Loading | Load::Idle));
         self.play_seq += 1;
         let seq = self.play_seq;
-        self.last_transition_seq = 0;
+        self.last_transition_seq = None;
         self.last_prefetched_ids.clear();
         self.status_failures = 0;
         self.ended_handled = false;
@@ -797,7 +797,7 @@ impl Lyra {
         self.finish_history(EndReason::Stop);
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
         self.play_seq += 1;
-        self.last_transition_seq = 0;
+        self.last_transition_seq = None;
         self.last_prefetched_ids.clear();
         self.status_failures = 0;
         self.status_wake = false;
@@ -1016,8 +1016,17 @@ impl Lyra {
         let Some(engine_id) = st.track_id.as_deref() else {
             return TransitionOutcome::None;
         };
-        let seq_advanced = st.transition_seq > self.last_transition_seq;
         let id_changed = engine_id != cur_id;
+        let seq_advanced = match self.last_transition_seq {
+            None => {
+                // Establish the engine's monotonic transition_seq baseline on the first
+                // Playing/Paused poll for this play without treating prior session transitions
+                // as a new advance. Fast A->B transitions are still caught by `id_changed`.
+                self.last_transition_seq = Some(st.transition_seq);
+                false
+            }
+            Some(prev) => st.transition_seq > prev,
+        };
         if !seq_advanced && !id_changed {
             return TransitionOutcome::None;
         }
@@ -1045,7 +1054,7 @@ impl Lyra {
         // If `transition_seq` jumped while `engine_id` still matches the current track (and the
         // queue didn't expect `cur_id` next), sync the baseline counter without skipping ahead.
         if !id_changed {
-            self.last_transition_seq = st.transition_seq;
+            self.last_transition_seq = Some(st.transition_seq);
             return TransitionOutcome::None;
         }
 
@@ -1078,7 +1087,7 @@ impl Lyra {
         } else {
             self.finish_history(EndReason::Natural);
             self.play_seq += 1;
-            self.last_transition_seq = 0;
+            self.last_transition_seq = None;
             self.last_prefetched_ids.clear();
             self.ended_handled = true;
             self.status_failures = 0;
@@ -1101,7 +1110,7 @@ impl Lyra {
         mut track: Track,
         next_from_autoplay: bool,
     ) {
-        self.last_transition_seq = st.transition_seq;
+        self.last_transition_seq = Some(st.transition_seq);
         self.last_prefetched_ids.clear();
         if let Some(prev_track) = prev {
             let listened_ms = prev_track
@@ -2356,8 +2365,9 @@ mod tests {
         assert_eq!(app.now.as_ref().unwrap().id, "b");
         assert_eq!(app.queue.remaining(), 0);
 
-        // Also verify transition_seq detects an engine-reported A -> A seamless transition
-        // exactly once without re-accepting on subsequent polls with the same seq.
+        // Also verify transition_seq establishes its baseline on the first Playing poll
+        // (even when the engine counter is already > 0 from prior session transitions) and
+        // detects a genuine engine-reported A -> A advance only when the counter subsequently rises.
         let mut app2 = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
         app2.sync = true;
         app2.autoplay = false;
@@ -2366,12 +2376,29 @@ mod tests {
             Start::Track(0),
         );
         assert_eq!(app2.queue.remaining(), 2);
+        // First Playing poll arrives with a non-zero engine counter (e.g. 3 from earlier plays):
+        // must establish baseline without skipping the second A!
+        let baseline_a = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_millis(100),
+            duration: Duration::from_millis(180_000),
+            track_id: Some("a".into()),
+            transition_seq: 3,
+            ..Default::default()
+        };
+        app2.on_status(app2.play_seq, Ok(baseline_a));
+        assert_eq!(
+            app2.queue.remaining(),
+            2,
+            "first poll with non-zero transition_seq must establish baseline, not advance"
+        );
+        // Next poll advances transition_seq from 3 -> 4: genuine A -> A seamless transition!
         let a_to_a = PlayerStatus {
             state: PlayerState::Playing,
             position: Duration::from_millis(100),
             duration: Duration::from_millis(180_000),
             track_id: Some("a".into()),
-            transition_seq: 1,
+            transition_seq: 4,
             ..Default::default()
         };
         assert!(app2.on_status(app2.play_seq, Ok(a_to_a.clone())));

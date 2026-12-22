@@ -459,12 +459,13 @@ impl Store {
         fetch_art: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         progress: impl FnMut(Progress),
     ) -> Result<()> {
-        self.pin_with_lease(agent, collection, resolve, fetch_art, progress, |_| false)
+        self.pin_with_lease(agent, collection, resolve, fetch_art, progress, |_| None)
     }
 
     /// Like [`Self::pin`], invoking `warm_lease` for each pinned FairPlay catalog track so
     /// the caller can pre-authorize its key into `mpl_db/kvs.sqlitedb` while online and
-    /// record the cached lease timestamp in `leases.json`.
+    /// return the oldest online acquisition timestamp (`Some(unix_secs)`) to stamp in
+    /// `leases.json`.
     pub fn pin_with_lease(
         &self,
         agent: &ureq::Agent,
@@ -472,7 +473,7 @@ impl Store {
         mut resolve: impl FnMut(&str) -> Result<(Track, Option<Master>)>,
         mut fetch_art: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         mut progress: impl FnMut(Progress),
-        mut warm_lease: impl FnMut(&Track) -> bool,
+        mut warm_lease: impl FnMut(&Track) -> Option<u64>,
     ) -> Result<()> {
         let _lock = self.lock_changes()?;
         let mut index = self.list()?;
@@ -581,10 +582,8 @@ impl Store {
                 None
             } else if existing_fresh.is_some() {
                 existing_fresh
-            } else if warm_lease(&pinned_track) {
-                Some(now_unix_secs())
             } else {
-                None
+                warm_lease(&pinned_track)
             };
             let song_id = song.id.clone();
             self.update_leases(|leases| {
@@ -1423,7 +1422,7 @@ mod tests {
                 |_| {},
                 |track| {
                     warmed_ids.push(track.song.id.clone());
-                    true
+                    Some(now_unix_secs())
                 },
             )
             .unwrap();

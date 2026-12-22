@@ -490,7 +490,7 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
                 .gap(2.0)
                 .child(kit::label("Color theme", theme::BODY, t.text))
                 .child(kit::label_wrap(
-                    "Standard follows your mode above; curated and JSON palettes (~/.config/lyra/themes) set their own colors.",
+                    "Choose Standard for System, Light, or Dark mode, or a curated or JSON palette (~/.config/lyra/themes).",
                     theme::SMALL,
                     t.text3,
                 )),
@@ -872,79 +872,70 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     ];
     // Visually highlight System/Light/Dark ONLY when the Standard theme is active so the
     // user never sees two contradictory themes selected at once.
-    let mut mode_seg = row()
-        .w(216.0)
-        .h(32.0)
-        .padding(3.0)
-        .gap(2.0)
-        .radius(9.0)
-        .fill(if t.dark { t.surface_alt } else { t.control })
-        .border(t.hair, t.sep)
-        .role("radiogroup")
-        .label("Color mode");
-    for (val, label) in mode_opts {
-        let on = active_custom.is_none() && s.appearance == val;
-        let fill = if on {
-            if t.dark { t.surface } else { t.bg }
-        } else {
-            Color::TRANSPARENT
-        };
-        let mut cell = el()
-            .key(format!("theme-{val:?}"))
-            .grow(1.0)
-            .h_full()
-            .radius(6.5)
-            .center()
-            .fill(fill)
-            .hover(if on { Color::TRANSPARENT } else { t.hover })
-            .motion(theme::SNAP)
-            .role("radio")
-            .label(label)
-            .checked(on)
-            .focusable(true)
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.select_appearance(val, tx))
-            .child(kit::label(
-                label,
-                if on {
-                    theme::SMALL_STRONG
-                } else {
-                    theme::SMALL
-                },
-                if on { t.text } else { t.text2 },
-            ));
-        if on {
-            cell = cell.shadow(1.0, 3.0, t.shadow_soft);
+    let theme_row = active_custom.is_none().then(|| {
+        let mut mode_seg = row()
+            .w(216.0)
+            .h(32.0)
+            .padding(3.0)
+            .gap(2.0)
+            .radius(9.0)
+            .fill(if t.dark { t.surface_alt } else { t.control })
+            .border(t.hair, t.sep)
+            .role("radiogroup")
+            .label("Color mode");
+        for (val, label) in mode_opts {
+            let on = s.appearance == val;
+            let fill = if on {
+                if t.dark { t.surface } else { t.bg }
+            } else {
+                Color::TRANSPARENT
+            };
+            let mut cell = el()
+                .key(format!("theme-{val:?}"))
+                .grow(1.0)
+                .h_full()
+                .radius(6.5)
+                .center()
+                .fill(fill)
+                .hover(if on { Color::TRANSPARENT } else { t.hover })
+                .motion(theme::SNAP)
+                .role("radio")
+                .label(label)
+                .checked(on)
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.select_appearance(val, tx))
+                .child(kit::label(
+                    label,
+                    if on {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    if on { t.text } else { t.text2 },
+                ));
+            if on {
+                cell = cell.shadow(1.0, 3.0, t.shadow_soft);
+            }
+            mode_seg = mode_seg.child(cell);
         }
-        mode_seg = mode_seg.child(cell);
-    }
-    let theme_note = match active_custom {
-        Some(p) => kit::label_wrap(
-            format!(
-                "Using {} ({} palette) · pick System, Light, or Dark to return to Standard.",
-                p.name,
-                if p.dark { "dark" } else { "light" }
-            ),
-            theme::SMALL,
-            t.text3,
-        )
-        .key("theme-custom-note"),
-        None => kit::label_wrap(
+        let theme_note = kit::label_wrap(
             match s.appearance {
-                Appearance::System => "Standard theme · follows your desktop light/dark mode.",
-                Appearance::Light => "Standard theme · always Light.",
-                Appearance::Dark => "Standard theme · always Dark.",
+                Appearance::System => "Follows your desktop light/dark mode.",
+                Appearance::Light => "Always uses the light appearance.",
+                Appearance::Dark => "Always uses the dark appearance.",
             },
             theme::SMALL,
             t.text3,
         )
-        .key("theme-default-note"),
-    };
-    let theme_row = col()
-        .w_full()
-        .gap(4.0)
-        .child(setting_row("Appearance mode", mode_seg, t))
-        .child(el().w_full().min_h(18.0).center_y().child(theme_note));
+        .key("theme-default-note");
+        col()
+            .key("appearance-mode-row")
+            .w_full()
+            .gap(4.0)
+            .child(setting_row("Appearance mode", mode_seg, t))
+            .child(el().w_full().min_h(18.0).center_y().child(theme_note))
+    });
     let playbar_style = segmented_two(
         "playbar-style",
         s.playbar_style,
@@ -977,40 +968,43 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         t,
         |s, logo, _| s.sidebar_logo = logo,
     );
+    let mut sections = vec![theme_palette_section(s, t)];
+    if let Some(mode_row) = theme_row {
+        sections.push(mode_row);
+    }
+    sections.extend([
+        accent_color_section(s, t),
+        lyrics_font_section(s, t),
+        playbar_row,
+        setting_row("Sidebar logo", logos, t),
+        toggle_row(
+            "rm-switch",
+            "Reduce motion",
+            "Use simple crossfades and hold background motion in Now Playing.",
+            s.reduce_motion,
+            t,
+            |s| {
+                s.reduce_motion = !s.reduce_motion;
+                s.save_soon();
+            },
+        ),
+        toggle_row(
+            "rt-switch",
+            "Reduce transparency",
+            "Draw the sidebar and player as solid panels instead of glass.",
+            s.reduce_transparency,
+            t,
+            |s| {
+                s.reduce_transparency = !s.reduce_transparency;
+                s.save_soon();
+            },
+        ),
+    ]);
     card_sections(
         "appearance",
         "Appearance",
         "Customize color themes, accents, lyrics typography, and interface chrome.",
-        [
-            theme_row,
-            theme_palette_section(s, t),
-            accent_color_section(s, t),
-            lyrics_font_section(s, t),
-            playbar_row,
-            setting_row("Sidebar logo", logos, t),
-            toggle_row(
-                "rm-switch",
-                "Reduce motion",
-                "Use simple crossfades and hold background motion in Now Playing.",
-                s.reduce_motion,
-                t,
-                |s| {
-                    s.reduce_motion = !s.reduce_motion;
-                    s.save_soon();
-                },
-            ),
-            toggle_row(
-                "rt-switch",
-                "Reduce transparency",
-                "Draw the sidebar and player as solid panels instead of glass.",
-                s.reduce_transparency,
-                t,
-                |s| {
-                    s.reduce_transparency = !s.reduce_transparency;
-                    s.save_soon();
-                },
-            ),
-        ],
+        sections,
         t,
     )
 }
@@ -1635,29 +1629,33 @@ mod tests {
         assert_eq!(rt.state.custom_theme, None);
         assert!(rt.find("theme-palette-default").is_some());
         assert!(rt.find("theme-palette-nord").is_some());
-        assert!(rt.find("theme-custom-note").is_none());
+        assert!(rt.find("appearance-mode-row").is_some());
 
-        // Select built-in Nord dark theme.
+        // Select built-in Nord dark theme: Appearance mode (System/Light/Dark) disappears because
+        // fixed-palette custom themes do not support Light/Dark mode toggling.
         rt.click("theme-palette-nord");
         rt.frame(0.3);
         assert_eq!(rt.state.custom_theme.as_deref(), Some("nord"));
-        assert!(rt.find("theme-custom-note").is_some());
+        assert!(rt.find("appearance-mode-row").is_none());
         let resolved_nord = rt.state.active_theme(false, 1.0);
         assert!(resolved_nord.dark);
         assert_eq!(resolved_nord.bg, Color::srgb(0x2E3440));
 
-        // Switch to built-in Catppuccin Latte light theme.
+        // Switch to built-in Catppuccin Latte light theme: Appearance mode remains hidden.
         rt.click("theme-palette-catppuccin-latte");
         rt.frame(0.3);
         assert_eq!(rt.state.custom_theme.as_deref(), Some("catppuccin-latte"));
+        assert!(rt.find("appearance-mode-row").is_none());
         assert!(!rt.state.active_theme(true, 1.0).dark);
 
-        // Selecting standard Light/Dark/System clears custom_theme back to None.
-        rt.click("theme-Dark");
+        // Selecting Standard restores Appearance mode (System/Light/Dark) cleanly.
+        rt.click("theme-palette-default");
         rt.frame(0.3);
         assert_eq!(rt.state.custom_theme, None);
+        assert!(rt.find("appearance-mode-row").is_some());
+        rt.click("theme-Dark");
+        rt.frame(0.3);
         assert_eq!(rt.state.appearance, Appearance::Dark);
-        assert!(rt.find("theme-custom-note").is_none());
 
         // Invalid accent hex displays inline error and leaves accent untouched.
         rt.update(|s, _| s.accent_hex_input = TextEdit::new("#zzzzzz"));
@@ -1717,15 +1715,19 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.5);
 
-        // Regression test for Bug 6: clicking custom theme chips must NEVER shift the chip grid vertically.
+        // Regression test for Bug 6 & fixed-palette mode hiding:
+        // - Clicking custom theme chips must NEVER shift the chip grid vertically.
+        // - Appearance mode (System/Light/Dark) is shown ONLY for Standard and hidden for
+        //   fixed-palette custom themes that do not support light/dark toggling.
+        assert!(rt.find("appearance-mode-row").is_some());
         let grid_y = |rt: &Runtime<Lyra>| rt.presented("theme-palette-grid").unwrap().0[1];
         let initial_y = grid_y(&rt);
-        for target in [
-            "theme-palette-nord",
-            "theme-palette-catppuccin-latte",
-            "theme-palette-catppuccin-mocha",
-            "theme-palette-default",
-            "theme-Dark",
+        for (target, expect_mode_visible) in [
+            ("theme-palette-nord", false),
+            ("theme-palette-catppuccin-latte", false),
+            ("theme-palette-catppuccin-mocha", false),
+            ("theme-palette-default", true),
+            ("theme-Dark", true),
         ] {
             rt.click(target);
             rt.frame(0.3);
@@ -1733,6 +1735,11 @@ mod tests {
             assert!(
                 (now_y - initial_y).abs() < 0.5,
                 "theme-palette-grid shifted after clicking {target}: initial y={initial_y}, now y={now_y}"
+            );
+            assert_eq!(
+                rt.find("appearance-mode-row").is_some(),
+                expect_mode_visible,
+                "Appearance mode row visibility mismatch after clicking {target}"
             );
         }
 

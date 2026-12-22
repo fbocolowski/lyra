@@ -1285,7 +1285,7 @@ impl Catalog for MockCatalog {
             .and_then(|dim| dim.split('x').next())
             .and_then(|w| w.parse().ok())
             .unwrap_or(320)
-            .clamp(64, 360);
+            .clamp(64, mock_art::MAX_SIDE);
         if let Some(hit) = lock(&self.art_cache).get(&(idx, side)) {
             return Ok(hit.clone());
         }
@@ -1699,10 +1699,10 @@ mod tests {
     #[test]
     fn mock_image_returns_valid_png() {
         let cat = MockCatalog::default();
-        let bytes = cat.image("mock://art/0/400x400").expect("cover png");
+        let bytes = cat.image("mock://art/0/800x800").expect("cover png");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(bytes.len() > 1000);
-        let cached = cat.image("mock://art/0/360x360").expect("cached cover png");
+        let cached = cat.image("mock://art/0/600x600").expect("cached cover png");
         assert_eq!(bytes, cached);
         assert!(cat.image("https://example.com/nope.jpg").is_err());
     }

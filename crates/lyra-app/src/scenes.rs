@@ -1,7 +1,8 @@
 //! Headless snapshot scenes (`lyra --scene <name> --snap ...`).
 
-use crate::app::{Appearance, DrmUi, LibTab, Load, Lyra, Page, Panel};
+use crate::app::{Appearance, DrmUi, LibTab, Load, Lyra, Page, Panel, SidebarLogo, SmartRuleDraft};
 use crate::queue::Start;
+use crate::smart_playlist::RuleField;
 use crate::sort::SongSort;
 use crate::ui::mini::MiniStyle;
 
@@ -259,6 +260,41 @@ pub static SCENES: &[Scene] = &[
     ("browse", |s| on_page(s, Page::Browse)),
     ("genre", |s| on_page(s, Page::Genre("14".into()))),
     ("search-suggestions", |s| search_ne(s, true)),
+    // README images (`scripts/readme-shots.sh`), with Lyra's logo in the sidebar.
+    ("readme-home", |s| {
+        s.sidebar_logo = SidebarLogo::Lyra;
+        drawer(s, 17_700.0, None, Panel::Lyrics);
+    }),
+    ("readme-home-light", |s| {
+        s.sidebar_logo = SidebarLogo::Lyra;
+        light(s, |s| drawer(s, 17_700.0, None, Panel::Lyrics));
+    }),
+    ("readme-now-playing", |s| {
+        now_playing(s, 17_700.0, Some(Panel::Lyrics));
+        s.toggle_sing_along();
+    }),
+    ("readme-quality", |s| {
+        s.sidebar_logo = SidebarLogo::Lyra;
+        quality_scene(s);
+    }),
+    ("readme-equalizer", |s| {
+        s.sidebar_logo = SidebarLogo::Lyra;
+        play72(s, Some(album0()));
+        s.select_equalizer_preset(lyra_core::EqualizerPreset::Electronic);
+        s.open_equalizer();
+    }),
+    ("readme-artist", |s| {
+        s.sidebar_logo = SidebarLogo::Lyra;
+        play72(s, Some(Page::Artist("artist-2".into())));
+        s.toggle_artist_top_songs("artist-2");
+    }),
+    ("readme-smart-playlist", smart_playlist_scene),
+    ("readme-theme-nord", |s| themed(s, "nord")),
+    ("readme-theme-mocha", |s| themed(s, "catppuccin-mocha")),
+    ("readme-theme-latte", |s| themed(s, "catppuccin-latte")),
+    ("readme-theme-rose-pine", |s| themed(s, "rose-pine")),
+    ("readme-theme-gruvbox", |s| themed(s, "gruvbox-dark")),
+    ("readme-theme-solarized", |s| themed(s, "solarized-dark")),
 ];
 
 fn album0() -> Page {
@@ -405,6 +441,39 @@ fn get_info_scene(s: &mut Lyra) {
     play72(s, Some(album0()));
     if let Some(tr) = s.now.clone() {
         s.open_track_info(tr);
+    }
+}
+
+/// Home in a color theme, with the accent the theme suggests.
+fn themed(s: &mut Lyra, id: &str) {
+    s.sidebar_logo = SidebarLogo::Lyra;
+    s.custom_theme = Some(id.into());
+    if let Some(rgb) = s.active_custom_theme().and_then(|p| p.default_accent) {
+        s.accent = crate::theme::Accent::custom(rgb);
+    }
+    play72(s, None);
+}
+
+fn smart_playlist_scene(s: &mut Lyra) {
+    s.sidebar_logo = SidebarLogo::Lyra;
+    // The preview counts matches in Library Songs, which only this page keeps loaded here.
+    play72(s, Some(Page::Library(LibTab::Songs)));
+    s.open_new_smart_playlist_editor();
+    if let Some(ed) = &mut s.smart_playlist_editor {
+        let rule = |field, value: &str| {
+            let mut rule = SmartRuleDraft::new(field);
+            rule.value = rune::TextEdit::new(value);
+            rule
+        };
+        ed.name = rune::TextEdit::new("Late Night Electronic");
+        ed.description = rune::TextEdit::new("New lossless favorites for after dark.");
+        ed.rules = vec![
+            rule(RuleField::Genre, "Electronic"),
+            rule(RuleField::ReleaseYear, "2023"),
+            rule(RuleField::Lossless, ""),
+        ];
+        ed.limit_enabled = true;
+        ed.limit_max = rune::TextEdit::new("50");
     }
 }
 

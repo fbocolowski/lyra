@@ -35,9 +35,12 @@ pub fn palette_hex(idx: usize) -> (String, String, String) {
     )
 }
 
-/// Renders a square record sleeve PNG (`side × side`, clamped to `64..=360`) for artwork slot `idx`.
+/// Largest cover side: what Lyra asks for in Now Playing and page headers.
+pub const MAX_SIDE: u32 = 600;
+
+/// Renders a square record sleeve PNG (`side × side`, clamped to `64..=MAX_SIDE`) for slot `idx`.
 pub fn render_cover_png(idx: usize, title: &str, artist: &str, requested_side: u32) -> Vec<u8> {
-    let side = requested_side.clamp(64, 360) as usize;
+    let side = requested_side.clamp(64, MAX_SIDE) as usize;
     let mut canvas = Canvas::new(side);
     let [bg, accent, ink, sec] = SLEEVE_PALETTES[idx % SLEEVE_PALETTES.len()].map(rgb);
     canvas.fill(bg);

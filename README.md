@@ -13,15 +13,17 @@
 [![Support Lyra on Buy Me a Coffee](https://img.shields.io/badge/Support_Lyra-41414A?style=for-the-badge&logo=buymeacoffee&logoColor=FFDD00)](https://buymeacoffee.com/vekhyat)
 
 [Install](#install) · [Getting started](#getting-started) · [Features](#features) ·
-[Screenshots](#screenshots) · [Roadmap](#roadmap) · [FAQ](#faq) · [For developers](#for-developers)
+[Roadmap](#roadmap) · [FAQ](#faq) · [For developers](#for-developers)
 
 <br />
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/home-playing.png" />
-  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/home-light.png" />
-  <img src="assets/screenshots/home-playing.png" alt="Lyra browsing Apple Music while playing Lossless ALAC audio" width="100%" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/home-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/home-light.webp" />
+  <img src="assets/screenshots/home-dark.webp" alt="Lyra's Home page with the library sidebar, a Hi-Res Lossless song playing and synced lyrics alongside" width="100%" />
 </picture>
+
+<sub>Images show Lyra's built-in sample library.</sub>
 
 </div>
 
@@ -103,6 +105,8 @@ steps and dependency details.
 
 ### Sound and playback
 
+<img src="assets/screenshots/sound.webp" alt="Audio quality details showing Hi-Res Lossless ALAC at 24-bit/192 kHz, next to the 10-band equalizer" width="100%" />
+
 - **Lossless and Hi-Res audio.** Stream ALAC at up to 24-bit/192 kHz directly to
   PipeWire. Click the audio format badge in the playback bar at any time to check or
   change your stream quality.
@@ -121,6 +125,8 @@ steps and dependency details.
 
 ### Synced lyrics and Sing-Along
 
+<img src="assets/screenshots/now-playing.webp" alt="Full-screen Now Playing with word-by-word lyrics and Sing-Along lowering the vocals" width="100%" />
+
 - **Word-by-word lyrics.** Follow lyrics line by line and word by word in the side
   drawer or in full-screen Now Playing, which colors its background from the album art.
 - **Sing-Along (Beta).** Lower the vocals in real time right beside the synced lyrics
@@ -130,6 +136,10 @@ steps and dependency details.
   or drop `.ttf`, `.otf` or `.ttc` files into `~/.config/lyra/fonts/`.
 
 ### Themes and appearance
+
+<img src="assets/screenshots/themes.webp" alt="Lyra in six color themes: Nord, Catppuccin Mocha, Rosé Pine, Catppuccin Latte, Gruvbox Dark and Solarized Dark" width="100%" />
+
+<img src="assets/screenshots/miniplayer.webp" alt="The MiniPlayer as a square, as a strip and with lyrics open" width="100%" />
 
 - **Light, dark and built-in color palettes.** Follow your desktop theme or pick from 7
   built-in palettes (Midnight, Nord, Catppuccin Mocha, Catppuccin Latte, Rosé Pine,
@@ -147,6 +157,13 @@ steps and dependency details.
   desktops.
 
 ### Library, playlists and discovery
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/artist.webp" alt="Artist page with the full Top Songs list open" /></td>
+    <td width="50%"><img src="assets/screenshots/smart-playlist.webp" alt="Smart Playlist editor with genre, year and lossless rules matching 20 songs" /></td>
+  </tr>
+</table>
 
 - **Catalog and library views.** Browse Home, New, Radio with live stations, Search
   with instant local library and recent suggestions, Artists, Albums, Songs, Made for
@@ -177,6 +194,8 @@ steps and dependency details.
 
 ### Terminal and desktop
 
+<img src="assets/screenshots/terminal.webp" alt="The lyra-cli terminal interface playing a song from the library" width="100%" />
+
 - **Command-line tool and terminal UI (`lyra-cli`).** Control a running Lyra window
   from your terminal or scripts (`lyra-cli status`, `play`, `pause`, `next`, `seek`,
   `vol`). You can also try standalone terminal playback (Beta) and the Interactive TUI
@@ -190,31 +209,6 @@ steps and dependency details.
   current song's album, `Left` and `Right` to seek 10 seconds, `Ctrl+Left` and
   `Ctrl+Right` to skip tracks, `Up` and `Down` to change volume, and mouse Back and
   Forward side buttons to move through pages.
-
-## Screenshots
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="assets/screenshots/now-playing.png" alt="Full-screen Now Playing with word-by-word synced lyrics and Sing-Along controls" />
-      <p align="center"><sub>Full-screen Now Playing with synced lyrics and Sing-Along (Beta)</sub></p>
-    </td>
-    <td width="50%">
-      <img src="assets/screenshots/lyrics-drawer.png" alt="Album page with Lossless badge, popular-song markers and live Lyrics drawer" />
-      <p align="center"><sub>Album page with Lossless badge and live Lyrics drawer</sub></p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="assets/screenshots/themes.png" alt="Appearance settings with built-in color themes, accent picker, lyrics fonts and playback bar style" />
-      <p align="center"><sub>Color themes, custom accents, lyrics fonts and playback bar styles</sub></p>
-    </td>
-    <td width="50%">
-      <img src="assets/screenshots/equalizer.png" alt="10-band graphic equalizer sheet with Rock preset active" />
-      <p align="center"><sub>10-band equalizer with presets</sub></p>
-    </td>
-  </tr>
-</table>
 
 ## Roadmap
 

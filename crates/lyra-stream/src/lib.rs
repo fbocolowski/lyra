@@ -57,6 +57,9 @@ impl From<ureq::Error> for Error {
     fn from(e: ureq::Error) -> Self {
         match e {
             ureq::Error::StatusCode(status) => Error::Status(status),
+            ureq::Error::InvalidProxyUrl => {
+                Error::Unavailable("invalid proxy URL configured in environment".into())
+            }
             _ => Error::Http("request could not be completed".into()),
         }
     }
@@ -129,29 +132,31 @@ fn parse_ureq_proxy(url: &str, no_proxy: &[String]) -> Option<ureq::Proxy> {
     builder.build().ok()
 }
 
-fn env_proxy() -> Option<ureq::Proxy> {
-    match lyra_core::proxy::resolve_env_with(parse_ureq_proxy) {
-        lyra_core::proxy::EnvProxyOutcome::Proxy(resolved) => Some(resolved.proxy),
-        lyra_core::proxy::EnvProxyOutcome::Invalid { source_var } => {
-            log::warn!("ignoring invalid proxy URL in {source_var}");
-            None
-        }
-        lyra_core::proxy::EnvProxyOutcome::None => None,
-    }
+fn reject_invalid_proxy(
+    _req: ureq::http::Request<ureq::SendBody>,
+    _next: ureq::middleware::MiddlewareNext,
+) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    Err(ureq::Error::InvalidProxyUrl)
 }
 
-/// Blocking HTTPS agent shared by catalog, playlist and media downloads.
-/// No global timeout: media bodies stream for minutes. Each socket read has
-/// its own deadline so a stalled body can be retried from the last byte read.
-pub fn agent() -> ureq::Agent {
+fn agent_with_proxy(outcome: lyra_core::proxy::EnvProxyOutcome<ureq::Proxy>) -> ureq::Agent {
     use std::time::Duration;
-    let proxy = env_proxy();
+    let (proxy, fail_closed) = match outcome {
+        lyra_core::proxy::EnvProxyOutcome::Proxy(resolved) => (Some(resolved.proxy), false),
+        lyra_core::proxy::EnvProxyOutcome::Invalid { source_var } => {
+            log::error!(
+                "invalid proxy URL in {source_var}; failing closed instead of falling back to a direct connection"
+            );
+            (None, true)
+        }
+        lyra_core::proxy::EnvProxyOutcome::None => (None, false),
+    };
     let ip_family = if proxy.as_ref().is_some_and(|p| p.host().starts_with('[')) {
         ureq::config::IpFamily::Any
     } else {
         ureq::config::IpFamily::Ipv4Only
     };
-    ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .proxy(proxy)
         .ip_family(ip_family)
         .timeout_resolve(Some(Duration::from_secs(10)))
@@ -161,7 +166,68 @@ pub fn agent() -> ureq::Agent {
         .max_idle_connections_per_host(6)
         .max_idle_age(Duration::from_secs(90))
         .https_only(true)
-        .http_status_as_error(false)
-        .build()
-        .into()
+        .http_status_as_error(false);
+    if fail_closed {
+        builder = builder.middleware(reject_invalid_proxy);
+    }
+    builder.build().into()
+}
+
+/// Blocking HTTPS agent shared by catalog, playlist and media downloads.
+/// No global timeout: media bodies stream for minutes. Each socket read has
+/// its own deadline so a stalled body can be retried from the last byte read.
+pub fn agent() -> ureq::Agent {
+    agent_with_proxy(lyra_core::proxy::resolve_env_with(parse_ureq_proxy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_explicit_proxy_fails_closed_without_direct_connection() {
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let saw_direct = Arc::new(AtomicBool::new(false));
+        let flag = saw_direct.clone();
+
+        let outcome = lyra_core::proxy::resolve_with(
+            |key| (key == "HTTPS_PROXY").then(|| "ftp://invalid-proxy:8080".to_owned()),
+            parse_ureq_proxy,
+        );
+        assert!(matches!(
+            outcome,
+            lyra_core::proxy::EnvProxyOutcome::Invalid {
+                source_var: "HTTPS_PROXY"
+            }
+        ));
+
+        let agent = agent_with_proxy(outcome);
+        let err = agent
+            .get(&format!("https://{addr}/should-not-connect"))
+            .call()
+            .unwrap_err();
+        assert!(
+            matches!(err, ureq::Error::InvalidProxyUrl),
+            "expected InvalidProxyUrl, got {err:?}"
+        );
+        if listener.accept().is_ok() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        assert!(
+            !saw_direct.load(Ordering::SeqCst),
+            "invalid explicit proxy must fail closed and never open a direct connection"
+        );
+        // Verify Error conversion marks InvalidProxyUrl as non-transient Unavailable.
+        let stream_err: Error = err.into();
+        assert!(matches!(stream_err, Error::Unavailable(_)));
+        assert!(!stream_err.is_transient());
+    }
 }

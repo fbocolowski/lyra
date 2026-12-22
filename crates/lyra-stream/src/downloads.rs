@@ -278,6 +278,30 @@ impl Store {
         Ok(lock)
     }
 
+    /// Short-lived lock exclusively protecting `leases.json` read-modify-write cycles so
+    /// concurrent lease refreshes / evictions never fail or get dropped while a long download
+    /// holds `.lock`.
+    fn lock_leases(&self) -> Result<File> {
+        ensure_private_dir(&self.root)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(".leases.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn update_leases(&self, mutate: impl FnOnce(&mut LeaseIndex) -> bool) -> Result<()> {
+        let _lock = self.lock_leases()?;
+        let mut leases = self.read_leases();
+        if mutate(&mut leases) {
+            self.write_leases(&leases)?;
+        }
+        Ok(())
+    }
+
     fn pack(&self, id: &str) -> PathBuf {
         self.root.join("songs").join(digest(id.as_bytes()))
     }
@@ -334,38 +358,36 @@ impl Store {
         requires_drm: bool,
         cached_at_unix: Option<u64>,
     ) -> Result<()> {
-        let _lock = self.lock_changes()?;
-        let mut leases = self.read_leases();
-        leases.entries.insert(
-            id.to_owned(),
-            LeaseEntry {
-                requires_drm,
-                offline_lease_cached_at_unix: requires_drm.then_some(cached_at_unix).flatten(),
-            },
-        );
-        self.write_leases(&leases)
+        let id = id.to_owned();
+        self.update_leases(|leases| {
+            leases.entries.insert(
+                id,
+                LeaseEntry {
+                    requires_drm,
+                    offline_lease_cached_at_unix: requires_drm.then_some(cached_at_unix).flatten(),
+                },
+            );
+            true
+        })
     }
 
     /// Clears cached FairPlay lease timestamps for all DRM tracks (for example when
-    /// `mpl_db/kvs.sqlitedb` was wiped on startup). Unencrypted library tracks stay `Ready`.
+    /// `mpl_db/kvs.sqlitedb` was wiped on startup or evicted). Unencrypted library tracks stay `Ready`.
     pub fn clear_drm_leases(&self) -> Result<()> {
         let path = self.root.join(LEASES_FILE);
         if !path.is_file() {
             return Ok(());
         }
-        let _lock = self.lock_changes()?;
-        let mut leases = self.read_leases();
-        let mut changed = false;
-        for entry in leases.entries.values_mut() {
-            if entry.requires_drm && entry.offline_lease_cached_at_unix.is_some() {
-                entry.offline_lease_cached_at_unix = None;
-                changed = true;
+        self.update_leases(|leases| {
+            let mut changed = false;
+            for entry in leases.entries.values_mut() {
+                if entry.requires_drm && entry.offline_lease_cached_at_unix.is_some() {
+                    entry.offline_lease_cached_at_unix = None;
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            self.write_leases(&leases)?;
-        }
-        Ok(())
+            changed
+        })
     }
 
     /// Evaluates offline playback readiness for `id` right now.
@@ -454,8 +476,7 @@ impl Store {
     ) -> Result<()> {
         let _lock = self.lock_changes()?;
         let mut index = self.list()?;
-        let mut leases = self.read_leases();
-        self.prune_with_leases(&index, &mut leases);
+        self.prune_store(&index);
         let Collection {
             pin,
             title,
@@ -469,6 +490,7 @@ impl Store {
                 "There are no downloadable songs here.".into(),
             ));
         }
+        let is_collection = pin.kind != lyra_core::downloads::Kind::Song;
         let mut pinned = index
             .iter()
             .find(|c| c.pin == pin)
@@ -489,12 +511,25 @@ impl Store {
 
         // Build the visible order from the original album or playlist, including repeats.
         pinned.tracks.clear();
+        let mut skipped = 0usize;
+        let mut first_unavailable: Option<Error> = None;
         for (done, song) in tracks.into_iter().enumerate() {
             progress(Progress {
                 done,
                 songs: expected,
                 ..Progress::default()
             });
+            if is_collection && !song.playable() {
+                log::warn!(
+                    "skipping unavailable song {} while downloading {:?} {}",
+                    song.id,
+                    pin.kind,
+                    pin.id
+                );
+                skipped += 1;
+                pinned.expected = expected.saturating_sub(skipped);
+                continue;
+            }
             if let Some(art) = &song.artwork {
                 self.save_art(art, &mut fetch_art);
             }
@@ -502,7 +537,22 @@ impl Store {
             let pinned_track = match load_pack(&target) {
                 Ok(existing) => existing,
                 Err(_) => {
-                    let (mut track, master) = resolve(&song.id)?;
+                    let (mut track, master) = match resolve(&song.id) {
+                        Ok(resolved) => resolved,
+                        Err(e @ Error::SongUnavailable(_)) if is_collection => {
+                            log::warn!(
+                                "skipping unavailable song {} while downloading {:?} {}: {e}",
+                                song.id,
+                                pin.kind,
+                                pin.id
+                            );
+                            first_unavailable.get_or_insert(e);
+                            skipped += 1;
+                            pinned.expected = expected.saturating_sub(skipped);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
                     fill_song_metadata(&mut track.song, &song);
                     save_pack(agent, &target, track, master, |bytes, total| {
                         progress(Progress {
@@ -517,37 +567,56 @@ impl Store {
             };
             let requires_drm = !pinned_track.is_library_file();
             let now = now_unix_secs();
-            let cached_at = if !requires_drm {
-                None
-            } else {
-                let already_fresh = leases
+            let existing_fresh = if requires_drm {
+                let leases = self.read_leases();
+                leases
                     .entries
                     .get(&song.id)
-                    .is_some_and(|e| matches!(e.status_at(now), OfflineStatus::LeaseCached { .. }));
-                if already_fresh {
-                    leases
+                    .filter(|e| matches!(e.status_at(now), OfflineStatus::LeaseCached { .. }))
+                    .and_then(|e| e.offline_lease_cached_at_unix)
+            } else {
+                None
+            };
+            let cached_at = if !requires_drm {
+                None
+            } else if existing_fresh.is_some() {
+                existing_fresh
+            } else if warm_lease(&pinned_track) {
+                Some(now_unix_secs())
+            } else {
+                None
+            };
+            let song_id = song.id.clone();
+            self.update_leases(|leases| {
+                // Keep any fresher timestamp written concurrently while warming/downloading.
+                let final_ts = if requires_drm {
+                    let prev = leases
                         .entries
-                        .get(&song.id)
-                        .and_then(|e| e.offline_lease_cached_at_unix)
-                } else if warm_lease(&pinned_track) {
-                    Some(now_unix_secs())
+                        .get(&song_id)
+                        .and_then(|e| e.offline_lease_cached_at_unix);
+                    match (prev, cached_at) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    }
                 } else {
                     None
-                }
-            };
-            leases.entries.insert(
-                song.id.clone(),
-                LeaseEntry {
-                    requires_drm,
-                    offline_lease_cached_at_unix: cached_at,
-                },
-            );
-            self.write_leases(&leases)?;
+                };
+                leases.entries.insert(
+                    song_id,
+                    LeaseEntry {
+                        requires_drm,
+                        offline_lease_cached_at_unix: final_ts,
+                    },
+                );
+                true
+            })?;
 
             pinned.tracks.push(song);
             // Keep the existing index until at least as much of this collection is ready.
             if let Some(existing) = index.iter_mut().find(|c| c.pin == pin) {
-                if pinned.tracks.len() < existing.tracks.len() && pinned.tracks.len() != expected {
+                if pinned.tracks.len() < existing.tracks.len()
+                    && pinned.tracks.len() != pinned.expected
+                {
                     continue;
                 }
                 existing.clone_from(&pinned);
@@ -556,13 +625,26 @@ impl Store {
             }
             self.write_index(&index)?;
         }
+        if pinned.tracks.is_empty() {
+            return Err(first_unavailable.unwrap_or_else(|| {
+                Error::Unavailable("There are no downloadable songs here.".into())
+            }));
+        }
+        if skipped > 0 {
+            pinned.expected = pinned.tracks.len();
+            if let Some(existing) = index.iter_mut().find(|c| c.pin == pin) {
+                existing.clone_from(&pinned);
+            } else {
+                index.push(pinned);
+            }
+            self.write_index(&index)?;
+        }
         progress(Progress {
             done: expected,
             songs: expected,
             ..Progress::default()
         });
-        self.prune_with_leases(&index, &mut leases);
-        let _ = self.write_leases(&leases);
+        self.prune_store(&index);
         Ok(())
     }
 
@@ -571,11 +653,7 @@ impl Store {
         let mut index = self.list()?;
         index.retain(|collection| &collection.pin != pin);
         self.write_index(&index)?;
-        let mut leases = self.read_leases();
-        self.prune_with_leases(&index, &mut leases);
-        if self.root.join(LEASES_FILE).is_file() || !leases.entries.is_empty() {
-            self.write_leases(&leases)?;
-        }
+        self.prune_store(&index);
         Ok(())
     }
 
@@ -591,7 +669,7 @@ impl Store {
         }
     }
 
-    fn prune_with_leases(&self, index: &[Collection], leases: &mut LeaseIndex) {
+    fn prune_store(&self, index: &[Collection]) {
         let mut songs = HashSet::new();
         let mut song_ids = HashSet::new();
         let mut artwork = HashSet::new();
@@ -601,7 +679,7 @@ impl Store {
             }
             for track in &c.tracks {
                 songs.insert(self.pack(&track.id));
-                song_ids.insert(track.id.as_str());
+                song_ids.insert(track.id.clone());
                 if let Some(art) = &track.artwork {
                     artwork.insert(self.artwork_path(art));
                 }
@@ -609,9 +687,13 @@ impl Store {
         }
         remove_unreferenced(&self.root.join("songs"), &songs);
         remove_unreferenced(&self.root.join("artwork"), &artwork);
-        leases
-            .entries
-            .retain(|id, _| song_ids.contains(id.as_str()));
+        if self.root.join(LEASES_FILE).is_file() {
+            let _ = self.update_leases(|leases| {
+                let before = leases.entries.len();
+                leases.entries.retain(|id, _| song_ids.contains(id));
+                leases.entries.len() != before
+            });
+        }
     }
 }
 
@@ -1353,5 +1435,131 @@ mod tests {
             statuses.get("42"),
             Some(OfflineStatus::LeaseCached { .. })
         ));
+    }
+
+    #[test]
+    fn collection_download_skips_individual_unavailable_songs_instead_of_aborting() {
+        let (_dir, store, existing_song) = fixture();
+        let single = collection(Kind::Song, "42", vec![existing_song.clone()]);
+        store.write_index(std::slice::from_ref(&single)).unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("track3.mp3");
+        fs::write(&src, b"ID3 track 3 bytes").unwrap();
+        let src_url: String = Url::from_file_path(&src).unwrap().into();
+
+        let unavailable_meta = lyra_core::Track {
+            id: "404-meta".into(),
+            title: "Delisted".into(),
+            availability: lyra_core::Availability::Unavailable,
+            ..Default::default()
+        };
+        let unavailable_catalog = lyra_core::Track {
+            id: "404-catalog".into(),
+            title: "Region Locked".into(),
+            ..Default::default()
+        };
+        let upload_song = lyra_core::Track {
+            id: "i.Available3".into(),
+            title: "Available 3".into(),
+            duration_ms: 60_000,
+            ..Default::default()
+        };
+        let album = collection(
+            Kind::Album,
+            "alb-partial",
+            vec![
+                existing_song.clone(),
+                unavailable_meta,
+                unavailable_catalog,
+                upload_song.clone(),
+            ],
+        );
+
+        store
+            .pin(
+                &crate::agent(),
+                album,
+                |id| {
+                    if id == "404-catalog" {
+                        return Err(Error::SongUnavailable(id.to_owned()));
+                    }
+                    assert_eq!(id, "i.Available3");
+                    Ok((
+                        Track {
+                            song: Song {
+                                id: id.to_owned(),
+                                name: String::new(),
+                                artist: String::new(),
+                                album: String::new(),
+                                duration_ms: 0,
+                                enhanced_hls: None,
+                                audio_traits: Vec::new(),
+                            },
+                            variant: Selected::File {
+                                url: src_url.clone(),
+                            },
+                            media: None,
+                            aac: None,
+                        },
+                        None,
+                    ))
+                },
+                |_| None,
+                |_| {},
+            )
+            .expect("album download should skip unavailable songs and complete");
+
+        let saved = store.list().unwrap();
+        assert_eq!(saved.len(), 2);
+        let saved_album = saved.iter().find(|c| c.pin.id == "alb-partial").unwrap();
+        assert_eq!(saved_album.tracks.len(), 2);
+        assert_eq!(saved_album.expected, 2);
+        assert!(saved_album.complete());
+        assert_eq!(saved_album.tracks[0].id, "42");
+        assert_eq!(saved_album.tracks[1].id, "i.Available3");
+
+        // A single-song download that is unavailable still returns SongUnavailable.
+        let single_missing = collection(
+            Kind::Song,
+            "404-single",
+            vec![lyra_core::Track {
+                id: "404-single".into(),
+                ..Default::default()
+            }],
+        );
+        assert!(matches!(
+            store.pin(
+                &crate::agent(),
+                single_missing,
+                |id| Err(Error::SongUnavailable(id.to_owned())),
+                |_| None,
+                |_| {},
+            ),
+            Err(Error::SongUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn lease_updates_are_decoupled_from_long_download_lock() {
+        let (_dir, store, _song) = fixture();
+        // Hold the main download `.lock` (simulating a long-running album download).
+        let _download_guard = store.lock_changes().unwrap();
+        // Concurrent second download lock still fails fast.
+        assert!(store.lock_changes().is_err());
+
+        // Lease updates and DRM lease clears MUST still succeed immediately!
+        store.record_lease_at("42", true, Some(5_000)).unwrap();
+        assert_eq!(
+            store.offline_status_at("42", 5_100),
+            OfflineStatus::LeaseCached {
+                cached_at_unix: 5_000,
+                expires_in_secs: OFFLINE_LEASE_TTL_SECS - 100,
+            }
+        );
+        store.clear_drm_leases().unwrap();
+        assert_eq!(
+            store.offline_status_at("42", 5_100),
+            OfflineStatus::NeedsOnlineKey
+        );
     }
 }

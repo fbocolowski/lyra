@@ -7,7 +7,7 @@ use super::abi::{
 use super::apple::Apple;
 use super::{guarded, recovery};
 use crate::{PREFETCH_KEY, lock};
-use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_ulong, c_void};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -769,7 +769,7 @@ impl Client {
             return Err(false);
         }
         // SAFETY: a live key context; `data` is an exclusive buffer of at least `whole` bytes.
-        unsafe {
+        let rc = unsafe {
             (self.apple.decrypt_sample)(
                 ctx,
                 SAMPLE_SELECTOR,
@@ -778,7 +778,7 @@ impl Client {
                 whole,
             )
         };
-        Ok(())
+        check_decrypt_rc(rc, whole)
     }
 
     /// The device-authenticated HLS master playlist URL for `adam`.
@@ -918,6 +918,14 @@ impl Client {
         }
         true
     }
+}
+
+fn check_decrypt_rc(rc: c_long, whole: usize) -> Result<(), bool> {
+    if rc != 0 {
+        log::warn!("FairPlay decrypt_sample failed (rc={rc}, {whole} bytes)");
+        return Err(false);
+    }
+    Ok(())
 }
 
 /// The 9 slash-separated device fields, as C strings.
@@ -1301,5 +1309,12 @@ mod tests {
         }
         assert!(!downloads_allowed(&status(&mut records[..16])));
         assert!(!downloads_allowed(&StdVector::EMPTY));
+    }
+
+    #[test]
+    fn decrypt_sample_nonzero_return_code_fails_instead_of_succeeding() {
+        assert_eq!(check_decrypt_rc(0, 64), Ok(()));
+        assert_eq!(check_decrypt_rc(-42_803, 64), Err(false));
+        assert_eq!(check_decrypt_rc(1, 16), Err(false));
     }
 }

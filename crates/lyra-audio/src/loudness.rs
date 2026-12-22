@@ -393,6 +393,27 @@ impl GainNormalizer {
         self.target_gain = if enabled { db_to_linear(gain_db) } else { 1.0 };
     }
 
+    /// Updates the track gain in dB for a frame-accurate RT boundary transition while keeping the
+    /// current `enabled` state. When `snap` is `true` (entering/leaving a crossfade overlap whose
+    /// PCM already carries the exact complementary attenuation), updates `current_gain` on the
+    /// exact boundary frame so total output gain stays sample-accurately continuous.
+    pub fn set_track_gain(&mut self, gain_db: f32, snap: bool) {
+        if !self.enabled {
+            return;
+        }
+        let linear = db_to_linear(gain_db);
+        self.target_gain = linear;
+        if snap {
+            self.current_gain = linear;
+        }
+    }
+
+    /// Whether loudness normalisation is currently enabled.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// True when disabled and the gain smoother has settled back to unity (`1.0`).
     #[inline]
     pub fn is_bypassed(&self) -> bool {

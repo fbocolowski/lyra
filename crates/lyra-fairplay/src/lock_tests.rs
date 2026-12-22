@@ -101,6 +101,8 @@ static HOLD: Mutex<bool> = Mutex::new(false);
 static HOLD_CHANGED: Condvar = Condvar::new();
 /// While true, the mock gives no key context, like FPS answering `Invalid CKC`.
 static FAIL_KEYS: AtomicBool = AtomicBool::new(false);
+/// While true, the mock decrypt fails with -1 (confirmed FairPlay decrypt rejection).
+static FAIL_DECRYPT: AtomicBool = AtomicBool::new(false);
 /// The code the auth callback gave the sign-in.
 static CODE: Mutex<String> = Mutex::new(String::new());
 static KEY: u8 = 0;
@@ -125,6 +127,7 @@ fn reset() {
     IN_SIGN_IN.store(false, SeqCst);
     OVERLAP.store(false, SeqCst);
     FAIL_KEYS.store(false, SeqCst);
+    FAIL_DECRYPT.store(false, SeqCst);
     release_hold();
     crate::lock(&CODE).clear();
 }
@@ -203,6 +206,9 @@ extern "C" fn decrypt(_: *mut c_void, _: c_uint, _: *mut u8, _: u32) -> c_int {
     ordinary(|| {
         let held = HOLD.lock().unwrap();
         drop(HOLD_CHANGED.wait_while(held, |h| *h).unwrap());
+        if FAIL_DECRYPT.load(SeqCst) {
+            return -1;
+        }
         0
     })
 }
@@ -221,6 +227,14 @@ extern "C" fn free_string(s: *mut c_char) {
 }
 
 fn mock_fairplay(t: &TempDir) -> Arc<FairPlay> {
+    mock_fairplay_with_options(t, false, false)
+}
+
+fn mock_fairplay_with_options(
+    t: &TempDir,
+    offline_mode: bool,
+    preserved_key_store: bool,
+) -> Arc<FairPlay> {
     let api: &'static ffi::Api = Box::leak(Box::new(ffi::Api {
         drm_init,
         drm_shutdown,
@@ -232,10 +246,12 @@ fn mock_fairplay(t: &TempDir) -> Arc<FairPlay> {
         hybris_get_m3u8: Some(get_m3u8 as unsafe extern "C" fn(c_ulong) -> *mut c_char),
         hybris_free_string: Some(free_string as unsafe extern "C" fn(*mut c_char)),
     }));
-    FairPlay::new_session(
+    FairPlay::new_session_with_options(
         api,
         t.0.clone(),
         std::fs::File::create(t.0.join("session.lock")).unwrap(),
+        offline_mode,
+        preserved_key_store,
     )
 }
 
@@ -495,5 +511,96 @@ fn offline_mode_fails_fast_on_missing_key_and_warm_key_sync_caches_keys() {
             .open_key("42", "skd://itunes.apple.com/42")
             .unwrap();
         assert_eq!(CALLS.load(SeqCst), calls_after_warm + 1);
+    });
+}
+
+#[test]
+fn failed_key_open_never_wipes_preserved_key_store_but_confirmed_decrypt_rejection_does() {
+    with_deadline(|| {
+        reset();
+        let t = TempDir::new("preserve-evict-safety");
+        let db = t.0.join("mpl_db");
+        std::fs::create_dir_all(&db).unwrap();
+        let kvs = db.join("kvs.sqlitedb");
+        std::fs::write(&kvs, b"offline-leases").unwrap();
+
+        let fp = mock_fairplay_with_options(&t, false, true);
+        let evicted_cb = Arc::new(AtomicUsize::new(0));
+        let seen_cb = evicted_cb.clone();
+        fp.set_on_key_store_evicted(move || {
+            seen_cb.fetch_add(1, SeqCst);
+        });
+
+        // 1. Generic failed key open (e.g. unavailable track or network drop) while online
+        //    must NEVER wipe kvs.sqlitedb or fire the eviction callback!
+        FAIL_KEYS.store(true, SeqCst);
+        let mut d = fp.decryptor();
+        let cancel = d.canceller();
+        let open_thread = thread::spawn(move || d.open_key("404", "skd://itunes.apple.com/404"));
+        // Let attempt 0 fail and attempt 1 run (>350 ms retry delay) to prove attempt 1 does NOT wipe!
+        wait_until("second open attempt", || CALLS.load(SeqCst) >= 2);
+        cancel.cancel();
+        assert!(open_thread.join().unwrap().is_err());
+        assert!(
+            kvs.exists(),
+            "generic failed key open must NEVER wipe kvs.sqlitedb"
+        );
+        assert_eq!(fp.key_store_evictions(), 0);
+        assert_eq!(evicted_cb.load(SeqCst), 0);
+
+        // 2. Confirmed FairPlay decrypt rejection while OFFLINE must NOT wipe kvs.sqlitedb.
+        FAIL_KEYS.store(false, SeqCst);
+        let mut dec = fp.decryptor();
+        dec.open_key("42", "skd://itunes.apple.com/42").unwrap();
+        fp.set_offline_mode(true);
+        FAIL_DECRYPT.store(true, SeqCst);
+        let err = dec.decrypt(&mut [0u8; 32]).unwrap_err();
+        assert!(matches!(err, lyra_stream::Error::Decrypt(_)));
+        assert!(
+            kvs.exists(),
+            "offline decrypt failure must preserve kvs.sqlitedb"
+        );
+        assert_eq!(fp.key_store_evictions(), 0);
+
+        // 3. Confirmed FairPlay decrypt rejection while ONLINE with preserved key store
+        //    evicts kvs.sqlitedb once, invokes callback to clear leases.json, and returns StaleKey!
+        fp.set_offline_mode(false);
+        let err = dec.decrypt(&mut [0u8; 32]).unwrap_err();
+        assert!(
+            matches!(err, lyra_stream::Error::StaleKey),
+            "expected StaleKey after preserved store eviction, got {err:?}"
+        );
+        assert!(
+            !kvs.exists(),
+            "confirmed online decrypt rejection must evict kvs.sqlitedb"
+        );
+        assert_eq!(fp.key_store_evictions(), 1);
+        assert_eq!(evicted_cb.load(SeqCst), 1);
+    });
+}
+
+#[test]
+fn warm_key_sync_fresh_distinguishes_fresh_online_acquisition_from_in_memory_reuse() {
+    with_deadline(|| {
+        reset();
+        let t = TempDir::new("warm-fresh");
+        let fp = mock_fairplay(&t);
+
+        // First call acquires fresh online.
+        assert_eq!(
+            fp.warm_key_sync_fresh("42", "skd://itunes.apple.com/42"),
+            crate::WarmKeyResult::AcquiredFresh
+        );
+        // Second call reuses the in-memory cached key (must NOT stamp a brand-new 4-hour lease!).
+        assert_eq!(
+            fp.warm_key_sync_fresh("42", "skd://itunes.apple.com/42"),
+            crate::WarmKeyResult::ReusedInMemory
+        );
+        // Offline mode for an uncached key fails without acquiring.
+        fp.set_offline_mode(true);
+        assert_eq!(
+            fp.warm_key_sync_fresh("99", "skd://itunes.apple.com/99"),
+            crate::WarmKeyResult::Failed
+        );
     });
 }

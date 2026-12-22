@@ -6,8 +6,8 @@ use crate::{
     PromotedMonitor, Resolver, Settings, TrackMeta, TransitionBridge,
     adapt::{Live, Renditions, Supervisor, bitrate},
     lock,
-    loudness_cache::LoudnessCache,
-    persist_cache_sync, resolve_known_loudness, stream_quality, track_want,
+    loudness_cache::{CacheSaver, LoudnessCache},
+    record_completed_if_eligible, resolve_known_loudness, stream_quality, track_want,
 };
 use lyra_audio::{ChannelLayout, Decoder, Handoff, QueuedTrack};
 use lyra_core::{PlaybackPref, StreamQuality};
@@ -18,7 +18,10 @@ use lyra_stream::{
     stream::{AudioStream, Codec, Download, Track, Want},
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -87,6 +90,7 @@ pub(crate) struct Prebuffer {
     pub current_meta: TrackMeta,
     pub settings: Arc<Mutex<Settings>>,
     pub loudness_cache: Arc<Mutex<LoudnessCache>>,
+    pub loudness_saver: Arc<CacheSaver>,
     pub bridge: Option<Arc<TransitionBridge>>,
 }
 
@@ -110,13 +114,16 @@ impl Prebuffer {
         bridge.sync_live(&self.live);
         let completed = bridge.queue.take_completed_measurements();
         if !completed.is_empty() {
-            {
-                let mut cache = lock(&self.loudness_cache);
-                for m in completed {
-                    cache.record(m.track_id, m.integrated_lufs, m.peak);
+            let mut changed = false;
+            for m in completed {
+                let has_sc = bridge.take_sound_check_flag(&m.track_id);
+                if record_completed_if_eligible(&self.loudness_cache, &m, has_sc) {
+                    changed = true;
                 }
             }
-            persist_cache_sync(&self.loudness_cache);
+            if changed && let Err(e) = self.loudness_saver.save_sync(&self.loudness_cache) {
+                log::warn!("loudness cache save failed: {e}");
+            }
         }
         let mut switched = false;
         while *monitor_transitions < seen {
@@ -337,7 +344,13 @@ impl Prebuffer {
                 duration: b_duration,
                 downloaded: opened.downloaded,
                 known_loudness,
+                has_sound_check: opened.sound_check.is_some(),
             });
+            if opened.sound_check.is_some() {
+                st.sound_check_tracks.insert(id.clone());
+            } else {
+                st.sound_check_tracks.remove(&id);
+            }
             st.for_monitor.push_back(PromotedMonitor {
                 id: id.clone(),
                 meta: next_meta,
@@ -377,13 +390,19 @@ impl Prebuffer {
             let parent_cancels = self.cancels.clone();
             let reader_cancels = b_cancels.clone();
             let prefetched = self.resolver.resolved.clone();
+            // Gate the prefetch generation check strictly to the open/probe phase: once promoted
+            // and `Decoder::library` succeeds, subsequent `prefetch()` generation bumps must NOT
+            // kill the promoted upload reader (post-promotion cancellation uses only stop cancels).
+            let opening = Arc::new(AtomicBool::new(true));
+            let opening_flag = opening.clone();
             let reader = match self
                 .resolver
                 .clone()
                 .library_reader(&track, desired, move || {
                     parent_cancels.is_stopped()
                         || reader_cancels.is_stopped()
-                        || lock(&prefetched).generation != generation
+                        || (opening_flag.load(Ordering::Acquire)
+                            && lock(&prefetched).generation != generation)
                 }) {
                 Ok(r) => r,
                 Err(e) => {
@@ -392,7 +411,10 @@ impl Prebuffer {
                 }
             };
             match Decoder::library(reader, Duration::ZERO) {
-                Ok(d) => d,
+                Ok(d) => {
+                    opening.store(false, Ordering::Release);
+                    d
+                }
                 Err(e) => {
                     log::debug!("cannot decode promoted library file {id}: {e}");
                     return None;
@@ -435,6 +457,16 @@ impl Prebuffer {
                 .and_then(|account| account.fairplay())
         })?;
         let head = take_head(&self.resolver.resolved, id, desired)?;
+        if crate::downloads::verify_offline_download_lease(
+            self.resolver.store.as_ref(),
+            &head.track,
+            self.resolver.offline_mode.load(Ordering::Acquire),
+        )
+        .is_err()
+        {
+            log::debug!("skipping offline promotion for {id}: DRM lease expired or missing");
+            return None;
+        }
         if let Ok(mut recent) = self.resolver.recent() {
             recent.insert((id.to_owned(), desired), &head.track, SystemTime::now());
         }

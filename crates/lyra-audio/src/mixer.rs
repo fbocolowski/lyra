@@ -131,9 +131,41 @@ pub fn mix_overlap(
     )
 }
 
+/// Computes non-boosting relative loudness compensation `(norm_a, norm_b, overlap_ref_db)`
+/// for a crossfade between Track A (`gain_a_db`) and Track B (`gain_b_db`).
+///
+/// References `max(gain_a_db, gain_b_db)` so relative compensation is ALWAYS `<= 0 dB`
+/// (`norm_a <= 1.0` and `norm_b <= 1.0`), attenuating the louder side instead of applying up
+/// to +12 dB of pre-clipping boost inside the overlap mix. The RT [`crate::GainNormalizer`]
+/// switches to `overlap_ref_db` at the exact overlap start frame and to `gain_b_db` at the
+/// exact overlap end frame.
+pub(crate) fn overlap_compensation_gains(gain_a_db: f32, gain_b_db: f32) -> (f64, f64, f32) {
+    let ga_db = if gain_a_db.is_finite() {
+        f64::from(gain_a_db.clamp(-18.0, 12.0))
+    } else {
+        0.0
+    };
+    let gb_db = if gain_b_db.is_finite() {
+        f64::from(gain_b_db.clamp(-18.0, 12.0))
+    } else {
+        0.0
+    };
+    let ref_db = ga_db.max(gb_db);
+    if (ga_db - gb_db).abs() <= 0.05 {
+        return (1.0, 1.0, ref_db as f32);
+    }
+    let rel_a_db = (ga_db - ref_db).min(0.0);
+    let rel_b_db = (gb_db - ref_db).min(0.0);
+    (
+        10.0_f64.powf(rel_a_db / 20.0),
+        10.0_f64.powf(rel_b_db / 20.0),
+        ref_db as f32,
+    )
+}
+
 /// Like [`mix_overlap`], also compensating for distinct per-track loudness normalisation gains
-/// (`gain_a_db`, `gain_b_db`) across the overlap so Track A and Track B match loudness smoothly
-/// while the RT normalizer transitions from Track A's gain to Track B's gain at the midpoint.
+/// (`gain_a_db`, `gain_b_db`) across the overlap using `max(gain_a_db, gain_b_db)` as reference
+/// so compensation never exceeds `0 dB` (pure attenuation, zero clipping boost).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mix_overlap_with_gains(
     tail_a_overlap: &[i32],
@@ -180,19 +212,7 @@ pub(crate) fn mix_overlap_with_gains(
     let denom = frames.max(1) as f64;
     let mut filter_a = bass_swap.then(|| BassSwapFilter::new(rate_a, BASS_SWAP_HZ));
     let mut filter_b = bass_swap.then(|| BassSwapFilter::new(rate_a, BASS_SWAP_HZ));
-    let ga_db = if gain_a_db.is_finite() {
-        f64::from(gain_a_db.clamp(-18.0, 12.0))
-    } else {
-        0.0
-    };
-    let gb_db = if gain_b_db.is_finite() {
-        f64::from(gain_b_db.clamp(-18.0, 12.0))
-    } else {
-        0.0
-    };
-    let match_loudness = (ga_db - gb_db).abs() > 0.05;
-    let flip = frames / 2;
-    let ramp_frames = ((f64::from(rate_a) * 0.025).round() as usize).max(1);
+    let (norm_a, norm_b, _ref_db) = overlap_compensation_gains(gain_a_db, gain_b_db);
 
     for i in 0..frames {
         // Center sample `i + 0.5` in `[0, frames]` so the first frame starts right near 0
@@ -204,20 +224,6 @@ pub(crate) fn mix_overlap_with_gains(
             equal_power_gains(u)
         } else {
             (ga_hi, gb_hi)
-        };
-        let (norm_a, norm_b) = if match_loudness {
-            let ref_db = if i < flip {
-                ga_db
-            } else {
-                let frac = ((i - flip) as f64 / ramp_frames as f64).clamp(0.0, 1.0);
-                ga_db + (gb_db - ga_db) * frac
-            };
-            (
-                10.0_f64.powf((ga_db - ref_db).clamp(-18.0, 12.0) / 20.0),
-                10.0_f64.powf((gb_db - ref_db).clamp(-18.0, 12.0) / 20.0),
-            )
-        } else {
-            (1.0, 1.0)
         };
 
         let a_base = i * channels;
@@ -254,15 +260,23 @@ pub(crate) fn mix_overlap_with_gains(
     }
 }
 
-/// Computes the lookahead tail window in seconds required by `(mode, same_album, ch_a, ch_b)`.
-/// Returns `0.0` when the transition is purely gapless (no lookahead buffering needed).
+/// Computes the lookahead tail window in seconds required by
+/// `(mode, same_album, rate_a, rate_b, channels_a, channels_b)`.
+/// Returns `0.0` when the transition is purely gapless or when sample rate / channel count
+/// differs (skipping overlap so the PipeWire stream rebuild happens cleanly between songs).
 pub(crate) fn lookahead_secs(
     mode: TransitionMode,
     same_album: bool,
+    rate_a: u32,
+    rate_b: u32,
     channels_a: u8,
     channels_b: u8,
 ) -> f64 {
-    if channels_a != channels_b || channels_a == 0 || usize::from(channels_a) > MAX_CHANNELS {
+    if rate_a != rate_b
+        || channels_a != channels_b
+        || channels_a == 0
+        || usize::from(channels_a) > MAX_CHANNELS
+    {
         return 0.0;
     }
     match mode.normalized() {
@@ -277,7 +291,13 @@ pub(crate) fn lookahead_secs(
                 f64::from(secs)
             }
         }
-        TransitionMode::AutoMix => automix::AUTOMIX_ANALYSIS_SECS,
+        TransitionMode::AutoMix => {
+            if same_album {
+                0.0
+            } else {
+                automix::AUTOMIX_ANALYSIS_SECS
+            }
+        }
     }
 }
 
@@ -293,6 +313,9 @@ pub(crate) struct PreparedTransition {
     pub b_offset_at_flip: Duration,
     /// Remaining unconsumed frames of Track B already decoded into memory (at `rate_b`).
     pub b_remainder: Vec<i32>,
+    /// Reference loudness gain (`max(gain_a_db, gain_b_db)`) used during `overlap` when
+    /// Track A and Track B have distinct Sound Check gains.
+    pub overlap_ref_db: Option<f32>,
 }
 
 /// Pre-decodes up to `target_frames` of Track B from `decoder_b`, stopping on EOF or format
@@ -338,9 +361,18 @@ pub(crate) fn prepare_transition(
     let ch = usize::from(channels_a).max(1);
     let mode = mode.normalized();
 
-    // Channel mismatch or pure gapless: flush Track A unmodified and start Track B at frame 0.
-    if fmt_b.channels != channels_a
-        || lookahead_secs(mode, same_album, channels_a, fmt_b.channels) == 0.0
+    // Sample-rate mismatch, channel mismatch, or pure gapless: flush Track A unmodified and
+    // start Track B at frame 0 so any PipeWire format switch happens cleanly between songs.
+    if fmt_b.rate != rate_a
+        || fmt_b.channels != channels_a
+        || lookahead_secs(
+            mode,
+            same_album,
+            rate_a,
+            fmt_b.rate,
+            channels_a,
+            fmt_b.channels,
+        ) == 0.0
     {
         return Ok(PreparedTransition {
             a_prefix: tail_a.to_vec(),
@@ -348,6 +380,7 @@ pub(crate) fn prepare_transition(
             flip_offset_in_overlap: 0,
             b_offset_at_flip: Duration::ZERO,
             b_remainder: Vec::new(),
+            overlap_ref_db: None,
         });
     }
 
@@ -356,6 +389,8 @@ pub(crate) fn prepare_transition(
     let b_known_frames = b_duration
         .filter(|d| !d.is_zero())
         .map(|d| (d.as_secs_f64() * f64::from(rate_b)).round() as usize);
+    let (_, _, ref_db) = overlap_compensation_gains(gain_a_db, gain_b_db);
+    let has_gain_comp = (gain_a_db - gain_b_db).abs() > 0.05;
 
     match mode {
         TransitionMode::Gapless => Ok(PreparedTransition {
@@ -364,6 +399,7 @@ pub(crate) fn prepare_transition(
             flip_offset_in_overlap: 0,
             b_offset_at_flip: Duration::ZERO,
             b_remainder: Vec::new(),
+            overlap_ref_db: None,
         }),
         TransitionMode::Crossfade { secs, .. } => {
             let req_frames_a = (f64::from(secs) * f64::from(rate_a)).round() as usize;
@@ -382,6 +418,7 @@ pub(crate) fn prepare_transition(
                     flip_offset_in_overlap: 0,
                     b_offset_at_flip: Duration::ZERO,
                     b_remainder: Vec::new(),
+                    overlap_ref_db: None,
                 });
             }
 
@@ -436,6 +473,7 @@ pub(crate) fn prepare_transition(
                 flip_offset_in_overlap: flip_offset,
                 b_offset_at_flip: frames_time(flip_offset as u64, rate_a),
                 b_remainder,
+                overlap_ref_db: (actual_overlap_frames > 0 && has_gain_comp).then_some(ref_db),
             })
         }
         TransitionMode::AutoMix => {
@@ -491,6 +529,7 @@ pub(crate) fn prepare_transition(
                 flip_offset_in_overlap: flip_offset,
                 b_offset_at_flip,
                 b_remainder,
+                overlap_ref_db: (actual_overlap_frames > 0 && has_gain_comp).then_some(ref_db),
             })
         }
     }
@@ -523,7 +562,14 @@ pub(crate) fn stitch_decoders(
     let format_a = decoder_a.format();
     let format_b = decoder_b.format();
     let ch_a = usize::from(format_a.channels).max(1);
-    let lookahead = lookahead_secs(mode, same_album, format_a.channels, format_b.channels);
+    let lookahead = lookahead_secs(
+        mode,
+        same_album,
+        format_a.rate,
+        format_b.rate,
+        format_a.channels,
+        format_b.channels,
+    );
     let max_tail_samples = (lookahead * f64::from(format_a.rate)).round() as usize * ch_a;
 
     let mut segment_a = Vec::new();
@@ -739,37 +785,86 @@ mod tests {
     }
 
     #[test]
-    fn crossfade_with_mismatched_sample_rates_resamples_overlap_and_switches_cleanly() {
+    fn crossfade_and_automix_with_mismatched_sample_rates_skip_overlap_and_switch_at_boundary() {
         // Track A: 6 seconds at 44.1 kHz; Track B: 6 seconds at 96 kHz.
-        // Crossfade 2 seconds: Track B is linearly resampled to 44.1 kHz for the 2s overlap,
-        // and the remaining ~4 seconds play natively at 96 kHz in `segment_b`.
+        // Because sample rates differ, Crossfade and AutoMix must skip the overlap and hand off
+        // cleanly at the track boundary so PipeWire rebuilds the stream *between* songs rather
+        // than introducing a mid-intro gap inside Track B!
         let rate_a = 44_100;
         let rate_b = 96_000;
         let a_pcm = sine_stereo(rate_a, 300.0, 0.35, rate_a as usize * 6);
         let b_pcm = sine_stereo(rate_b, 600.0, 0.35, rate_b as usize * 6);
 
-        let stitched = stitch_decoders(
-            wav_decoder(rate_a, &a_pcm),
-            wav_decoder(rate_b, &b_pcm),
+        for mode in [
             TransitionMode::crossfade(2.0, false),
-            false,
-            Some(Duration::from_secs(6)),
-        )
-        .unwrap();
+            TransitionMode::AutoMix,
+        ] {
+            assert_eq!(lookahead_secs(mode, false, rate_a, rate_b, 2, 2), 0.0);
+            let stitched = stitch_decoders(
+                wav_decoder(rate_a, &a_pcm),
+                wav_decoder(rate_b, &b_pcm),
+                mode,
+                false,
+                Some(Duration::from_secs(6)),
+            )
+            .unwrap();
 
-        // Segment A should contain exactly 6 seconds at 44.1 kHz (4s dry A + 2s mixed overlap).
-        assert_eq!(stitched.segment_a.len() / 2, rate_a as usize * 6);
-        // Flip happens at midpoint of the 2s overlap -> 5.0 seconds into Track A.
-        assert_eq!(stitched.flip_frame_in_a, rate_a as usize * 5);
-        // Segment B should contain the remaining ~4 seconds of Track B at 96 kHz.
-        let b_rem_frames = stitched.segment_b.len() / 2;
+            assert_eq!(
+                stitched.segment_a, a_pcm,
+                "{mode:?}: Track A must play unmodified"
+            );
+            assert_eq!(
+                stitched.flip_frame_in_a,
+                a_pcm.len() / 2,
+                "{mode:?}: boundary must sit exactly at Track A EOF"
+            );
+            assert_eq!(
+                stitched.segment_b, b_pcm,
+                "{mode:?}: Track B must start cleanly at frame 0 at its native 96 kHz rate"
+            );
+        }
+    }
+
+    #[test]
+    fn crossfade_gain_compensation_never_exceeds_zero_db_and_avoids_clipping() {
+        // Loud Track A (-10 dB Sound Check) -> quiet Track B (+2 dB Sound Check):
+        // reference must be max(-10, +2) = +2 dB so Track A is attenuated by -12 dB and Track B
+        // stays at 0 dB (NEVER boosted by +12 dB into soft-clipping!).
+        let (na, nb, ref_db) = overlap_compensation_gains(-10.0, 2.0);
+        assert!((ref_db - 2.0).abs() < 1e-4);
         assert!(
-            (b_rem_frames as isize - (rate_b as isize * 4)).abs() <= 4,
-            "expected ~4s remaining at 96 kHz, got {b_rem_frames} frames"
+            na <= 1.0 && nb <= 1.0,
+            "compensation exceeded 0 dB: na={na}, nb={nb}"
         );
-        // Verify segment_b matches the exact unconsumed tail of Track B!
-        let b_offset = rate_b as usize * 6 - b_rem_frames;
-        assert_eq!(stitched.segment_b, b_pcm[b_offset * 2..]);
+        assert!((nb - 1.0).abs() < 1e-6);
+        assert!((na - 10.0_f64.powf(-12.0 / 20.0)).abs() < 1e-6);
+
+        // Reverse direction: quiet Track A (+6 dB) -> loud Track B (-8 dB).
+        let (na2, nb2, ref_db2) = overlap_compensation_gains(6.0, -8.0);
+        assert!((ref_db2 - 6.0).abs() < 1e-4);
+        assert!(
+            na2 <= 1.0 && nb2 <= 1.0,
+            "compensation exceeded 0 dB: na2={na2}, nb2={nb2}"
+        );
+        assert!((na2 - 1.0).abs() < 1e-6);
+        assert!((nb2 - 10.0_f64.powf(-14.0 / 20.0)).abs() < 1e-6);
+
+        // Verify hot Track B (0.85 peak) mixed against Track A (-10 dB -> +2 dB) never exceeds
+        // Track B's own peak / enters soft-clipping at the end of the overlap!
+        let rate = 48_000;
+        let frames = rate as usize;
+        let a = sine_stereo(rate, 440.0, 0.85, frames);
+        let b = sine_stereo(rate, 880.0, 0.85, frames);
+        let mixed = mix_overlap_with_gains(&a, rate, &b, rate, 0, 2, frames, false, -10.0, 2.0);
+        let max_sample = mixed
+            .samples
+            .iter()
+            .map(|&s| (f64::from(s) / FULL_SCALE).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_sample <= 0.90,
+            "overlap compensation clipped or boosted past headroom: peak={max_sample:.4}"
+        );
     }
 
     #[test]

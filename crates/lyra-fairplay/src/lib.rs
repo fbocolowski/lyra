@@ -30,7 +30,7 @@ use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::{
     thread,
@@ -493,6 +493,20 @@ pub(crate) struct StartOptions {
     pub(crate) preserve_key_store: bool,
 }
 
+/// Outcome of [`FairPlay::warm_key_sync_fresh`], distinguishing a fresh online key
+/// acquisition from reusing an already-cached in-memory key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmKeyResult {
+    /// A fresh online FairPlay key acquisition succeeded.
+    AcquiredFresh,
+    /// An existing in-memory cached key was reused (no fresh online acquisition ran).
+    ReusedInMemory,
+    /// Key acquisition failed (offline or rejected by FairPlay).
+    Failed,
+}
+
+type EvictionCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// The process-wide FairPlay session. Dropping the last handle does not stop it: it lives,
 /// with the session lock, until the process exits.
 pub struct FairPlay {
@@ -506,6 +520,8 @@ pub struct FairPlay {
     warm_worker: WarmWorker,
     offline_mode: AtomicBool,
     preserved_key_store: AtomicBool,
+    eviction_count: AtomicU64,
+    on_key_store_evicted: Mutex<Option<EvictionCallback>>,
     base_dir: PathBuf,
     _lock: File,
 }
@@ -578,23 +594,56 @@ impl FairPlay {
 
     /// Synchronously opens `(adam_id, key_uri)` on an [`FFI_STACK_SIZE`] thread so Apple's
     /// `SVFootHillSessionCtrl::getPersistentKey` caches the lease in `mpl_db/kvs.sqlitedb`.
-    /// Returns true if a valid key context was obtained.
+    /// Returns true if a valid key context was obtained (fresh or already cached in memory).
     pub fn warm_key_sync(&self, adam_id: &str, key_uri: &str) -> bool {
+        !matches!(
+            self.warm_key_sync_fresh(adam_id, key_uri),
+            WarmKeyResult::Failed
+        )
+    }
+
+    /// Like [`Self::warm_key_sync`], reporting whether a fresh online key acquisition actually
+    /// ran ([`WarmKeyResult::AcquiredFresh`]) vs reusing an already-in-memory cached key
+    /// ([`WarmKeyResult::ReusedInMemory`]).
+    pub fn warm_key_sync_fresh(&self, adam_id: &str, key_uri: &str) -> WarmKeyResult {
         if adam_id.as_bytes().contains(&0) || key_uri.as_bytes().contains(&0) {
-            return false;
+            return WarmKeyResult::Failed;
         }
         if self.has_cached_key(adam_id, key_uri) {
-            return true;
+            return WarmKeyResult::ReusedInMemory;
+        }
+        if self.offline_mode() {
+            return WarmKeyResult::Failed;
         }
         let cancel = Canceller::default();
         run_ffi(true, "lyra-fairplay-warm-sync", || {
-            Ok(self.open_key_str(adam_id, key_uri, &cancel).is_ok())
+            Ok(match self.open_key_str(adam_id, key_uri, &cancel) {
+                Ok((_, true)) => WarmKeyResult::AcquiredFresh,
+                Ok((_, false)) => WarmKeyResult::ReusedInMemory,
+                Err(_) => WarmKeyResult::Failed,
+            })
         })
-        .unwrap_or(false)
+        .unwrap_or(WarmKeyResult::Failed)
+    }
+
+    /// Registers a callback invoked whenever [`Self::clear_stale_key_store`] evicts `kvs.sqlitedb`
+    /// (for example so `lyra-player` can clear `leases.json` in lockstep).
+    pub fn set_on_key_store_evicted(&self, cb: impl Fn() + Send + Sync + 'static) {
+        self.set_on_key_store_evicted_arc(Arc::new(cb));
+    }
+
+    pub(crate) fn set_on_key_store_evicted_arc(&self, cb: EvictionCallback) {
+        *lock(&self.on_key_store_evicted) = Some(cb);
+    }
+
+    /// Number of times `kvs.sqlitedb` was evicted during this session.
+    pub fn key_store_evictions(&self) -> u64 {
+        self.eviction_count.load(Ordering::Acquire)
     }
 
     /// Clears stale cached keys from `mpl_db/kvs.sqlitedb`, evicts the in-memory key cache,
-    /// and resets Apple's FootHill contexts so the next online key request re-authorizes cleanly.
+    /// resets Apple's FootHill contexts, and invokes any registered eviction callback so
+    /// downstream lease metadata (`leases.json`) is cleared in lockstep.
     pub fn clear_stale_key_store(&self) -> Result<(), Error> {
         lock(&self.keys).clear();
         session::clear_key_store(&self.base_dir)?;
@@ -602,6 +651,10 @@ impl FairPlay {
             let _ = self.ffi_worker.run("lyra-fairplay-reset", || {
                 android::reset_key_contexts();
             });
+        }
+        self.eviction_count.fetch_add(1, Ordering::AcqRel);
+        if let Some(cb) = lock(&self.on_key_store_evicted).clone() {
+            cb();
         }
         Ok(())
     }
@@ -630,11 +683,6 @@ impl FairPlay {
             .filter(|id| !id.is_empty())
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_session(api: &'static ffi::Api, base_dir: PathBuf, lock: File) -> Arc<Self> {
-        Self::new_session_with_options(api, base_dir, lock, false, false)
-    }
-
     pub(crate) fn new_session_with_options(
         api: &'static ffi::Api,
         base_dir: PathBuf,
@@ -650,6 +698,8 @@ impl FairPlay {
             warm_worker: WarmWorker::default(),
             offline_mode: AtomicBool::new(offline_mode),
             preserved_key_store: AtomicBool::new(preserved_key_store),
+            eviction_count: AtomicU64::new(0),
+            on_key_store_evicted: Mutex::new(None),
             base_dir,
             _lock: lock,
         })
@@ -694,14 +744,20 @@ impl FairPlay {
     /// the handle is owned by libandroidappmusic.so and never freed. Retries briefly on
     /// transient FPS failures (`Invalid CKC`, lease recovery in progress). Gives up at
     /// once while a sign-in owns the library.
+    ///
+    /// Returns `(context, acquired_fresh)` where `acquired_fresh` is `true` only when a fresh
+    /// online key open succeeded (never `true` for an in-memory cache hit or offline lookup).
+    /// Never wipes `kvs.sqlitedb` on a generic failed key open (e.g. unavailable track or
+    /// dropped network); key store eviction happens ONLY on a confirmed online FairPlay decrypt
+    /// rejection in [`Decryptor::decrypt`].
     fn open_key_str(
         &self,
         adam: &str,
         uri: &str,
         cancel: &Canceller,
-    ) -> Result<KeyContext, KeyFailure> {
+    ) -> Result<(KeyContext, bool), KeyFailure> {
         if let Some(ctx) = lock(&self.keys).get(adam, uri) {
-            return Ok(ctx);
+            return Ok((ctx, false));
         }
         let (Ok(adam_c), Ok(uri_c)) = (CString::new(adam), CString::new(uri)) else {
             return Err(KeyFailure::Failed);
@@ -715,15 +771,6 @@ impl FairPlay {
         };
         for attempt in 0..=max_attempts {
             if let Some(delay) = attempt.checked_sub(1).map(|i| OPEN_KEY_RETRY_DELAYS[i]) {
-                // If we preserved a previous kvs.sqlitedb and the first online key request failed,
-                // evict the stale key store once before retrying so Apple issues a fresh lease.
-                if attempt == 1
-                    && !offline
-                    && self.preserved_key_store.swap(false, Ordering::AcqRel)
-                {
-                    log::info!("evicting preserved FairPlay key store before online retry");
-                    let _ = self.clear_stale_key_store();
-                }
                 if begun.elapsed() + delay >= OPEN_KEY_BUDGET {
                     break;
                 }
@@ -748,7 +795,7 @@ impl FairPlay {
                 return Err(KeyFailure::Cancelled);
             }
             if let Some(ctx) = lock(&self.keys).get(adam, uri) {
-                return Ok(ctx);
+                return Ok((ctx, false));
             }
             if begun.elapsed() >= OPEN_KEY_BUDGET {
                 break;
@@ -761,7 +808,7 @@ impl FairPlay {
             if let Some(handle) = NonNull::new(handle) {
                 let ctx = KeyContext { handle, epoch };
                 lock(&self.keys).insert(adam.to_owned(), uri.to_owned(), ctx);
-                return Ok(ctx);
+                return Ok((ctx, !offline));
             }
         }
         Err(KeyFailure::Failed)
@@ -1135,20 +1182,20 @@ impl lyra_stream::SampleDecryptor for Decryptor {
             }
         }
         self.key = None;
-        self.key = Some(
-            self.fairplay
-                .open_key_str(adam_id, key_uri, &self.cancel)
-                .map_err(|e| {
-                    lyra_stream::Error::Decrypt(
-                        match e {
-                            KeyFailure::SigningIn => SIGNING_IN,
-                            KeyFailure::Cancelled => "the track was stopped",
-                            KeyFailure::Failed => "FairPlay could not open the playback key",
-                        }
-                        .into(),
-                    )
-                })?,
-        );
+        let (ctx, _) = self
+            .fairplay
+            .open_key_str(adam_id, key_uri, &self.cancel)
+            .map_err(|e| {
+                lyra_stream::Error::Decrypt(
+                    match e {
+                        KeyFailure::SigningIn => SIGNING_IN,
+                        KeyFailure::Cancelled => "the track was stopped",
+                        KeyFailure::Failed => "FairPlay could not open the playback key",
+                    }
+                    .into(),
+                )
+            })?;
+        self.key = Some(ctx);
         Ok(())
     }
 

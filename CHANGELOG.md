@@ -43,6 +43,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Kept floating chrome above album artwork transitions when navigating back out of an album view. Thanks to @willco007 (#35).
 - Fixed sorting library Songs by Date Added. Thanks to @Kackspn (#36).
 - Fixed Lyrics drawer Sing-Along toolbar overlap, Offline Mode error copy, stale FairPlay key eviction when returning online, transition sequence races, radio and duplicate finder edge cases, library audio traits, favorites seeding, MPRIS volume saving, and MiniPlayer strip tiling.
+- Fixed distortion with equalizer presets such as Bass Booster, Dance and Electronic. Boosts that would clip are now limited smoothly, and quieter music keeps the full effect. Thanks to @grandsilvergalaxy-hash (#41).
+- Switching equalizer presets, moving sliders, or turning the equalizer on or off during playback no longer clicks (#41).
 
 ### Security
 - Completed a full workspace security audit and hardening pass across all 10 crates, C/assembly FFI shims, and shell scripts (documented in `SECURITY_AUDIT.md`):

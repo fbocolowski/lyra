@@ -184,7 +184,11 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
         .cursor(rune::Cursor::Pointer)
         .on_press(Lyra::cycle_lyrics_font)
         .child(kit::label("Aa", theme::SMALL_STRONG, t.accent_text))
-        .child(kit::label(s.lyrics_font.label(), theme::SMALL, t.text2));
+        .child(
+            kit::label(s.lyrics_font.label(), theme::SMALL, t.text2)
+                .max_w(96.0)
+                .truncate(),
+        );
     row()
         .key("drawer-sing-along-bar")
         .w_full()
@@ -321,6 +325,8 @@ fn fs_sing_along_bar(s: &Lyra, w: f32) -> El {
                 theme::SMALL,
                 Color::WHITE.alpha(0.84),
             )
+            .max_w(110.0)
+            .truncate()
         }));
     let bypass_text = if w >= 540.0 {
         "Bypassed for this track (mono / unsupported)"

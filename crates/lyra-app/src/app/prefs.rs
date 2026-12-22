@@ -815,5 +815,22 @@ mod tests {
             let from_val = saved_from_value(&serde_json::to_value(&saved).unwrap());
             assert_eq!(from_val.lyrics_font, font);
         }
+
+        // Custom font families round-trip cleanly; invalid ones fall back to Sans.
+        let custom = LyricsFont::custom("EB Garamond").unwrap();
+        let saved = Saved {
+            lyrics_font: custom,
+            ..Saved::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: Saved = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.lyrics_font, custom);
+        let from_val = saved_from_value(&serde_json::to_value(&saved).unwrap());
+        assert_eq!(from_val.lyrics_font, custom);
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"lyrics_font": {"Custom": "Bad;Name"}}))
+                .lyrics_font,
+            LyricsFont::Sans
+        );
     }
 }

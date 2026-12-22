@@ -7,6 +7,7 @@ mod account;
 mod app;
 mod art;
 mod backend;
+mod custom_fonts;
 mod custom_theme;
 mod discord;
 mod duplicates;
@@ -179,6 +180,10 @@ fn setup(s: &mut Lyra, waker: rune::Waker) {
 
 fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     let mut changed = std::mem::take(&mut s.dirty);
+    if !s.custom_fonts_loaded && !s.sync && !s.be.mock {
+        s.load_custom_fonts(tx, false);
+        changed = true;
+    }
     changed |= s.drain_search();
     changed |= s.tick(t, tx);
     changed |= s.tick_downloads(tx);

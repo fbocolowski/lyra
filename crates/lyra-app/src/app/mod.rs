@@ -449,6 +449,13 @@ pub struct Lyra {
     pub sidebar_logo: SidebarLogo,
     pub playbar_style: PlaybarStyle,
     pub lyrics_font: crate::theme::LyricsFont,
+    pub lyrics_font_input: TextEdit,
+    pub lyrics_font_error: Option<String>,
+    /// Custom font families registered at runtime from `~/.config/lyra/fonts/`.
+    pub custom_lyrics_fonts: Vec<&'static str>,
+    /// Most recently applied custom lyrics font (kept in quick-cycle rotation).
+    pub last_custom_lyrics_font: Option<&'static str>,
+    pub(crate) custom_fonts_loaded: bool,
     pub saved: Saved,
     /// Earliest `clock` time to flush coalesced prefs changes (`None` when clean).
     pub(super) prefs_save_at: Option<f64>,
@@ -711,6 +718,11 @@ impl Lyra {
             sidebar_logo: saved.sidebar_logo,
             playbar_style: saved.playbar_style,
             lyrics_font: saved.lyrics_font,
+            lyrics_font_input: TextEdit::new(saved.lyrics_font.custom_name().unwrap_or("")),
+            lyrics_font_error: None,
+            custom_lyrics_fonts: Vec::new(),
+            last_custom_lyrics_font: saved.lyrics_font.custom_name(),
+            custom_fonts_loaded: false,
             window: saved.window,
             mini: MiniState {
                 active: saved.miniplayer,
@@ -772,8 +784,13 @@ impl Lyra {
         self.save_soon();
     }
 
-    /// Sets the font preset used for synced and plain lyrics.
+    /// Sets the font preset or custom family used for synced and plain lyrics.
     pub fn set_lyrics_font(&mut self, font: crate::theme::LyricsFont) {
+        self.lyrics_font_error = None;
+        if let Some(name) = font.custom_name() {
+            self.lyrics_font_input = TextEdit::new(name);
+            self.last_custom_lyrics_font = Some(name);
+        }
         if self.lyrics_font == font {
             return;
         }
@@ -782,18 +799,110 @@ impl Lyra {
         self.save_soon();
     }
 
-    /// Sets the lyrics font preset and immediately recalculates auto-follow scroll target.
+    /// Sets the lyrics font preset/custom family and immediately recalculates auto-follow scroll.
     pub fn set_lyrics_font_tx(&mut self, font: crate::theme::LyricsFont, tx: &mut rune::Tx) {
-        if self.lyrics_font == font {
+        if self.lyrics_font == font && self.lyrics_font_error.is_none() {
             return;
         }
         self.set_lyrics_font(font);
         self.follow_lyrics(tx);
     }
 
-    /// Cycles to the next lyrics font preset (used by quick `Aa` buttons in lyrics views).
+    /// Parses [`Self::lyrics_font_input`] and activates it as a custom lyrics font family.
+    pub fn apply_custom_lyrics_font(&mut self, tx: &mut rune::Tx) {
+        match crate::theme::LyricsFont::custom(&self.lyrics_font_input.text) {
+            Ok(font) => {
+                self.set_lyrics_font_tx(font, tx);
+            }
+            Err(msg) => {
+                self.lyrics_font_error = Some(msg.to_string());
+            }
+        }
+    }
+
+    /// Loads `.ttf`, `.otf`, and `.ttc` custom font files from `~/.config/lyra/fonts/` into Rune.
+    pub fn load_custom_fonts(&mut self, tx: &mut rune::Tx, notify: bool) {
+        self.custom_fonts_loaded = true;
+        if !notify && (self.be.mock || rune::is_headless()) {
+            return;
+        }
+        let Some(dir) = crate::custom_fonts::fonts_dir() else {
+            if notify {
+                self.show_error_toast("Could not locate your config directory for custom fonts.");
+            }
+            return;
+        };
+        if notify {
+            let _ = crate::custom_fonts::ensure_fonts_dir(&dir);
+        }
+        let (loaded, skipped) = self.load_custom_fonts_from(&dir, tx);
+        if notify {
+            if loaded > 0 {
+                let suffix = if skipped > 0 {
+                    format!(" ({skipped} skipped)")
+                } else {
+                    String::new()
+                };
+                self.show_toast(format!(
+                    "Loaded {loaded} custom font{}{} from ~/.config/lyra/fonts.",
+                    if loaded == 1 { "" } else { "s" },
+                    suffix
+                ));
+            } else if skipped > 0 {
+                self.show_info_toast(format!(
+                    "No valid font files loaded ({skipped} skipped) from ~/.config/lyra/fonts."
+                ));
+            } else {
+                self.show_info_toast(
+                    "No font files found — drop .ttf, .otf, or .ttc files into ~/.config/lyra/fonts.",
+                );
+            }
+        }
+    }
+
+    pub(crate) fn load_custom_fonts_from(
+        &mut self,
+        dir: &std::path::Path,
+        tx: &mut rune::Tx,
+    ) -> (usize, usize) {
+        let (files, skipped) = crate::custom_fonts::read_custom_font_files(dir);
+        let mut families: Vec<&'static str> = Vec::new();
+        for (_name, bytes) in files {
+            for fam in tx.add_font(bytes) {
+                if let Ok(interned) = crate::theme::intern_custom_font_family(&fam)
+                    && !families.contains(&interned)
+                {
+                    families.push(interned);
+                }
+            }
+        }
+        families.sort_unstable();
+        let count = families.len();
+        self.custom_lyrics_fonts = families;
+        (count, skipped)
+    }
+
+    /// Cycles to the next lyrics font (all built-in presets plus any loaded/active custom fonts).
     pub fn cycle_lyrics_font(&mut self, tx: &mut rune::Tx) {
-        self.set_lyrics_font_tx(self.lyrics_font.next(), tx);
+        let mut ring: Vec<crate::theme::LyricsFont> = crate::theme::LyricsFont::OPTIONS.to_vec();
+        for &fam in &self.custom_lyrics_fonts {
+            let f = crate::theme::LyricsFont::Custom(fam);
+            if !ring.contains(&f) {
+                ring.push(f);
+            }
+        }
+        if let Some(fam) = self.last_custom_lyrics_font {
+            let f = crate::theme::LyricsFont::Custom(fam);
+            if !ring.contains(&f) {
+                ring.push(f);
+            }
+        }
+        let next = ring
+            .iter()
+            .position(|&f| f == self.lyrics_font)
+            .map(|i| ring[(i + 1) % ring.len()])
+            .unwrap_or(crate::theme::LyricsFont::Sans);
+        self.set_lyrics_font_tx(next, tx);
     }
 
     /// Applies the active custom theme's suggested accent color when defined.

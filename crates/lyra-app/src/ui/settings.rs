@@ -760,7 +760,79 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
         )
 }
 
+fn lyrics_font_card(key: String, font: theme::LyricsFont, active: bool, t: Theme) -> El {
+    col()
+        .key(key)
+        .min_w(94.0)
+        .max_w(168.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(2.0)
+        .items_center()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(if active {
+            t.accent.alpha(if t.dark { 0.16 } else { 0.11 })
+        } else if t.dark {
+            t.surface_alt
+        } else {
+            t.bg
+        })
+        .border(
+            if active { 1.5 } else { 1.0 },
+            if active { t.accent_text } else { t.sep },
+        )
+        .hover(if active { Color::TRANSPARENT } else { t.hover })
+        .press(t.press)
+        .press_scale(0.98)
+        .motion(theme::SNAP)
+        .role("radio")
+        .label(format!("{} lyrics font", font.label()))
+        .checked(active)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.set_lyrics_font_tx(font, tx))
+        .child(text("Aa").font(font.specimen_style()).color(if active {
+            t.accent_text
+        } else {
+            t.text
+        }))
+        .child(
+            kit::label(
+                font.label(),
+                if active {
+                    theme::SMALL_STRONG
+                } else {
+                    theme::SMALL
+                },
+                if active { t.text } else { t.text2 },
+            )
+            .max_w(140.0)
+            .truncate(),
+        )
+}
+
 fn lyrics_font_section(s: &Lyra, t: Theme) -> El {
+    let header = row()
+        .w_full()
+        .flex_wrap()
+        .gap(10.0)
+        .center_y()
+        .child(
+            flex_col()
+                .gap(2.0)
+                .child(kit::label("Lyrics font", theme::BODY, t.text))
+                .child(kit::label_wrap(
+                    "Pick a preset, enter any installed system font, or drop .ttf/.otf/.ttc files into ~/.config/lyra/fonts.",
+                    theme::SMALL,
+                    t.text3,
+                )),
+        )
+        .child(
+            compact_secondary_btn("lyrics-font-reload", "Reload Fonts", t)
+                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.load_custom_fonts(tx, true)),
+        );
+
     let mut cards = row()
         .key("lyrics-font-grid")
         .w_full()
@@ -769,55 +841,88 @@ fn lyrics_font_section(s: &Lyra, t: Theme) -> El {
         .role("radiogroup")
         .label("Lyrics font");
     for font in theme::LyricsFont::OPTIONS {
-        let on = s.lyrics_font == font;
-        cards = cards.child(
-            col()
-                .key(format!("lyrics-font-{}", font.key_suffix()))
-                .min_w(96.0)
-                .px(12.0)
-                .py(8.0)
-                .gap(2.0)
-                .items_center()
-                .radius(10.0)
-                .continuous_corners()
-                .fill(if on {
-                    t.accent.alpha(if t.dark { 0.16 } else { 0.11 })
-                } else if t.dark {
-                    t.surface_alt
-                } else {
-                    t.bg
-                })
-                .border(
-                    if on { 1.5 } else { 1.0 },
-                    if on { t.accent_text } else { t.sep },
-                )
-                .hover(if on { Color::TRANSPARENT } else { t.hover })
-                .press(t.press)
-                .press_scale(0.98)
-                .motion(theme::SNAP)
-                .role("radio")
-                .label(format!("{} lyrics font", font.label()))
-                .checked(on)
-                .focusable(true)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.set_lyrics_font_tx(font, tx))
-                .child(text("Aa").font(font.specimen_style()).color(if on {
-                    t.accent_text
-                } else {
-                    t.text
-                }))
-                .child(kit::label(
-                    font.label(),
-                    if on {
-                        theme::SMALL_STRONG
-                    } else {
-                        theme::SMALL
-                    },
-                    if on { t.text } else { t.text2 },
-                )),
-        );
+        cards = cards.child(lyrics_font_card(
+            format!("lyrics-font-{}", font.key_suffix()),
+            font,
+            s.lyrics_font == font,
+            t,
+        ));
+    }
+    for (idx, &fam) in s.custom_lyrics_fonts.iter().enumerate() {
+        let font = theme::LyricsFont::Custom(fam);
+        cards = cards.child(lyrics_font_card(
+            format!("lyrics-font-file-{idx}"),
+            font,
+            s.lyrics_font == font,
+            t,
+        ));
+    }
+    if let Some(active_custom) = s.lyrics_font.custom_name()
+        && !s.custom_lyrics_fonts.contains(&active_custom)
+    {
+        cards = cards.child(lyrics_font_card(
+            "lyrics-font-Custom".into(),
+            s.lyrics_font,
+            true,
+            t,
+        ));
     }
 
+    let has_err = s.lyrics_font_error.is_some();
+    let custom_input_box = row()
+        .key("lyrics-font-custom-box")
+        .grow(1.0)
+        .min_w(200.0)
+        .max_w(340.0)
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if t.dark { t.surface_alt } else { t.bg })
+        .border(
+            1.0,
+            if has_err {
+                t.red
+            } else if t.dark {
+                t.sep
+            } else {
+                Color::BLACK.alpha(0.14)
+            },
+        )
+        .child(
+            text_input(&s.lyrics_font_input, theme::SMALL)
+                .key("lyrics-font-custom-input")
+                .label("Custom lyrics font family")
+                .single_line()
+                .placeholder(
+                    "System font (e.g. Playfair Display, JetBrains Mono)",
+                    t.text3,
+                )
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .on_edit(|s: &mut Lyra| &mut s.lyrics_font_input)
+                .on_input_change(|s: &mut Lyra, _| s.lyrics_font_error = None)
+                .on_submit(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_lyrics_font(tx)),
+        );
+    let custom_row = row()
+        .key("lyrics-font-custom-row")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .child(custom_input_box)
+        .child(
+            compact_secondary_btn("lyrics-font-custom-apply", "Apply", t)
+                .px(12.0)
+                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_lyrics_font(tx)),
+        );
+
+    let preview_meta = if s.lyrics_font.custom_name().is_some() {
+        format!("Custom · {}", s.lyrics_font.label())
+    } else {
+        s.lyrics_font.description().to_string()
+    };
     let preview = row()
         .key("lyrics-font-preview")
         .w_full()
@@ -839,27 +944,24 @@ fn lyrics_font_section(s: &Lyra, t: Theme) -> El {
                 .min_w(0.0)
                 .wrap(),
         )
-        .child(kit::label(
-            s.lyrics_font.description(),
-            theme::TINY,
-            t.text3,
-        ));
+        .child(
+            kit::label(preview_meta, theme::TINY, t.text3)
+                .max_w(160.0)
+                .truncate(),
+        );
 
     col()
         .key("lyrics-font-section")
         .w_full()
         .gap(10.0)
-        .child(
-            col()
-                .gap(2.0)
-                .child(kit::label("Lyrics font", theme::BODY, t.text))
-                .child(kit::label_wrap(
-                    "Typography for the Lyrics drawer and full-screen Now Playing.",
-                    theme::SMALL,
-                    t.text3,
-                )),
-        )
+        .child(header)
         .child(cards)
+        .child(custom_row)
+        .child_opt(
+            s.lyrics_font_error
+                .as_deref()
+                .map(|msg| kit::label_wrap(msg, theme::SMALL, t.red).key("lyrics-font-error")),
+        )
         .child(preview)
 }
 
@@ -1572,7 +1674,7 @@ mod tests {
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
-        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2500.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2800.0), Env::default());
         rt.frame(0.0);
         rt.frame(0.5);
         assert!(!rt.state.discord_presence);
@@ -1589,7 +1691,7 @@ mod tests {
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
-        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2200.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2600.0), Env::default());
         rt.frame(0.0);
         rt.frame(0.5);
         let (_, before) = rt.find("sidebar-search-box").unwrap();
@@ -1763,10 +1865,42 @@ mod tests {
 
         // Selecting a lyrics font updates state and keeps the live preview rendered.
         assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Sans);
-        rt.click("lyrics-font-Serif");
+        rt.click("lyrics-font-Editorial");
         rt.frame(0.2);
-        assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Serif);
+        assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Editorial);
         assert!(rt.find("lyrics-font-preview").is_some());
+
+        // Applying a custom system font family works live and validates invalid input.
+        rt.update(|s, _| s.lyrics_font_input = TextEdit::new("Bad;Font"));
+        rt.frame(0.1);
+        rt.click("lyrics-font-custom-apply");
+        rt.frame(0.2);
+        assert!(rt.state.lyrics_font_error.is_some());
+        assert!(rt.find("lyrics-font-error").is_some());
+
+        rt.update(|s, _| s.lyrics_font_input = TextEdit::new("EB Garamond"));
+        rt.frame(0.1);
+        rt.click("lyrics-font-custom-apply");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.lyrics_font,
+            theme::LyricsFont::custom("EB Garamond").unwrap()
+        );
+        assert!(rt.find("lyrics-font-Custom").is_some());
+        assert!(rt.find("lyrics-font-error").is_none());
+
+        // Cycling lyrics font includes the custom font alongside all 8 presets.
+        rt.update(|s, tx| s.cycle_lyrics_font(tx));
+        assert_eq!(rt.state.lyrics_font, theme::LyricsFont::Sans);
+        for expected in theme::LyricsFont::OPTIONS.into_iter().skip(1) {
+            rt.update(|s, tx| s.cycle_lyrics_font(tx));
+            assert_eq!(rt.state.lyrics_font, expected);
+        }
+        rt.update(|s, tx| s.cycle_lyrics_font(tx));
+        assert_eq!(
+            rt.state.lyrics_font,
+            theme::LyricsFont::custom("EB Garamond").unwrap()
+        );
 
         // Picking a custom palette offers the 1-click "Match <Theme>" accent action.
         rt.click("theme-palette-nord");

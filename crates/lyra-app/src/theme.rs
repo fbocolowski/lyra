@@ -609,43 +609,177 @@ pub const LYRIC: TextStyle = TextStyle::new(32.0, 750.0).tracking(-0.5).lh(42.0)
 pub const LYRIC_DRAWER: TextStyle = TextStyle::new(18.0, 680.0).tracking(-0.25).lh(24.0);
 
 /// Serif fallback stack covering macOS (`New York`, `Charter`, `Georgia`) and Linux desktops
-/// (`Source Serif 4`, `Noto Serif`, `Liberation Serif`, `DejaVu Serif`, `Nimbus Roman`, `P052`).
-const LYRICS_SERIF_FAMILIES: &str = "New York, Georgia, Charter, Palatino, Source Serif 4, Noto Serif, Liberation Serif, DejaVu Serif, Nimbus Roman, P052, C059, serif";
+/// (`Playfair Display`, `Lora`, `Merriweather`, `Source Serif 4`, `Noto Serif`, `DejaVu Serif`).
+const LYRICS_SERIF_FAMILIES: &str = "New York, Playfair Display, Lora, Merriweather, Source Serif 4, EB Garamond, Georgia, Charter, Palatino, Noto Serif, Liberation Serif, DejaVu Serif, Nimbus Roman, P052, C059, serif";
+/// Expressive italic serif stack for poetic / liner-notes lyrics.
+const LYRICS_POETIC_FAMILIES: &str = "Playfair Display, Cormorant Garamond, EB Garamond, Lora, Instrument Serif, Georgia, Charter, Source Serif 4, Noto Serif, Liberation Serif, DejaVu Serif, P052, serif";
+/// High-contrast magazine / editorial serif stack (lighter weight, generous tracking).
+const LYRICS_EDITORIAL_FAMILIES: &str = "Cormorant Garamond, Bodoni Moda, Didot, Playfair Display, Libre Baskerville, P052, C059, Source Serif 4, Georgia, Noto Serif, DejaVu Serif, serif";
+/// Punchy geometric display sans stack.
+const LYRICS_DISPLAY_FAMILIES: &str = "SF Pro Display, Inter, Plus Jakarta Sans, Outfit, Space Grotesk, Montserrat, Archivo, URW Gothic, Cantarell, Ubuntu, Noto Sans, sans-serif";
+/// Lyrical handwritten / calligraphic italic stack (`Z003` / `URW Chancery L` ship widely on Linux).
+const LYRICS_SCRIPT_FAMILIES: &str = "Caveat, Dancing Script, Satisfy, Kalam, Pacifico, Snell Roundhand, Apple Chancery, URW Chancery L, Z003, Brush Script MT, Georgia, Noto Serif, serif";
 /// Soft / rounded sans fallback stack covering macOS (`SF Pro Rounded`) and Linux desktops.
-const LYRICS_ROUNDED_FAMILIES: &str = "SF Pro Rounded, Nunito, Quicksand, Rubik, Varela Round, Comfortaa, Cantarell, Ubuntu, URW Gothic, Noto Sans, DejaVu Sans";
+const LYRICS_ROUNDED_FAMILIES: &str = "SF Pro Rounded, Nunito, Quicksand, Fredoka, Rubik, Comfortaa, Varela Round, M PLUS Rounded 1c, URW Gothic, Cantarell, Ubuntu, Noto Sans, DejaVu Sans";
+/// Studio monospace stack prioritizing popular crisp programming/editorial mono faces.
+const LYRICS_MONO_FAMILIES: &str = "JetBrains Mono, Iosevka, Fira Code, Cascadia Code, SF Mono, IBM Plex Mono, Hack, Source Code Pro, DejaVu Sans Mono, monospace";
 
-/// User-selectable typography preset for the Lyrics sidebar drawer and full-screen Now Playing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Maximum length in bytes of a user-entered custom font family or CSS fallback stack.
+pub const MAX_CUSTOM_FONT_NAME_BYTES: usize = 120;
+const MAX_INTERNED_CUSTOM_FONTS: usize = 128;
+
+/// Sanitizes and interns a user-supplied font family name (or comma-separated fallback stack)
+/// into a bounded process-wide `&'static str` table for `rune::Family::Named`.
+pub fn intern_custom_font_family(raw: &str) -> Result<&'static str, &'static str> {
+    let mut normalized = String::with_capacity(raw.len().min(MAX_CUSTOM_FONT_NAME_BYTES));
+    let mut prev_space = true;
+    for ch in raw.trim().chars() {
+        if ch.is_control() || matches!(ch, ';' | '{' | '}' | '\\' | '<' | '>') {
+            return Err("Font name contains unsupported characters.");
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let normalized = normalized.trim();
+    if normalized.is_empty() {
+        return Err("Enter a font family name (e.g. Playfair Display or JetBrains Mono).");
+    }
+    if normalized.len() > MAX_CUSTOM_FONT_NAME_BYTES {
+        return Err("Font family name is too long (max 120 characters).");
+    }
+
+    static POOL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.get(normalized) {
+        return Ok(existing);
+    }
+    if guard.len() >= MAX_INTERNED_CUSTOM_FONTS {
+        return Err("Custom font limit reached for this session; restart Lyra to add more.");
+    }
+    let leaked: &'static str = Box::leak(normalized.to_owned().into_boxed_str());
+    guard.insert(leaked);
+    Ok(leaked)
+}
+
+/// User-selectable typography preset or custom installed/loaded font for Lyrics views.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LyricsFont {
     /// Clean modern sans-serif (default Apple Music look).
     #[default]
     Sans,
-    /// Warm editorial serif.
+    /// Warm classic editorial serif.
     Serif,
     /// Expressive italic serif for a poetic liner-notes feel.
     Italic,
+    /// Refined light-weight magazine serif with generous tracking.
+    Editorial,
+    /// Heavy high-impact geometric display sans.
+    Display,
+    /// Expressive lyrical calligraphy / cursive.
+    Script,
     /// Soft rounded geometric sans.
     Rounded,
-    /// Monospace studio lyric-sheet style (`Family::SystemMono`).
+    /// Crisp studio monospace lyric sheet.
     Mono,
+    /// User-chosen system font family or `.ttf`/`.otf`/`.ttc` face from `~/.config/lyra/fonts/`.
+    Custom(&'static str),
+}
+
+impl Serialize for LyricsFont {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Sans => serializer.serialize_str("Sans"),
+            Self::Serif => serializer.serialize_str("Serif"),
+            Self::Italic => serializer.serialize_str("Italic"),
+            Self::Editorial => serializer.serialize_str("Editorial"),
+            Self::Display => serializer.serialize_str("Display"),
+            Self::Script => serializer.serialize_str("Script"),
+            Self::Rounded => serializer.serialize_str("Rounded"),
+            Self::Mono => serializer.serialize_str("Mono"),
+            Self::Custom(name) => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("Custom", name)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LyricsFont {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Preset(String),
+            CustomObj {
+                #[serde(rename = "Custom")]
+                custom: String,
+            },
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Preset(s) => match s.as_str() {
+                "Sans" => Ok(Self::Sans),
+                "Serif" => Ok(Self::Serif),
+                "Italic" => Ok(Self::Italic),
+                "Editorial" => Ok(Self::Editorial),
+                "Display" => Ok(Self::Display),
+                "Script" => Ok(Self::Script),
+                "Rounded" => Ok(Self::Rounded),
+                "Mono" => Ok(Self::Mono),
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown lyrics font preset: {other}"
+                ))),
+            },
+            Wire::CustomObj { custom } => Self::custom(&custom).map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 impl LyricsFont {
-    pub const OPTIONS: [Self; 5] = [
+    pub const OPTIONS: [Self; 8] = [
         Self::Sans,
         Self::Serif,
         Self::Italic,
+        Self::Editorial,
+        Self::Display,
+        Self::Script,
         Self::Rounded,
         Self::Mono,
     ];
+
+    /// Creates a validated custom lyrics font backed by a system or `~/.config/lyra/fonts/` family.
+    pub fn custom(name: &str) -> Result<Self, &'static str> {
+        intern_custom_font_family(name).map(Self::Custom)
+    }
+
+    pub const fn custom_name(self) -> Option<&'static str> {
+        match self {
+            Self::Custom(name) => Some(name),
+            _ => None,
+        }
+    }
 
     pub const fn key_suffix(self) -> &'static str {
         match self {
             Self::Sans => "Sans",
             Self::Serif => "Serif",
             Self::Italic => "Italic",
+            Self::Editorial => "Editorial",
+            Self::Display => "Display",
+            Self::Script => "Script",
             Self::Rounded => "Rounded",
             Self::Mono => "Mono",
+            Self::Custom(_) => "Custom",
         }
     }
 
@@ -654,28 +788,26 @@ impl LyricsFont {
             Self::Sans => "Sans",
             Self::Serif => "Serif",
             Self::Italic => "Poetic",
+            Self::Editorial => "Editorial",
+            Self::Display => "Display",
+            Self::Script => "Script",
             Self::Rounded => "Rounded",
             Self::Mono => "Mono",
+            Self::Custom(name) => name,
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
             Self::Sans => "Clean sans-serif",
-            Self::Serif => "Editorial serif",
+            Self::Serif => "Classic serif",
             Self::Italic => "Italic serif",
+            Self::Editorial => "Refined magazine",
+            Self::Display => "Bold geometric",
+            Self::Script => "Lyrical script",
             Self::Rounded => "Soft rounded",
-            Self::Mono => "Monospace",
-        }
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Sans => Self::Serif,
-            Self::Serif => Self::Italic,
-            Self::Italic => Self::Rounded,
-            Self::Rounded => Self::Mono,
-            Self::Mono => Self::Sans,
+            Self::Mono => "Studio monospace",
+            Self::Custom(_) => "Custom font",
         }
     }
 
@@ -688,17 +820,34 @@ impl LyricsFont {
                 .tracking(-0.15)
                 .lh(22.0),
             Self::Italic => TextStyle::new(20.0, 580.0)
-                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .family(Family::Named(LYRICS_POETIC_FAMILIES))
                 .italic()
                 .tracking(-0.1)
+                .lh(22.0),
+            Self::Editorial => TextStyle::new(21.0, 460.0)
+                .family(Family::Named(LYRICS_EDITORIAL_FAMILIES))
+                .tracking(0.3)
+                .lh(22.0),
+            Self::Display => TextStyle::new(19.5, 820.0)
+                .family(Family::Named(LYRICS_DISPLAY_FAMILIES))
+                .tracking(-0.65)
+                .lh(22.0),
+            Self::Script => TextStyle::new(22.0, 560.0)
+                .family(Family::Named(LYRICS_SCRIPT_FAMILIES))
+                .italic()
+                .tracking(0.2)
                 .lh(22.0),
             Self::Rounded => TextStyle::new(19.0, 680.0)
                 .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
                 .tracking(0.1)
                 .lh(22.0),
             Self::Mono => TextStyle::new(17.5, 620.0)
-                .family(Family::SystemMono)
+                .family(Family::Named(LYRICS_MONO_FAMILIES))
                 .tracking(-0.2)
+                .lh(22.0),
+            Self::Custom(name) => TextStyle::new(19.5, 640.0)
+                .family(Family::Named(name))
+                .tracking(-0.1)
                 .lh(22.0),
         }
     }
@@ -712,17 +861,34 @@ impl LyricsFont {
                 .tracking(-0.05)
                 .lh(22.0),
             Self::Italic => TextStyle::new(15.5, 550.0)
-                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .family(Family::Named(LYRICS_POETIC_FAMILIES))
                 .italic()
                 .lh(22.0),
+            Self::Editorial => TextStyle::new(16.5, 460.0)
+                .family(Family::Named(LYRICS_EDITORIAL_FAMILIES))
+                .tracking(0.2)
+                .lh(23.0),
+            Self::Display => TextStyle::new(15.5, 800.0)
+                .family(Family::Named(LYRICS_DISPLAY_FAMILIES))
+                .tracking(-0.45)
+                .lh(21.0),
+            Self::Script => TextStyle::new(18.0, 560.0)
+                .family(Family::Named(LYRICS_SCRIPT_FAMILIES))
+                .italic()
+                .tracking(0.15)
+                .lh(24.0),
             Self::Rounded => TextStyle::new(15.0, 620.0)
                 .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
                 .tracking(0.1)
                 .lh(21.5),
             Self::Mono => TextStyle::new(13.5, 560.0)
-                .family(Family::SystemMono)
+                .family(Family::Named(LYRICS_MONO_FAMILIES))
                 .tracking(-0.15)
                 .lh(20.5),
+            Self::Custom(name) => TextStyle::new(15.5, 620.0)
+                .family(Family::Named(name))
+                .tracking(-0.05)
+                .lh(22.0),
         }
     }
 
@@ -735,18 +901,35 @@ impl LyricsFont {
                 .tracking(-0.1)
                 .lh(25.0),
             Self::Italic => TextStyle::new(18.5, 560.0)
-                .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                .family(Family::Named(LYRICS_POETIC_FAMILIES))
                 .italic()
                 .tracking(-0.05)
                 .lh(25.0),
+            Self::Editorial => TextStyle::new(19.5, 460.0)
+                .family(Family::Named(LYRICS_EDITORIAL_FAMILIES))
+                .tracking(0.25)
+                .lh(26.5),
+            Self::Display => TextStyle::new(18.5, 800.0)
+                .family(Family::Named(LYRICS_DISPLAY_FAMILIES))
+                .tracking(-0.55)
+                .lh(24.0),
+            Self::Script => TextStyle::new(21.0, 560.0)
+                .family(Family::Named(LYRICS_SCRIPT_FAMILIES))
+                .italic()
+                .tracking(0.2)
+                .lh(28.0),
             Self::Rounded => TextStyle::new(18.0, 640.0)
                 .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
                 .tracking(0.1)
                 .lh(25.0),
             Self::Mono => TextStyle::new(16.0, 600.0)
-                .family(Family::SystemMono)
+                .family(Family::Named(LYRICS_MONO_FAMILIES))
                 .tracking(-0.2)
                 .lh(23.5),
+            Self::Custom(name) => TextStyle::new(18.5, 630.0)
+                .family(Family::Named(name))
+                .tracking(-0.1)
+                .lh(25.0),
         }
     }
 
@@ -760,18 +943,35 @@ impl LyricsFont {
                     .tracking(-0.2)
                     .lh(33.5),
                 Self::Italic => TextStyle::new(25.0, 580.0)
-                    .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                    .family(Family::Named(LYRICS_POETIC_FAMILIES))
                     .italic()
                     .tracking(-0.1)
                     .lh(33.5),
+                Self::Editorial => TextStyle::new(26.5, 460.0)
+                    .family(Family::Named(LYRICS_EDITORIAL_FAMILIES))
+                    .tracking(0.25)
+                    .lh(35.0),
+                Self::Display => TextStyle::new(24.5, 820.0)
+                    .family(Family::Named(LYRICS_DISPLAY_FAMILIES))
+                    .tracking(-0.7)
+                    .lh(31.0),
+                Self::Script => TextStyle::new(28.0, 560.0)
+                    .family(Family::Named(LYRICS_SCRIPT_FAMILIES))
+                    .italic()
+                    .tracking(0.2)
+                    .lh(36.0),
                 Self::Rounded => TextStyle::new(24.0, 680.0)
                     .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
                     .tracking(0.15)
                     .lh(33.0),
                 Self::Mono => TextStyle::new(21.0, 620.0)
-                    .family(Family::SystemMono)
+                    .family(Family::Named(LYRICS_MONO_FAMILIES))
                     .tracking(-0.25)
                     .lh(30.0),
+                Self::Custom(name) => TextStyle::new(24.5, 650.0)
+                    .family(Family::Named(name))
+                    .tracking(-0.15)
+                    .lh(33.0),
             }
         } else {
             match self {
@@ -781,18 +981,35 @@ impl LyricsFont {
                     .tracking(-0.25)
                     .lh(44.0),
                 Self::Italic => TextStyle::new(33.0, 600.0)
-                    .family(Family::Named(LYRICS_SERIF_FAMILIES))
+                    .family(Family::Named(LYRICS_POETIC_FAMILIES))
                     .italic()
                     .tracking(-0.15)
                     .lh(44.0),
+                Self::Editorial => TextStyle::new(35.0, 460.0)
+                    .family(Family::Named(LYRICS_EDITORIAL_FAMILIES))
+                    .tracking(0.3)
+                    .lh(46.0),
+                Self::Display => TextStyle::new(33.0, 820.0)
+                    .family(Family::Named(LYRICS_DISPLAY_FAMILIES))
+                    .tracking(-0.85)
+                    .lh(40.0),
+                Self::Script => TextStyle::new(37.0, 560.0)
+                    .family(Family::Named(LYRICS_SCRIPT_FAMILIES))
+                    .italic()
+                    .tracking(0.25)
+                    .lh(48.0),
                 Self::Rounded => TextStyle::new(31.5, 700.0)
                     .family(Family::Named(LYRICS_ROUNDED_FAMILIES))
                     .tracking(0.2)
                     .lh(43.0),
                 Self::Mono => TextStyle::new(27.0, 640.0)
-                    .family(Family::SystemMono)
+                    .family(Family::Named(LYRICS_MONO_FAMILIES))
                     .tracking(-0.3)
                     .lh(39.0),
+                Self::Custom(name) => TextStyle::new(32.5, 660.0)
+                    .family(Family::Named(name))
+                    .tracking(-0.2)
+                    .lh(43.5),
             }
         }
     }
@@ -1121,21 +1338,14 @@ mod tests {
 
     #[test]
     fn lyrics_font_presets_are_distinct_and_round_trip() {
-        let mut cur = LyricsFont::default();
-        assert_eq!(cur, LyricsFont::Sans);
-        for expected in LyricsFont::OPTIONS {
-            assert_eq!(cur, expected);
-            let json = serde_json::to_string(&expected).unwrap();
+        assert_eq!(LyricsFont::default(), LyricsFont::Sans);
+        for font in LyricsFont::OPTIONS {
+            let json = serde_json::to_string(&font).unwrap();
             let back: LyricsFont = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, expected);
-            assert!(expected.drawer_style().line_height > expected.drawer_style().size);
-            assert!(
-                expected.fullscreen_style(false).line_height
-                    > expected.fullscreen_style(false).size
-            );
-            cur = cur.next();
+            assert_eq!(back, font);
+            assert!(font.drawer_style().line_height > font.drawer_style().size);
+            assert!(font.fullscreen_style(false).line_height > font.fullscreen_style(false).size);
         }
-        assert_eq!(cur, LyricsFont::Sans);
         assert_ne!(
             LyricsFont::Sans.drawer_style(),
             LyricsFont::Serif.drawer_style()
@@ -1148,6 +1358,24 @@ mod tests {
             LyricsFont::Rounded.drawer_style(),
             LyricsFont::Mono.drawer_style()
         );
+        assert_ne!(
+            LyricsFont::Editorial.drawer_style(),
+            LyricsFont::Display.drawer_style()
+        );
+        assert_ne!(
+            LyricsFont::Script.drawer_style(),
+            LyricsFont::Italic.drawer_style()
+        );
+
+        let custom = LyricsFont::custom("  EB   Garamond ").unwrap();
+        assert_eq!(custom.custom_name(), Some("EB Garamond"));
+        assert_eq!(custom.label(), "EB Garamond");
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(custom_json, r#"{"Custom":"EB Garamond"}"#);
+        let custom_back: LyricsFont = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(custom_back, custom);
+        assert!(LyricsFont::custom("").is_err());
+        assert!(LyricsFont::custom("Bad;Font").is_err());
     }
 
     #[test]

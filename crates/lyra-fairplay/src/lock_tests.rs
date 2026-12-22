@@ -625,5 +625,12 @@ fn warm_key_sync_fresh_records_online_timestamp_and_preserves_it_across_in_memor
             fp.warm_key_sync_fresh("88", "skd://itunes.apple.com/88"),
             crate::WarmKeyResult::ReusedInMemory(None)
         );
+        // Returning online and warming an offline-opened track key drops the `None` cache entry
+        // and re-acquires a fresh online timestamp so "turn Offline Mode off briefly" actually works!
+        fp.set_offline_mode(false);
+        match fp.warm_key_sync_fresh("88", "skd://itunes.apple.com/88") {
+            crate::WarmKeyResult::AcquiredFresh(refreshed_ts) => assert!(refreshed_ts > 0),
+            other => panic!("expected fresh online refresh for offline-opened key, got {other:?}"),
+        }
     });
 }

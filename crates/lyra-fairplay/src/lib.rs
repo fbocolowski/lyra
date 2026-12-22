@@ -361,6 +361,12 @@ impl KeyCache {
         });
     }
 
+    fn remove(&mut self, adam: &str, uri: &str) {
+        if let Some(i) = self.find(adam, uri) {
+            self.entries.swap_remove(i);
+        }
+    }
+
     fn evict_stale(&mut self, stale_epoch: c_uint) {
         self.entries.retain(|e| e.ctx.epoch > stale_epoch);
     }
@@ -653,12 +659,29 @@ impl FairPlay {
     /// Like [`Self::warm_key_sync`], reporting whether a fresh online key acquisition actually
     /// ran ([`WarmKeyResult::AcquiredFresh`]) vs reusing an already-in-memory cached key
     /// ([`WarmKeyResult::ReusedInMemory`]) along with the key's original online acquisition time.
+    ///
+    /// When online, an expired (>= 4h) or offline-opened (`None`) non-prefetch track key is
+    /// dropped from the in-memory cache and re-opened so briefly disabling Offline Mode actually
+    /// refreshes stale offline leases.
     pub fn warm_key_sync_fresh(&self, adam_id: &str, key_uri: &str) -> WarmKeyResult {
+        const OFFLINE_LEASE_TTL_SECS: u64 = 4 * 60 * 60;
         if adam_id.as_bytes().contains(&0) || key_uri.as_bytes().contains(&0) {
             return WarmKeyResult::Failed;
         }
-        if let Some(online_ts) = lock(&self.keys).online_acquired_at(adam_id, key_uri) {
-            return WarmKeyResult::ReusedInMemory(online_ts);
+        let is_prefetch = adam_id == "0" && key_uri.eq_ignore_ascii_case(PREFETCH_KEY_STR);
+        {
+            let mut keys = lock(&self.keys);
+            if let Some(online_ts) = keys.online_acquired_at(adam_id, key_uri) {
+                let needs_online_refresh = !is_prefetch
+                    && !self.offline_mode()
+                    && online_ts.is_none_or(|ts| {
+                        now_unix_secs().saturating_sub(ts) >= OFFLINE_LEASE_TTL_SECS
+                    });
+                if !needs_online_refresh {
+                    return WarmKeyResult::ReusedInMemory(online_ts);
+                }
+                keys.remove(adam_id, key_uri);
+            }
         }
         if self.offline_mode() {
             return WarmKeyResult::Failed;

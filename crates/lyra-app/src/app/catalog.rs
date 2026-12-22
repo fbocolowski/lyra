@@ -1193,6 +1193,10 @@ impl Lyra {
         after: fn(&mut Self),
     ) {
         if self.offline_mode {
+            let target = slot(self);
+            if target.ready().is_none() {
+                *target = Load::Failed(OFFLINE_BROWSE_MSG.into());
+            }
             return;
         }
         let force = self.startup.force_refresh;
@@ -1560,6 +1564,9 @@ impl Lyra {
 
     pub fn load_made_for_you(&mut self) {
         if self.offline_mode {
+            if self.made_for_you.ready().is_none() {
+                self.made_for_you = Load::Failed(OFFLINE_BROWSE_MSG.into());
+            }
             return;
         }
         if !startup::begin(&mut self.made_for_you, self.startup.force_refresh) {

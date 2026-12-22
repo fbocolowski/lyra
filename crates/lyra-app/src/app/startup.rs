@@ -188,11 +188,13 @@ impl Lyra {
         reset_loading(&mut self.lib_songs);
         reset_loading(&mut self.lib_playlists);
         reset_loading(&mut self.lib_artists);
+        reset_loading(&mut self.results);
         reset_loading_map(&mut self.albums);
         reset_loading_map(&mut self.playlists);
         reset_loading_map(&mut self.artists);
         reset_loading_map(&mut self.genre_pages);
         reset_loading_map(&mut self.lib_artist_detail);
+        reset_loading_map(&mut self.lyrics);
 
         self.startup.force_refresh = true;
         self.load_home();

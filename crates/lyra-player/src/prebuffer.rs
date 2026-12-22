@@ -142,6 +142,17 @@ impl Prebuffer {
                 st.for_monitor.pop_front()
             };
             if let Some(next) = next {
+                // Consume `cache.next` only once Track B actually becomes audible (not when
+                // queued earlier in `promote_next`): seeking / Previous / device change in the
+                // final seconds of Track A keeps `cache.next` intact for gapless/crossfade, while
+                // still preventing B -> B loops because `sync_transition` runs before `promote_next`.
+                {
+                    let mut cache = lock(&self.resolver.resolved);
+                    if cache.next.as_deref() == Some(next.id.as_str()) {
+                        cache.next = None;
+                        cache.next_meta = None;
+                    }
+                }
                 self.decoded = next.handoff;
                 self.current_meta = next.meta;
                 self.offset = Duration::ZERO;
@@ -360,15 +371,6 @@ impl Prebuffer {
                 layout: opened.layout,
             });
             bridge.queue.queue_next(queued);
-        }
-        // Consume `cache.next` once handed to the audio engine so a caller that hasn't refreshed
-        // `prefetch()` yet (e.g. standalone CLI/TUI) can never re-promote Track B into a B->B loop.
-        {
-            let mut cache = lock(&self.resolver.resolved);
-            if cache.generation == generation && cache.next.as_deref() == Some(id.as_str()) {
-                cache.next = None;
-                cache.next_meta = None;
-            }
         }
         log::debug!("queued {id} onto active audio engine ({mode:?}, same_album={same_album})");
         None

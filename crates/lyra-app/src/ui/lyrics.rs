@@ -189,17 +189,22 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
                 .max_w(96.0)
                 .truncate(),
         );
-    row()
+    col()
         .key("drawer-sing-along-bar")
         .w_full()
         .px(16.0)
         .py(8.0)
         .gap(8.0)
-        .flex_wrap()
-        .center_y()
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
-        .child(pill)
-        .child(font_btn)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(pill)
+                .child(font_btn),
+        )
         .child_opt(bypassed.then(|| {
             kit::label_wrap(
                 "Bypassed for this track (mono / unsupported)",
@@ -211,25 +216,24 @@ pub fn drawer_controls(s: &Lyra, t: Theme) -> El {
         .child_opt((active && !bypassed).then(|| {
             row()
                 .key("drawer-sing-along-level-row")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .justify_end()
+                .w_full()
                 .center_y()
-                .gap(8.0)
-                .child(kit::label(
-                    format!("Vocals {pct}%"),
-                    theme::NUM_TINY,
-                    t.text2,
-                ))
+                .gap(10.0)
+                .child(kit::label("Vocals", theme::SMALL, t.text2))
+                .child(el().grow(1.0))
                 .child(vocal_slider_track(
                     "drawer-sing-along-slider",
                     s.sing_along.vocal_level,
-                    82.0,
+                    148.0,
                     false,
                     t.accent,
                     t,
                 ))
+                .child(el().w(34.0).items_end().child(kit::label(
+                    format!("{pct}%"),
+                    theme::NUM_TINY,
+                    t.text2,
+                )))
         }))
 }
 
@@ -1612,6 +1616,18 @@ mod tests {
         assert!(rt.state.sing_along.enabled);
         assert!(mock_pb.sing_along().enabled);
         assert!(rt.find("drawer-sing-along-slider").is_some());
+
+        // Regression: drawer font pill and vocal slider row must never overlap when Sing-Along is ON.
+        let font_rect = rt.presented("drawer-lyrics-font").unwrap().0;
+        let level_rect = rt.presented("drawer-sing-along-level-row").unwrap().0;
+        let separated_y = font_rect[1] + font_rect[3] <= level_rect[1] + 0.5
+            || level_rect[1] + level_rect[3] <= font_rect[1] + 0.5;
+        let separated_x = font_rect[0] + font_rect[2] <= level_rect[0] + 0.5
+            || level_rect[0] + level_rect[2] <= font_rect[0] + 0.5;
+        assert!(
+            separated_y || separated_x,
+            "drawer-lyrics-font ({font_rect:?}) overlapped drawer-sing-along-level-row ({level_rect:?})"
+        );
 
         // Switch to full-screen lyrics via the playbar trigger: Sing-Along toggle & slider stay in sync.
         rt.click("bar-meta");

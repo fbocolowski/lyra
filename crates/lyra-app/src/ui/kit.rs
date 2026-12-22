@@ -1230,14 +1230,13 @@ pub fn failed_state(
     with_retry: bool,
     t: Theme,
 ) -> El {
-    empty_state(
-        key,
-        icon_,
-        title,
-        &format!("{msg}. Check your connection and try again."),
-        t,
-    )
-    .child_opt(with_retry.then(|| {
+    let clean = msg.trim().trim_end_matches('.');
+    let detail = if clean.starts_with("Offline Mode is on") {
+        format!("{clean}.")
+    } else {
+        format!("{clean}. Check your connection and try again.")
+    };
+    empty_state(key, icon_, title, &detail, t).child_opt(with_retry.then(|| {
         secondary_btn(&format!("{key}-retry"), None, "Try Again", t)
             .on_press(|s: &mut Lyra| s.retry_load())
     }))

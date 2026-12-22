@@ -62,6 +62,9 @@ impl Lyra {
                 self.dirty = true;
             }
             lyra_mpris::Command::PlayTrack(id) => self.play_track_from_control(id),
+            lyra_mpris::Command::PlayTracks { track_ids, start } => {
+                self.play_tracks_from_control(track_ids, start);
+            }
             lyra_mpris::Command::Raise | lyra_mpris::Command::Quit => {}
         }
     }
@@ -129,6 +132,88 @@ impl Lyra {
                         true
                     }
                 }
+            },
+        );
+    }
+
+    fn play_tracks_from_control(&mut self, track_ids: Vec<String>, start: usize) {
+        let mut entries: Vec<(String, Option<Track>)> = Vec::with_capacity(track_ids.len());
+        let mut mapped_start: Option<usize> = None;
+        for (idx, raw) in track_ids.into_iter().enumerate() {
+            let id = raw.trim().to_string();
+            if id.is_empty() {
+                continue;
+            }
+            if idx == start {
+                mapped_start = Some(entries.len());
+            }
+            let cached = self.find_cached_track(&id);
+            entries.push((id, cached));
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let target_idx = mapped_start.unwrap_or(0).min(entries.len() - 1);
+        if entries.iter().all(|(_, t)| t.is_some()) {
+            let tracks = entries.into_iter().filter_map(|(_, t)| t).collect();
+            self.play_tracks(tracks, crate::queue::Start::Track(target_idx));
+            return;
+        }
+        if self.offline_mode {
+            let mut tracks = Vec::new();
+            let mut offline_start = 0;
+            for (idx, (_, cached)) in entries.into_iter().enumerate() {
+                if let Some(t) = cached {
+                    if idx == target_idx {
+                        offline_start = tracks.len();
+                    }
+                    tracks.push(t);
+                }
+            }
+            if tracks.is_empty() {
+                self.show_info_toast("Turn off Offline Mode to play uncached songs.");
+            } else {
+                self.play_tracks(tracks, crate::queue::Start::Track(offline_start));
+            }
+            return;
+        }
+        let epoch = self.catalog_gen;
+        self.spawn(
+            "control-play-tracks",
+            move |be| {
+                let mut tracks = Vec::with_capacity(entries.len());
+                let mut resolved_start: Option<usize> = None;
+                let mut first_err: Option<String> = None;
+                for (idx, (id, cached)) in entries.into_iter().enumerate() {
+                    match cached.ok_or(()).or_else(|()| be.catalog.song(&id)) {
+                        Ok(track) => {
+                            if idx == target_idx {
+                                resolved_start = Some(tracks.len());
+                            }
+                            tracks.push(track);
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+                (tracks, resolved_start.unwrap_or(0), first_err)
+            },
+            move |s, (tracks, resolved_start, first_err)| {
+                if epoch != s.catalog_gen {
+                    return false;
+                }
+                if tracks.is_empty() {
+                    let msg = first_err.unwrap_or_else(|| "Could not resolve tracks.".into());
+                    log::warn!("control PlayTracks failed: {msg}");
+                    s.show_error_toast(msg);
+                    return true;
+                }
+                let start = resolved_start.min(tracks.len() - 1);
+                s.play_tracks(tracks, crate::queue::Start::Track(start));
+                true
             },
         );
     }

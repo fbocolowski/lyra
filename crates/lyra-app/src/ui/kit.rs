@@ -506,8 +506,13 @@ pub fn search_box(
         .child_opt(clear_btn)
 }
 
-pub fn toast_capsule(title: &str, t: Theme) -> El {
+pub fn toast_capsule(title: &str, kind: crate::app::ToastKind, t: Theme) -> El {
     let g = t.glass;
+    let (glyph, border, role) = match kind {
+        crate::app::ToastKind::Success => (Some((&icons::CHECK, t.text)), t.sep, "status"),
+        crate::app::ToastKind::Info => (None, t.sep, "status"),
+        crate::app::ToastKind::Error => (Some((&icons::CLOSE, t.red)), t.red.alpha(0.45), "alert"),
+    };
     let capsule = row()
         .key("toast")
         .h(32.0)
@@ -516,11 +521,11 @@ pub fn toast_capsule(title: &str, t: Theme) -> El {
         .center()
         .radius(16.0)
         .continuous_corners()
-        .border(t.hair, t.sep)
+        .border(t.hair, border)
         .fill(if g.solid { g.opaque } else { g.button })
-        .role("status")
+        .role(role)
         .label(title)
-        .child(ic(&icons::CHECK, 13.0, t.text))
+        .child_opt(glyph.map(|(i, c)| ic(i, 13.0, c)))
         .child(label(title, theme::SMALL_STRONG, t.text));
     if g.solid {
         capsule

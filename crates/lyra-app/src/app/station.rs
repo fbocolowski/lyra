@@ -1,10 +1,9 @@
 //! Radio stations, personal/seed station creation, and track-station refill.
 
-use lyra_core::{PlayerStatus, Station, StationTracks};
+use lyra_core::{Station, StationTracks};
 
 use super::{Load, Lyra, Page, PendingPlay};
 use crate::backend::Backend;
-use crate::progress::Progress;
 use crate::station::{LIVE_NOTICE, StationSession};
 
 impl Lyra {
@@ -15,9 +14,14 @@ impl Lyra {
     fn note_station_notice(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         if self.page != Page::Radio {
-            self.show_toast(msg.clone());
+            self.show_error_toast(msg.clone());
         }
         self.station_notice = Some(msg);
+    }
+
+    fn reject_live_station(&mut self) {
+        self.station_notice = Some(LIVE_NOTICE.to_string());
+        self.show_info_toast(LIVE_NOTICE);
     }
 
     /// Plays a catalog station. Live and `format: "stream"` stations are held in the
@@ -82,9 +86,7 @@ impl Lyra {
 
     pub(crate) fn open_station(&mut self, station: Station) {
         if station.is_stream() {
-            self.station_seq = self.station_seq.wrapping_add(1);
-            self.pending_play = None;
-            self.activate_station(station, StationTracks::default());
+            self.reject_live_station();
             return;
         }
         self.request_station(Some(station.id.clone()), move |_| Ok(station));
@@ -97,6 +99,10 @@ impl Lyra {
         id: Option<String>,
         lookup: impl FnOnce(&Backend) -> lyra_core::Result<Station> + Send + 'static,
     ) {
+        if self.offline_mode {
+            self.show_error_toast("Turn off Offline Mode to play radio stations.");
+            return;
+        }
         self.station_seq = self.station_seq.wrapping_add(1);
         let generation = self.station_seq;
         self.pending_play = Some(PendingPlay::Station { id });
@@ -127,6 +133,7 @@ impl Lyra {
         }
         self.pending_play = None;
         match result {
+            Ok((station, _)) if station.is_stream() => self.reject_live_station(),
             Ok((station, page)) => self.activate_station(station, page),
             Err(err) => self.note_station_notice(err.to_string()),
         }
@@ -134,11 +141,14 @@ impl Lyra {
     }
 
     fn activate_station(&mut self, station: Station, page: StationTracks) {
-        let live = station.is_stream();
+        if station.is_stream() {
+            self.reject_live_station();
+            return;
+        }
         let next_offset = page.tracks.len();
         // A fresh station may legitimately share songs with the previous queue.
         let tracks = crate::station::unseen(&[], page.tracks);
-        if !live && tracks.is_empty() {
+        if tracks.is_empty() {
             self.note_station_notice("This station has no songs to play.");
             return;
         }
@@ -161,28 +171,7 @@ impl Lyra {
             },
             tracks,
         );
-        if live {
-            self.hold_live();
-        } else {
-            self.start_current(lyra_core::play::EndReason::SkipForward);
-        }
-    }
-
-    /// Holds a live station without starting playback.
-    ///
-    /// Live broadcasts use linear FairPlay HLS (`GET /v1/play/assets` → m3u8,
-    /// keys at `skd://linear/` on linear.tv.apple.com) rather than an adam-id
-    /// track queue, which the current playback pipeline does not support yet.
-    fn hold_live(&mut self) {
-        self.finish_history(lyra_core::play::EndReason::Stop);
-        self.now = None;
-        self.quality = None;
-        self.status = PlayerStatus::default();
-        self.progress = Progress::default();
-        self.ended_handled = true;
-        self.note_station_notice(LIVE_NOTICE);
-        self.sync_mpris();
-        self.spawn("stop", |be| be.playback.stop(), |_, _| false);
+        self.start_current(lyra_core::play::EndReason::SkipForward);
     }
 
     fn apply_station_refill(
@@ -198,9 +187,13 @@ impl Lyra {
             return false;
         };
         session.loading = false;
-        let Ok(page) = result else {
-            session.has_more = false;
-            return true;
+        let page = match result {
+            Ok(page) => page,
+            Err(err) => {
+                log::warn!("station refill failed: {err}");
+                self.note_session_error(&err);
+                return true;
+            }
         };
         session.next_offset = session.next_offset.saturating_add(page.tracks.len());
         session.has_more = page.has_more && !page.tracks.is_empty();
@@ -227,6 +220,9 @@ impl Lyra {
     }
 
     pub(super) fn maybe_refill_station(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         let upcoming = self.queue.station_remaining();
         let Some(session) = self.queue.station_mut() else {
             return;
@@ -334,36 +330,192 @@ mod tests {
     }
 
     #[test]
-    fn empty_first_page_preserves_playing_and_held_stations() {
-        for id in ["ra.pop", "ra.am1"] {
-            let mut app = Lyra::new(Backend::mock(), Saved::default());
-            app.sync = true;
-            app.play_station(id);
-            let before = app.queue.station().cloned().unwrap();
-            let request = pending(&mut app, "empty");
-            assert_eq!(app.queue.station(), Some(&before));
-            if !before.station.is_stream() {
-                for _ in 0..6 {
-                    app.next();
-                }
-                assert!(app.queue.station().unwrap().next_offset > before.next_offset);
-            }
-            let active = app.queue.station().cloned();
-            let now = app.now.clone();
-            let empty = Station {
-                id: "empty".into(),
-                ..Station::default()
-            };
-            assert!(app.finish_station(request, Ok((empty, StationTracks::default()))));
-            assert_eq!(
-                app.station_notice.as_deref(),
-                Some("This station has no songs to play.")
-            );
-            assert!(!app.station_loading("empty"));
-            assert_eq!(app.queue.station(), active.as_ref());
-            assert_eq!(app.now, now);
-            assert_eq!(app.stream_hold(), before.station.is_stream());
+    fn empty_first_page_preserves_playing_station() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.play_station("ra.pop");
+        let before = app.queue.station().cloned().unwrap();
+        let request = pending(&mut app, "empty");
+        assert_eq!(app.queue.station(), Some(&before));
+        for _ in 0..6 {
+            app.next();
         }
+        assert!(app.queue.station().unwrap().next_offset > before.next_offset);
+        let active = app.queue.station().cloned();
+        let now = app.now.clone();
+        let empty = Station {
+            id: "empty".into(),
+            ..Station::default()
+        };
+        assert!(app.finish_station(request, Ok((empty, StationTracks::default()))));
+        assert_eq!(
+            app.station_notice.as_deref(),
+            Some("This station has no songs to play.")
+        );
+        assert!(!app.station_loading("empty"));
+        assert_eq!(app.queue.station(), active.as_ref());
+        assert_eq!(app.now, now);
+    }
+
+    #[test]
+    fn clicking_live_station_preserves_current_playback_and_shows_toast() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct StopSpy {
+            inner: lyra_core::mock::MockPlayback,
+            stops: AtomicUsize,
+        }
+        impl lyra_core::Playback for StopSpy {
+            fn play(
+                &self,
+                t: &lyra_core::Track,
+                p: lyra_core::PlaybackPref,
+                at: u64,
+            ) -> lyra_core::Result<lyra_core::StreamQuality> {
+                self.inner.play(t, p, at)
+            }
+            fn pause(&self) -> lyra_core::Result<()> {
+                self.inner.pause()
+            }
+            fn resume(&self) -> lyra_core::Result<()> {
+                self.inner.resume()
+            }
+            fn stop(&self) -> lyra_core::Result<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                self.inner.stop()
+            }
+            fn seek(&self, ms: u64) -> lyra_core::Result<()> {
+                self.inner.seek(ms)
+            }
+            fn set_volume(&self, v: u8) -> lyra_core::Result<()> {
+                self.inner.set_volume(v)
+            }
+            fn status(&self) -> lyra_core::Result<lyra_core::PlayerStatus> {
+                self.inner.status()
+            }
+            fn prefetch(
+                &self,
+                up: &[lyra_core::Track],
+                p: lyra_core::PlaybackPref,
+            ) -> lyra_core::Result<()> {
+                self.inner.prefetch(up, p)
+            }
+            fn lossless_status(&self) -> lyra_core::Result<lyra_core::LosslessStatus> {
+                self.inner.lossless_status()
+            }
+            fn drm_sign_in(&self, a: &str, p: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+                self.inner.drm_sign_in(a, p)
+            }
+            fn drm_submit_code(&self, c: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+                self.inner.drm_submit_code(c)
+            }
+            fn drm_sign_out(&self) -> lyra_core::Result<()> {
+                self.inner.drm_sign_out()
+            }
+            fn set_credentials(&self, c: &lyra_core::Credentials) -> lyra_core::Result<()> {
+                self.inner.set_credentials(c)
+            }
+        }
+
+        let spy = Arc::new(StopSpy::default());
+        let mut app = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app.sync = true;
+        app.go(Page::Radio);
+        app.play_album("album-0", Start::Play);
+        let playing_id = app.now.as_ref().unwrap().id.clone();
+        let queue_ids = app.queue.track_ids();
+
+        // 1. Direct open_station on a live stream station must NOT stop playback or touch queue.
+        let live = Station {
+            id: "ra.am1".into(),
+            name: "Apple Music 1".into(),
+            is_live: true,
+            format: lyra_core::StationFormat::Stream,
+            ..Station::default()
+        };
+        app.open_station(live.clone());
+        assert_eq!(
+            app.now.as_ref().map(|t| t.id.as_str()),
+            Some(playing_id.as_str())
+        );
+        assert_eq!(app.status.state, lyra_core::PlayerState::Playing);
+        assert_eq!(app.queue.track_ids(), queue_ids);
+        assert!(app.queue.station().is_none());
+        assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some(LIVE_NOTICE)
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.kind),
+            Some(crate::app::ToastKind::Info)
+        );
+
+        // 2. play_station on a cached live station short-circuits without spawning or stopping.
+        app.toast = None;
+        app.sync = false;
+        app.play_station("ra.am1");
+        app.sync = true;
+        assert!(!app.station_loading("ra.am1"));
+        assert_eq!(
+            app.now.as_ref().map(|t| t.id.as_str()),
+            Some(playing_id.as_str())
+        );
+        assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some(LIVE_NOTICE)
+        );
+
+        // 3. Async finish_station resolving an uncached ID to a live stream station must ALSO
+        // leave playback undisturbed.
+        app.toast = None;
+        let req = pending(&mut app, "ra.uncached-live");
+        assert!(app.finish_station(req, Ok((live, StationTracks::default()))));
+        assert_eq!(
+            app.now.as_ref().map(|t| t.id.as_str()),
+            Some(playing_id.as_str())
+        );
+        assert_eq!(app.status.state, lyra_core::PlayerState::Playing);
+        assert_eq!(app.queue.track_ids(), queue_ids);
+        assert!(app.queue.station().is_none());
+        assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some(LIVE_NOTICE)
+        );
+    }
+
+    #[test]
+    fn failed_station_refill_keeps_has_more_and_retries_later() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.play_station("ra.pop");
+        let generation = app.queue.station().unwrap().generation;
+        app.sync = false;
+        for _ in 0..6 {
+            app.next();
+        }
+        assert!(app.queue.station().unwrap().loading);
+        assert!(app.queue.station().unwrap().has_more);
+
+        // One transient refill error must NOT permanently disable future refills.
+        assert!(
+            app.apply_station_refill(generation, Err(lyra_core::Error::Network("blip".into())))
+        );
+        let session = app.queue.station().unwrap();
+        assert!(!session.loading);
+        assert!(
+            session.has_more,
+            "single transient error must not permanently set has_more = false"
+        );
+
+        // Subsequent refill attempt succeeds cleanly.
+        app.sync = true;
+        app.maybe_refill_station();
+        assert!(app.queue.track_ids().len() > 8);
     }
 
     #[test]

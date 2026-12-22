@@ -43,7 +43,7 @@ impl Lyra {
         if !self.updates_enabled() {
             return;
         }
-        let check = self.auto_update_check;
+        let check = self.auto_update_check && !self.offline_mode;
         if check {
             self.update.next_check = self.clock + RECHECK_SECS;
             self.update.ui = UpdateUi::Checking;
@@ -76,6 +76,13 @@ impl Lyra {
     /// Asks GitHub for the latest release. Does nothing while a check or install runs. An
     /// automatic check that fails stays quiet; a `manual` one shows why.
     fn check_updates(&mut self, manual: bool) {
+        if self.offline_mode {
+            if manual {
+                self.update.ui =
+                    UpdateUi::Failed("Turn off Offline Mode to check for updates.".into());
+            }
+            return;
+        }
         if !self.updates_enabled()
             || matches!(
                 self.update.ui,
@@ -106,6 +113,7 @@ impl Lyra {
                             "Lyra {} is available. Update it in Settings.",
                             release.version
                         ),
+                        kind: super::ToastKind::Info,
                         until: self.clock + 6.0,
                     });
                 }
@@ -121,6 +129,10 @@ impl Lyra {
     }
 
     pub fn install_update(&mut self) {
+        if self.offline_mode {
+            self.update.ui = UpdateUi::Failed("Turn off Offline Mode to install updates.".into());
+            return;
+        }
         let UpdateUi::Available(release) = &self.update.ui else {
             return;
         };
@@ -167,6 +179,7 @@ impl Lyra {
             return true;
         }
         if self.auto_update_check
+            && !self.offline_mode
             && self.updates_enabled()
             && self.update.next_check > 0.0
             && self.clock >= self.update.next_check

@@ -105,23 +105,23 @@ impl Queue {
         }
         let first = p + 1;
         if self.is_track_station() {
-            let user_queued = self.station_user_queued();
-            if k >= user_queued {
-                return false;
-            }
             let at = first + k;
-            if self.tracks[self.order[at]].id != id {
+            if at >= self.order.len()
+                || !self.is_user_queued_entry(self.order[at])
+                || self.tracks[self.order[at]].id != id
+            {
                 return false;
             }
+            let (run_start, run_end) = self.station_user_queued_run(first, k);
             let destination = match edit {
                 QueueEdit::MoveTo(to) => Some(to),
-                QueueEdit::Up if k == 0 => return false,
+                QueueEdit::Up if k <= run_start => return false,
                 QueueEdit::Up => Some(k - 1),
                 QueueEdit::Down => Some(k.saturating_add(1)),
                 _ => None,
             };
             if let Some(to) = destination {
-                if to >= user_queued {
+                if to < run_start || to >= run_end {
                     return false;
                 }
                 let entry = self.order.remove(at);
@@ -133,7 +133,10 @@ impl Queue {
                 QueueEdit::Up | QueueEdit::Down | QueueEdit::MoveTo(_) => unreachable!(),
                 QueueEdit::Remove => self.compact(),
                 QueueEdit::Next => self.order.insert(first, index),
-                QueueEdit::Last => self.order.insert(first + user_queued - 1, index),
+                QueueEdit::Last => {
+                    let insert_at = self.station_user_queued_insert_at();
+                    self.order.insert(insert_at, index);
+                }
             }
             return true;
         }
@@ -218,7 +221,12 @@ impl Queue {
             .is_some_and(|session| !session.station.is_stream())
     }
 
-    /// Number of user-queued upcoming tracks sitting ahead of a track station's own upcoming songs.
+    fn is_user_queued_entry(&self, track_idx: usize) -> bool {
+        self.user_queued.get(track_idx).copied().unwrap_or(false)
+    }
+
+    /// Number of user-queued upcoming tracks sitting immediately ahead of a track station's
+    /// own upcoming songs (forming the leading `0..station_user_queued()` slice).
     pub fn station_user_queued(&self) -> usize {
         if !self.is_track_station() {
             return 0;
@@ -227,9 +235,78 @@ impl Queue {
         self.order.get(first..).map_or(0, |upcoming| {
             upcoming
                 .iter()
-                .take_while(|&&i| self.user_queued.get(i).copied().unwrap_or(false))
+                .take_while(|&&i| self.is_user_queued_entry(i))
                 .count()
         })
+    }
+
+    /// Total number of upcoming user-queued tracks on a track station, including any sitting
+    /// after rewound station history following Previous.
+    #[allow(dead_code)]
+    pub fn station_user_queued_count(&self) -> usize {
+        if !self.is_track_station() {
+            return 0;
+        }
+        let first = self.pos.map_or(0, |p| p + 1);
+        self.order.get(first..).map_or(0, |upcoming| {
+            upcoming
+                .iter()
+                .filter(|&&i| self.is_user_queued_entry(i))
+                .count()
+        })
+    }
+
+    /// Insertion position in `self.order` for `play_last` on a track station: immediately after
+    /// the last upcoming user-queued track (even if Previous rewound behind a station song),
+    /// or right after `pos` when no user-queued tracks are pending.
+    fn station_user_queued_insert_at(&self) -> usize {
+        let first = self.pos.map_or(0, |p| p + 1);
+        let after_last = self.order.get(first..).map_or(0, |upcoming| {
+            upcoming
+                .iter()
+                .rposition(|&i| self.is_user_queued_entry(i))
+                .map_or(0, |last| last + 1)
+        });
+        first + after_last
+    }
+
+    /// Contiguous `[start, end)` offset range in `order[first..]` of user-queued tracks
+    /// containing offset `k`.
+    fn station_user_queued_run(&self, first: usize, k: usize) -> (usize, usize) {
+        let upcoming = self.order.get(first..).unwrap_or(&[]);
+        let mut start = k;
+        while start > 0 && self.is_user_queued_entry(upcoming[start - 1]) {
+            start -= 1;
+        }
+        let mut end = k + 1;
+        while end < upcoming.len() && self.is_user_queued_entry(upcoming[end]) {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    /// Clears only user-queued upcoming tracks on a track station, leaving the station's own
+    /// upcoming tracks intact.
+    pub fn clear_station_user_queued(&mut self) -> bool {
+        if !self.is_track_station() {
+            return false;
+        }
+        let Some(p) = self.pos else { return false };
+        let first = p + 1;
+        let before = self.order.len();
+        let mut idx = first;
+        while idx < self.order.len() {
+            if self.is_user_queued_entry(self.order[idx]) {
+                self.order.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        if self.order.len() == before {
+            return false;
+        }
+        self.compact();
+        true
     }
 
     /// Number of station-owned upcoming tracks still waiting after the current song.
@@ -455,6 +532,76 @@ impl Queue {
         self.next()
     }
 
+    /// Peeks the track that [`Self::on_ended`] would play without mutating queue state.
+    pub fn next_on_end(&self) -> Option<&Track> {
+        if self.repeat() == Repeat::One {
+            return self.current();
+        }
+        self.upcoming_refs(1).into_iter().next()
+    }
+
+    /// Adopts an upcoming track `id` that the playback engine already committed to seamlessly
+    /// before a late queue edit reached the backend. Moves that entry immediately after the
+    /// current position and advances to it without discarding other user-queued tracks.
+    /// Returns `(track, from_autoplay)`.
+    pub fn adopt_upcoming(&mut self, id: &str) -> Option<(Track, bool)> {
+        if self.repeat() == Repeat::One || self.is_live_station() {
+            return None;
+        }
+        let p = self.pos?;
+        let first = p + 1;
+        if let Some(rel) = self.order[first..]
+            .iter()
+            .position(|&idx| self.tracks[idx].id == id)
+        {
+            let at = first + rel;
+            let entry = self.order.remove(at);
+            self.order.insert(first, entry);
+            if !self.is_track_station() && at >= self.manual_end && self.manual_end > first {
+                self.manual_end += 1;
+            }
+            self.pos = Some(first);
+            return self.current().cloned().map(|t| (t, false));
+        }
+        if self.repeat() == Repeat::Off
+            && self.station.is_none()
+            && let Some(idx) = self.suggested.iter().position(|t| t.id == id)
+        {
+            let track = self.suggested.remove(idx)?;
+            self.insert_at(first, vec![track], false);
+            if self.manual_end > first {
+                self.manual_end += 1;
+            }
+            self.pos = Some(first);
+            return self.current().cloned().map(|t| (t, true));
+        }
+        if self.repeat() == Repeat::All && self.station.is_none() {
+            if !self.shuffle() {
+                if let Some(idx) = self.order[..=p]
+                    .iter()
+                    .position(|&track_idx| self.tracks[track_idx].id == id)
+                {
+                    self.pos = Some(idx);
+                    return self.current().cloned().map(|t| (t, false));
+                }
+            } else if self.remaining() == 0
+                && let Some((mut order, pos, seed)) = self.planned_shuffle()
+                && let Some(rel) = order[pos..]
+                    .iter()
+                    .position(|&track_idx| self.tracks[track_idx].id == id)
+            {
+                let entry = order.remove(pos + rel);
+                order.insert(pos, entry);
+                self.manual_end = 0;
+                self.order = order;
+                self.seed = seed;
+                self.pos = Some(pos);
+                return self.current().cloned().map(|t| (t, false));
+            }
+        }
+        None
+    }
+
     /// Borrowed tracks after the current one, in play order (for Up Next without cloning).
     pub fn upcoming_refs(&self, n: usize) -> Vec<&Track> {
         let Some(p) = self.pos else { return Vec::new() };
@@ -603,7 +750,7 @@ impl Queue {
         }
         let is_track_station = self.is_track_station();
         let at = if is_track_station {
-            self.pos.map_or(0, |p| p + 1) + self.station_user_queued()
+            self.station_user_queued_insert_at()
         } else if self.shuffle() {
             let end = self.manual_end.max(self.pos.map_or(0, |p| p + 1));
             self.manual_end = end + tracks.len();
@@ -1267,5 +1414,55 @@ mod tests {
         assert!(q.jump_upcoming(0).is_none());
         assert!(q.jump_upcoming(1).is_none());
         assert_eq!(id(&q), "s0");
+    }
+
+    #[test]
+    fn next_on_end_reflects_repeat_one_and_consecutive_duplicates() {
+        let mut q = Queue::default();
+        q.set(vec![track("a"), track("b")], Start::Track(0));
+        assert_eq!(q.next_on_end().map(|t| t.id.as_str()), Some("b"));
+        q.repeat = Repeat::One;
+        assert_eq!(q.next_on_end().map(|t| t.id.as_str()), Some("a"));
+
+        q.repeat = Repeat::Off;
+        q.set(vec![track("a"), track("a"), track("b")], Start::Track(0));
+        assert_eq!(q.next_on_end().map(|t| t.id.as_str()), Some("a"));
+        assert_eq!(q.on_ended().map(|t| t.id.as_str()), Some("a"));
+        assert_eq!(q.next_on_end().map(|t| t.id.as_str()), Some("b"));
+        assert_eq!(q.on_ended().map(|t| t.id.as_str()), Some("b"));
+        assert!(q.next_on_end().is_none());
+    }
+
+    #[test]
+    fn track_station_play_last_after_previous_and_clear_user_queued_preserve_station_tracks() {
+        let mut q = Queue::default();
+        q.set_station(
+            track_station_session(),
+            vec![track("s0"), track("s1"), track("s2")],
+        );
+        // Advance to s1, queue u1, then hit Previous back to s0.
+        assert_eq!(q.next().unwrap().id, "s1");
+        q.play_next(vec![track("u1")]);
+        assert_eq!(q.prev().unwrap().id, "s0");
+        assert_eq!(up_ids(&q, 10), ["s1", "u1", "s2"]);
+
+        // Play Last must append after u1 (before remaining station track s2), NOT ahead of s1/u1.
+        q.play_last(vec![track("u2")]);
+        assert_eq!(up_ids(&q, 10), ["s1", "u1", "u2", "s2"]);
+        assert_eq!(q.station_user_queued_count(), 2);
+
+        // User-queued tracks after Previous can still be reordered/removed without touching s1.
+        assert!(!q.edit_upcoming(0, "s1", QueueEdit::Remove));
+        assert!(q.edit_upcoming(1, "u1", QueueEdit::Down));
+        assert_eq!(up_ids(&q, 10), ["s1", "u2", "u1", "s2"]);
+        assert!(!q.edit_upcoming(1, "u2", QueueEdit::Up));
+
+        // Clearing station user-queued tracks removes only u2 and u1, keeping s1 and s2 intact.
+        assert!(q.clear_station_user_queued());
+        assert_eq!(up_ids(&q, 10), ["s1", "s2"]);
+        assert_eq!(q.station_user_queued(), 0);
+        assert_eq!(q.station_user_queued_count(), 0);
+        assert_eq!(q.station_remaining(), 2);
+        assert!(!q.clear_station_user_queued());
     }
 }

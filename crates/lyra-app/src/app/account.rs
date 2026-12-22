@@ -1,5 +1,7 @@
 //! Account sign-in, FairPlay/lossless status, session restoration, and expiry.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use lyra_core::{Credentials, DrmAuthStep, LosslessStatus, PlayerState, SearchSuggestions};
@@ -112,6 +114,8 @@ pub struct SettingsState {
     drm_epoch: u64,
     // Ignore stale restores and links after sign-out or expiry.
     account_epoch: u64,
+    /// Shared atomic mirror of `account_epoch` checked before persisting credentials off-thread.
+    account_epoch_guard: Arc<AtomicU64>,
     pub runtime_missing: bool,
     /// First-run auto-install has been evaluated once off the UI thread.
     runtime_checked: bool,
@@ -152,6 +156,7 @@ impl Default for SettingsState {
             code_submitted: false,
             drm_epoch: 0,
             account_epoch: 0,
+            account_epoch_guard: Arc::new(AtomicU64::new(0)),
             runtime_missing: false,
             runtime_checked: false,
             installing: false,
@@ -194,6 +199,9 @@ impl Lyra {
 
     fn clear_library_session(&mut self, notice: Option<&str>) {
         self.settings.account_epoch = self.settings.account_epoch.wrapping_add(1);
+        self.settings
+            .account_epoch_guard
+            .store(self.settings.account_epoch, Ordering::Release);
         self.settings.creds = Credentials::default();
         self.configure_history();
         self.settings.account = AccountUi::SignedOut;
@@ -613,15 +621,22 @@ impl Lyra {
     /// Turns the signed-in DRM account into the library session (see
     /// [`crate::account::link_drm_account`]) and stores it like a web sign-in.
     pub fn link_drm_account(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         self.settings.auto_link_tried = true;
         self.settings.account = AccountUi::Linking;
         let epoch = self.settings.account_epoch;
+        let epoch_guard = Arc::clone(&self.settings.account_epoch_guard);
         self.spawn(
             "link apple account",
-            |be| {
+            move |be| {
                 let linked = crate::account::link_drm_account(be);
+                // Check epoch BEFORE persisting credentials so sign-out cannot be undone
+                // by an in-flight link completion.
                 if let Ok(creds) = &linked
                     && !be.mock
+                    && epoch_guard.load(Ordering::Acquire) == epoch
                 {
                     crate::account::store(creds);
                 }
@@ -665,7 +680,7 @@ impl Lyra {
 
     /// A DRM session that survived from an earlier launch (or an older Lyra) also signs the
     /// library in, once, when no library session is stored.
-    fn maybe_auto_link(&mut self) {
+    pub(super) fn maybe_auto_link(&mut self) {
         if self.be.mock
             || self.offline_mode
             || !self.settings.restored
@@ -690,7 +705,11 @@ impl Lyra {
         self.lossless_upgrade_pending = false;
         self.leave_code_step();
         let _ = self.bump_drm();
-        let drm = self.be.mock || self.lossless_available() || self.settings.drm == DrmUi::Done;
+        // Do not skip FairPlay sign-out when lossless status is Idle, Loading, or Failed;
+        // only skip when we positively know the build has no DRM backend.
+        let drm = self.be.mock
+            || self.settings.drm == DrmUi::Done
+            || !matches!(&self.settings.lossless, Load::Ready(l) if !l.available);
         self.settings.drm = DrmUi::Idle;
         self.spawn(
             "apple sign-out",
@@ -782,6 +801,7 @@ impl Lyra {
         self.home = Load::Idle;
         self.browse = Load::Idle;
         self.genres = Load::Idle;
+        self.radio = Load::Idle;
         self.genre_pages.clear();
         self.lib_playlists = Load::Idle;
         self.lib_albums = Load::Idle;
@@ -789,6 +809,7 @@ impl Lyra {
         self.lib_artists = Load::Idle;
         self.lib_view_cache.get_mut().clear();
         self.playlist_order_cache.get_mut().clear();
+        self.smart_playlist_cache.get_mut().clear();
         self.lib_artist_detail.clear();
         self.lib_artist_search_ids.clear();
         self.library_artist_id = None;
@@ -1462,5 +1483,66 @@ mod tests {
         app.fail_inflight("worker failed");
         assert!(!app.settings.installing);
         assert_eq!(app.settings.drm, DrmUi::Failed("worker failed".into()));
+    }
+
+    #[test]
+    fn sign_out_does_not_skip_fairplay_when_lossless_is_loading_or_failed() {
+        for state in [
+            Load::Idle,
+            Load::Loading,
+            Load::Failed("probe timed out".into()),
+        ] {
+            let (mut app, fake) = with_drm(FakeDrm::default());
+            app.be.mock = false;
+            app.settings.lossless = state;
+            app.settings.drm = DrmUi::Idle;
+            app.sign_out();
+            assert_eq!(
+                fake.sign_outs.load(Ordering::SeqCst),
+                1,
+                "FairPlay sign-out must run even when lossless status is Idle/Loading/Failed"
+            );
+        }
+    }
+
+    #[test]
+    fn account_reload_resets_radio_and_drops_stale_radio_load() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        app.load_radio();
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let stale_radio = app.deferred_spawns.remove(0);
+
+        // Switch account: radio resets to Idle and catalog_gen advances.
+        app.reload_for_account();
+        assert!(app.radio.is_idle());
+
+        // Delivering the stale radio callback from before account switch must be ignored.
+        stale_radio(&mut app);
+        assert!(
+            app.radio.is_idle(),
+            "stale radio response from previous catalog_gen must not populate new account"
+        );
+    }
+
+    #[test]
+    fn sign_out_invalidates_in_flight_link_epoch_guard() {
+        let (mut app, _) = with_drm(FakeDrm::default());
+        app.sync = false;
+        app.defer_spawns = true;
+        let epoch_before = app.settings.account_epoch_guard.load(Ordering::Acquire);
+        app.link_drm_account();
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let stale_link = app.deferred_spawns.remove(0);
+
+        app.sign_out();
+        assert_ne!(
+            app.settings.account_epoch_guard.load(Ordering::Acquire),
+            epoch_before,
+            "sign_out must advance shared account_epoch_guard"
+        );
+        stale_link(&mut app);
+        assert_eq!(app.settings.account, AccountUi::SignedOut);
+        assert!(!app.settings.creds.signed_in());
     }
 }

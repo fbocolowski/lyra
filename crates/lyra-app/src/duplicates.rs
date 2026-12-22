@@ -19,6 +19,15 @@ use serde::{Deserialize, Serialize};
 /// Maximum duration difference (in milliseconds) for two fuzzily matched tracks
 /// to be grouped as the same recording.
 pub const DURATION_TOLERANCE_MS: u64 = 5_000;
+/// Minimum duration tolerance (in milliseconds) for short tracks.
+pub const MIN_DURATION_TOLERANCE_MS: u64 = 1_500;
+
+/// Scaled duration tolerance for fuzzy duplicate grouping:
+/// `min(5_000 ms, 3% of shorter track)` with a floor of `1_500 ms`.
+pub fn duration_tolerance_ms(a_ms: u64, b_ms: u64) -> u64 {
+    let shorter = a_ms.min(b_ms);
+    (shorter.saturating_mul(3) / 100).clamp(MIN_DURATION_TOLERANCE_MS, DURATION_TOLERANCE_MS)
+}
 
 const HIDDEN_STORE_VERSION: u32 = 1;
 const HIDDEN_FILE_NAME: &str = "hidden-duplicates.json";
@@ -107,11 +116,15 @@ impl DuplicateReport {
     }
 
     /// Indices into the original track list to retain, preserving exact original order.
+    /// Defensively guarantees at least one copy per duplicate group is always retained.
     pub fn kept_track_indices(&self, total_tracks: usize) -> Vec<usize> {
         let mut removed = vec![false; total_tracks];
         for group in &self.groups {
+            let guard_idx = (group.kept_count() == 0)
+                .then(|| group.entries.first().map(|e| e.index))
+                .flatten();
             for entry in &group.entries {
-                if !entry.keep && entry.index < total_tracks {
+                if !entry.keep && Some(entry.index) != guard_idx && entry.index < total_tracks {
                     removed[entry.index] = true;
                 }
             }
@@ -120,15 +133,19 @@ impl DuplicateReport {
     }
 
     /// Toggles `keep` on a single entry inside `group_idx`.
+    /// Enforces that at least one copy per group stays kept (`returns false` if removing
+    /// the last kept copy is attempted).
     pub fn toggle_entry(&mut self, group_idx: usize, entry_idx: usize) -> bool {
-        let Some(entry) = self
-            .groups
-            .get_mut(group_idx)
-            .and_then(|group| group.entries.get_mut(entry_idx))
-        else {
+        let Some(group) = self.groups.get_mut(group_idx) else {
             return false;
         };
-        entry.keep = !entry.keep;
+        let Some(current_keep) = group.entries.get(entry_idx).map(|e| e.keep) else {
+            return false;
+        };
+        if current_keep && group.kept_count() <= 1 {
+            return false;
+        }
+        group.entries[entry_idx].keep = !current_keep;
         true
     }
 
@@ -155,6 +172,8 @@ fn select_group_recommended(entries: &mut [DuplicateEntry]) {
 
 const EDITION_KEYWORDS: &[&str] = &[
     "remaster",
+    "remastered",
+    "remasters",
     "deluxe",
     "explicit",
     "clean",
@@ -175,14 +194,16 @@ const EDITION_KEYWORDS: &[&str] = &[
     "stereo",
     "mastered",
     "feat.",
-    "feat ",
+    "feat",
     "ft.",
-    "ft ",
+    "ft",
     "featuring",
 ];
 
 const DASH_EDITION_KEYWORDS: &[&str] = &[
     "remaster",
+    "remastered",
+    "remasters",
     "deluxe",
     "explicit",
     "clean",
@@ -208,6 +229,12 @@ const RECORDING_VARIANT_KEYWORDS: &[&str] = &[
     "remix",
     "instrumental",
     "demo",
+    "demos",
+    "alternate",
+    "take",
+    "session",
+    "sessions",
+    "piano version",
     "unplugged",
     "karaoke",
     "a cappella",
@@ -304,18 +331,21 @@ pub fn fold_diacritics(input: &str) -> String {
     out
 }
 
-fn contains_word_or_phrase(haystack: &str, keyword: &str) -> bool {
-    if keyword.ends_with(' ') || keyword.ends_with('.') || keyword.contains(' ') {
-        return haystack.contains(keyword);
+pub(crate) fn contains_word_or_phrase(haystack: &str, keyword: &str) -> bool {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return false;
     }
+    let starts_alnum = kw.chars().next().is_some_and(char::is_alphanumeric);
     let mut start = 0;
-    while let Some(rel) = haystack[start..].find(keyword) {
+    while let Some(rel) = haystack[start..].find(kw) {
         let abs = start + rel;
-        let end = abs + keyword.len();
-        let before_ok = haystack[..abs]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
+        let end = abs + kw.len();
+        let before_ok = !starts_alnum
+            || haystack[..abs]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
         let after_ok = haystack[end..]
             .chars()
             .next()
@@ -323,16 +353,19 @@ fn contains_word_or_phrase(haystack: &str, keyword: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = end;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
 
 fn contains_any_edition(haystack: &str, keywords: &[&str]) -> bool {
-    keywords.iter().any(|kw| haystack.contains(kw))
+    keywords
+        .iter()
+        .any(|kw| contains_word_or_phrase(haystack, kw))
 }
 
-fn contains_recording_variant(haystack: &str) -> bool {
+pub(crate) fn contains_recording_variant(haystack: &str) -> bool {
     RECORDING_VARIANT_KEYWORDS
         .iter()
         .any(|kw| contains_word_or_phrase(haystack, kw))
@@ -364,6 +397,21 @@ fn strip_edition_groups(folded: &str) -> String {
     out
 }
 
+pub(crate) fn has_balanced_groups(s: &str) -> bool {
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' => parens += 1,
+            ')' => parens = (parens - 1).max(0),
+            '[' => brackets += 1,
+            ']' => brackets = (brackets - 1).max(0),
+            _ => {}
+        }
+    }
+    parens == 0 && brackets == 0
+}
+
 fn strip_edition_dash_suffixes(mut s: &str) -> &str {
     loop {
         let mut stripped = false;
@@ -372,6 +420,7 @@ fn strip_edition_dash_suffixes(mut s: &str) -> &str {
                 let head_trimmed = head.trim();
                 let tail_trimmed = tail.trim();
                 if !head_trimmed.is_empty()
+                    && has_balanced_groups(head_trimmed)
                     && contains_any_edition(tail_trimmed, DASH_EDITION_KEYWORDS)
                     && !contains_recording_variant(tail_trimmed)
                 {
@@ -614,7 +663,7 @@ pub fn scan_duplicates(
                     continue;
                 }
                 if let Some((_, members)) = clusters.iter_mut().find(|(ref_dur, _)| {
-                    ref_dur.is_some_and(|d| d.abs_diff(dur) <= DURATION_TOLERANCE_MS)
+                    ref_dur.is_some_and(|d| d.abs_diff(dur) <= duration_tolerance_ms(d, dur))
                 }) {
                     members.push(idx);
                 } else {
@@ -682,7 +731,16 @@ pub fn scan_duplicates(
             .collect();
 
         entries.sort_by_key(|entry| (Reverse(entry.quality_score), entry.index));
-        select_group_recommended(&mut entries);
+        match kind {
+            // Only auto-select exact-ID duplicates for removal by default; leave fuzzy
+            // metadata matches unchecked (`keep = true`) until the user reviews them.
+            MatchKind::ExactId => select_group_recommended(&mut entries),
+            MatchKind::FuzzyMetadata => {
+                for entry in &mut entries {
+                    entry.keep = true;
+                }
+            }
+        }
 
         groups.push(DuplicateGroup { key, kind, entries });
     }
@@ -801,6 +859,47 @@ fn tighten_existing_private(dir: &Path, file: &Path) {
 #[cfg(not(unix))]
 fn tighten_existing_private(_dir: &Path, _file: &Path) {}
 
+/// Backs up an unreadable/corrupt JSON state file to `<name>.bak` in the same directory
+/// (preserving owner-only `0600` permissions on Unix).
+/// When `move_file` is true, moves the file via atomic rename (falling back to copy);
+/// when false, writes a copy atomically so the original remains readable.
+pub(crate) fn backup_corrupt_file(path: &Path, move_file: bool) -> Option<PathBuf> {
+    let file_name = path.file_name()?;
+    let mut bak_name = file_name.to_os_string();
+    bak_name.push(".bak");
+    let bak = path.with_file_name(bak_name);
+    if move_file && std::fs::rename(path, &bak).is_ok() {
+        #[cfg(unix)]
+        if let Some(dir) = bak.parent() {
+            tighten_existing_private(dir, &bak);
+        }
+        return Some(bak);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let parent = path.parent()?;
+    let (tmp, mut file) = create_private_temp(parent, ".corrupt-backup").ok()?;
+    let write_res = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &bak)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    if move_file {
+        let _ = std::fs::remove_file(path);
+    }
+    Some(bak)
+}
+
 /// Atomically writes `store` to `path` with `0700` parent directory and `0600` `O_EXCL` temp file.
 pub fn write_hidden_store_atomic(path: &Path, store: &HiddenDuplicatesStore) -> io::Result<()> {
     let parent = path
@@ -863,19 +962,68 @@ impl HiddenDuplicates {
     }
 
     /// Loads from an explicit file path (and persists updates back to that path).
+    /// On corrupt JSON, backs up the file to `hidden-duplicates.json.bak` without overwriting it.
     pub fn load_from(path: PathBuf) -> Self {
         if let Some(dir) = path.parent() {
             tighten_existing_private(dir, &path);
         }
-        let mut store = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HiddenDuplicatesStore>(&bytes).ok())
-            .unwrap_or_default();
+        let mut store = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<HiddenDuplicatesStore>(&bytes) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    let bak = backup_corrupt_file(&path, true);
+                    log::warn!(
+                        "duplicates: could not parse {}: {err} (backup: {:?})",
+                        path.display(),
+                        bak
+                    );
+                    HiddenDuplicatesStore::default()
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => HiddenDuplicatesStore::default(),
+            Err(err) => {
+                log::warn!("duplicates: could not read {}: {err}", path.display());
+                HiddenDuplicatesStore::default()
+            }
+        };
         store.version = HIDDEN_STORE_VERSION;
         Self {
             path: Some(path),
             store,
             stashed: Vec::new(),
+        }
+    }
+
+    pub fn store_snapshot(&self) -> HiddenDuplicatesStore {
+        self.store.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn restore_store_snapshot(&mut self, prev: HiddenDuplicatesStore, undone_keys: &[String]) {
+        self.store = prev;
+        if !undone_keys.is_empty() {
+            let mut remaining: HashMap<&str, usize> = HashMap::new();
+            for key in undone_keys {
+                *remaining.entry(key.as_str()).or_insert(0) += 1;
+            }
+            self.stashed.retain(|track| {
+                let key = track_hide_key(track);
+                if let Some(count) = remaining.get_mut(key.as_str())
+                    && *count > 0
+                {
+                    *count -= 1;
+                    return false;
+                }
+                true
+            });
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_hidden_keys(&mut self, keys: &[String]) {
+        for key in keys {
+            self.store.hidden_ids.remove(key);
+            self.store.max_copies.remove(key);
         }
     }
 
@@ -907,15 +1055,19 @@ impl HiddenDuplicates {
     }
 
     /// Records every `!entry.keep` entry from `report` into the hidden store.
+    /// Guarantees at least one copy per group remains kept.
     /// Returns the number of marked entries recorded.
     pub fn record_report_removals(&mut self, report: &DuplicateReport) -> usize {
         let mut recorded = 0usize;
         for group in &report.groups {
+            let guard_idx = (group.kept_count() == 0)
+                .then(|| group.entries.first().map(|e| e.index))
+                .flatten();
             let mut by_key: HashMap<String, (usize, usize)> = HashMap::new();
             for entry in &group.entries {
                 let key = track_hide_key(&entry.track);
                 let counts = by_key.entry(key).or_insert((0, 0));
-                if entry.keep {
+                if entry.keep || Some(entry.index) == guard_idx {
                     counts.0 += 1;
                 } else {
                     counts.1 += 1;
@@ -1138,12 +1290,16 @@ mod tests {
         );
         assert!(exact_only.groups.is_empty());
 
-        let report = scan_duplicates(
+        let mut report = scan_duplicates(
             DuplicateSource::LibrarySongs,
             &tracks,
             DuplicateMode::ExactAndFuzzy,
         );
         assert_eq!(report.groups.len(), 2);
+
+        // Fuzzy matches are NOT auto-selected for removal by default!
+        assert_eq!(report.redundant_count(), 0);
+        assert_eq!(report.kept_track_indices(tracks.len()), vec![0, 1, 2, 3, 4]);
 
         // Group 0: indices 0 & 1 (index 2 at 480s must NOT be in the group).
         let g0 = &report.groups[0];
@@ -1151,7 +1307,7 @@ mod tests {
         let g0_indices: Vec<usize> = g0.entries.iter().map(|e| e.index).collect();
         assert_eq!(g0_indices, vec![1, 0]); // Hi-Res (index 1) ranked above Lossless (index 0)
         assert!(g0.entries[0].keep);
-        assert!(!g0.entries[1].keep);
+        assert!(g0.entries[1].keep);
 
         // Group 1: indices 3 & 4 (Lossless beats AAC).
         let g1 = &report.groups[1];
@@ -1159,8 +1315,11 @@ mod tests {
         let g1_indices: Vec<usize> = g1.entries.iter().map(|e| e.index).collect();
         assert_eq!(g1_indices, vec![4, 3]);
         assert!(g1.entries[0].keep);
-        assert!(!g1.entries[1].keep);
+        assert!(g1.entries[1].keep);
 
+        // Explicit select_recommended marks the lower-ranked copy in each group for removal.
+        report.select_recommended();
+        assert_eq!(report.redundant_count(), 2);
         // Index 2 (8-minute recording) is untouched and preserved in exact original order!
         assert_eq!(report.kept_track_indices(tracks.len()), vec![1, 2, 4]);
     }
@@ -1213,19 +1372,25 @@ mod tests {
             &tracks,
             DuplicateMode::ExactAndFuzzy,
         );
-        // Group 0: Alpha (keeps index 2 hi-res, removes index 0 aac)
-        // Group 1: Beta (keeps index 1 earliest, removes index 4)
-        assert_eq!(report.kept_track_indices(tracks.len()), vec![1, 2, 3]);
-        assert_eq!(report.redundant_count(), 2);
+        // Group 0: Alpha (fuzzy -> all kept by default until reviewed)
+        // Group 1: Beta (exact ID -> keeps index 1 earliest, removes index 4)
+        assert_eq!(report.kept_track_indices(tracks.len()), vec![0, 1, 2, 3]);
+        assert_eq!(report.redundant_count(), 1);
 
-        // Toggle entry 1 (index 0) in group 0 to Keep, and entry 0 (index 2) to Remove.
-        assert!(report.toggle_entry(0, 1));
+        // Cannot remove the last kept copy in an exact-ID group.
+        assert!(!report.toggle_entry(1, 0));
+        assert_eq!(report.groups[1].kept_count(), 1);
+
+        // Toggle entry 0 (index 2) in fuzzy group 0 to Remove (entry 1 at index 0 stays kept).
         assert!(report.toggle_entry(0, 0));
         assert_eq!(report.kept_track_indices(tracks.len()), vec![0, 1, 3]);
+        // Cannot now also remove entry 1 (would leave 0 kept copies in group 0).
+        assert!(!report.toggle_entry(0, 1));
 
-        // Reset to recommended restores original recommendation.
+        // Reset to recommended picks the highest quality copy in every group.
         report.select_recommended();
         assert_eq!(report.kept_track_indices(tracks.len()), vec![1, 2, 3]);
+        assert_eq!(report.redundant_count(), 2);
     }
 
     #[test]
@@ -1247,11 +1412,14 @@ mod tests {
             make_track("20", "Halo", "Sable", "Afterglow", 190_000, lossless()),
             make_track("20", "Halo", "Sable", "Afterglow", 190_000, lossless()),
         ];
-        let report = scan_duplicates(
+        let mut report = scan_duplicates(
             DuplicateSource::LibrarySongs,
             &tracks,
             DuplicateMode::ExactAndFuzzy,
         );
+        // Only ExactId group ("20") is auto-selected; mark fuzzy copy ("11") explicitly too.
+        assert_eq!(report.redundant_count(), 1);
+        assert!(report.toggle_entry(0, 1));
         assert_eq!(report.redundant_count(), 2);
 
         let mut store = HiddenDuplicates::load_from(path.clone());
@@ -1319,7 +1487,7 @@ mod tests {
             make_track("2", "Echoes", "Sable", "Unknown", 0, aac()),
             make_track("3", "Echoes", "Sable", "Live", 480_000, lossless()),
         ];
-        let report2 = scan_duplicates(
+        let mut report2 = scan_duplicates(
             DuplicateSource::LibrarySongs,
             &non_bridge,
             DuplicateMode::ExactAndFuzzy,
@@ -1327,6 +1495,139 @@ mod tests {
         assert_eq!(report2.groups.len(), 1);
         let group_indices: Vec<usize> = report2.groups[0].entries.iter().map(|e| e.index).collect();
         assert_eq!(group_indices, vec![0, 1]);
+        report2.select_recommended();
         assert_eq!(report2.kept_track_indices(non_bridge.len()), vec![0, 2]);
+    }
+
+    #[test]
+    fn word_boundary_normalization_preserves_episodes_left_hand_monologue_and_variants() {
+        // "ep" must NEVER match "Episode", "ft" must NEVER match "(Left Hand)",
+        // and "mono" must NEVER match "(Monologue)".
+        assert_eq!(normalize_title("Podcast - Episode 1"), "podcast episode 1");
+        assert_eq!(normalize_title("Podcast - Episode 2"), "podcast episode 2");
+        assert_ne!(
+            normalize_title("Podcast - Episode 1"),
+            normalize_title("Podcast - Episode 2")
+        );
+        assert_eq!(normalize_title("Theme - EP"), "theme");
+        assert_eq!(
+            normalize_title("Nocturne (Left Hand)"),
+            "nocturne left hand"
+        );
+        assert_eq!(
+            normalize_title("Interlude (Monologue)"),
+            "interlude monologue"
+        );
+        assert_eq!(normalize_title("Interlude (Mono)"), "interlude");
+
+        // Distinct recording variants must NOT be stripped even with edition words present.
+        assert_eq!(
+            normalize_title("Blue (Alternate Take - Remastered)"),
+            "blue alternate take remastered"
+        );
+        assert_eq!(
+            normalize_title("Blue (Studio Session Edition)"),
+            "blue studio session edition"
+        );
+        assert_eq!(
+            normalize_title("Blue (Piano Version - Single)"),
+            "blue piano version single"
+        );
+        assert_eq!(normalize_title("Blue (Demo Edition)"), "blue demo edition");
+        assert_eq!(
+            normalize_title("Blue (Instrumental - Remaster)"),
+            "blue instrumental remaster"
+        );
+
+        let tracks = vec![
+            make_track("ep1", "Show - Episode 1", "Host", "S1", 180_000, aac()),
+            make_track("ep2", "Show - Episode 2", "Host", "S1", 180_000, aac()),
+            make_track(
+                "lh",
+                "Etude (Left Hand)",
+                "Pianist",
+                "Works",
+                180_000,
+                lossless(),
+            ),
+            make_track("rh", "Etude", "Pianist", "Works", 180_000, lossless()),
+            make_track("m1", "Act I (Monologue)", "Actor", "Play", 120_000, aac()),
+            make_track("m2", "Act I", "Actor", "Play", 120_000, aac()),
+            make_track("v1", "Blue", "Band", "LP", 200_000, lossless()),
+            make_track(
+                "v2",
+                "Blue (Piano Version - Single)",
+                "Band",
+                "LP",
+                200_000,
+                lossless(),
+            ),
+            make_track(
+                "v3",
+                "Blue (Alternate Take - Deluxe)",
+                "Band",
+                "LP",
+                200_000,
+                lossless(),
+            ),
+        ];
+        let report = scan_duplicates(
+            DuplicateSource::LibrarySongs,
+            &tracks,
+            DuplicateMode::ExactAndFuzzy,
+        );
+        assert!(
+            report.groups.is_empty(),
+            "false-positive duplicate groups found: {:?}",
+            report.groups
+        );
+    }
+
+    #[test]
+    fn scaled_duration_tolerance_tightens_for_short_tracks_and_keep_at_least_one_enforced() {
+        assert_eq!(duration_tolerance_ms(30_000, 32_000), 1_500);
+        assert_eq!(duration_tolerance_ms(60_000, 61_500), 1_800);
+        assert_eq!(duration_tolerance_ms(180_000, 185_000), 5_000);
+
+        // Two 30s interludes differing by 3s (10%) must NOT be grouped (tolerance is 1.5s).
+        let short_tracks = vec![
+            make_track("s1", "Intro", "Band", "LP", 30_000, lossless()),
+            make_track("s2", "Intro", "Band", "LP", 33_000, aac()),
+        ];
+        let short_report = scan_duplicates(
+            DuplicateSource::LibrarySongs,
+            &short_tracks,
+            DuplicateMode::ExactAndFuzzy,
+        );
+        assert!(short_report.groups.is_empty());
+
+        // Even if someone manually clears every `keep` flag, kept_track_indices keeps >= 1 copy.
+        let exact = vec![
+            make_track("1", "Song", "Band", "LP", 180_000, lossless()),
+            make_track("1", "Song", "Band", "LP", 180_000, lossless()),
+        ];
+        let mut report = scan_duplicates(
+            DuplicateSource::LibrarySongs,
+            &exact,
+            DuplicateMode::ExactOnly,
+        );
+        for entry in &mut report.groups[0].entries {
+            entry.keep = false;
+        }
+        assert_eq!(report.kept_track_indices(exact.len()), vec![0]);
+    }
+
+    #[test]
+    fn corrupt_hidden_duplicates_json_is_backed_up_to_bak_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HIDDEN_FILE_NAME);
+        let corrupt = b"{not valid json!!!";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let loaded = HiddenDuplicates::load_from(path.clone());
+        assert!(loaded.is_empty());
+        let bak = dir.path().join(format!("{HIDDEN_FILE_NAME}.bak"));
+        assert!(bak.exists(), "corrupt file must be backed up to .bak");
+        assert_eq!(std::fs::read(&bak).unwrap(), corrupt);
     }
 }

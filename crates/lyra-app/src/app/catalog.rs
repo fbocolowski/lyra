@@ -263,6 +263,10 @@ impl Lyra {
         if !self.can_favorite(track) {
             return;
         }
+        if self.offline_mode {
+            self.show_info_toast("Turn off Offline Mode to update favorites.");
+            return;
+        }
         let id = track.id.trim().to_owned();
         let favorite = !self.favorites.contains(&id);
         let epoch = {
@@ -406,6 +410,10 @@ impl Lyra {
     ) {
         let id = id.trim();
         if id.is_empty() || self.already_in_library(kind, id) {
+            return;
+        }
+        if self.offline_mode {
+            self.show_info_toast("Turn off Offline Mode to add to your library.");
             return;
         }
         let mut fresh = Vec::new();
@@ -662,6 +670,9 @@ impl Lyra {
     }
 
     fn load_home_if_needed(&mut self, reported: bool) {
+        if self.offline_mode {
+            return;
+        }
         if !startup::begin(&mut self.home, reported || self.startup.force_refresh) {
             return;
         }
@@ -702,11 +713,15 @@ impl Lyra {
         fetch: fn(&crate::backend::Backend) -> lyra_core::Result<T>,
         on_ready: fn(&mut Self, &T),
     ) {
-        if load_kept(slot(self)) {
+        if self.offline_mode || load_kept(slot(self)) {
             return;
         }
+        let epoch = self.catalog_gen;
         *slot(self) = Load::Loading;
         self.spawn(name, fetch, move |s, r| {
+            if epoch != s.catalog_gen {
+                return false;
+            }
             if let Ok(v) = &r {
                 on_ready(s, v);
             }
@@ -790,10 +805,14 @@ impl Lyra {
         on_ready: fn(&mut Self, &str, &mut T),
         after: fn(&mut Self),
     ) {
+        let offline = self.offline_mode;
         {
             let (map, order, page, back, extra) = slot(self);
             touch_page(map, order, id, page, back, extra);
             if map.get(id).is_some_and(load_kept) {
+                return;
+            }
+            if offline {
                 return;
             }
             map.insert(id.into(), Load::Loading);
@@ -1163,6 +1182,9 @@ impl Lyra {
         on_ready: fn(&mut Self, &T),
         after: fn(&mut Self),
     ) {
+        if self.offline_mode {
+            return;
+        }
         let force = self.startup.force_refresh;
         if !startup::begin(slot(self), force) {
             return;
@@ -1520,6 +1542,9 @@ impl Lyra {
     }
 
     pub fn load_made_for_you(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         if !startup::begin(&mut self.made_for_you, self.startup.force_refresh) {
             return;
         }
@@ -1619,6 +1644,9 @@ impl Lyra {
     pub fn load_lyrics(&mut self, track_id: &str) {
         if self.lyrics.get(track_id).is_some_and(load_kept) {
             self.touch_lyrics(track_id);
+            return;
+        }
+        if self.offline_mode {
             return;
         }
         self.store_lyrics(track_id.into(), Load::Loading);

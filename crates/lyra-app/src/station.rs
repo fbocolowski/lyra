@@ -131,60 +131,51 @@ mod tests {
 
     #[test]
     fn failed_station_switch_keeps_the_active_station_and_modes() {
-        for id in ["ra.pop", "ra.am1"] {
-            let mut app = mock_app();
-            app.toggle_shuffle();
-            app.cycle_repeat();
-            app.play_station(id);
-            let before = app.queue.station().cloned().unwrap();
-            let songs = app.queue.track_ids();
-            let now = app.now.clone();
+        let mut app = mock_app();
+        app.toggle_shuffle();
+        app.cycle_repeat();
+        app.play_station("ra.pop");
+        let before = app.queue.station().cloned().unwrap();
+        let songs = app.queue.track_ids();
+        let now = app.now.clone();
 
-            app.open_station(Station {
-                id: "missing".into(),
-                ..Station::default()
-            });
-            assert_eq!(
-                app.station_notice.as_deref(),
-                Some("The requested item could not be found.")
-            );
-            assert_eq!(app.queue.station(), Some(&before));
-            assert_eq!(app.queue.track_ids(), songs);
-            assert_eq!(app.now, now);
-            app.toggle_shuffle();
-            app.cycle_repeat();
-            assert!(!app.queue.shuffle());
-            assert_eq!(app.repeat(), crate::queue::Repeat::Off);
-            if before.station.is_stream() {
-                app.toggle_play();
-                assert!(app.now.is_none());
-            } else {
-                for _ in 0..songs.len() - 2 {
-                    app.next();
-                }
-                assert!(app.queue.track_ids().len() > songs.len());
-            }
-            app.play_album("album-0", Start::Track(0));
-            assert!(app.queue.shuffle());
-            assert_eq!(app.repeat(), crate::queue::Repeat::All);
+        app.open_station(Station {
+            id: "missing".into(),
+            ..Station::default()
+        });
+        assert_eq!(
+            app.station_notice.as_deref(),
+            Some("The requested item could not be found.")
+        );
+        assert_eq!(app.queue.station(), Some(&before));
+        assert_eq!(app.queue.track_ids(), songs);
+        assert_eq!(app.now, now);
+        app.toggle_shuffle();
+        app.cycle_repeat();
+        assert!(!app.queue.shuffle());
+        assert_eq!(app.repeat(), crate::queue::Repeat::Off);
+        for _ in 0..songs.len() - 2 {
+            app.next();
         }
+        assert!(app.queue.track_ids().len() > songs.len());
+        app.play_album("album-0", Start::Track(0));
+        assert!(app.queue.shuffle());
+        assert_eq!(app.repeat(), crate::queue::Repeat::All);
     }
 
     #[test]
     fn stations_suspend_and_restore_playback_modes() {
-        for id in ["ra.pop", "ra.am1"] {
-            let mut app = mock_app();
-            app.toggle_shuffle();
-            app.cycle_repeat();
-            app.play_station(id);
-            assert!(!app.queue.shuffle());
-            assert_eq!(app.repeat(), crate::queue::Repeat::Off);
-            app.toggle_shuffle();
-            app.cycle_repeat();
-            app.play_tracks(vec![track("chosen")], Start::Track(0));
-            assert!(app.queue.shuffle());
-            assert_eq!(app.repeat(), crate::queue::Repeat::All);
-        }
+        let mut app = mock_app();
+        app.toggle_shuffle();
+        app.cycle_repeat();
+        app.play_station("ra.pop");
+        assert!(!app.queue.shuffle());
+        assert_eq!(app.repeat(), crate::queue::Repeat::Off);
+        app.toggle_shuffle();
+        app.cycle_repeat();
+        app.play_tracks(vec![track("chosen")], Start::Track(0));
+        assert!(app.queue.shuffle());
+        assert_eq!(app.repeat(), crate::queue::Repeat::All);
     }
 
     #[test]
@@ -219,27 +210,20 @@ mod tests {
     }
 
     #[test]
-    fn live_station_does_not_fake_a_queue() {
+    fn live_station_leaves_current_playback_undisturbed_and_toasts() {
         let mut app = mock_app();
         app.go(crate::app::Page::Radio);
+        app.play_station("ra.pop");
+        let playing_before = app.now.clone();
+        let queue_before = app.queue.track_ids();
+
         app.play_station("ra.am1");
-        let session = app.queue.station().expect("held");
-        assert!(session.station.is_stream());
-        assert!(app.now.is_none());
-        assert_eq!(app.queue.track_ids().len(), 0);
+        assert_eq!(app.now, playing_before);
+        assert_eq!(app.queue.track_ids(), queue_before);
         assert_eq!(app.station_notice.as_deref(), Some(LIVE_NOTICE));
-        app.play_next(vec![track("intruder-next")]);
-        app.play_last(vec![track("intruder-last")]);
         assert_eq!(
-            app.queue.track_ids().len(),
-            0,
-            "live stream stations must reject Play Next and Play Last"
-        );
-        app.next();
-        app.toggle_play();
-        assert!(
-            app.now.is_none(),
-            "play must not start a song over live radio"
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some(LIVE_NOTICE)
         );
     }
 

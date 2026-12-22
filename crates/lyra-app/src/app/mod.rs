@@ -160,10 +160,20 @@ pub enum PendingPlay {
     },
 }
 
+/// Severity / styling category of a transient toast notification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    #[default]
+    Success,
+    Error,
+}
+
 /// A short notice, shown until `until` (a [`Lyra::clock`] time).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Toast {
     pub text: String,
+    pub kind: ToastKind,
     pub until: f64,
 }
 
@@ -277,6 +287,11 @@ pub struct Lyra {
     pub smart_playlists: Vec<crate::smart_playlist::SmartPlaylist>,
     /// Open Smart Playlist rule-builder modal sheet, if any.
     pub smart_playlist_editor: Option<SmartPlaylistEditor>,
+    /// True while exporting a Smart Playlist to Apple Music (prevents duplicate double-click exports).
+    pub export_busy: bool,
+    /// Most recently deleted Smart Playlist `(original_index, playlist)` for Undo support.
+    pub last_deleted_smart_playlist: Option<(usize, crate::smart_playlist::SmartPlaylist)>,
+    pub(crate) smart_playlist_cache: RefCell<smart_playlists::SmartPlaylistEvalCache>,
     smart_playlist_path: Option<std::path::PathBuf>,
     smart_playlist_seq: u64,
     pub recent: Load<Vec<Item>>,
@@ -343,6 +358,13 @@ pub struct Lyra {
     pub duplicates: Option<DuplicateState>,
     /// Hidden Library Songs duplicate identifiers persisted to `~/.local/state/lyra/hidden-duplicates.json`.
     pub hidden_duplicates: crate::duplicates::HiddenDuplicates,
+    /// Keys hidden in the most recent `hide_selected_duplicates` action (for Undo).
+    pub last_hidden_duplicates: Option<Vec<String>>,
+    /// Exact store snapshot and removed tracks for `undo_hide_duplicates`.
+    pub(super) last_hidden_undo: Option<(
+        crate::duplicates::HiddenDuplicatesStore,
+        Vec<(usize, Track)>,
+    )>,
     pub fullscreen: bool,
     /// Headless scene: draw every focus ring so the accent stroke can be checked on glass.
     pub focus_preview: bool,
@@ -375,6 +397,10 @@ pub struct Lyra {
     last_status: f64,
     ended_handled: bool,
     play_seq: u64,
+    /// Last accepted seamless-transition counter from `PlayerStatus::transition_seq`.
+    last_transition_seq: u64,
+    /// Track IDs prefetched during the active song (used to reconcile late queue edits).
+    last_prefetched_ids: Vec<String>,
     /// Bumped when the Apple account changes. In-flight catalog calls carry the old
     /// value and their results are dropped.
     catalog_gen: u64,
@@ -576,6 +602,9 @@ impl Lyra {
             session_playlists: Vec::new(),
             smart_playlists,
             smart_playlist_editor: None,
+            export_busy: false,
+            last_deleted_smart_playlist: None,
+            smart_playlist_cache: RefCell::new(smart_playlists::SmartPlaylistEvalCache::default()),
             smart_playlist_path,
             smart_playlist_seq: 0,
             radio: Load::Idle,
@@ -619,6 +648,8 @@ impl Lyra {
             info_sheet: None,
             duplicates: None,
             hidden_duplicates,
+            last_hidden_duplicates: None,
+            last_hidden_undo: None,
             fullscreen: false,
             focus_preview: false,
             reveal_current: false,
@@ -642,6 +673,8 @@ impl Lyra {
             last_status: -1.0,
             ended_handled: false,
             play_seq: 0,
+            last_transition_seq: 0,
+            last_prefetched_ids: Vec::new(),
             catalog_gen: 0,
             session_expired: false,
             status_failures: 0,
@@ -838,7 +871,7 @@ impl Lyra {
     /// Creates a starter JSON theme in `~/.config/lyra/themes/`, reloads themes, and shows a toast.
     pub fn create_sample_theme(&mut self) {
         let Some(dir) = crate::custom_theme::themes_dir() else {
-            self.show_toast("Could not locate config directory.");
+            self.show_error_toast("Could not locate config directory.");
             return;
         };
         self.create_sample_theme_in(&dir);
@@ -853,7 +886,7 @@ impl Lyra {
             }
             Err(e) => {
                 log::warn!("themes: failed to write sample theme: {e}");
-                self.show_toast(format!("Could not create theme template: {e}"));
+                self.show_error_toast(format!("Could not create theme template: {e}"));
             }
         }
     }
@@ -868,6 +901,14 @@ impl Lyra {
         log::error!("{msg}");
         self.fail_inflight(&msg);
         true
+    }
+
+    pub(super) fn can_spawn(&self) -> bool {
+        #[cfg(test)]
+        if self.defer_spawns {
+            return true;
+        }
+        self.sync || self.handle.is_some()
     }
 
     pub fn spawn<T: Send + 'static>(
@@ -929,10 +970,24 @@ impl Lyra {
         fail_slot(&mut self.made_for_you, msg);
         fail_slot(&mut self.results, msg);
         fail_slot(&mut self.settings.lossless, msg);
+        fail_slot(&mut self.output_devices, msg);
         self.settings.lossless_request = None;
         if self.settings.installing {
             self.settings.installing = false;
             self.settings.drm = DrmUi::Failed(msg.to_string());
+        }
+        self.downloads.clear_busy(msg);
+        self.recommendations.loading = false;
+        if let Some(session) = self.queue.station_mut() {
+            session.loading = false;
+        }
+        if matches!(self.pending_play, Some(PendingPlay::Station { .. })) {
+            self.pending_play = None;
+        }
+        self.export_busy = false;
+        self.status_in_flight = false;
+        if let Some(sheet) = &mut self.info_sheet {
+            sheet.loading = false;
         }
         self.lastfm.busy = false;
         self.lastfm.flushing = false;
@@ -942,13 +997,42 @@ impl Lyra {
         fail_map(&mut self.albums, msg);
         fail_map(&mut self.playlists, msg);
         fail_map(&mut self.artists, msg);
+        fail_map(&mut self.genre_pages, msg);
+        fail_map(&mut self.lib_artist_detail, msg);
         fail_map(&mut self.lyrics, msg);
+    }
+
+    /// True while any modal sheet or dialog is currently open above the main window.
+    pub fn has_open_modal(&self) -> bool {
+        self.duplicates.is_some()
+            || self.smart_playlist_editor.is_some()
+            || self.new_playlist.is_some()
+            || self.add_playlist.is_some()
+            || self.info_sheet.is_some()
+            || self.eq_open
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>) {
         self.toast = Some(Toast {
             text: text.into(),
+            kind: ToastKind::Success,
             until: self.clock + 2.2,
+        });
+    }
+
+    pub fn show_info_toast(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            kind: ToastKind::Info,
+            until: self.clock + 2.6,
+        });
+    }
+
+    pub fn show_error_toast(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            kind: ToastKind::Error,
+            until: self.clock + 4.5,
         });
     }
 
@@ -991,6 +1075,7 @@ impl Lyra {
         self.nav_seq = self.nav_seq.wrapping_add(1);
         self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
         self.fullscreen = false;
+        self.sidebar_overlay = false;
         if page == self.page {
             if page == Page::Home {
                 self.load_home();
@@ -1009,6 +1094,7 @@ impl Lyra {
     }
 
     fn reset_page_transient(&mut self, leaving: &Page, entering: &Page) {
+        self.sidebar_overlay = false;
         self.sort_menu = None;
         self.playlist_sort_open = false;
         self.quality_popover_open = false;
@@ -1168,7 +1254,7 @@ impl Lyra {
         match self.resolve_library_artist_catalog_id(id) {
             ArtistCatalogResolution::Resolved(cat_id) => {
                 if self.offline_mode && self.artists.get(&cat_id).and_then(Load::ready).is_none() {
-                    self.show_toast("Artist page isn't available offline.");
+                    self.show_error_toast("Artist page isn't available offline.");
                     return;
                 }
                 self.go(Page::Artist(cat_id));
@@ -1177,16 +1263,16 @@ impl Lyra {
             ArtistCatalogResolution::Ambiguous => {
                 let label = name.trim();
                 if label.is_empty() {
-                    self.show_toast("Artist page isn't available.");
+                    self.show_error_toast("Artist page isn't available.");
                 } else {
-                    self.show_toast(format!("Artist page isn't available for {label}."));
+                    self.show_error_toast(format!("Artist page isn't available for {label}."));
                 }
                 return;
             }
             ArtistCatalogResolution::Missing => {}
         }
         if self.offline_mode {
-            self.show_toast("Artist page isn't available offline.");
+            self.show_error_toast("Artist page isn't available offline.");
             return;
         }
         let query = name.trim();
@@ -1222,14 +1308,14 @@ impl Lyra {
                         if s.offline_mode
                             && s.artists.get(&existing_id).and_then(Load::ready).is_none()
                         {
-                            s.show_toast("Artist page isn't available offline.");
+                            s.show_error_toast("Artist page isn't available offline.");
                             return true;
                         }
                         s.go(Page::Artist(existing_id));
                         return true;
                     }
                     ArtistCatalogResolution::Ambiguous => {
-                        s.show_toast(format!("Artist page isn't available for {query}."));
+                        s.show_error_toast(format!("Artist page isn't available for {query}."));
                         return true;
                     }
                     ArtistCatalogResolution::Missing => {}
@@ -1247,18 +1333,18 @@ impl Lyra {
                             if s.offline_mode
                                 && s.artists.get(&cat_id).and_then(Load::ready).is_none()
                             {
-                                s.show_toast("Artist page isn't available offline.");
+                                s.show_error_toast("Artist page isn't available offline.");
                                 return true;
                             }
                             s.go(Page::Artist(cat_id));
                             true
                         } else {
-                            s.show_toast(format!("Artist page isn't available for {query}."));
+                            s.show_error_toast(format!("Artist page isn't available for {query}."));
                             true
                         }
                     }
                     Err(e) => {
-                        s.show_toast(format!("Couldn't open artist page: {e}"));
+                        s.show_error_toast(format!("Couldn't open artist page: {e}"));
                         true
                     }
                 }
@@ -1347,7 +1433,7 @@ impl Lyra {
                                 Page::Album(target_id)
                             });
                         } else {
-                            s.show_toast(if want_artist {
+                            s.show_error_toast(if want_artist {
                                 "Artist page unavailable."
                             } else {
                                 "Album page unavailable."
@@ -1357,7 +1443,7 @@ impl Lyra {
                     Err(err) => {
                         s.note_session_error(&err);
                         if seq == s.nav_seq {
-                            s.show_toast(if want_artist {
+                            s.show_error_toast(if want_artist {
                                 "Could not open artist page."
                             } else {
                                 "Could not open album page."
@@ -1643,21 +1729,69 @@ mod tests {
     }
 
     #[test]
-    fn go_always_leaves_fullscreen() {
+    fn go_always_leaves_fullscreen_and_closes_sidebar_overlay() {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.sync = true;
         app.fullscreen = true;
+        app.sidebar_overlay = true;
         app.go(Page::Album("album-0".into()));
         assert!(!app.fullscreen);
+        assert!(!app.sidebar_overlay);
         assert_eq!(app.page, Page::Album("album-0".into()));
 
-        // Asking for the page already behind Now Playing still leaves it, without a new
-        // history entry.
+        // Asking for the page already behind Now Playing still leaves fullscreen & closes overlay.
         let back = app.back.len();
         app.fullscreen = true;
+        app.sidebar_overlay = true;
         app.go(Page::Album("album-0".into()));
         assert!(!app.fullscreen);
+        assert!(!app.sidebar_overlay);
         assert_eq!(app.back.len(), back);
+    }
+
+    #[test]
+    fn toast_kinds_and_fail_inflight_reset_all_busy_flags() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.clock = 10.0;
+        app.show_toast("Saved");
+        assert_eq!(app.toast.as_ref().unwrap().kind, ToastKind::Success);
+        assert!((app.toast.as_ref().unwrap().until - 12.2).abs() < 1e-6);
+
+        app.show_info_toast("Info");
+        assert_eq!(app.toast.as_ref().unwrap().kind, ToastKind::Info);
+        assert!((app.toast.as_ref().unwrap().until - 12.6).abs() < 1e-6);
+
+        app.show_error_toast("Failed");
+        assert_eq!(app.toast.as_ref().unwrap().kind, ToastKind::Error);
+        assert!((app.toast.as_ref().unwrap().until - 14.5).abs() < 1e-6);
+
+        // fail_inflight clears downloads, autoplay, station, and export busy flags.
+        app.downloads.collections = Load::Loading;
+        app.recommendations.loading = true;
+        app.export_busy = true;
+        app.queue.set_station(
+            crate::station::StationSession {
+                station: lyra_core::Station::default(),
+                generation: 1,
+                next_offset: 0,
+                has_more: true,
+                loading: true,
+            },
+            vec![Track {
+                id: "s1".into(),
+                ..Default::default()
+            }],
+        );
+        app.pending_play = Some(PendingPlay::Station {
+            id: Some("ra.pop".into()),
+        });
+        app.fail_inflight("worker panicked");
+        assert!(matches!(app.downloads.collections, Load::Failed(_)));
+        assert!(!app.downloads.busy());
+        assert!(!app.recommendations.loading);
+        assert!(!app.queue.station().unwrap().loading);
+        assert!(app.pending_play.is_none());
+        assert!(!app.export_busy);
     }
 
     #[test]

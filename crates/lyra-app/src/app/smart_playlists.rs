@@ -1,7 +1,7 @@
 //! App state, rule-builder editor mutations, evaluation, playback, and Apple Music export
 //! for Smart Playlists.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use lyra_core::Track;
 use rune::TextEdit;
@@ -12,6 +12,71 @@ use crate::smart_playlist::{
     EvalContext, MatchMode, RuleField, RuleOp, SmartLimit, SmartPlaylist, SmartRule, SmartSort,
     save_smart_playlists,
 };
+
+const EVAL_CACHE_CAP: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SmartEvalKey {
+    playlist: SmartPlaylist,
+    lib_ptr: usize,
+    lib_len: usize,
+    lib_first_id: String,
+    lib_mid_id: String,
+    lib_last_id: String,
+    lib_gen: u64,
+    library_epoch: u64,
+    play_stats_rev: u64,
+    favorites: Option<Vec<String>>,
+    extra_sig: (Option<String>, usize, usize),
+    now_bucket: u64,
+}
+
+#[derive(Clone, Debug)]
+enum SmartEvalSlot {
+    Library(usize),
+    Extra(Box<Track>),
+}
+
+#[derive(Default)]
+pub(crate) struct SmartPlaylistEvalCache {
+    entries: VecDeque<(SmartEvalKey, Vec<SmartEvalSlot>)>,
+    #[cfg(test)]
+    pub hits: u64,
+    #[cfg(test)]
+    pub misses: u64,
+}
+
+impl SmartPlaylistEvalCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&mut self, key: &SmartEvalKey) -> Option<&[SmartEvalSlot]> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        if pos + 1 < self.entries.len()
+            && let Some(item) = self.entries.remove(pos)
+        {
+            self.entries.push_back(item);
+        }
+        self.entries.back().map(|(_, slots)| slots.as_slice())
+    }
+
+    fn insert(&mut self, key: SmartEvalKey, slots: Vec<SmartEvalSlot>) {
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        self.entries.retain(|(k, _)| k != &key);
+        if self.entries.len() >= EVAL_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, slots));
+    }
+}
 
 /// Which inline picker tray is currently expanded inside the rule-builder modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +139,7 @@ pub struct SmartPlaylistEditor {
     pub limit_desc: bool,
     pub open_picker: Option<RulePicker>,
     pub error: Option<String>,
+    pub validation_error: Option<String>,
 }
 
 impl SmartPlaylistEditor {
@@ -90,6 +156,7 @@ impl SmartPlaylistEditor {
             limit_desc: true,
             open_picker: None,
             error: None,
+            validation_error: None,
         }
     }
 
@@ -115,7 +182,29 @@ impl SmartPlaylistEditor {
             limit_desc,
             open_picker: None,
             error: None,
+            validation_error: None,
         }
+    }
+
+    /// Validates every draft rule before saving. Returns `Some(message)` on the first invalid rule.
+    pub fn validate_rules(&self) -> Option<String> {
+        for (idx, draft) in self.rules.iter().enumerate() {
+            let rule = draft.to_rule();
+            if let Some(msg) = rule.validate() {
+                return Some(format!("Rule {}: {msg}", idx + 1));
+            }
+        }
+        None
+    }
+
+    fn set_error(&mut self, msg: String) {
+        self.error = Some(msg.clone());
+        self.validation_error = Some(msg);
+    }
+
+    fn clear_error(&mut self) {
+        self.error = None;
+        self.validation_error = None;
     }
 
     /// Converts the current draft into a [`SmartPlaylist`] for live preview or saving.
@@ -150,6 +239,10 @@ fn smart_playlist_uses_favorites(sp: &SmartPlaylist) -> bool {
     sp.rules.iter().any(|r| r.field == RuleField::Favorite)
 }
 
+fn smart_playlist_uses_date_added(sp: &SmartPlaylist) -> bool {
+    sp.rules.iter().any(|r| r.field == RuleField::DateAddedDays)
+}
+
 impl Lyra {
     pub fn smart_playlist(&self, id: &str) -> Option<&SmartPlaylist> {
         self.smart_playlists.iter().find(|sp| sp.id == id)
@@ -170,9 +263,79 @@ impl Lyra {
         }
     }
 
+    fn smart_eval_cache_key(&self, sp: &SmartPlaylist, now_unix: u64) -> SmartEvalKey {
+        let songs = self.lib_songs.ready().map_or(&[][..], Vec::as_slice);
+        let uses_fav = smart_playlist_uses_favorites(sp);
+        let favorites = uses_fav.then(|| {
+            let mut list: Vec<String> = self.favorites.iter().cloned().collect();
+            list.sort_unstable();
+            list
+        });
+        let extra_sig = if uses_fav && !self.favorites.is_empty() {
+            let pl_tracks: usize = self
+                .playlists
+                .values()
+                .filter_map(Load::ready)
+                .map(|p| p.tracks.len())
+                .sum();
+            let alb_tracks: usize = self
+                .albums
+                .values()
+                .filter_map(Load::ready)
+                .map(|a| a.tracks.len())
+                .sum();
+            (
+                self.now.as_ref().map(|t| t.id.clone()),
+                pl_tracks,
+                alb_tracks,
+            )
+        } else {
+            (None, 0, 0)
+        };
+        let now_bucket = if smart_playlist_uses_date_added(sp) {
+            now_unix / 60
+        } else {
+            0
+        };
+        SmartEvalKey {
+            playlist: sp.clone(),
+            lib_ptr: songs.as_ptr() as usize,
+            lib_len: songs.len(),
+            lib_first_id: songs.first().map_or_else(String::new, |t| t.id.clone()),
+            lib_mid_id: songs
+                .get(songs.len() / 2)
+                .map_or_else(String::new, |t| t.id.clone()),
+            lib_last_id: songs.last().map_or_else(String::new, |t| t.id.clone()),
+            lib_gen: self.lib_view_cache.borrow().generation(),
+            library_epoch: self.library_epoch,
+            play_stats_rev: self.play_stats.revision(),
+            favorites,
+            extra_sig,
+            now_bucket,
+        }
+    }
+
     /// Evaluates `sp` against loaded library songs plus any session-favorited tracks in memory,
     /// using live [`crate::play_stats::PlayStats`] counts (including cross-ID catalog/library matches).
+    /// Results are cached by `(playlist definition, library revision, play_stats revision, favorites)`
+    /// so UI rebuilds do not re-scan the entire library every frame.
     pub fn evaluate_smart_playlist(&self, sp: &SmartPlaylist) -> Vec<Track> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = self.smart_eval_cache_key(sp, now_unix);
+        let songs = self.lib_songs.ready().map_or(&[][..], Vec::as_slice);
+        if let Some(slots) = self.smart_playlist_cache.borrow_mut().get(&key) {
+            return slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    SmartEvalSlot::Library(idx) => songs.get(*idx).cloned(),
+                    SmartEvalSlot::Extra(track) => Some((**track).clone()),
+                })
+                .collect();
+        }
+
         let pool = self.smart_playlist_track_pool();
         let mut play_counts = self.play_stats.play_counts_snapshot();
         for tr in &pool {
@@ -204,11 +367,7 @@ impl Lyra {
                 .map(|tr| tr.id.trim().to_string())
                 .collect()
         };
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if extra_favs.is_empty() {
+        let evaluated = if extra_favs.is_empty() {
             let ctx = EvalContext {
                 favorites: &self.favorites,
                 play_counts: &play_counts,
@@ -224,7 +383,29 @@ impl Lyra {
                 now_unix,
             };
             sp.evaluate(&pool, &ctx)
+        };
+
+        let mut lib_index_by_id: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(songs.len());
+        for (i, tr) in songs.iter().enumerate() {
+            if !tr.id.is_empty() {
+                lib_index_by_id.entry(tr.id.as_str()).or_insert(i);
+            }
         }
+        let slots: Vec<SmartEvalSlot> = evaluated
+            .iter()
+            .map(|tr| {
+                if !tr.id.is_empty()
+                    && let Some(&idx) = lib_index_by_id.get(tr.id.as_str())
+                {
+                    SmartEvalSlot::Library(idx)
+                } else {
+                    SmartEvalSlot::Extra(Box::new(tr.clone()))
+                }
+            })
+            .collect();
+        self.smart_playlist_cache.borrow_mut().insert(key, slots);
+        evaluated
     }
 
     fn smart_playlist_track_pool(&self) -> Vec<Track> {
@@ -304,7 +485,7 @@ impl Lyra {
         if let Some(ed) = &mut self.smart_playlist_editor {
             ed.rules.push(SmartRuleDraft::new(RuleField::Title));
             ed.open_picker = None;
-            ed.error = None;
+            ed.clear_error();
         }
     }
 
@@ -314,7 +495,7 @@ impl Lyra {
         {
             ed.rules.remove(idx);
             ed.open_picker = None;
-            ed.error = None;
+            ed.clear_error();
         }
     }
 
@@ -330,7 +511,7 @@ impl Lyra {
                 rule.value = TextEdit::new("");
             }
             ed.open_picker = None;
-            ed.error = None;
+            ed.clear_error();
         }
     }
 
@@ -345,7 +526,7 @@ impl Lyra {
                 }
             }
             ed.open_picker = None;
-            ed.error = None;
+            ed.clear_error();
         }
     }
 
@@ -360,7 +541,7 @@ impl Lyra {
         if let Some(ed) = &mut self.smart_playlist_editor {
             ed.limit_enabled = !ed.limit_enabled;
             ed.open_picker = None;
-            ed.error = None;
+            ed.clear_error();
         }
     }
 
@@ -390,7 +571,11 @@ impl Lyra {
         };
         let name = ed.name.text.trim().to_string();
         if name.is_empty() {
-            ed.error = Some("Enter a smart playlist name.".into());
+            ed.set_error("Enter a smart playlist name.".into());
+            return;
+        }
+        if let Some(rule_err) = ed.validate_rules() {
+            ed.set_error(rule_err);
             return;
         }
         if ed.limit_enabled {
@@ -402,7 +587,7 @@ impl Lyra {
                 .ok()
                 .is_some_and(|n| n > 0);
             if !valid {
-                ed.error = Some("Max songs must be a positive number.".into());
+                ed.set_error("Max songs must be a positive number.".into());
                 return;
             }
         }
@@ -422,13 +607,22 @@ impl Lyra {
         } else {
             self.smart_playlists.push(playlist);
         }
-        self.persist_smart_playlists();
-        self.go(Page::SmartPlaylist(id));
-        self.show_toast(if is_edit {
-            format!("Updated \u{201c}{name}\u{201d}")
-        } else {
-            format!("Created \u{201c}{name}\u{201d}")
-        });
+        self.smart_playlist_cache.get_mut().clear();
+        match self.persist_smart_playlists() {
+            Ok(()) => {
+                self.go(Page::SmartPlaylist(id));
+                self.show_toast(if is_edit {
+                    format!("Updated \u{201c}{name}\u{201d}")
+                } else {
+                    format!("Created \u{201c}{name}\u{201d}")
+                });
+            }
+            Err(err) => {
+                log::warn!("smart playlists: {err}");
+                self.go(Page::SmartPlaylist(id));
+                self.show_error_toast(format!("Couldn't save \u{201c}{name}\u{201d}: {err}"));
+            }
+        }
     }
 
     pub fn delete_smart_playlist(&mut self, id: &str) {
@@ -436,7 +630,9 @@ impl Lyra {
             return;
         };
         let removed = self.smart_playlists.remove(pos);
-        self.persist_smart_playlists();
+        self.last_deleted_smart_playlist = Some((pos, removed.clone()));
+        self.smart_playlist_cache.get_mut().clear();
+        let save_res = self.persist_smart_playlists();
         self.back
             .retain(|p| !matches!(p, Page::SmartPlaylist(have) if have == id));
         self.fwd
@@ -446,7 +642,47 @@ impl Lyra {
             let next = self.page.clone();
             self.ensure_page(&next);
         }
-        self.show_toast(format!("Deleted \u{201c}{}\u{201d}", removed.name));
+        match save_res {
+            Ok(()) => self.show_toast(format!("Deleted \u{201c}{}\u{201d}", removed.name)),
+            Err(err) => {
+                log::warn!("smart playlists: {err}");
+                self.show_error_toast(format!(
+                    "Deleted \u{201c}{}\u{201d}, but couldn't save changes: {err}",
+                    removed.name
+                ));
+            }
+        }
+    }
+
+    /// Restores the most recently deleted Smart Playlist at its original index.
+    #[allow(dead_code)]
+    pub fn undo_delete_smart_playlist(&mut self) -> bool {
+        let Some((pos, sp)) = self.last_deleted_smart_playlist.take() else {
+            return false;
+        };
+        if self
+            .smart_playlists
+            .iter()
+            .any(|existing| existing.id == sp.id)
+        {
+            return false;
+        }
+        let idx = pos.min(self.smart_playlists.len());
+        let id = sp.id.clone();
+        let name = sp.name.clone();
+        self.smart_playlists.insert(idx, sp);
+        self.smart_playlist_cache.get_mut().clear();
+        match self.persist_smart_playlists() {
+            Ok(()) => self.show_toast(format!("Restored \u{201c}{name}\u{201d}")),
+            Err(err) => {
+                log::warn!("smart playlists: {err}");
+                self.show_error_toast(format!(
+                    "Restored \u{201c}{name}\u{201d}, but couldn't save changes: {err}"
+                ));
+            }
+        }
+        self.go(Page::SmartPlaylist(id));
+        true
     }
 
     pub fn play_smart_playlist(&mut self, id: &str, start: Start) {
@@ -456,22 +692,34 @@ impl Lyra {
         self.ensure_favorites_for_smart_playlist(&sp);
         let tracks = self.evaluate_smart_playlist(&sp);
         if tracks.is_empty() {
-            self.show_toast("No library songs match these rules.");
+            self.show_info_toast("No library songs match these rules.");
             return;
         }
         self.play_tracks(tracks, start);
     }
 
     /// Exports the currently evaluated tracks of smart playlist `id` to a real Apple Music
-    /// library playlist, then reloads library playlists and confirms via toast.
+    /// library playlist (chunked in batches of `<= 100` tracks), guarding against concurrent
+    /// double-click exports and validating a non-empty returned playlist ID.
     pub fn export_smart_playlist_to_apple(&mut self, id: &str) {
+        if self.export_busy {
+            return;
+        }
+        if self.offline_mode {
+            self.show_error_toast("Turn off Offline Mode to export playlists to Apple Music.");
+            return;
+        }
         let Some(sp) = self.smart_playlist(id).cloned() else {
             return;
         };
         self.ensure_favorites_for_smart_playlist(&sp);
         let tracks = self.evaluate_smart_playlist(&sp);
         if tracks.is_empty() {
-            self.show_toast("No matching songs to export.");
+            self.show_info_toast("No matching songs to export.");
+            return;
+        }
+        if !self.can_spawn() {
+            self.show_error_toast("Could not export playlist right now.");
             return;
         }
         let name = sp.name.clone();
@@ -482,16 +730,25 @@ impl Lyra {
         };
         let title = name.clone();
         let count = tracks.len();
+        self.export_busy = true;
         self.spawn(
             "export smart playlist",
             move |be| {
-                be.catalog
-                    .create_library_playlist(&name, desc.as_deref(), &tracks)
-                    .map_err(|e| e.to_string())
+                super::duplicates::create_library_playlist_chunked(
+                    be,
+                    &name,
+                    desc.as_deref(),
+                    &tracks,
+                )
             },
             move |s, res| {
+                s.export_busy = false;
                 match res {
                     Ok(created) => {
+                        if created.id.trim().is_empty() {
+                            s.show_error_toast("Could not export playlist: missing playlist id.");
+                            return true;
+                        }
                         s.playlists
                             .insert(created.id.clone(), Load::Ready(created.clone()));
                         s.session_playlists.retain(|p| p.id != created.id);
@@ -501,16 +758,19 @@ impl Lyra {
                             list.insert(0, created);
                             s.playlist_order_cache.get_mut().clear();
                         }
-                        s.lib_playlists = Load::Idle;
+                        s.library_epoch = s.library_epoch.wrapping_add(1);
+                        s.startup.force_refresh = true;
                         s.load_library_playlists();
+                        s.startup.force_refresh = false;
                         let noun = if count == 1 { "song" } else { "songs" };
                         s.show_toast(format!(
                             "Saved \u{201c}{title}\u{201d} ({count} {noun}) to Apple Music"
                         ));
                     }
                     Err(err) => {
+                        s.note_session_text(&err);
                         log::warn!("smart playlist export failed: {err}");
-                        s.show_toast(format!("Could not export playlist: {err}"));
+                        s.show_error_toast(format!("Could not export playlist: {err}"));
                     }
                 }
                 true
@@ -552,11 +812,11 @@ impl Lyra {
         }
     }
 
-    fn persist_smart_playlists(&self) {
-        if let Some(path) = &self.smart_playlist_path
-            && let Err(err) = save_smart_playlists(path, &self.smart_playlists)
-        {
-            log::warn!("smart playlists: {err}");
+    fn persist_smart_playlists(&self) -> Result<(), String> {
+        if let Some(path) = &self.smart_playlist_path {
+            save_smart_playlists(path, &self.smart_playlists)
+        } else {
+            Ok(())
         }
     }
 }
@@ -636,11 +896,130 @@ mod tests {
         assert!(app.smart_playlist_editor.as_ref().unwrap().error.is_some());
 
         app.smart_playlist_editor.as_mut().unwrap().name = TextEdit::new("Valid");
+        app.smart_playlist_editor.as_mut().unwrap().rules[0].value = TextEdit::new("Pop");
         app.smart_editor_toggle_limit();
         app.smart_playlist_editor.as_mut().unwrap().limit_max = TextEdit::new("0");
         app.save_smart_playlist_editor();
         assert!(app.smart_playlist_editor.is_some());
         assert!(app.smart_playlist_editor.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn blank_rule_validation_double_export_guard_delete_undo_and_eval_cache() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.load_library_songs();
+
+        // 1. Blank text rule and invalid numeric rule keep editor open with validation_error.
+        app.open_new_smart_playlist_editor();
+        app.smart_playlist_editor.as_mut().unwrap().name = TextEdit::new("Strict");
+        // Rule 0 is Genre with blank value -> rejected!
+        app.save_smart_playlist_editor();
+        assert!(app.smart_playlist_editor.is_some());
+        assert!(
+            app.smart_playlist_editor
+                .as_ref()
+                .unwrap()
+                .validation_error
+                .is_some()
+        );
+
+        app.smart_editor_set_field(0, RuleField::ReleaseYear);
+        app.smart_playlist_editor.as_mut().unwrap().rules[0].value = TextEdit::new("not-a-year");
+        app.save_smart_playlist_editor();
+        assert!(app.smart_playlist_editor.is_some());
+        assert!(
+            app.smart_playlist_editor
+                .as_ref()
+                .unwrap()
+                .validation_error
+                .is_some()
+        );
+
+        // Fix rule and save cleanly.
+        app.smart_playlist_editor.as_mut().unwrap().rules[0].value = TextEdit::new("2020");
+        app.save_smart_playlist_editor();
+        assert!(app.smart_playlist_editor.is_none());
+        let Page::SmartPlaylist(id) = app.page.clone() else {
+            panic!("expected SmartPlaylist page");
+        };
+
+        // 2. Delete and Undo restores at original position.
+        let pos_before = app
+            .smart_playlists
+            .iter()
+            .position(|sp| sp.id == id)
+            .unwrap();
+        app.delete_smart_playlist(&id);
+        assert!(app.smart_playlist(&id).is_none());
+        assert!(app.last_deleted_smart_playlist.is_some());
+        assert!(app.undo_delete_smart_playlist());
+        assert_eq!(
+            app.smart_playlists.iter().position(|sp| sp.id == id),
+            Some(pos_before)
+        );
+        assert!(app.last_deleted_smart_playlist.is_none());
+
+        // 3. Double-export guard blocks overlapping exports while export_busy is true.
+        app.sync = false;
+        app.defer_spawns = true;
+        app.export_smart_playlist_to_apple("smart-atmos");
+        assert!(app.export_busy);
+        assert_eq!(app.deferred_spawns.len(), 1);
+        app.export_smart_playlist_to_apple("smart-atmos");
+        assert_eq!(
+            app.deferred_spawns.len(),
+            1,
+            "second export click while busy must be ignored"
+        );
+        let cb = app.deferred_spawns.remove(0);
+        cb(&mut app);
+        assert!(!app.export_busy);
+
+        // 4. Persistence failure does NOT show "Created" toast.
+        app.sync = true;
+        app.defer_spawns = false;
+        let dir = tempfile::tempdir().unwrap();
+        // Point smart_playlist_path to a directory path so rename/save fails.
+        app.smart_playlist_path = Some(dir.path().to_path_buf());
+        app.open_new_smart_playlist_editor();
+        {
+            let ed = app.smart_playlist_editor.as_mut().unwrap();
+            ed.name = TextEdit::new("Unwritable");
+            ed.rules[0].value = TextEdit::new("Pop");
+        }
+        app.save_smart_playlist_editor();
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.kind),
+            Some(crate::app::ToastKind::Error)
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| !t.text.starts_with("Created")),
+            "failed persist must not show Created toast"
+        );
+
+        // 5. Evaluation cache hits on repeated frames and invalidates on play_stats change.
+        app.smart_playlist_cache.get_mut().clear();
+        let sp = app.smart_playlist("smart-atmos").unwrap().clone();
+        let first = app.evaluate_smart_playlist(&sp);
+        let misses_1 = app.smart_playlist_cache.borrow().misses;
+        let hits_1 = app.smart_playlist_cache.borrow().hits;
+        let second = app.evaluate_smart_playlist(&sp);
+        assert_eq!(first, second);
+        assert_eq!(app.smart_playlist_cache.borrow().misses, misses_1);
+        assert_eq!(app.smart_playlist_cache.borrow().hits, hits_1 + 1);
+
+        let song0 = app.lib_songs.ready().unwrap()[0].clone();
+        app.play_stats.record_play(&song0, 1_750_000_000);
+        let _ = app.evaluate_smart_playlist(&sp);
+        assert_eq!(
+            app.smart_playlist_cache.borrow().misses,
+            misses_1 + 1,
+            "play_stats mutation must invalidate Smart Playlist eval cache"
+        );
     }
 
     #[test]

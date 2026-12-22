@@ -339,20 +339,36 @@ impl PlayStats {
             tighten_existing_private(dir, &path);
         }
         let mut dirty = false;
-        let mut store = match std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<PlayStatsStore>(&bytes).ok())
-        {
-            Some(loaded) => loaded,
-            None => {
+        let mut corrupt = false;
+        let mut store = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<PlayStatsStore>(&bytes) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    let bak = crate::duplicates::backup_corrupt_file(&path, true);
+                    log::warn!(
+                        "play_stats: could not parse {}: {err} (backup: {:?})",
+                        path.display(),
+                        bak
+                    );
+                    corrupt = true;
+                    PlayStatsStore::default()
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 dirty = true;
+                PlayStatsStore::default()
+            }
+            Err(err) => {
+                log::warn!("play_stats: could not read {}: {err}", path.display());
                 PlayStatsStore::default()
             }
         };
         store.version = STORE_VERSION;
         if store.baseline_unix == 0 {
             store.baseline_unix = now_unix.saturating_sub(FIRST_RUN_BASELINE_WINDOW_SECS);
-            dirty = true;
+            if !corrupt {
+                dirty = true;
+            }
         }
         Self {
             path: Some(path),
@@ -745,6 +761,23 @@ mod tests {
         assert!(!reloaded.is_unplayed(&played));
         assert!(reloaded.is_unplayed(&added));
         assert_eq!(reloaded.play_counts_snapshot().get("697195462"), Some(&2));
+    }
+
+    #[test]
+    fn corrupt_play_stats_json_backs_up_to_bak_and_does_not_immediately_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("play-stats.json");
+        let corrupt = b"{corrupt play stats";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let mut stats = PlayStats::load_from_at(path.clone(), 1_767_225_600);
+        let bak = root.path().join("play-stats.json.bak");
+        assert!(bak.exists(), "corrupt play-stats.json must back up to .bak");
+        assert_eq!(std::fs::read(&bak).unwrap(), corrupt);
+        assert!(
+            stats.take_background_save().is_none(),
+            "corrupt load must not immediately schedule an empty overwrite"
+        );
     }
 
     #[test]

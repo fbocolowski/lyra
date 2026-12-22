@@ -7,6 +7,52 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- True gapless playback, adjustable crossfade, and AutoMix (Beta) beat-aligned transitions between songs.
+- Sound Check (EBU R128 loudness normalization) so tracks play at a consistent volume.
+- Sing-Along (Beta) real-time vocal reduction right beside synced lyrics in the Lyrics drawer and full-screen Now Playing, with automatic bypass on mono and surround audio.
+- Offline Mode (Beta) and offline playback for downloads. Uploaded iCloud Music Library songs, downloaded artwork, and browsing the Downloaded view work with zero internet connection indefinitely, and downloaded Apple Music catalog tracks keep playing offline for about 4 hours while Apple's cached FairPlay key stays valid. See `OFFLINE_PLAYBACK.md`.
+- Built-in color themes (Midnight, Nord, Catppuccin Mocha, Catppuccin Latte, Rosé Pine, Gruvbox Dark and Solarized Dark), user JSON theme palettes in `~/.config/lyra/themes/`, and custom `#RRGGBB` accent hex colors with automatic contrast clamping.
+- Eight built-in lyrics font presets (Sans, Serif, Poetic, Editorial, Display, Script, Rounded and Mono), plus custom system font selection and local `.ttf`, `.otf` and `.ttc` font loading from `~/.config/lyra/fonts/`.
+- Centered floating Apple Music playback bar style modeled on macOS Tahoe Liquid Glass, selectable alongside Lyra's full-width playback bar in Settings under Appearance.
+- Rule-based Smart Playlists (Beta) with built-in presets, a rule editor, play-count statistics, and Apple Music export.
+- Duplicate Finder (Beta) to spot and clean up repeated songs in playlists and your library.
+- Inside-playlist sorting and filtering, plus a Grid and List view toggle on the Playlists page.
+- Popular-song star markers on album tracks and unplayed dots on newly added library songs.
+- Expandable Top Songs section on artist pages. Thanks to @Riueus (#40).
+- Play Next and Play Last actions while a track station is playing. Thanks to @sebacruz1 (#39).
+- Last.fm scrobbling (Beta) in Settings with system keyring storage and an offline retry queue.
+- `lyra-cli` command-line tool shipped in releases and install scripts, with D-Bus remote control (`org.lyra.Control` and MPRIS2), standalone terminal playback (Beta), and an Interactive TUI (Beta) via `lyra-cli tui`.
+- Arch Linux and CachyOS AUR packaging (`lyra-bin` and `lyra-git`) under `packaging/aur/`. Thanks to @Riueus (#38).
+- Experimental native Linux ARM64 (`aarch64`) build-from-source support, including AAPCS64 `sret` trampolines and 16 KiB-page `libhybris` support for Apple Silicon Linux. Thanks to @fbocolowski (#33).
+- Keyboard shortcuts for full-screen Now Playing (`F`), lyrics toggle (`L`), and reliable `Space` play/pause outside text inputs. Thanks to @fbocolowski (#34).
+- Mouse Back and Forward side-button navigation across page history. Thanks to @bambocious (#37).
+- Optional Lyra window frame (Beta) that places window buttons inside the top bar on KDE Plasma and other desktops. Thanks to @dmitthedazed (#16).
+
+### Changed
+- Improved AutoPlay recommendations with recently played deduplication, artist diversity spacing, skip-triggered re-seeding, and multi-tier fallbacks, plus blended local library and recent suggestions in Search.
+- Refined the playback bar, sidebar hierarchy, page heroes, track tables, MiniPlayer strip and square layouts, Equalizer, and Settings cards, and made the ALAC stream quality badge clickable.
+- Fixed-palette color themes hide the System, Light and Dark appearance mode toggle in Settings while active so controls match the selected palette.
+- Refreshed all documentation screenshots from the live desktop app and rewrote `README.md` for everyday Linux listeners.
+
+### Fixed
+- Bounded artwork fetch concurrency with a pooled HTTP client and priority queue to stop startup crashes on large libraries. Thanks to @asamson23 (#31).
+- Wired `ALL_PROXY` SOCKS and HTTP proxy environment variables through setup and artwork clients so first-run setup no longer hangs behind a proxy. Thanks to @KoperPlie (#32).
+- Kept floating chrome above album artwork transitions when navigating back out of an album view. Thanks to @willco007 (#35).
+- Fixed sorting library Songs by Date Added. Thanks to @Kackspn (#36).
+- Fixed Lyrics drawer Sing-Along toolbar overlap, Offline Mode error copy, stale FairPlay key eviction when returning online, transition sequence races, radio and duplicate finder edge cases, library audio traits, favorites seeding, MPRIS volume saving, and MiniPlayer strip tiling.
+
+### Security
+- Completed a full workspace security audit and hardening pass across all 10 crates, C/assembly FFI shims, and shell scripts (documented in `SECURITY_AUDIT.md`):
+  - Replaced the self-updater's external `tar` subprocess with a pure-Rust validated extractor that blocks path traversal, symlinks, special files and decompression bombs, and restricted update downloads to an explicit GitHub HTTPS host allowlist.
+  - Hardened Discord IPC socket connections with symlink checks, owner UID validation and `SO_PEERCRED` peer verification. Lyra checks `XDG_RUNTIME_DIR` before `/tmp`.
+  - Hardened `install.sh`, `scripts/fetch-fairplay-libs.sh` and `scripts/package-lyra.sh` with strict version and lockfile validation, private `0700` `mktemp` staging directories, exact SHA-256 matching and `--` argument terminators.
+  - Hardened fallback DNS lookups with `/dev/urandom` transaction IDs, sender IP/port verification and strict packet bounds checks, plus Bionic FORTIFY `__memchr_chk` bounds checks, C/FFI null guards and password memory zeroing.
+  - Enforced `0700` directory and `0600` file permissions across config, credentials, token cache, listening history spool, scrobble queue and FairPlay session storage.
+  - Enforced HTTPS-only non-redirecting Last.fm requests, validated external URLs against an HTTPS allowlist, and sanitized terminal control characters in `lyra-cli`.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

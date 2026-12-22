@@ -33,6 +33,11 @@ pub struct Recommendations {
     offset: usize,
     pub loading: bool,
     exhausted: bool,
+    /// Consecutive transient AutoPlay fetch failures (drives retry backoff instead of
+    /// permanently setting `exhausted = true`).
+    transient_failures: u8,
+    /// Earliest `Lyra::clock` time to retry after a transient failure.
+    retry_after: f64,
     pub cleared: bool,
     advance_pending: bool,
     /// Track IDs entered into playback from AutoPlay suggestions in the current queue.
@@ -151,6 +156,8 @@ impl Lyra {
             self.recommendations.offset = 0;
             self.recommendations.loading = false;
             self.recommendations.exhausted = false;
+            self.recommendations.transient_failures = 0;
+            self.recommendations.retry_after = 0.0;
             self.recommendations.next_tier = 1;
             self.recommendations.reseed_override =
                 (!positive_ids.is_empty()).then_some((positive_ids, positive_tracks));
@@ -171,11 +178,13 @@ impl Lyra {
     pub(super) fn refill_recommendations(&mut self) {
         let missing = TARGET.saturating_sub(self.queue.suggestion_count());
         if !self.autoplay
+            || self.offline_mode
             || self.queue.station().is_some()
             || self.repeat() != Repeat::Off
             || self.recommendations.cleared
             || self.recommendations.loading
             || self.recommendations.exhausted
+            || self.clock < self.recommendations.retry_after
             || missing == 0
             || self.queue.remaining() > MAX_UPCOMING
             || (!self.be.mock && !self.settings.creds.signed_in())
@@ -528,10 +537,24 @@ impl Lyra {
         self.recommendations.loading = false;
         let advance = std::mem::take(&mut self.recommendations.advance_pending);
         let batch = match result {
-            Ok(batch) => batch,
+            Ok(batch) => {
+                self.recommendations.transient_failures = 0;
+                self.recommendations.retry_after = 0.0;
+                batch
+            }
             Err(err) => {
                 log::warn!("Autoplay unavailable: {err}");
-                self.recommendations.exhausted = true;
+                self.note_session_error(&err);
+                self.recommendations.transient_failures =
+                    self.recommendations.transient_failures.saturating_add(1);
+                let exp = u32::from(
+                    self.recommendations
+                        .transient_failures
+                        .saturating_sub(1)
+                        .min(4),
+                );
+                let backoff_secs = (5.0 * f64::from(1u32 << exp)).min(120.0);
+                self.recommendations.retry_after = self.clock + backoff_secs;
                 return true;
             }
         };
@@ -1439,5 +1462,35 @@ mod tests {
                 "consecutive same-artist suggestions: {upcoming:?}"
             );
         }
+    }
+
+    #[test]
+    fn transient_autoplay_error_backs_off_and_recovers_without_permanently_exhausting() {
+        let mut app = player();
+        app.play_tracks(vec![seed()], Start::Track(0));
+        app.reset_recommendations();
+        app.clock = 10.0;
+        app.recommendations.loading = true;
+        let generation = app.recommendations.generation;
+
+        // Single transient error must NOT set exhausted = true, and sets retry backoff.
+        assert!(app.apply_recommendations(generation, Err(Error::Network("timeout".into()))));
+        assert!(!app.recommendations.loading);
+        assert!(
+            !app.recommendations.exhausted,
+            "single transient error must not permanently exhaust AutoPlay"
+        );
+        assert!(app.recommendations.retry_after >= 15.0);
+
+        // Before backoff elapses, refill_recommendations waits.
+        app.clock = 12.0;
+        app.refill_recommendations();
+        assert_eq!(app.queue.suggestion_count(), 0);
+
+        // Once backoff elapses, refill_recommendations retries and recovers!
+        app.clock = 16.0;
+        app.refill_recommendations();
+        assert!(app.queue.suggestion_count() > 0);
+        assert_eq!(app.recommendations.transient_failures, 0);
     }
 }

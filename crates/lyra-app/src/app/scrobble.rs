@@ -1,5 +1,8 @@
 //! Last.fm scrobbling state, browser auth flow, now-playing updates, and offline queue flushing.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use lyra_core::{PlayerState, Track};
 use lyra_scrobble::{ScrobbleConfig, ScrobbleError, Scrobbler};
 use rune::{SecretInput, TextEdit, Tx};
@@ -33,8 +36,12 @@ pub struct LastFmState {
     pub queued_count: usize,
     pub session_invalid: bool,
     pub enabled: bool,
-    /// Bumped on auth transitions so stale worker callbacks are ignored.
+    /// Bumped on auth transitions so stale worker callbacks and disk writes are ignored.
     auth_seq: u64,
+    /// Shared atomic mirror of `auth_seq` checked right before persisting credentials off-thread.
+    auth_epoch: Arc<AtomicU64>,
+    /// Count of currently running flush workers so sign-out cannot prematurely clear `flushing`.
+    active_flushes: usize,
     /// Queues one follow-up flush if new scrobbles arrive while a flush is already running.
     flush_again: bool,
     /// Handle created during `begin_auth` before `finish_auth` succeeds.
@@ -57,10 +64,18 @@ impl LastFmState {
             session_invalid: false,
             enabled,
             auth_seq: 0,
+            auth_epoch: Arc::new(AtomicU64::new(0)),
+            active_flushes: 0,
             flush_again: false,
             pending_scrobbler: None,
             reauth_return: None,
         }
+    }
+
+    fn bump_auth_seq(&mut self) -> u64 {
+        self.auth_seq = self.auth_seq.wrapping_add(1);
+        self.auth_epoch.store(self.auth_seq, Ordering::Release);
+        self.auth_seq
     }
 
     /// True when Last.fm scrobbling is signed in and enabled by the user.
@@ -124,6 +139,10 @@ impl Lyra {
         if self.lastfm.busy {
             return;
         }
+        if self.offline_mode {
+            self.lastfm.error = Some("Turn off Offline Mode to connect to Last.fm.".into());
+            return;
+        }
         let api_key = self.lastfm.api_key_input.text.trim().to_string();
         let api_secret = self
             .lastfm
@@ -146,6 +165,10 @@ impl Lyra {
         if self.lastfm.busy {
             return;
         }
+        if self.offline_mode {
+            self.lastfm.error = Some("Turn off Offline Mode to connect to Last.fm.".into());
+            return;
+        }
         let Some(scrobbler) = self.lastfm.scrobbler.clone() else {
             self.lastfm.status = LastFmStatus::Disconnected;
             self.lastfm.session_invalid = false;
@@ -159,8 +182,7 @@ impl Lyra {
     }
 
     fn start_lastfm_auth(&mut self, scrobbler: Scrobbler, reauth_return: Option<Option<String>>) {
-        self.lastfm.auth_seq = self.lastfm.auth_seq.wrapping_add(1);
-        let seq = self.lastfm.auth_seq;
+        let seq = self.lastfm.bump_auth_seq();
         self.lastfm.error = None;
         self.lastfm.pending_scrobbler = Some(scrobbler.clone());
         self.lastfm.reauth_return = reauth_return;
@@ -221,6 +243,10 @@ impl Lyra {
         if self.lastfm.busy {
             return;
         }
+        if self.offline_mode {
+            self.lastfm.error = Some("Turn off Offline Mode to connect to Last.fm.".into());
+            return;
+        }
         let LastFmStatus::AwaitingAuth { token, .. } = &self.lastfm.status else {
             return;
         };
@@ -234,8 +260,8 @@ impl Lyra {
             self.lastfm.status = LastFmStatus::Disconnected;
             return;
         };
-        self.lastfm.auth_seq = self.lastfm.auth_seq.wrapping_add(1);
-        let seq = self.lastfm.auth_seq;
+        let seq = self.lastfm.bump_auth_seq();
+        let epoch_guard = Arc::clone(&self.lastfm.auth_epoch);
         self.lastfm.error = None;
         let persist = !self.be.mock;
         let Some(handle) = self.handle.clone() else {
@@ -251,7 +277,9 @@ impl Lyra {
                     session_key: session.key,
                     username: session.username.clone(),
                 };
-                let save_err = if persist {
+                // Check epoch BEFORE persisting credentials so cancel / sign-out cannot
+                // be undone by an in-flight completion!
+                let save_err = if persist && epoch_guard.load(Ordering::Acquire) == seq {
                     scrobble_store::save(&creds).err()
                 } else {
                     None
@@ -289,7 +317,7 @@ impl Lyra {
                 self.lastfm.refresh_from_scrobbler();
                 if let Some(err) = save_err {
                     log::warn!("lastfm credential save failed: {err}");
-                    self.show_toast("Connected to Last.fm, but couldn't save credentials.");
+                    self.show_error_toast("Connected to Last.fm, but couldn't save credentials.");
                 } else {
                     self.show_toast("Connected to Last.fm");
                 }
@@ -313,7 +341,7 @@ impl Lyra {
 
     /// Aborts a pending browser authorization flow and returns to the previous state.
     pub fn lastfm_cancel_auth(&mut self) {
-        self.lastfm.auth_seq = self.lastfm.auth_seq.wrapping_add(1);
+        self.lastfm.bump_auth_seq();
         self.lastfm.busy = false;
         self.lastfm.error = None;
         self.lastfm.pending_scrobbler = None;
@@ -332,7 +360,7 @@ impl Lyra {
 
     /// Disconnects Last.fm, clearing the active session and removing saved credentials.
     pub fn lastfm_sign_out(&mut self) {
-        self.lastfm.auth_seq = self.lastfm.auth_seq.wrapping_add(1);
+        self.lastfm.bump_auth_seq();
         if let Some(scrobbler) = self.lastfm.scrobbler.take() {
             scrobbler.sign_out();
         }
@@ -340,7 +368,9 @@ impl Lyra {
         self.lastfm.reauth_return = None;
         self.lastfm.status = LastFmStatus::Disconnected;
         self.lastfm.busy = false;
-        self.lastfm.flushing = false;
+        // Never prematurely clear `flushing` while an active flush worker is still running;
+        // the worker completion callback clears it once the queue file is no longer in use.
+        self.lastfm.flushing = self.lastfm.active_flushes > 0;
         self.lastfm.flush_again = false;
         self.lastfm.error = None;
         self.lastfm.queued_count = 0;
@@ -377,14 +407,14 @@ impl Lyra {
     /// Submits queued scrobbles on a background worker, coalescing overlapping requests so
     /// duplicate concurrent flush workers are never spawned.
     pub(super) fn lastfm_flush(&mut self, immediate: bool) {
-        if !self.lastfm.is_active() || self.lastfm.session_invalid {
+        if self.offline_mode || !self.lastfm.is_active() || self.lastfm.session_invalid {
             return;
         }
         if self.sync {
             self.lastfm.refresh_from_scrobbler();
             return;
         }
-        if self.lastfm.flushing {
+        if self.lastfm.flushing || self.lastfm.active_flushes > 0 {
             self.lastfm.flush_again = true;
             return;
         }
@@ -395,6 +425,7 @@ impl Lyra {
             return;
         };
         let seq = self.lastfm.auth_seq;
+        self.lastfm.active_flushes += 1;
         self.lastfm.flushing = true;
         self.lastfm.flush_again = false;
         if let Err(err) = rune::task::spawn("lastfm flush", move || {
@@ -404,31 +435,43 @@ impl Lyra {
                 scrobbler.flush();
             }
             handle.update_if(move |s, _| {
-                s.lastfm.flushing = false;
+                s.lastfm.active_flushes = s.lastfm.active_flushes.saturating_sub(1);
+                s.lastfm.flushing = s.lastfm.active_flushes > 0;
                 if s.lastfm.auth_seq != seq {
+                    if !s.lastfm.flushing
+                        && s.lastfm.flush_again
+                        && !s.offline_mode
+                        && s.lastfm.is_active()
+                        && !s.lastfm.session_invalid
+                    {
+                        s.lastfm_flush(false);
+                    }
                     return false;
                 }
                 s.lastfm.refresh_from_scrobbler();
-                if s.lastfm.flush_again
+                if !s.lastfm.flushing
+                    && s.lastfm.flush_again
+                    && !s.offline_mode
                     && s.lastfm.queued_count > 0
                     && !s.lastfm.session_invalid
                     && s.lastfm.is_active()
                 {
                     s.lastfm_flush(false);
-                } else {
+                } else if !s.lastfm.flushing {
                     s.lastfm.flush_again = false;
                 }
                 true
             });
         }) {
             log::warn!("couldn't start Last.fm flush task: {err}");
-            self.lastfm.flushing = false;
+            self.lastfm.active_flushes = self.lastfm.active_flushes.saturating_sub(1);
+            self.lastfm.flushing = self.lastfm.active_flushes > 0;
         }
     }
 
     /// Sends an ephemeral Now Playing update when Last.fm scrobbling is signed in and enabled.
     pub(super) fn lastfm_now_playing(&self, track: &Track) {
-        if self.sync || !self.lastfm.is_active() {
+        if self.sync || self.offline_mode || !self.lastfm.is_active() {
             return;
         }
         if let Some(scrobbler) = &self.lastfm.scrobbler {
@@ -754,5 +797,32 @@ mod tests {
         assert!(app.lastfm.scrobbler.is_none());
         assert_eq!(app.lastfm.queued_count, 0);
         assert!(!app.lastfm.session_invalid);
+    }
+
+    #[test]
+    fn sign_out_preserves_flushing_while_worker_active_and_cancel_bumps_auth_epoch() {
+        let mut app = test_app();
+        app.lastfm.active_flushes = 1;
+        app.lastfm.flushing = true;
+        let epoch_before = app.lastfm.auth_epoch.load(Ordering::Acquire);
+
+        app.lastfm_sign_out();
+        assert!(
+            app.lastfm.flushing,
+            "sign-out must not prematurely clear flushing while a worker is still active"
+        );
+        assert_ne!(
+            app.lastfm.auth_epoch.load(Ordering::Acquire),
+            epoch_before,
+            "sign-out must bump shared auth_epoch before stale worker writes"
+        );
+
+        let epoch_before_cancel = app.lastfm.auth_epoch.load(Ordering::Acquire);
+        app.lastfm_cancel_auth();
+        assert_ne!(
+            app.lastfm.auth_epoch.load(Ordering::Acquire),
+            epoch_before_cancel,
+            "cancel_auth must bump shared auth_epoch so stale completion never persists creds"
+        );
     }
 }

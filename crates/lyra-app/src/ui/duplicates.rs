@@ -135,40 +135,58 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
             "Save Clean Playlist"
         };
         let can_save = !state.busy && kept_count > 0;
-        let mut save_btn = secondary_btn("dup-create-playlist", None, save_label, t)
-            .h(30.0)
-            .px(12.0);
-        if can_save {
-            save_btn = save_btn.on_press(|s: &mut Lyra| s.duplicates_create_clean_playlist());
+        let save_btn = if is_playlist {
+            if can_save {
+                accent_btn("dup-create-playlist", None, save_label, t)
+                    .h(30.0)
+                    .px(14.0)
+                    .on_press(|s: &mut Lyra| s.save_deduplicated_playlist())
+            } else {
+                secondary_btn("dup-create-playlist", None, save_label, t)
+                    .h(30.0)
+                    .px(14.0)
+                    .disabled(true)
+                    .opacity(0.55)
+            }
         } else {
-            save_btn = save_btn.disabled(true).opacity(0.55);
-        }
+            let mut btn = secondary_btn("dup-create-playlist", None, save_label, t)
+                .h(30.0)
+                .px(12.0);
+            if can_save {
+                btn = btn.on_press(|s: &mut Lyra| s.save_deduplicated_playlist());
+            } else {
+                btn = btn.disabled(true).opacity(0.55);
+            }
+            btn
+        };
 
-        let remove_label = if redundant == 1 {
-            "Remove 1 Duplicate".to_string()
-        } else {
-            format!("Remove {redundant} Duplicates")
-        };
-        let can_remove = !state.busy && redundant > 0;
-        let remove_btn = if can_remove {
-            accent_btn("dup-remove-selected", None, &remove_label, t)
-                .h(30.0)
-                .px(14.0)
-                .on_press(|s: &mut Lyra| s.duplicates_remove_selected())
-        } else {
-            secondary_btn("dup-remove-selected", None, &remove_label, t)
-                .h(30.0)
-                .px(14.0)
-                .disabled(true)
-                .opacity(0.55)
-        };
+        let remove_btn = is_library.then(|| {
+            let remove_label = if redundant == 1 {
+                "Hide 1 Duplicate".to_string()
+            } else {
+                format!("Hide {redundant} Duplicates")
+            };
+            let can_remove = !state.busy && redundant > 0;
+            if can_remove {
+                accent_btn("dup-remove-selected", None, &remove_label, t)
+                    .h(30.0)
+                    .px(14.0)
+                    .on_press(|s: &mut Lyra| s.hide_selected_duplicates())
+            } else {
+                secondary_btn("dup-remove-selected", None, &remove_label, t)
+                    .h(30.0)
+                    .px(14.0)
+                    .disabled(true)
+                    .opacity(0.55)
+            }
+        });
 
         row()
             .gap(8.0)
             .center_y()
             .flex_wrap()
             .child(save_btn)
-            .child(remove_btn)
+            .child_opt(remove_btn)
     };
 
     let footer = row()
@@ -594,7 +612,8 @@ mod tests {
         let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
         rt.frame(0.0);
 
-        // Both exact and fuzzy groups render in ExactAndFuzzy mode.
+        // Both exact and fuzzy groups render in ExactAndFuzzy mode; only exact group is
+        // auto-selected for removal by default (fuzzy group stays unchecked until reviewed).
         assert!(rt.find("dup-sheet").is_some());
         assert!(rt.find("dup-group-0").is_some());
         assert!(rt.find("dup-group-1").is_some());
@@ -606,10 +625,10 @@ mod tests {
                 .unwrap()
                 .report
                 .redundant_count(),
-            2
+            1
         );
 
-        // Toggle Keep/Remove on group 0 entry 1 (flipping Remove -> Keep reduces redundant to 1).
+        // Toggle Keep/Remove on group 0 entry 1 (flipping Remove -> Keep reduces redundant to 0).
         rt.click("dup-toggle-0-1");
         rt.frame(0.05);
         assert_eq!(
@@ -619,10 +638,10 @@ mod tests {
                 .unwrap()
                 .report
                 .redundant_count(),
-            1
+            0
         );
 
-        // Reset to Recommended restores redundant count to 2.
+        // Reset to Recommended marks the lower-ranked copy in both groups for removal.
         rt.click("dup-reset-recommended");
         rt.frame(0.05);
         assert_eq!(
@@ -651,18 +670,9 @@ mod tests {
         assert!(rt.find("dup-group-0").is_some());
         assert!(rt.find("dup-group-1").is_some());
 
-        // Remove selected duplicates cleanly via footer primary button.
-        rt.click("dup-remove-selected");
-        rt.frame(0.05);
-        let remaining: Vec<&str> = rt.state.playlists["pl-dups"]
-            .ready()
-            .unwrap()
-            .tracks
-            .iter()
-            .map(|t| t.id.as_str())
-            .collect();
-        assert_eq!(remaining, vec!["100", "200", "300"]);
-        assert!(rt.find("dup-empty").is_some());
+        // Playlists offer persistent Save Deduplicated Playlist instead of misleading in-memory removal.
+        assert!(rt.find("dup-remove-selected").is_none());
+        assert!(rt.find("dup-create-playlist").is_some());
 
         // Close modal via close button.
         rt.click("dup-close");
@@ -721,7 +731,9 @@ mod tests {
         assert!(rt.find("dup-sheet").is_some());
         assert!(rt.find("dup-group-0").is_some());
 
-        // Hide the duplicate and verify the Restore Hidden button appears and works.
+        // Review and mark the fuzzy duplicate, then hide it and verify Restore Hidden works.
+        rt.click("dup-toggle-0-1");
+        rt.frame(0.05);
         rt.click("dup-remove-selected");
         rt.frame(0.05);
         assert_eq!(rt.state.lib_songs.ready().unwrap().len(), 1);
@@ -759,6 +771,9 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("dup-create-playlist").is_some());
 
+        // Mark the lower-quality fuzzy copy ("10") for removal, then save deduplicated copy.
+        rt.click("dup-toggle-0-1");
+        rt.frame(0.05);
         rt.click("dup-create-playlist");
         rt.frame(0.05);
         assert!(rt.state.duplicates.is_none());

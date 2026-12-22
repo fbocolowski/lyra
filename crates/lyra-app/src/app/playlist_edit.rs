@@ -48,6 +48,11 @@ impl Lyra {
         let Some(editor) = self.new_playlist.take() else {
             return;
         };
+        if self.offline_mode {
+            self.new_playlist = Some(editor);
+            self.show_error_toast("Turn off Offline Mode to create playlists.");
+            return;
+        }
         let name = editor.name.text.trim().to_string();
         if name.is_empty() {
             self.new_playlist = Some(editor);
@@ -112,6 +117,10 @@ impl Lyra {
     pub fn add_tracks_to_playlist(&mut self, id: &str, tracks: Vec<Track>) {
         let id = id.trim();
         if id.is_empty() {
+            return;
+        }
+        if self.offline_mode {
+            self.show_error_toast("Turn off Offline Mode to edit playlists.");
             return;
         }
         let tracks: Vec<Track> = tracks

@@ -18,6 +18,7 @@ use crate::ui::menu::MenuTarget;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackOfflineStatus {
     /// Unencrypted uploaded/library file on disk (always plays with zero network and no DRM).
+    #[cfg_attr(not(feature = "real"), allow(dead_code))]
     Ready,
     /// FairPlay catalog track with a recently cached key lease in `mpl_db/kvs.sqlitedb`.
     #[cfg_attr(not(feature = "real"), allow(dead_code))]
@@ -90,6 +91,18 @@ impl State {
     pub fn busy(&self) -> bool {
         self.active.is_some() || self.removing
     }
+
+    pub(super) fn clear_busy(&mut self, msg: &str) {
+        self.active = None;
+        self.removing = false;
+        self.cache_busy = false;
+        if matches!(self.collections, Load::Loading) {
+            self.collections = Load::Failed(msg.to_string());
+        }
+        if matches!(self.cache_size, Load::Loading) {
+            self.cache_size = Load::Failed(msg.to_string());
+        }
+    }
 }
 
 pub struct Job {
@@ -128,11 +141,30 @@ impl Lyra {
         if let Some(native) = &self.be.native {
             native.set_offline_mode(offline);
         }
+        self.configure_history();
         if !offline {
             self.art.clear_missing();
-            self.show_toast("Offline Mode off — network access resumed");
+            self.show_info_toast("Offline Mode off — network access resumed");
+            if !self.be.mock
+                && !self.settings.creds.signed_in()
+                && self.settings.creds.developer_token.is_empty()
+            {
+                self.restore_account();
+            } else {
+                self.refresh_startup_catalog();
+                self.maybe_auto_link();
+            }
+            if self.lastfm.is_active() && self.lastfm.queued_count > 0 {
+                self.lastfm_flush(false);
+            }
+            if let Some(id) = self.now.as_ref().map(|t| t.id.clone()) {
+                self.load_lyrics(&id);
+                self.refill_recommendations();
+            }
         } else {
-            self.show_toast("Offline Mode on — playing from downloads only");
+            self.suggest.cancel();
+            self.searcher.cancel();
+            self.show_info_toast("Offline Mode on — playing from downloads only");
         }
         self.save_soon();
         if !self.be.mock {
@@ -226,14 +258,11 @@ impl Lyra {
     }
 
     pub fn track_offline_status(&self, track: &Track) -> TrackOfflineStatus {
-        if let Some(&status) = self.downloads.statuses.get(&track.id) {
-            return status;
-        }
-        if lyra_core::is_library_song_id(&track.id) {
-            TrackOfflineStatus::Ready
-        } else {
-            TrackOfflineStatus::NeedsOnlineKey
-        }
+        self.downloads
+            .statuses
+            .get(&track.id)
+            .copied()
+            .unwrap_or(TrackOfflineStatus::NeedsOnlineKey)
     }
 
     pub fn collection_offline_status(&self, collection: &Collection) -> CollectionOfflineStatus {
@@ -263,7 +292,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.show_toast("Turn off Offline Mode to download new music.");
+            self.show_info_toast("Turn off Offline Mode to download new music.");
             return;
         }
         let (title, artwork, mut tracks) = match target {
@@ -296,7 +325,7 @@ impl Lyra {
         };
         tracks.retain(downloadable_song);
         if tracks.is_empty() {
-            self.show_toast("There are no downloadable songs here.");
+            self.show_info_toast("There are no downloadable songs here.");
             return;
         }
         self.downloads.revision = self.downloads.revision.wrapping_add(1);
@@ -321,7 +350,7 @@ impl Lyra {
             pending: pending.clone(),
         });
         let quality = self.playback_pref();
-        self.show_toast("Downloading music. View progress in Downloaded.");
+        self.show_info_toast("Downloading music. View progress in Downloaded.");
         self.spawn(
             "download music",
             move |be| {
@@ -350,7 +379,7 @@ impl Lyra {
                     Err(e) => {
                         let message = format!("Download incomplete. {e}");
                         s.downloads.problem = Some(message.clone());
-                        s.show_toast(message);
+                        s.show_error_toast(message);
                     }
                 }
                 true
@@ -382,7 +411,7 @@ impl Lyra {
                         s.receive_downloads(Ok(collections), statuses);
                         s.show_toast("Download removed");
                     }
-                    Err(e) => s.show_toast(e.to_string()),
+                    Err(e) => s.show_error_toast(e.to_string()),
                 }
                 true
             },
@@ -660,6 +689,234 @@ mod tests {
         assert_eq!(
             app.collection_offline_status(&col(vec![drm_expired])),
             CollectionOfflineStatus::NeedsKey
+        );
+
+        // An unknown library song without a verified local download must NOT report Available offline.
+        let unverified_upload = Track {
+            id: "i.NotDownloadedYet".into(),
+            title: "Cloud Upload".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.track_offline_status(&unverified_upload),
+            TrackOfflineStatus::NeedsOnlineKey
+        );
+        assert!(
+            !app.track_offline_status(&unverified_upload)
+                .available_offline()
+        );
+    }
+
+    #[test]
+    fn offline_mode_suppresses_remote_catalog_search_autoplay_scrobble_and_update_spawns() {
+        use lyra_core::{
+            Album, Artist, BrowseHome, Catalog, Genre, GenreDetail, Item, LibraryAdd, Lyrics,
+            Playlist, RadioHome, SearchResults, SearchSuggestions, Shelf, StationTracks,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct CountingCatalog {
+            calls: AtomicUsize,
+        }
+
+        impl Catalog for CountingCatalog {
+            fn home(&self) -> lyra_core::Result<Vec<Shelf>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn browse(&self) -> lyra_core::Result<BrowseHome> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(BrowseHome::default())
+            }
+            fn genres(&self) -> lyra_core::Result<Vec<Genre>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn genre(&self, _: &str) -> lyra_core::Result<GenreDetail> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(lyra_core::Error::NotFound)
+            }
+            fn radio(&self) -> lyra_core::Result<RadioHome> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RadioHome::default())
+            }
+            fn search(&self, _: &str) -> lyra_core::Result<SearchResults> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(SearchResults::default())
+            }
+            fn suggestions(&self, _: &str) -> lyra_core::Result<Vec<String>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn suggest(&self, _: &str) -> lyra_core::Result<SearchSuggestions> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(SearchSuggestions::default())
+            }
+            fn album(&self, _: &str) -> lyra_core::Result<Album> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(lyra_core::Error::NotFound)
+            }
+            fn playlist(&self, _: &str) -> lyra_core::Result<Playlist> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(lyra_core::Error::NotFound)
+            }
+            fn artist(&self, _: &str) -> lyra_core::Result<Artist> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(lyra_core::Error::NotFound)
+            }
+            fn lyrics(&self, _: &str) -> lyra_core::Result<Lyrics> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(lyra_core::Error::NotFound)
+            }
+            fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn library_songs(&self, _: usize) -> lyra_core::Result<Vec<Track>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn recently_added(&self) -> lyra_core::Result<Vec<Item>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn add_to_library(&self, _: LibraryAdd, _: &str) -> lyra_core::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn library_artist(&self, _: &str) -> lyra_core::Result<Artist> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(lyra_core::Error::NotFound)
+            }
+            fn made_for_you(&self) -> lyra_core::Result<Vec<Playlist>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn image(&self, _: &str) -> lyra_core::Result<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(lyra_core::Error::NotFound)
+            }
+            fn autoplay_station(&self, _: &[String]) -> lyra_core::Result<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok("st".into())
+            }
+            fn autoplay_tracks(
+                &self,
+                _: &str,
+                _: usize,
+                _: usize,
+            ) -> lyra_core::Result<StationTracks> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(StationTracks::default())
+            }
+        }
+
+        let cat = Arc::new(CountingCatalog::default());
+        let mut be = Backend::mock();
+        be.catalog = cat.clone();
+        let saved = Saved {
+            offline_mode: true,
+            ..Saved::default()
+        };
+        let mut app = Lyra::new(be, saved);
+        app.sync = true;
+        app.lib_songs = Load::Ready(vec![Track {
+            id: "100".into(),
+            title: "Neon Drift".into(),
+            artist: "Neon Tides".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        }]);
+
+        // Catalog loads must be suppressed when offline.
+        app.load_home();
+        app.load_browse();
+        app.load_genres();
+        app.load_radio();
+        app.load_album("alb-1");
+        app.load_playlist("pl-1");
+        app.load_artist("ar-1");
+        app.load_lyrics("100");
+        app.load_library_albums();
+        app.load_library_artists();
+        app.load_made_for_you();
+        app.load_recent();
+
+        // Search returns instant local suggestions without calling remote suggest/search.
+        app.query = rune::TextEdit::new("Neon");
+        app.on_query_changed();
+        assert!(
+            !app.suggestions.top.is_empty(),
+            "local suggestions must still work offline"
+        );
+        app.search_now(true);
+
+        // AutoPlay and Apple play-history reporting must be suppressed offline.
+        app.play_tracks(
+            vec![Track {
+                id: "100".into(),
+                title: "Neon Drift".into(),
+                artist: "Neon Tides".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }],
+            Start::Track(0),
+        );
+        app.refill_recommendations();
+        assert!(!app.wants_history_sink());
+
+        // Last.fm keeps queueing scrobbles locally while skipping HTTP flush!
+        let dir = tempfile::tempdir().unwrap();
+        app.lastfm.enabled = true;
+        app.lastfm.scrobbler = Some(lyra_scrobble::Scrobbler::with_queue_path(
+            lyra_scrobble::ScrobbleConfig {
+                api_key: "k".into(),
+                api_secret: "s".into(),
+            },
+            Some("sess".into()),
+            dir.path().join("q.json"),
+        ));
+        let now = std::time::Instant::now();
+        let st = |s| lyra_core::PlayerStatus {
+            state: lyra_core::PlayerState::Playing,
+            position: Duration::from_secs(s),
+            duration: Duration::from_secs(180),
+            ..Default::default()
+        };
+        app.tick_play_sinks_at(&st(0), now, 1_700_000_000_000);
+        app.tick_play_sinks_at(&st(90), now + Duration::from_secs(90), 1_700_000_090_000);
+        assert_eq!(app.lastfm.queued_count, 1);
+        assert!(!app.lastfm.flushing);
+
+        // Update checks must be blocked offline.
+        app.check_for_updates();
+        assert!(matches!(app.update.ui, crate::app::UpdateUi::Failed(_)));
+
+        assert_eq!(
+            cat.calls.load(Ordering::SeqCst),
+            0,
+            "Offline Mode must suppress ALL remote catalog/search/autoplay calls"
+        );
+
+        // Toggling Offline Mode OFF triggers a clean refresh of Home / current page!
+        app.toggle_offline_mode();
+        assert!(!app.offline_mode);
+        assert!(
+            cat.calls.load(Ordering::SeqCst) > 0,
+            "turning Offline Mode off must refresh Home / catalog"
         );
     }
 }

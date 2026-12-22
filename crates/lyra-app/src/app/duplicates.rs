@@ -1,18 +1,79 @@
 //! Duplicate Finder app state and actions: scanning playlists or Library Songs,
-//! toggling Keep/Remove per copy, removing/hiding selected duplicates, restoring
-//! hidden library songs, and saving deduplicated Apple Music playlists.
+//! toggling Keep/Remove per copy, hiding selected Library Songs duplicates locally
+//! with Undo support, restoring hidden library songs, and saving deduplicated
+//! Apple Music playlists in safe <= 100-track chunks.
 
 use lyra_core::{PlaySource, Playlist, Track};
 
 use super::{Load, Lyra, Page};
-use crate::duplicates::{DuplicateMode, DuplicateReport, DuplicateSource, scan_duplicates};
+use crate::duplicates::{
+    DuplicateMode, DuplicateReport, DuplicateSource, scan_duplicates, track_hide_key,
+};
+
+/// Maximum tracks sent per Apple Music playlist create/append request.
+pub(super) const PLAYLIST_TRACK_BATCH: usize = 100;
+
+/// Snapshot identity of the scanned track list so stale positional indices
+/// can never be applied after a background reload or edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackListSnapshot {
+    pub keys: Vec<String>,
+    pub library_epoch: u64,
+}
+
+impl TrackListSnapshot {
+    fn from_tracks(tracks: &[Track], library_epoch: u64) -> Self {
+        Self {
+            keys: tracks.iter().map(track_hide_key).collect(),
+            library_epoch,
+        }
+    }
+
+    fn matches(&self, tracks: &[Track]) -> bool {
+        self.keys.len() == tracks.len()
+            && self
+                .keys
+                .iter()
+                .zip(tracks)
+                .all(|(k, tr)| *k == track_hide_key(tr))
+    }
+}
 
 /// Active Duplicate Finder modal state.
 #[derive(Clone, Debug)]
 pub struct DuplicateState {
     pub report: DuplicateReport,
+    pub snapshot: TrackListSnapshot,
     /// True while creating a deduplicated library playlist in the background.
     pub busy: bool,
+}
+
+/// Creates an Apple Music library playlist with `tracks`, chunking track additions
+/// into batches of at most [`PLAYLIST_TRACK_BATCH`] (`100`) tracks so large playlists
+/// don't fail in a single request. Validates that the returned playlist ID is non-empty.
+pub(super) fn create_library_playlist_chunked(
+    be: &crate::backend::Backend,
+    name: &str,
+    description: Option<&str>,
+    tracks: &[Track],
+) -> Result<Playlist, String> {
+    let first_end = tracks.len().min(PLAYLIST_TRACK_BATCH);
+    let mut created = be
+        .catalog
+        .create_library_playlist(name, description, &tracks[..first_end])
+        .map_err(|err| err.to_string())?;
+    if created.id.trim().is_empty() {
+        return Err("missing playlist id".into());
+    }
+    if tracks.len() > first_end {
+        for chunk in tracks[first_end..].chunks(PLAYLIST_TRACK_BATCH) {
+            be.catalog
+                .add_playlist_tracks(&created.id, chunk)
+                .map_err(|err| err.to_string())?;
+        }
+        created.tracks = tracks.to_vec();
+    }
+    Ok(created)
 }
 
 impl Lyra {
@@ -34,9 +95,11 @@ impl Lyra {
             .cloned()
         else {
             if matches!(self.playlists.get(playlist_id), Some(Load::Failed(_))) {
-                self.show_toast("Could not load playlist tracks.");
+                self.show_error_toast("Could not load playlist tracks.");
             } else {
-                self.show_toast("Loading playlist tracks — try Find Duplicates again shortly.");
+                self.show_info_toast(
+                    "Loading playlist tracks — try Find Duplicates again shortly.",
+                );
             }
             return;
         };
@@ -45,10 +108,12 @@ impl Lyra {
             title: playlist.title.clone(),
             is_library: playlist.is_library,
         };
+        let snapshot = TrackListSnapshot::from_tracks(&playlist.tracks, self.library_epoch);
         let report = scan_duplicates(source, &playlist.tracks, DuplicateMode::ExactAndFuzzy);
         self.prefetch_duplicate_art(&report);
         self.duplicates = Some(DuplicateState {
             report,
+            snapshot,
             busy: false,
         });
     }
@@ -61,12 +126,13 @@ impl Lyra {
         }
         let Some(tracks) = self.lib_songs.ready() else {
             if matches!(self.lib_songs, Load::Failed(_)) {
-                self.show_toast("Could not load Library Songs.");
+                self.show_error_toast("Could not load Library Songs.");
             } else {
-                self.show_toast("Library Songs are still loading — try again in a moment.");
+                self.show_info_toast("Library Songs are still loading — try again in a moment.");
             }
             return;
         };
+        let snapshot = TrackListSnapshot::from_tracks(tracks, self.library_epoch);
         let report = scan_duplicates(
             DuplicateSource::LibrarySongs,
             tracks,
@@ -75,6 +141,7 @@ impl Lyra {
         self.prefetch_duplicate_art(&report);
         self.duplicates = Some(DuplicateState {
             report,
+            snapshot,
             busy: false,
         });
     }
@@ -96,11 +163,24 @@ impl Lyra {
     }
 
     /// Toggles the Keep/Remove flag for one entry in a duplicate group.
+    /// Always keeps at least one copy per group.
     pub fn toggle_duplicate_keep(&mut self, group_idx: usize, entry_idx: usize) {
+        let mut blocked_last_kept = false;
         if let Some(state) = &mut self.duplicates
             && !state.busy
         {
-            state.report.toggle_entry(group_idx, entry_idx);
+            let was_kept = state
+                .report
+                .groups
+                .get(group_idx)
+                .and_then(|g| g.entries.get(entry_idx))
+                .is_some_and(|e| e.keep);
+            if !state.report.toggle_entry(group_idx, entry_idx) && was_kept {
+                blocked_last_kept = true;
+            }
+        }
+        if blocked_last_kept {
+            self.show_info_toast("Keep at least one copy of each song.");
         }
     }
 
@@ -113,127 +193,164 @@ impl Lyra {
         }
     }
 
-    /// Removes (or hides, for Library Songs) all duplicate copies marked for removal.
-    pub fn duplicates_remove_selected(&mut self) {
+    /// Hides marked duplicate copies locally in Library Songs (never mutating Apple Music),
+    /// verifying the library snapshot before applying so a background reload can never
+    /// apply stale positional indices. Supports one-step Undo via [`Self::undo_hide_duplicates`].
+    pub fn hide_selected_duplicates(&mut self) {
         let Some(state) = self.duplicates.as_ref() else {
             return;
         };
         if state.busy {
             return;
         }
+        if state.report.source != DuplicateSource::LibrarySongs {
+            self.show_info_toast(
+                "Apple Music playlists can't be edited in place — use Save Deduplicated Playlist.",
+            );
+            return;
+        }
         let report = state.report.clone();
+        let snapshot = state.snapshot.clone();
         if report.redundant_count() == 0 {
-            self.show_toast("No duplicates marked for removal");
+            self.show_info_toast("No duplicates marked to hide.");
             return;
         }
 
-        match report.source.clone() {
-            DuplicateSource::Playlist {
-                id,
-                title,
-                is_library,
-            } => {
-                let Some(Load::Ready(playlist)) = self.playlists.get_mut(&id) else {
-                    self.show_toast("Playlist is no longer loaded.");
-                    return;
-                };
-                let before = playlist.tracks.len();
-                let kept_indices = report.kept_track_indices(before);
-                let mut slots: Vec<Option<Track>> = std::mem::take(&mut playlist.tracks)
-                    .into_iter()
-                    .map(Some)
-                    .collect();
-                let kept_tracks: Vec<Track> = kept_indices
-                    .into_iter()
-                    .filter_map(|idx| slots.get_mut(idx).and_then(Option::take))
-                    .collect();
-                let removed = before.saturating_sub(kept_tracks.len());
-                playlist.tracks = kept_tracks.clone();
-
-                if let Load::Ready(lib_list) = &mut self.lib_playlists
-                    && let Some(entry) = lib_list.iter_mut().find(|pl| pl.id == id)
-                    && !entry.tracks.is_empty()
-                {
-                    entry.tracks = kept_tracks.clone();
-                }
-
-                if self.track_order.contains_key(&id) {
-                    let order = kept_tracks.iter().map(|tr| tr.id.clone()).collect();
-                    self.track_order.insert(id.clone(), order);
-                    self.save_soon();
-                }
-
-                self.rescan_duplicates(
-                    DuplicateSource::Playlist {
-                        id,
-                        title,
-                        is_library,
-                    },
-                    report.mode,
-                );
-                let msg = if removed == 1 {
-                    "Removed 1 duplicate song".to_string()
-                } else {
-                    format!("Removed {removed} duplicate songs")
-                };
-                self.show_toast(msg);
-            }
-            DuplicateSource::LibrarySongs => {
-                self.hidden_duplicates.record_report_removals(&report);
-                let removed = if let Load::Ready(songs) = &mut self.lib_songs {
-                    let total = songs.len();
-                    let kept_indices = report.kept_track_indices(total);
-                    let mut keep_flags = vec![false; total];
-                    for idx in kept_indices {
-                        if idx < total {
-                            keep_flags[idx] = true;
-                        }
-                    }
-                    let mut kept = Vec::with_capacity(total);
-                    let mut hidden = Vec::new();
-                    for (idx, track) in std::mem::take(songs).into_iter().enumerate() {
-                        if keep_flags[idx] {
-                            kept.push(track);
-                        } else {
-                            hidden.push(track);
-                        }
-                    }
-                    let removed = hidden.len();
-                    *songs = kept;
-                    self.hidden_duplicates.stash_tracks(hidden);
-                    self.lib_view_cache.get_mut().clear();
-                    removed
-                } else {
-                    0
-                };
-                self.persist_hidden_duplicates();
-                self.rescan_duplicates(DuplicateSource::LibrarySongs, report.mode);
-                let msg = if removed == 1 {
-                    "Removed 1 duplicate song".to_string()
-                } else {
-                    format!("Removed {removed} duplicate songs")
-                };
-                self.show_toast(msg);
-            }
+        let Some(current_songs) = self.lib_songs.ready() else {
+            self.show_error_toast("Library Songs are no longer loaded.");
+            return;
+        };
+        if !snapshot.matches(current_songs) {
+            self.rescan_duplicates(DuplicateSource::LibrarySongs, report.mode);
+            self.show_info_toast(
+                "Library Songs changed while Duplicate Finder was open — rescanned. Review and try again.",
+            );
+            return;
         }
+
+        let prev_store = self.hidden_duplicates.store_snapshot();
+        self.hidden_duplicates.record_report_removals(&report);
+
+        let mut hidden_keys = Vec::new();
+        let mut hidden_indexed = Vec::new();
+        let removed = if let Load::Ready(songs) = &mut self.lib_songs {
+            let total = songs.len();
+            let kept_indices = report.kept_track_indices(total);
+            let mut keep_flags = vec![false; total];
+            for idx in kept_indices {
+                if idx < total {
+                    keep_flags[idx] = true;
+                }
+            }
+            let mut kept = Vec::with_capacity(total);
+            let mut hidden = Vec::new();
+            for (idx, track) in std::mem::take(songs).into_iter().enumerate() {
+                if keep_flags[idx] {
+                    kept.push(track);
+                } else {
+                    hidden_keys.push(track_hide_key(&track));
+                    hidden_indexed.push((idx, track.clone()));
+                    hidden.push(track);
+                }
+            }
+            let removed = hidden.len();
+            *songs = kept;
+            self.hidden_duplicates.stash_tracks(hidden);
+            self.lib_view_cache.get_mut().clear();
+            removed
+        } else {
+            0
+        };
+
+        if removed > 0 {
+            self.last_hidden_duplicates = Some(hidden_keys);
+            self.last_hidden_undo = Some((prev_store, hidden_indexed));
+        }
+
+        self.persist_hidden_duplicates();
+        self.rescan_duplicates(DuplicateSource::LibrarySongs, report.mode);
+        let msg = if removed == 1 {
+            "Hid 1 duplicate in Lyra. Your Apple Music library isn't changed.".to_string()
+        } else {
+            format!("Hid {removed} duplicates in Lyra. Your Apple Music library isn't changed.")
+        };
+        self.show_toast(msg);
+    }
+
+    /// Reverses the most recent [`Self::hide_selected_duplicates`] action, restoring those
+    /// hidden Library Songs duplicates without disturbing earlier hidden entries.
+    #[allow(dead_code)]
+    pub fn undo_hide_duplicates(&mut self) -> bool {
+        let Some(keys) = self.last_hidden_duplicates.take() else {
+            return false;
+        };
+        let undo_snapshot = self.last_hidden_undo.take();
+        let restored_count = if let Some((prev_store, indexed_tracks)) = undo_snapshot {
+            self.hidden_duplicates
+                .restore_store_snapshot(prev_store, &keys);
+            let count = indexed_tracks.len();
+            if let Load::Ready(songs) = &mut self.lib_songs {
+                for (idx, track) in indexed_tracks {
+                    let pos = idx.min(songs.len());
+                    songs.insert(pos, track);
+                }
+                self.lib_view_cache.get_mut().clear();
+            }
+            count
+        } else {
+            self.hidden_duplicates.remove_hidden_keys(&keys);
+            keys.len()
+        };
+
+        self.persist_hidden_duplicates();
+        if let Some(mode) = self
+            .duplicates
+            .as_ref()
+            .filter(|st| st.report.source == DuplicateSource::LibrarySongs)
+            .map(|st| st.report.mode)
+        {
+            self.rescan_duplicates(DuplicateSource::LibrarySongs, mode);
+        }
+        let msg = if restored_count == 1 {
+            "Restored 1 hidden duplicate.".to_string()
+        } else {
+            format!("Restored {restored_count} hidden duplicates.")
+        };
+        self.show_toast(msg);
+        true
     }
 
     /// Creates a new Apple Music library playlist containing only the kept tracks
-    /// in their original order, refreshes library playlists, opens it, and toasts.
-    pub fn duplicates_create_clean_playlist(&mut self) {
+    /// in their original order (chunked in batches of `<= 100` tracks), refreshes
+    /// library playlists, opens it, and toasts.
+    pub fn save_deduplicated_playlist(&mut self) {
         let Some(state) = self.duplicates.as_ref() else {
             return;
         };
         if state.busy {
             return;
         }
+        if self.offline_mode {
+            self.show_error_toast("Turn off Offline Mode to save a playlist to Apple Music.");
+            return;
+        }
         let report = state.report.clone();
+        let snapshot = state.snapshot.clone();
         let (name, description, kept_tracks) = match &report.source {
             DuplicateSource::Playlist { id, title, .. } => {
                 let Some(playlist) = self.playlists.get(id).and_then(Load::ready) else {
-                    self.show_toast("Playlist is no longer loaded.");
+                    self.show_error_toast("Playlist is no longer loaded.");
                     return;
                 };
+                if !snapshot.matches(&playlist.tracks) {
+                    let source = report.source.clone();
+                    let mode = report.mode;
+                    self.rescan_duplicates(source, mode);
+                    self.show_info_toast(
+                        "Playlist changed while Duplicate Finder was open — rescanned. Review and try again.",
+                    );
+                    return;
+                }
                 let kept_indices = report.kept_track_indices(playlist.tracks.len());
                 let tracks: Vec<Track> = kept_indices
                     .into_iter()
@@ -252,9 +369,17 @@ impl Lyra {
             }
             DuplicateSource::LibrarySongs => {
                 let Some(songs) = self.lib_songs.ready() else {
-                    self.show_toast("Library Songs are not loaded.");
+                    self.show_error_toast("Library Songs are not loaded.");
                     return;
                 };
+                if !snapshot.matches(songs) {
+                    let mode = report.mode;
+                    self.rescan_duplicates(DuplicateSource::LibrarySongs, mode);
+                    self.show_info_toast(
+                        "Library Songs changed while Duplicate Finder was open — rescanned. Review and try again.",
+                    );
+                    return;
+                }
                 let kept_indices = report.kept_track_indices(songs.len());
                 let tracks: Vec<Track> = kept_indices
                     .into_iter()
@@ -269,11 +394,11 @@ impl Lyra {
         };
 
         if kept_tracks.is_empty() {
-            self.show_toast("Keep at least one song to save a clean playlist.");
+            self.show_info_toast("Keep at least one song to save a clean playlist.");
             return;
         }
-        if !self.sync && self.handle.is_none() {
-            self.show_toast("Could not create playlist right now.");
+        if !self.can_spawn() {
+            self.show_error_toast("Could not create playlist right now.");
             return;
         }
 
@@ -287,9 +412,7 @@ impl Lyra {
         self.spawn(
             "create deduplicated playlist",
             move |be| {
-                be.catalog
-                    .create_library_playlist(&work_name, work_desc.as_deref(), &work_tracks)
-                    .map_err(|err| err.to_string())
+                create_library_playlist_chunked(be, &work_name, work_desc.as_deref(), &work_tracks)
             },
             move |s, result| {
                 match result {
@@ -302,7 +425,7 @@ impl Lyra {
                             st.busy = false;
                         }
                         log::warn!("could not create deduplicated playlist: {err}");
-                        s.show_toast(format!("Could not create playlist: {err}"));
+                        s.show_error_toast(format!("Could not create playlist: {err}"));
                     }
                 }
                 true
@@ -315,6 +438,8 @@ impl Lyra {
         if self.hidden_duplicates.is_empty() {
             return;
         }
+        self.last_hidden_duplicates = None;
+        self.last_hidden_undo = None;
         let restored = self.hidden_duplicates.clear_and_take_stashed();
         let restored_count = restored.len();
         self.persist_hidden_duplicates();
@@ -324,7 +449,7 @@ impl Lyra {
                 songs.extend(restored);
                 self.lib_view_cache.get_mut().clear();
             }
-        } else if self.lib_songs.ready().is_some() {
+        } else if self.lib_songs.ready().is_some() && !self.offline_mode {
             self.library_epoch = self.library_epoch.wrapping_add(1);
             self.startup.force_refresh = true;
             self.load_library_songs();
@@ -370,7 +495,7 @@ impl Lyra {
             if let Some(st) = &mut self.duplicates {
                 st.busy = false;
             }
-            self.show_toast("Could not create playlist: missing playlist id.");
+            self.show_error_toast("Could not create playlist: missing playlist id.");
             return;
         }
         if created.title.trim().is_empty() {
@@ -434,25 +559,28 @@ impl Lyra {
     }
 
     fn rescan_duplicates(&mut self, source: DuplicateSource, mode: DuplicateMode) {
-        let report = match &source {
+        let (report, snapshot) = match &source {
             DuplicateSource::Playlist { id, .. } => {
                 let Some(playlist) = self.playlists.get(id).and_then(Load::ready) else {
                     self.duplicates = None;
                     return;
                 };
-                scan_duplicates(source, &playlist.tracks, mode)
+                let snap = TrackListSnapshot::from_tracks(&playlist.tracks, self.library_epoch);
+                (scan_duplicates(source, &playlist.tracks, mode), snap)
             }
             DuplicateSource::LibrarySongs => {
                 let Some(songs) = self.lib_songs.ready() else {
                     self.duplicates = None;
                     return;
                 };
-                scan_duplicates(source, songs, mode)
+                let snap = TrackListSnapshot::from_tracks(songs, self.library_epoch);
+                (scan_duplicates(source, songs, mode), snap)
             }
         };
         self.prefetch_duplicate_art(&report);
         self.duplicates = Some(DuplicateState {
             report,
+            snapshot,
             busy: false,
         });
     }
@@ -528,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn playlist_deduplication_removes_locally_and_creates_clean_playlist() {
+    fn playlist_deduplication_saves_persistent_copy_without_misleading_in_memory_removal() {
         let mut s = Lyra::new(Backend::mock(), Saved::default());
         s.sync = true;
         s.boot();
@@ -548,14 +676,22 @@ mod tests {
         };
         s.playlists.insert(pl.id.clone(), Load::Ready(pl));
 
-        // Open and verify both exact and fuzzy groups are detected.
+        // Open: exact group is auto-selected, fuzzy group starts unchecked until reviewed.
         s.open_playlist_duplicates("p.custom");
         let st = s.duplicates.as_ref().expect("modal open");
         assert_eq!(st.report.groups.len(), 2);
-        assert_eq!(st.report.redundant_count(), 2);
+        assert_eq!(st.report.redundant_count(), 1);
 
-        // Save a deduplicated Apple Music playlist first.
-        s.duplicates_create_clean_playlist();
+        // User explicitly marks the lower-quality fuzzy copy ("3") for removal too.
+        s.toggle_duplicate_keep(1, 1);
+        assert_eq!(s.duplicates.as_ref().unwrap().report.redundant_count(), 2);
+
+        // Attempting local removal on a playlist does NOT silently mutate in-memory tracks.
+        s.hide_selected_duplicates();
+        assert_eq!(s.playlists["p.custom"].ready().unwrap().tracks.len(), 4);
+
+        // Save Deduplicated Playlist persists a clean copy to Apple Music.
+        s.save_deduplicated_playlist();
         assert!(s.duplicates.is_none());
         let Page::Playlist(new_id) = s.page.clone() else {
             panic!("expected navigation to new playlist, got {:?}", s.page);
@@ -569,27 +705,10 @@ mod tests {
                 .as_ref()
                 .is_some_and(|toast| toast.text.contains("Road Trip (Deduplicated)"))
         );
-
-        // Re-open original playlist and remove selected duplicates locally.
-        s.open_playlist_duplicates("p.custom");
-        s.duplicates_remove_selected();
-        let remaining_ids: Vec<&str> = s.playlists["p.custom"]
-            .ready()
-            .unwrap()
-            .tracks
-            .iter()
-            .map(|t| t.id.as_str())
-            .collect();
-        assert_eq!(remaining_ids, vec!["1", "2"]);
-        assert_eq!(
-            s.toast.as_ref().map(|toast| toast.text.as_str()),
-            Some("Removed 2 duplicate songs")
-        );
-        assert!(s.duplicates.as_ref().unwrap().report.groups.is_empty());
     }
 
     #[test]
-    fn library_duplicates_hide_persist_and_restore() {
+    fn library_duplicates_hide_persist_undo_and_restore() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hidden-duplicates.json");
 
@@ -603,8 +722,11 @@ mod tests {
         ]);
 
         s.open_library_duplicates();
+        // Fuzzy match starts unchecked; user explicitly toggles entry 1 ("11") to hide.
         assert_eq!(s.duplicates.as_ref().unwrap().report.groups.len(), 1);
-        s.duplicates_remove_selected();
+        assert_eq!(s.duplicates.as_ref().unwrap().report.redundant_count(), 0);
+        s.toggle_duplicate_keep(0, 1);
+        s.hide_selected_duplicates();
 
         let visible: Vec<&str> = s
             .lib_songs
@@ -616,8 +738,29 @@ mod tests {
         assert_eq!(visible, vec!["10", "12"]);
         assert_eq!(s.hidden_duplicates.count(), 1);
         assert!(path.exists());
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.text.as_str()),
+            Some("Hid 1 duplicate in Lyra. Your Apple Music library isn't changed.")
+        );
+        assert_eq!(s.last_hidden_duplicates, Some(vec!["11".to_string()]));
 
-        // Restoring hidden songs brings track "11" right back.
+        // Undo brings track "11" right back in its original position.
+        assert!(s.undo_hide_duplicates());
+        assert!(s.last_hidden_duplicates.is_none());
+        let after_undo: Vec<&str> = s
+            .lib_songs
+            .ready()
+            .unwrap()
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(after_undo, vec!["10", "11", "12"]);
+        assert!(s.hidden_duplicates.is_empty());
+
+        // Hide again and test full restore_hidden_library_duplicates.
+        s.toggle_duplicate_keep(0, 1);
+        s.hide_selected_duplicates();
+        assert_eq!(s.lib_songs.ready().unwrap().len(), 2);
         s.restore_hidden_library_duplicates();
         assert!(s.hidden_duplicates.is_empty());
         assert_eq!(s.lib_songs.ready().unwrap().len(), 3);
@@ -625,7 +768,184 @@ mod tests {
     }
 
     #[test]
-    fn custom_track_order_updates_on_removal_and_loading_library_shows_toast() {
+    fn list_reload_while_modal_open_prevents_stale_index_drift() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.lib_songs = Load::Ready(vec![
+            sample_track("a", "Alpha", "Band", 180_000, true),
+            sample_track("b", "Beta", "Band", 190_000, false),
+            sample_track("a", "Alpha", "Band", 180_000, true),
+        ]);
+
+        // Scan captures snapshot [a, b, a] with removal index 2 ("a").
+        s.open_library_duplicates();
+        assert_eq!(s.duplicates.as_ref().unwrap().report.redundant_count(), 1);
+
+        // Background reload inserts "c" at index 0, shifting "b" to index 2!
+        s.lib_songs = Load::Ready(vec![
+            sample_track("c", "Gamma", "Band", 200_000, false),
+            sample_track("a", "Alpha", "Band", 180_000, true),
+            sample_track("b", "Beta", "Band", 190_000, false),
+            sample_track("a", "Alpha", "Band", 180_000, true),
+        ]);
+
+        // Applying must detect snapshot mismatch, rescan, warn, and NEVER hide "b" at index 2!
+        s.hide_selected_duplicates();
+        let ids: Vec<&str> = s
+            .lib_songs
+            .ready()
+            .unwrap()
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c", "a", "b", "a"]);
+        assert!(s.hidden_duplicates.is_empty());
+        assert!(
+            s.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("rescanned"))
+        );
+
+        // Now that the modal rescanned the new snapshot, hiding removes the duplicate "a" safely.
+        s.hide_selected_duplicates();
+        let after: Vec<&str> = s
+            .lib_songs
+            .ready()
+            .unwrap()
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(after, vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn save_deduplicated_playlist_chunks_large_playlists_in_batches_of_100() {
+        use lyra_core::{
+            Album, Artist, Catalog, Item, LibraryAdd, Lyrics, Playlist, SearchResults, Shelf,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct BatchSpyCatalog {
+            inner: lyra_core::mock::MockCatalog,
+            create_sizes: Mutex<Vec<usize>>,
+            append_sizes: Mutex<Vec<usize>>,
+        }
+
+        impl Catalog for BatchSpyCatalog {
+            fn home(&self) -> lyra_core::Result<Vec<Shelf>> {
+                self.inner.home()
+            }
+            fn search(&self, q: &str) -> lyra_core::Result<SearchResults> {
+                self.inner.search(q)
+            }
+            fn suggestions(&self, q: &str) -> lyra_core::Result<Vec<String>> {
+                self.inner.suggestions(q)
+            }
+            fn album(&self, id: &str) -> lyra_core::Result<Album> {
+                self.inner.album(id)
+            }
+            fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
+                self.inner.playlist(id)
+            }
+            fn artist(&self, id: &str) -> lyra_core::Result<Artist> {
+                self.inner.artist(id)
+            }
+            fn lyrics(&self, id: &str) -> lyra_core::Result<Lyrics> {
+                self.inner.lyrics(id)
+            }
+            fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
+                self.inner.library_playlists()
+            }
+            fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
+                self.inner.library_albums()
+            }
+            fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
+                self.inner.library_songs(offset)
+            }
+            fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
+                self.inner.recently_played()
+            }
+            fn recently_added(&self) -> lyra_core::Result<Vec<Item>> {
+                self.inner.recently_added()
+            }
+            fn add_to_library(&self, kind: LibraryAdd, id: &str) -> lyra_core::Result<()> {
+                self.inner.add_to_library(kind, id)
+            }
+            fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
+                self.inner.library_artists()
+            }
+            fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
+                self.inner.library_artist(id)
+            }
+            fn made_for_you(&self) -> lyra_core::Result<Vec<Playlist>> {
+                self.inner.made_for_you()
+            }
+            fn image(&self, url: &str) -> lyra_core::Result<Vec<u8>> {
+                self.inner.image(url)
+            }
+            fn create_library_playlist(
+                &self,
+                name: &str,
+                desc: Option<&str>,
+                tracks: &[Track],
+            ) -> lyra_core::Result<Playlist> {
+                self.create_sizes.lock().unwrap().push(tracks.len());
+                self.inner.create_library_playlist(name, desc, tracks)
+            }
+            fn add_playlist_tracks(&self, id: &str, tracks: &[Track]) -> lyra_core::Result<()> {
+                self.append_sizes.lock().unwrap().push(tracks.len());
+                self.inner.add_playlist_tracks(id, tracks)
+            }
+        }
+
+        let spy = Arc::new(BatchSpyCatalog {
+            inner: lyra_core::mock::MockCatalog::default(),
+            create_sizes: Mutex::new(Vec::new()),
+            append_sizes: Mutex::new(Vec::new()),
+        });
+        let mut be = Backend::mock();
+        be.catalog = spy.clone();
+        let mut s = Lyra::new(be, Saved::default());
+        s.sync = true;
+        s.boot();
+
+        // 235 unique tracks + 1 exact duplicate -> 235 kept tracks -> batches [100], [100, 35].
+        let mut tracks: Vec<Track> = (0..235)
+            .map(|i| {
+                sample_track(
+                    &format!("t{i}"),
+                    &format!("Song {i}"),
+                    "Band",
+                    180_000,
+                    false,
+                )
+            })
+            .collect();
+        tracks.push(tracks[0].clone());
+        s.playlists.insert(
+            "p.big".into(),
+            Load::Ready(Playlist {
+                id: "p.big".into(),
+                title: "Big Mix".into(),
+                is_library: true,
+                tracks,
+                ..Playlist::default()
+            }),
+        );
+
+        s.open_playlist_duplicates("p.big");
+        s.save_deduplicated_playlist();
+
+        assert_eq!(spy.create_sizes.lock().unwrap().as_slice(), &[100]);
+        assert_eq!(spy.append_sizes.lock().unwrap().as_slice(), &[100, 35]);
+        let Page::Playlist(new_id) = s.page.clone() else {
+            panic!("expected new playlist page");
+        };
+        assert_eq!(s.playlists[&new_id].ready().unwrap().tracks.len(), 235);
+    }
+
+    #[test]
+    fn loading_library_shows_toast_and_cannot_remove_last_kept_copy() {
         let mut s = Lyra::new(Backend::mock(), Saved::default());
         s.sync = true;
         s.lib_songs = Load::Loading;
@@ -637,22 +957,21 @@ mod tests {
                 .is_some_and(|toast| toast.text.contains("loading"))
         );
 
-        let pl = Playlist {
-            id: "p.ordered".into(),
-            title: "Ordered".into(),
-            is_library: true,
-            tracks: vec![
-                sample_track("a", "Alpha", "Band", 180_000, true),
-                sample_track("b", "Beta", "Band", 190_000, false),
-                sample_track("a", "Alpha", "Band", 180_000, true),
-            ],
-            ..Playlist::default()
-        };
-        s.playlists.insert(pl.id.clone(), Load::Ready(pl));
-        s.track_order
-            .insert("p.ordered".into(), vec!["a".into(), "b".into(), "a".into()]);
-        s.open_playlist_duplicates("p.ordered");
-        s.duplicates_remove_selected();
-        assert_eq!(s.track_order["p.ordered"], vec!["a", "b"]);
+        s.lib_songs = Load::Ready(vec![
+            sample_track("a", "Alpha", "Band", 180_000, true),
+            sample_track("a", "Alpha", "Band", 180_000, true),
+        ]);
+        s.open_library_duplicates();
+        // Entry 0 is the only kept copy; toggling it off is refused.
+        s.toggle_duplicate_keep(0, 0);
+        assert_eq!(
+            s.duplicates.as_ref().unwrap().report.groups[0].kept_count(),
+            1
+        );
+        assert!(
+            s.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("at least one"))
+        );
     }
 }

@@ -469,7 +469,7 @@ fn overlays(
                 .h(36.0)
                 .center()
                 .raise()
-                .child(kit::toast_capsule(&toast.text, t))
+                .child(kit::toast_capsule(&toast.text, toast.kind, t))
         }))
 }
 

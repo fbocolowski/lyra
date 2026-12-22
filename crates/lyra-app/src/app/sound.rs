@@ -452,7 +452,8 @@ impl Lyra {
         }
         self.want_art(track.artwork.as_ref(), crate::art::SMALL);
 
-        let needs_enrich = !track.id.is_empty()
+        let needs_enrich = !self.offline_mode
+            && !track.id.is_empty()
             && (track.composer.is_none()
                 || track.isrc.is_none()
                 || track.genre.is_none()

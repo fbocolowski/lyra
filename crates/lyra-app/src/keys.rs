@@ -69,16 +69,24 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
     let ctrl = e.mods.cmd || e.mods.ctrl;
     match &e.key {
         Key::Text(t) if t == " " => s.toggle_play(),
-        Key::Text(t) if t == "/" && !s.mini.active => {
+        Key::Text(t) if t == "/" && !s.mini.active && !s.has_open_modal() => {
             s.go(Page::Search);
             tx.focus("search-input", true);
         }
-        Key::Text(t) if t.eq_ignore_ascii_case("f") && !ctrl && !e.mods.alt && !s.mini.active => {
+        Key::Text(t)
+            if t.eq_ignore_ascii_case("f")
+                && !ctrl
+                && !e.mods.alt
+                && !s.mini.active
+                && !s.has_open_modal() =>
+        {
             if !s.toggle_fullscreen() {
                 return false;
             }
         }
-        Key::Text(t) if t.eq_ignore_ascii_case("l") && !ctrl && !e.mods.alt => {
+        Key::Text(t)
+            if t.eq_ignore_ascii_case("l") && !ctrl && !e.mods.alt && !s.has_open_modal() =>
+        {
             s.toggle_lyrics(tx);
         }
         Key::Left if ctrl => s.prev(),
@@ -115,6 +123,9 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn on_button(s: &mut Lyra, button: PointerButton) -> bool {
+    if s.has_open_modal() {
+        return false;
+    }
     match button {
         PointerButton::Back if !s.back.is_empty() => s.go_back(),
         PointerButton::Forward if !s.fwd.is_empty() => s.go_forward(),
@@ -312,5 +323,40 @@ mod tests {
         rt.key(text_key(" "));
         rt.frame(0.4);
         assert_eq!(rt.state.status.state, PlayerState::Playing);
+    }
+
+    #[test]
+    fn shortcuts_and_mouse_navigation_blocked_behind_open_modals_and_miniplayer_closes_modals() {
+        let mut app = crate::app::Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.now = Some(lyra_core::Track {
+            id: "t1".into(),
+            title: "Song".into(),
+            ..Default::default()
+        });
+        app.go(crate::app::Page::Browse);
+        app.go(crate::app::Page::Radio);
+        app.open_equalizer();
+        assert!(app.has_open_modal());
+
+        let mut tx = rune::Tx::default();
+        assert!(!on_key(&mut app, &text_key("/"), &mut tx));
+        assert_eq!(app.page, crate::app::Page::Radio);
+        assert!(!on_key(&mut app, &text_key("f"), &mut tx));
+        assert!(!app.fullscreen);
+        assert!(!on_key(&mut app, &text_key("l"), &mut tx));
+        assert_eq!(app.panel, Panel::None);
+        assert!(!on_button(&mut app, PointerButton::Back));
+        assert_eq!(app.page, crate::app::Page::Radio);
+
+        // Entering MiniPlayer closes open modal sheets.
+        app.open_new_smart_playlist_editor();
+        app.open_new_playlist(Vec::new());
+        app.set_miniplayer(true, &mut tx);
+        assert!(app.mini.active);
+        assert!(!app.has_open_modal());
+        assert!(!app.eq_open);
+        assert!(app.smart_playlist_editor.is_none());
+        assert!(app.new_playlist.is_none());
     }
 }

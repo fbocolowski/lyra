@@ -932,7 +932,22 @@ mod tests {
         }
 
         // Live stream station: Play Next and Play Last are disabled for tracks, albums, and playlists.
-        s.play_station("ra.am1");
+        s.queue.set_station(
+            crate::station::StationSession {
+                station: lyra_core::Station {
+                    id: "ra.am1".into(),
+                    name: "Apple Music 1".into(),
+                    is_live: true,
+                    format: lyra_core::StationFormat::Stream,
+                    ..Default::default()
+                },
+                generation: 99,
+                next_offset: 0,
+                has_more: false,
+                loading: false,
+            },
+            Vec::new(),
+        );
         assert!(s.queue.is_live_station());
         for target in [&track_target, &album_target, &playlist_target] {
             let menu_lines = lines(&s, target);

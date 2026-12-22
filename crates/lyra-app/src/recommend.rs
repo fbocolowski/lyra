@@ -48,6 +48,8 @@ static STORE_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
 const EDITION_KEYWORDS: &[&str] = &[
     "deluxe",
     "remaster",
+    "remastered",
+    "remasters",
     "single",
     "bonus",
     "explicit",
@@ -60,9 +62,9 @@ const EDITION_KEYWORDS: &[&str] = &[
     "mono",
     "stereo",
     "feat.",
-    "feat ",
+    "feat",
     "ft.",
-    "ft ",
+    "ft",
     "featuring",
     "digital",
     "standard",
@@ -75,6 +77,8 @@ const DASH_EDITION_KEYWORDS: &[&str] = &[
     "ep",
     "deluxe",
     "remaster",
+    "remastered",
+    "remasters",
     "bonus",
     "radio edit",
     "album version",
@@ -88,7 +92,9 @@ const DASH_EDITION_KEYWORDS: &[&str] = &[
 ];
 
 fn contains_any_keyword(haystack: &str, keywords: &[&str]) -> bool {
-    keywords.iter().any(|kw| haystack.contains(kw))
+    keywords
+        .iter()
+        .any(|kw| crate::duplicates::contains_word_or_phrase(haystack, kw))
 }
 
 fn collapse_alnum(input: &str) -> String {
@@ -129,7 +135,9 @@ fn strip_edition_groups(lower: &str) -> String {
             && let Some(rel_end) = lower[i + 1..].find(close_byte as char)
         {
             let inner = &lower[i + 1..i + 1 + rel_end];
-            if contains_any_keyword(inner, EDITION_KEYWORDS) {
+            if contains_any_keyword(inner, EDITION_KEYWORDS)
+                && !crate::duplicates::contains_recording_variant(inner)
+            {
                 i += rel_end + 2;
                 continue;
             }
@@ -145,7 +153,9 @@ fn strip_edition_dash_suffix(s: &str) -> &str {
     for sep in [" - ", " — ", " – "] {
         if let Some((head, tail)) = s.rsplit_once(sep)
             && !head.trim().is_empty()
+            && crate::duplicates::has_balanced_groups(head.trim())
             && contains_any_keyword(tail, DASH_EDITION_KEYWORDS)
+            && !crate::duplicates::contains_recording_variant(tail)
         {
             return head;
         }
@@ -494,14 +504,30 @@ impl Recommender {
     }
 
     /// Loads from `path`, pruning entries older than 7 days relative to `now_unix_secs`.
+    /// On corrupt JSON, backs up the file to `recent-plays.json.bak` without overwriting it.
     pub fn load_from_at(path: PathBuf, now_unix_secs: u64) -> Self {
         if let Some(dir) = path.parent() {
             tighten_existing_private(dir, &path);
         }
-        let mut store = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<RecentPlaysStore>(&bytes).ok())
-            .unwrap_or_default();
+        let mut store = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<RecentPlaysStore>(&bytes) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    let bak = crate::duplicates::backup_corrupt_file(&path, true);
+                    log::warn!(
+                        "recommend: could not parse {}: {err} (backup: {:?})",
+                        path.display(),
+                        bak
+                    );
+                    RecentPlaysStore::default()
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => RecentPlaysStore::default(),
+            Err(err) => {
+                log::warn!("recommend: could not read {}: {err}", path.display());
+                RecentPlaysStore::default()
+            }
+        };
         store.version = STORE_VERSION;
         store.prune(now_unix_secs);
         Self {
@@ -2147,5 +2173,33 @@ mod tests {
         );
         assert!(blended.top.iter().any(|it| it.id() == "ar-remote"));
         assert_eq!(blended.top.iter().filter(|it| it.id() == "ar-1").count(), 1);
+    }
+
+    #[test]
+    fn normalization_uses_word_boundaries_and_corrupt_recent_plays_backs_up() {
+        assert_eq!(normalize_title("Show - Episode 1"), "show episode 1");
+        assert_eq!(normalize_title("Show - Episode 2"), "show episode 2");
+        assert_eq!(normalize_title("Theme - EP"), "theme");
+        assert_eq!(
+            normalize_title("Nocturne (Left Hand)"),
+            "nocturne left hand"
+        );
+        assert_eq!(normalize_title("Act I (Monologue)"), "act i monologue");
+        assert_eq!(normalize_title("Act I (Mono)"), "act i");
+        assert_eq!(normalize_title("Starlight (2023 Remastered)"), "starlight");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent-plays.json");
+        let corrupt = b"{corrupt recent plays";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let rec = Recommender::load_from_at(path.clone(), 1_767_225_600);
+        assert!(rec.recent_plays().is_empty());
+        let bak = dir.path().join("recent-plays.json.bak");
+        assert!(
+            bak.exists(),
+            "corrupt recent-plays.json must back up to .bak"
+        );
+        assert_eq!(std::fs::read(&bak).unwrap(), corrupt);
     }
 }

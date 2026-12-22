@@ -106,6 +106,10 @@ impl Lyra {
             self.play_tracks(vec![track], crate::queue::Start::Track(0));
             return;
         }
+        if self.offline_mode {
+            self.show_info_toast("Turn off Offline Mode to play uncached songs.");
+            return;
+        }
         let epoch = self.catalog_gen;
         self.spawn(
             "control-play-track",
@@ -121,7 +125,7 @@ impl Lyra {
                     }
                     Err(e) => {
                         log::warn!("control PlayTrack failed: {e}");
-                        s.show_toast(e.to_string());
+                        s.show_error_toast(e.to_string());
                         true
                     }
                 }
@@ -183,6 +187,16 @@ impl Lyra {
             self.fullscreen = false;
             self.sidebar_overlay = false;
             self.panel = Panel::None;
+            self.duplicates = None;
+            self.smart_playlist_editor = None;
+            self.new_playlist = None;
+            self.add_playlist = None;
+            self.info_sheet = None;
+            self.eq_open = false;
+            self.eq_preset_menu_open = false;
+            self.output_picker_open = false;
+            self.quality_popover_open = false;
+            self.playlist_menu = None;
             if tx.window_maximized() {
                 tx.toggle_maximized();
             }

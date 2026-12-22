@@ -2532,7 +2532,22 @@ mod tests {
         let mut live = Lyra::new(Backend::mock(), Saved::default());
         live.sync = true;
         live.go(Page::Radio);
-        live.play_station("ra.am1");
+        live.queue.set_station(
+            crate::station::StationSession {
+                station: lyra_core::Station {
+                    id: "ra.am1".into(),
+                    name: "Apple Music 1".into(),
+                    is_live: true,
+                    format: lyra_core::StationFormat::Stream,
+                    ..Default::default()
+                },
+                generation: 99,
+                next_offset: 0,
+                has_more: false,
+                loading: false,
+            },
+            Vec::new(),
+        );
         assert!(live.queue.is_live_station());
         live.now = Some(lyra_core::Track {
             id: "t-live".into(),

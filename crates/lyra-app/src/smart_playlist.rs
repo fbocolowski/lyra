@@ -258,6 +258,56 @@ impl SmartRule {
         }
     }
 
+    /// Validates this rule's value before saving a Smart Playlist.
+    /// Rejects blank text values and invalid numeric/duration values instead of silently
+    /// matching everything or nothing.
+    pub fn validate(&self) -> Option<String> {
+        let v = self.value.trim();
+        match self.field {
+            RuleField::Title | RuleField::Artist | RuleField::Album | RuleField::Genre => {
+                if self.op.needs_value() && v.is_empty() {
+                    return Some(format!("Enter a value for {}.", self.field.label()));
+                }
+            }
+            RuleField::ReleaseYear => {
+                let valid = parse_u64(v).is_some_and(|y| (1000..=2999).contains(&y));
+                if !valid {
+                    return Some("Release Year must be a 4-digit year (e.g. 2024).".into());
+                }
+            }
+            RuleField::DurationSecs => {
+                if parse_duration_secs(v).is_none() {
+                    return Some(
+                        "Duration must be a number of seconds or M:SS (e.g. 180 or 3:00).".into(),
+                    );
+                }
+            }
+            RuleField::DateAddedDays => {
+                if parse_u64(v).is_none() {
+                    return Some("Date Added must be a whole number of days (e.g. 30).".into());
+                }
+            }
+            RuleField::PlayCount => {
+                if parse_u64(v).is_none() {
+                    return Some("Play Count must be a whole number (e.g. 5).".into());
+                }
+            }
+            RuleField::Favorite
+            | RuleField::Explicit
+            | RuleField::Lossless
+            | RuleField::HiResLossless
+            | RuleField::DolbyAtmos => {
+                if self.op.needs_value() && parse_bool(v).is_none() {
+                    return Some(format!(
+                        "{} value must be true or false.",
+                        self.field.label()
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     pub fn matches(&self, track: &Track, ctx: &EvalContext<'_>) -> bool {
         match self.field {
             RuleField::Title => eval_text(&track.title, self.op, &self.value),
@@ -599,6 +649,10 @@ pub fn load_default() -> Vec<SmartPlaylist> {
 }
 
 /// Loads smart playlists from `path`. Missing files return [`default_smart_playlists`].
+///
+/// Parses entry-by-entry (`Vec<serde_json::Value>`) so a single unknown future rule skips
+/// only that entry instead of erasing all playlists. Corrupt or partially unreadable files
+/// are backed up to `smart-playlists.json.bak` without silently overwriting user data.
 pub fn load_smart_playlists(path: &Path) -> Vec<SmartPlaylist> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -610,16 +664,44 @@ pub fn load_smart_playlists(path: &Path) -> Vec<SmartPlaylist> {
             return default_smart_playlists();
         }
     };
-    match serde_json::from_slice::<Vec<SmartPlaylist>>(&bytes) {
-        Ok(list) => list,
+    let values = match serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
+        Ok(values) => values,
         Err(err) => {
+            let bak = crate::duplicates::backup_corrupt_file(path, true);
             log::warn!(
-                "smart playlists: could not parse {}: {err}; using starter presets",
-                path.display()
+                "smart playlists: could not parse {}: {err} (backup: {:?}); using starter presets",
+                path.display(),
+                bak
             );
-            default_smart_playlists()
+            return default_smart_playlists();
+        }
+    };
+    let mut recovered = Vec::with_capacity(values.len());
+    let mut skipped = 0usize;
+    for value in &values {
+        match serde_json::from_value::<SmartPlaylist>(value.clone()) {
+            Ok(sp) => recovered.push(sp),
+            Err(err) => {
+                skipped += 1;
+                log::warn!(
+                    "smart playlists: skipping unreadable entry in {}: {err}",
+                    path.display()
+                );
+            }
         }
     }
+    if skipped > 0 {
+        let bak = crate::duplicates::backup_corrupt_file(path, false);
+        log::warn!(
+            "smart playlists: skipped {skipped} unreadable entry/entries in {} (backup: {:?})",
+            path.display(),
+            bak
+        );
+    }
+    if recovered.is_empty() && !values.is_empty() {
+        return default_smart_playlists();
+    }
+    recovered
 }
 
 /// Persists `playlists` atomically to `path` with `0700` parent directory and `O_EXCL` `0600` file.
@@ -1587,5 +1669,118 @@ mod tests {
             let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
             assert_eq!(file_mode, 0o600, "smart-playlists.json must be 0600");
         }
+    }
+
+    #[test]
+    fn corrupt_and_partial_smart_playlists_json_back_up_and_recover() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(FILE_NAME);
+        let bak = root.path().join(format!("{FILE_NAME}.bak"));
+
+        // 1. Malformed JSON is backed up to smart-playlists.json.bak and falls back to presets.
+        let corrupt = b"{not an array!!!";
+        std::fs::write(&file, corrupt).unwrap();
+        let loaded = load_smart_playlists(&file);
+        assert_eq!(loaded.len(), default_smart_playlists().len());
+        assert!(
+            bak.exists(),
+            "corrupt smart-playlists.json must back up to .bak"
+        );
+        assert_eq!(std::fs::read(&bak).unwrap(), corrupt);
+        let _ = std::fs::remove_file(&bak);
+
+        // 2. Partial entry with an unknown future RuleField skips only that entry, keeping
+        //    valid user playlists intact and backing up the original file to .bak.
+        let partial = serde_json::json!([
+            {
+                "id": "smart-good",
+                "name": "Keep Me",
+                "description": "",
+                "match_mode": "All",
+                "rules": [{"field": "Genre", "op": "Contains", "value": "Jazz"}],
+                "limit": null
+            },
+            {
+                "id": "smart-future",
+                "name": "Future Rule",
+                "description": "",
+                "match_mode": "All",
+                "rules": [{"field": "BpmTempo", "op": "GreaterThan", "value": "120"}],
+                "limit": null
+            }
+        ]);
+        let raw_partial = serde_json::to_vec_pretty(&partial).unwrap();
+        std::fs::write(&file, &raw_partial).unwrap();
+
+        let recovered = load_smart_playlists(&file);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, "smart-good");
+        assert_eq!(recovered[0].name, "Keep Me");
+        assert!(
+            bak.exists(),
+            "partial recovery must back up original to .bak"
+        );
+        assert_eq!(std::fs::read(&bak).unwrap(), raw_partial);
+    }
+
+    #[test]
+    fn rule_validation_rejects_blank_text_and_invalid_numbers() {
+        assert!(
+            SmartRule::new(RuleField::Genre, RuleOp::Contains, "   ")
+                .validate()
+                .is_some()
+        );
+        assert!(
+            SmartRule::new(RuleField::Title, RuleOp::Equals, "")
+                .validate()
+                .is_some()
+        );
+        assert!(
+            SmartRule::new(RuleField::Genre, RuleOp::Contains, "Electronic")
+                .validate()
+                .is_none()
+        );
+
+        assert!(
+            SmartRule::new(RuleField::ReleaseYear, RuleOp::GreaterThan, "abc")
+                .validate()
+                .is_some()
+        );
+        assert!(
+            SmartRule::new(RuleField::ReleaseYear, RuleOp::Equals, "99")
+                .validate()
+                .is_some()
+        );
+        assert!(
+            SmartRule::new(RuleField::ReleaseYear, RuleOp::Equals, "2024")
+                .validate()
+                .is_none()
+        );
+
+        assert!(
+            SmartRule::new(RuleField::DurationSecs, RuleOp::GreaterThan, "3:75")
+                .validate()
+                .is_some()
+        );
+        assert!(
+            SmartRule::new(RuleField::DurationSecs, RuleOp::GreaterThan, "3:30")
+                .validate()
+                .is_none()
+        );
+        assert!(
+            SmartRule::new(RuleField::DateAddedDays, RuleOp::WithinDays, "-5")
+                .validate()
+                .is_some()
+        );
+        assert!(
+            SmartRule::new(RuleField::PlayCount, RuleOp::GreaterThan, "")
+                .validate()
+                .is_some()
+        );
+        assert!(
+            SmartRule::new(RuleField::DolbyAtmos, RuleOp::IsTrue, "")
+                .validate()
+                .is_none()
+        );
     }
 }

@@ -43,6 +43,13 @@ impl Lyra {
             return;
         }
         let local = self.local_search_suggestions(&q);
+        if self.offline_mode {
+            let instant = blend_suggestions(&q, &local, None, &self.recent_searches);
+            self.store_suggestions(instant);
+            self.suggest.cancel();
+            self.searcher.cancel();
+            return;
+        }
         if self.sync {
             let remote = self.be.catalog.suggest(&q).unwrap_or_default();
             let blended = blend_suggestions(&q, &local, Some(&remote), &self.recent_searches);
@@ -68,6 +75,18 @@ impl Lyra {
     pub fn search_now(&mut self, immediate: bool) {
         let q = self.query.text.trim().to_string();
         if q.is_empty() {
+            return;
+        }
+        if self.offline_mode {
+            self.suggest.cancel();
+            self.searcher.cancel();
+            if immediate {
+                self.suggestions = SearchSuggestions::default();
+                self.suggestions_dismissed = true;
+                self.search_focused = false;
+                self.results =
+                    Load::Failed("Offline Mode is on. Turn it off to search Apple Music.".into());
+            }
             return;
         }
         if immediate {
@@ -225,6 +244,11 @@ impl Lyra {
 
     /// Drains `Latest` answers; true when the view changed.
     pub fn drain_search(&mut self) -> bool {
+        if self.offline_mode {
+            let _ = self.suggest.take();
+            let _ = self.searcher.take();
+            return false;
+        }
         let mut changed = false;
         if let Some((epoch, q, list)) = self.suggest.take()
             && epoch == self.catalog_gen

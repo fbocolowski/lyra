@@ -12,6 +12,13 @@ use crate::queue::{QueueEdit, Repeat, Start};
 /// Status polls that fail in a row before the transport is shown as stopped.
 const STATUS_FAILURES: u8 = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransitionOutcome {
+    None,
+    Accepted,
+    Replaced,
+}
+
 // Headless runs can return from Rune without an interactive quit. The normal
 // quit hook already took the history, so this cannot wait on the worker twice.
 impl Drop for Lyra {
@@ -33,7 +40,10 @@ impl Lyra {
             if !self.lastfm.is_active() {
                 self.play_tracker = Default::default();
             }
-            history.configure(self.listening_history, &self.settings.creds);
+            history.configure(
+                !self.offline_mode && self.listening_history,
+                &self.settings.creds,
+            );
         }
     }
 
@@ -68,7 +78,9 @@ impl Lyra {
     pub(super) fn finish_history(&mut self, reason: EndReason) {
         let event = self.play_tracker.finish(reason);
         #[cfg(feature = "real")]
-        if let Some(history) = &mut self.history {
+        if !self.offline_mode
+            && let Some(history) = &mut self.history
+        {
             history.finish(event);
         }
         #[cfg(not(feature = "real"))]
@@ -76,7 +88,7 @@ impl Lyra {
     }
 
     pub(super) fn wants_history_sink(&self) -> bool {
-        self.listening_history && self.settings.creds.signed_in()
+        !self.offline_mode && self.listening_history && self.settings.creds.signed_in()
     }
 
     pub(super) fn tick_play_sinks(&mut self, st: &PlayerStatus) -> bool {
@@ -153,7 +165,7 @@ impl Lyra {
             })
             .flatten();
         if !self.queue.set(tracks, start) {
-            self.show_toast("No songs are available to play.");
+            self.show_error_toast("No songs are available to play.");
             return;
         }
         if let Some((prev_track, listened_ms)) = prev
@@ -253,7 +265,7 @@ impl Lyra {
             return;
         }
         let Some(first) = tracks.iter().position(Track::playable) else {
-            self.show_toast("No songs are available to play.");
+            self.show_error_toast("No songs are available to play.");
             return;
         };
         if self.queue.current().is_none() {
@@ -289,6 +301,8 @@ impl Lyra {
                 || matches!(self.settings.lossless, Load::Loading | Load::Idle));
         self.play_seq += 1;
         let seq = self.play_seq;
+        self.last_transition_seq = 0;
+        self.last_prefetched_ids.clear();
         self.status_failures = 0;
         self.ended_handled = false;
         self.status = PlayerStatus {
@@ -405,7 +419,7 @@ impl Lyra {
                 }
             }
             Err(e @ lyra_core::Error::SongUnavailable) => {
-                self.show_toast(e.to_string());
+                self.show_error_toast(e.to_string());
                 let paused = self.status.state == PlayerState::Paused;
                 let next_from_autoplay = self.next_is_autoplay();
                 let next = self.queue.skip_unavailable().cloned();
@@ -446,14 +460,14 @@ impl Lyra {
                 } else {
                     e.to_string()
                 };
-                self.show_toast(message);
+                self.show_error_toast(message);
                 self.finish_history(EndReason::Other);
                 self.status.state = PlayerState::Error;
             }
             Err(e) => {
                 self.note_session_error(&e);
                 log::warn!("play failed: {e}");
-                self.show_toast(e.to_string());
+                self.show_error_toast(e.to_string());
                 self.finish_history(EndReason::Other);
                 self.status.state = PlayerState::Error;
             }
@@ -566,7 +580,15 @@ impl Lyra {
     }
 
     pub fn clear_queue(&mut self) {
-        if self.queue.station().is_some() {
+        if self.queue.is_live_station() {
+            return;
+        }
+        if self.queue.is_track_station() {
+            self.queue_drag = None;
+            if self.queue.clear_station_user_queued() {
+                self.prefetch();
+                self.sync_mpris();
+            }
             return;
         }
         self.queue_drag = None;
@@ -775,6 +797,8 @@ impl Lyra {
         self.finish_history(EndReason::Stop);
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
         self.play_seq += 1;
+        self.last_transition_seq = 0;
+        self.last_prefetched_ids.clear();
         self.status_failures = 0;
         self.status_wake = false;
         self.status.state = PlayerState::Idle;
@@ -817,7 +841,36 @@ impl Lyra {
 
     pub(super) fn prefetch(&mut self) {
         // An empty list tells the player to discard obsolete prebuffered audio.
-        let upcoming = self.queue.upcoming(2);
+        // Under Repeat One, or when the next song on natural end has the same ID as
+        // the current song (`[A, A, B]`, single-track Repeat All), pass `&[]` so the
+        // engine ends cleanly and the tested `PlayerState::Ended` path repeats or
+        // advances without desyncing.
+        let upcoming = if self.repeat() == Repeat::One {
+            Vec::new()
+        } else {
+            let cur_id = self.queue.current().map(|t| t.id.as_str());
+            if self
+                .queue
+                .next_on_end()
+                .is_some_and(|next| Some(next.id.as_str()) == cur_id)
+            {
+                Vec::new()
+            } else {
+                let mut list = self.queue.upcoming(2);
+                if list.len() >= 2 && list[0].id == list[1].id {
+                    list.truncate(1);
+                }
+                list
+            }
+        };
+        for track in &upcoming {
+            if !track.id.is_empty() && !self.last_prefetched_ids.iter().any(|id| id == &track.id) {
+                if self.last_prefetched_ids.len() >= 32 {
+                    self.last_prefetched_ids.remove(0);
+                }
+                self.last_prefetched_ids.push(track.id.clone());
+            }
+        }
         let pref = self.playback_pref();
         self.spawn(
             "prefetch",
@@ -933,7 +986,7 @@ impl Lyra {
         self.finish_history(EndReason::Other);
         self.status.state = PlayerState::Error;
         if let Some(msg) = toast {
-            self.show_toast(msg);
+            self.show_error_toast(msg);
         }
         self.sync_mpris();
         true
@@ -952,33 +1005,104 @@ impl Lyra {
     }
 
     /// Handles a seamless backend-initiated transition (gapless, crossfade, or AutoMix)
-    /// when `status.track_id` flips to the next queued track without ending the stream.
-    fn maybe_accept_seamless_transition(&mut self, st: &PlayerStatus) -> bool {
+    /// when `status.transition_seq` advances or `status.track_id` flips without ending the stream.
+    fn maybe_accept_seamless_transition(&mut self, st: &PlayerStatus) -> TransitionOutcome {
         if !matches!(st.state, PlayerState::Playing | PlayerState::Paused) {
-            return false;
+            return TransitionOutcome::None;
         }
-        let Some(next_id) = st.track_id.as_deref() else {
-            return false;
+        let Some(cur_id) = self.now.as_ref().map(|cur| cur.id.as_str()) else {
+            return TransitionOutcome::None;
         };
-        if self.now.as_ref().is_none_or(|cur| cur.id == next_id) {
-            return false;
+        let Some(engine_id) = st.track_id.as_deref() else {
+            return TransitionOutcome::None;
+        };
+        let seq_advanced = st.transition_seq > self.last_transition_seq;
+        let id_changed = engine_id != cur_id;
+        if !seq_advanced && !id_changed {
+            return TransitionOutcome::None;
         }
-        if !self
-            .queue
-            .upcoming_refs(1)
-            .first()
-            .is_some_and(|t| t.id == next_id)
+
+        let expected_next_id = self.queue.next_on_end().map(|t| t.id.clone());
+        if expected_next_id.as_deref() == Some(engine_id) {
+            self.queue_drag = None;
+            self.finish_history(EndReason::Natural);
+            let prev = self.now.clone();
+            let prev_from_autoplay = self.current_from_autoplay();
+            let next_from_autoplay = self.next_is_autoplay();
+            let Some(track) = self.queue.on_ended().cloned() else {
+                return TransitionOutcome::None;
+            };
+            self.apply_seamless_track(st, prev, prev_from_autoplay, track, next_from_autoplay);
+            return TransitionOutcome::Accepted;
+        }
+
+        // Ignore unrelated track IDs when no transition sequence advance or prior prefetch
+        // could explain them.
+        let was_prefetched = self.last_prefetched_ids.iter().any(|id| id == engine_id);
+        if !seq_advanced && !was_prefetched {
+            return TransitionOutcome::None;
+        }
+        // If `transition_seq` jumped while `engine_id` still matches the current track (and the
+        // queue didn't expect `cur_id` next), sync the baseline counter without skipping ahead.
+        if !id_changed {
+            self.last_transition_seq = st.transition_seq;
+            return TransitionOutcome::None;
+        }
+
+        // Late queue edit (Play Next / remove / reorder / shuffle / Repeat One) after the engine
+        // already committed to an older prefetched track: adopt it if still queued (outside
+        // Repeat One), otherwise cleanly start the intended next track instead of desyncing.
+        if self.repeat() != Repeat::One
+            && let Some((adopted, from_autoplay)) = self.queue.adopt_upcoming(engine_id)
         {
-            return false;
+            self.queue_drag = None;
+            self.finish_history(EndReason::Natural);
+            let prev = self.now.clone();
+            let prev_from_autoplay = self.current_from_autoplay();
+            self.apply_seamless_track(st, prev, prev_from_autoplay, adopted, from_autoplay);
+            return TransitionOutcome::Accepted;
         }
-        self.queue_drag = None;
-        self.finish_history(EndReason::Natural);
-        let prev = self.now.clone();
-        let prev_from_autoplay = self.current_from_autoplay();
+
+        if let Some(prev_track) = self.now.clone() {
+            let listened_ms = prev_track
+                .duration_ms
+                .max(self.progress.position_ms(self.clock).max(0.0) as u64);
+            let from_autoplay = self.current_from_autoplay();
+            self.note_playback_outcome(&prev_track, listened_ms, false, from_autoplay);
+        }
         let next_from_autoplay = self.next_is_autoplay();
-        let Some(mut track) = self.queue.on_ended().cloned() else {
-            return false;
-        };
+        if let Some(intended) = self.queue.on_ended().cloned() {
+            self.set_current_autoplay(&intended, next_from_autoplay);
+            self.start_current(EndReason::Natural);
+            self.maybe_refill_station();
+        } else {
+            self.finish_history(EndReason::Natural);
+            self.play_seq += 1;
+            self.last_transition_seq = 0;
+            self.last_prefetched_ids.clear();
+            self.ended_handled = true;
+            self.status_failures = 0;
+            let dur = self.progress.duration_ms();
+            self.status.state = PlayerState::Ended;
+            self.status.position = Duration::from_millis(dur.max(0.0) as u64);
+            self.progress.sync(dur, dur, false, self.clock);
+            self.spawn("stop", |be| be.playback.stop(), |_, _| false);
+            self.wait_for_recommendations();
+            self.sync_mpris();
+        }
+        TransitionOutcome::Replaced
+    }
+
+    fn apply_seamless_track(
+        &mut self,
+        st: &PlayerStatus,
+        prev: Option<Track>,
+        prev_from_autoplay: bool,
+        mut track: Track,
+        next_from_autoplay: bool,
+    ) {
+        self.last_transition_seq = st.transition_seq;
+        self.last_prefetched_ids.clear();
         if let Some(prev_track) = prev {
             let listened_ms = prev_track
                 .duration_ms
@@ -1043,7 +1167,6 @@ impl Lyra {
             self.refill_recommendations();
         }
         self.prefetch();
-        true
     }
 
     fn on_status(&mut self, seq: u64, r: lyra_core::Result<PlayerStatus>) -> bool {
@@ -1089,7 +1212,11 @@ impl Lyra {
             return false;
         }
         self.progress.clear_seek_pin();
-        let mut changed = self.maybe_accept_seamless_transition(&st);
+        let mut changed = match self.maybe_accept_seamless_transition(&st) {
+            TransitionOutcome::None => false,
+            TransitionOutcome::Accepted => true,
+            TransitionOutcome::Replaced => return true,
+        };
         changed |= st.state != self.status.state;
         let dur = if st.duration.is_zero() {
             self.progress.duration_ms()
@@ -1111,7 +1238,7 @@ impl Lyra {
             && st.disconnected_output != self.status.disconnected_output
             && let Some(device) = &st.disconnected_output
         {
-            self.show_toast(format!("Paused because {device} disconnected"));
+            self.show_info_toast(format!("Paused because {device} disconnected"));
             changed = true;
         }
         // Only accepted polls describe what actually played. Prefetch, stale
@@ -1125,7 +1252,7 @@ impl Lyra {
                 .as_ref()
                 .is_some_and(|track| lyra_core::is_library_song_id(&track.id))
         {
-            self.show_toast("Could not play this uploaded song");
+            self.show_error_toast("Could not play this uploaded song");
         }
         self.status = st;
         if changed || ended {
@@ -2025,12 +2152,333 @@ mod tests {
             assert!(app.queue.is_track_station());
         }
 
-        // Live stream station still rejects Play Next and Play Last.
+        // Clear queue on a track station clears only the user-queued slice, leaving station tracks.
+        app.play_next(vec![song("u4", 180_000)]);
+        app.play_last(vec![song("u5", 180_000)]);
+        assert_eq!(app.queue.station_user_queued(), 2);
+        let station_before = app.queue.station_remaining();
+        app.clear_queue();
+        assert_eq!(app.queue.station_user_queued(), 0);
+        assert_eq!(app.queue.station_remaining(), station_before);
+        assert!(app.queue.is_track_station());
+
+        // Clicking a live stream station shows a toast and leaves current playback undisturbed.
+        let now_before = app.now.clone();
         app.play_station("ra.am1");
-        assert!(app.queue.is_live_station());
-        app.play_next(vec![song("blocked-next", 180_000)]);
-        app.play_last(vec![song("blocked-last", 180_000)]);
-        assert!(app.now.is_none());
-        assert!(app.queue.track_ids().is_empty());
+        assert!(app.queue.is_track_station());
+        assert_eq!(app.now, now_before);
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some(crate::station::LIVE_NOTICE)
+        );
+    }
+
+    #[derive(Default)]
+    struct TransitionSpyPlayback {
+        inner: lyra_core::mock::MockPlayback,
+        play_calls: std::sync::Mutex<Vec<String>>,
+        stop_calls: std::sync::atomic::AtomicUsize,
+        prefetched: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl lyra_core::Playback for TransitionSpyPlayback {
+        fn play(
+            &self,
+            track: &Track,
+            pref: lyra_core::PlaybackPref,
+            start_ms: u64,
+        ) -> lyra_core::Result<StreamQuality> {
+            self.play_calls.lock().unwrap().push(track.id.clone());
+            self.inner.play(track, pref, start_ms)
+        }
+        fn pause(&self) -> lyra_core::Result<()> {
+            self.inner.pause()
+        }
+        fn resume(&self) -> lyra_core::Result<()> {
+            self.inner.resume()
+        }
+        fn stop(&self) -> lyra_core::Result<()> {
+            self.stop_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.stop()
+        }
+        fn seek(&self, ms: u64) -> lyra_core::Result<()> {
+            self.inner.seek(ms)
+        }
+        fn set_volume(&self, vol: u8) -> lyra_core::Result<()> {
+            self.inner.set_volume(vol)
+        }
+        fn status(&self) -> lyra_core::Result<PlayerStatus> {
+            self.inner.status()
+        }
+        fn prefetch(
+            &self,
+            upcoming: &[Track],
+            pref: lyra_core::PlaybackPref,
+        ) -> lyra_core::Result<()> {
+            self.prefetched
+                .lock()
+                .unwrap()
+                .push(upcoming.iter().map(|t| t.id.clone()).collect());
+            self.inner.prefetch(upcoming, pref)
+        }
+        fn lossless_status(&self) -> lyra_core::Result<lyra_core::LosslessStatus> {
+            self.inner.lossless_status()
+        }
+        fn drm_sign_in(&self, a: &str, p: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+            self.inner.drm_sign_in(a, p)
+        }
+        fn drm_submit_code(&self, c: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+            self.inner.drm_submit_code(c)
+        }
+        fn drm_sign_out(&self) -> lyra_core::Result<()> {
+            self.inner.drm_sign_out()
+        }
+        fn set_credentials(&self, c: &lyra_core::Credentials) -> lyra_core::Result<()> {
+            self.inner.set_credentials(c)
+        }
+    }
+
+    #[test]
+    fn repeat_one_passes_empty_prefetch_and_never_lets_next_track_hijack_or_loop() {
+        let spy = std::sync::Arc::new(TransitionSpyPlayback::default());
+        let mut app = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app.sync = true;
+        app.autoplay = false;
+
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 200_000)],
+            Start::Track(0),
+        );
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(vec!["b".to_string()])
+        );
+
+        // Turn on Repeat One: prefetch must immediately clear to empty (`&[]`).
+        app.cycle_repeat();
+        app.cycle_repeat();
+        assert_eq!(app.repeat(), Repeat::One);
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(Vec::<String>::new()),
+            "Repeat One must send an empty prefetch slice so B never plays seamlessly"
+        );
+
+        // Natural end replays A cleanly and keeps prefetch empty.
+        let seq = app.play_seq;
+        assert!(app.on_status(seq, Ok(ended(180_000))));
+        assert_eq!(app.now.as_ref().unwrap().id, "a");
+        assert_eq!(app.queue.current().unwrap().id, "a");
+        assert_eq!(
+            spy.play_calls.lock().unwrap().as_slice(),
+            &["a".to_string(), "a".to_string()]
+        );
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(Vec::<String>::new())
+        );
+
+        // Even if Repeat One was enabled AFTER B was already prefetched and the engine
+        // already flipped to B before `&[]` arrived, on_status must force play(A) instead
+        // of leaving B playing or entering an infinite 1s re-accept loop!
+        let mut app2 = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app2.sync = true;
+        app2.autoplay = false;
+        spy.play_calls.lock().unwrap().clear();
+        app2.play_tracks(
+            vec![song("a", 180_000), song("b", 200_000)],
+            Start::Track(0),
+        );
+        app2.cycle_repeat();
+        app2.cycle_repeat();
+        assert_eq!(app2.repeat(), Repeat::One);
+        let old_seq = app2.play_seq;
+        let engine_jumped_to_b = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_millis(200),
+            duration: Duration::from_millis(200_000),
+            track_id: Some("b".into()),
+            transition_seq: 1,
+            ..Default::default()
+        };
+        assert!(app2.on_status(old_seq, Ok(engine_jumped_to_b.clone())));
+        assert_eq!(app2.now.as_ref().unwrap().id, "a");
+        assert_ne!(
+            app2.play_seq, old_seq,
+            "forced replay of A must bump play_seq"
+        );
+        assert_eq!(
+            spy.play_calls.lock().unwrap().as_slice(),
+            &["a".to_string(), "a".to_string()]
+        );
+        // Any late poll from the old session is dropped cleanly.
+        assert!(!app2.on_status(old_seq, Ok(engine_jumped_to_b)));
+    }
+
+    #[test]
+    fn consecutive_identical_track_ids_advance_cleanly_to_following_track() {
+        let spy = std::sync::Arc::new(TransitionSpyPlayback::default());
+        let mut app = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app.sync = true;
+        app.autoplay = false;
+
+        // Queue [A, A, B]: on index 0 (A), next is also A -> prefetch must be empty.
+        app.play_tracks(
+            vec![song("a", 180_000), song("a", 180_000), song("b", 210_000)],
+            Start::Track(0),
+        );
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(Vec::<String>::new()),
+            "consecutive identical track IDs must send empty prefetch"
+        );
+
+        // First A ends -> advances to second A and NOW prefetches [B].
+        assert!(app.on_status(app.play_seq, Ok(ended(180_000))));
+        assert_eq!(app.now.as_ref().unwrap().id, "a");
+        assert_eq!(app.queue.remaining(), 1);
+        assert_eq!(
+            spy.prefetched.lock().unwrap().last().cloned(),
+            Some(vec!["b".to_string()])
+        );
+
+        // Second A transitions seamlessly to B -> advances cleanly to B!
+        let to_b = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_millis(120),
+            duration: Duration::from_millis(210_000),
+            track_id: Some("b".into()),
+            transition_seq: 1,
+            ..Default::default()
+        };
+        assert!(app.on_status(app.play_seq, Ok(to_b)));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.queue.remaining(), 0);
+
+        // Also verify transition_seq detects an engine-reported A -> A seamless transition
+        // exactly once without re-accepting on subsequent polls with the same seq.
+        let mut app2 = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app2.sync = true;
+        app2.autoplay = false;
+        app2.play_tracks(
+            vec![song("a", 180_000), song("a", 180_000), song("b", 210_000)],
+            Start::Track(0),
+        );
+        assert_eq!(app2.queue.remaining(), 2);
+        let a_to_a = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_millis(100),
+            duration: Duration::from_millis(180_000),
+            track_id: Some("a".into()),
+            transition_seq: 1,
+            ..Default::default()
+        };
+        assert!(app2.on_status(app2.play_seq, Ok(a_to_a.clone())));
+        assert_eq!(app2.queue.remaining(), 1);
+        // Repeating the same transition_seq must NOT advance a second time!
+        app2.on_status(app2.play_seq, Ok(a_to_a));
+        assert_eq!(app2.queue.remaining(), 1);
+    }
+
+    #[test]
+    fn late_queue_edit_before_transition_adopts_or_restarts_without_desync() {
+        let spy = std::sync::Arc::new(TransitionSpyPlayback::default());
+        let mut app = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app.sync = true;
+        app.autoplay = false;
+
+        // Case 1: Play Next [X] after engine already committed to prefetched B.
+        // Adopting B keeps UI in sync with B and preserves X right after B!
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 200_000), song("c", 190_000)],
+            Start::Track(0),
+        );
+        app.play_next(vec![song("x", 170_000)]);
+        assert_eq!(
+            app.queue
+                .upcoming(3)
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec!["x", "b", "c"]
+        );
+        let plays_before = spy.play_calls.lock().unwrap().len();
+        let engine_on_b = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_millis(250),
+            duration: Duration::from_millis(200_000),
+            track_id: Some("b".into()),
+            transition_seq: 1,
+            ..Default::default()
+        };
+        assert!(app.on_status(app.play_seq, Ok(engine_on_b)));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.queue.current().unwrap().id, "b");
+        assert_eq!(
+            spy.play_calls.lock().unwrap().len(),
+            plays_before,
+            "adopting queued B must not restart the stream"
+        );
+        assert_eq!(
+            app.queue
+                .upcoming(2)
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec!["x", "c"],
+            "Play Next track X must remain next after adopted B"
+        );
+
+        // Case 2: Remove B after engine already committed to prefetched B -> forces play(C).
+        spy.play_calls.lock().unwrap().clear();
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 200_000), song("c", 190_000)],
+            Start::Track(0),
+        );
+        app.edit_queue(0, "b", QueueEdit::Remove);
+        assert_eq!(
+            app.queue
+                .upcoming(2)
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        let engine_on_removed_b = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_millis(300),
+            duration: Duration::from_millis(200_000),
+            track_id: Some("b".into()),
+            ..Default::default()
+        };
+        assert!(app.on_status(app.play_seq, Ok(engine_on_removed_b)));
+        assert_eq!(app.now.as_ref().unwrap().id, "c");
+        assert_eq!(app.queue.current().unwrap().id, "c");
+        assert_eq!(
+            spy.play_calls.lock().unwrap().as_slice(),
+            &["a".to_string(), "c".to_string()]
+        );
+
+        // Case 3: Clear queue after engine already committed to B -> stops runaway B cleanly.
+        let stops_before = spy.stop_calls.load(std::sync::atomic::Ordering::SeqCst);
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 200_000)],
+            Start::Track(0),
+        );
+        app.clear_queue();
+        let engine_on_cleared_b = PlayerStatus {
+            state: PlayerState::Playing,
+            position: Duration::from_millis(150),
+            duration: Duration::from_millis(200_000),
+            track_id: Some("b".into()),
+            ..Default::default()
+        };
+        assert!(app.on_status(app.play_seq, Ok(engine_on_cleared_b)));
+        assert_eq!(app.status.state, PlayerState::Ended);
+        assert_eq!(
+            spy.stop_calls.load(std::sync::atomic::Ordering::SeqCst),
+            stops_before + 1
+        );
     }
 }

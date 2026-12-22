@@ -3,7 +3,7 @@
 # so this package neither provides nor conflicts with them.
 
 pkgname=lyra-git
-pkgver=0.6.0.r0.g0000000
+pkgver=0.6.1.r0.g0000000
 pkgrel=1
 pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback and CLI (git)'
 arch=('x86_64' 'aarch64')
@@ -45,7 +45,7 @@ pkgver() {
         set -o pipefail
         git describe --long --tags --abbrev=7 2>/dev/null \
             | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' \
-        || printf '0.6.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+        || printf '0.6.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
     )
 }
 

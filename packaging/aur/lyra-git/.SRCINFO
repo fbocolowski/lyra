@@ -1,6 +1,6 @@
 pkgbase = lyra-git
 	pkgdesc = Native Linux Apple Music desktop client with lossless ALAC playback and CLI (git)
-	pkgver = 0.6.0.r0.g0000000
+	pkgver = 0.6.1.r0.g0000000
 	pkgrel = 1
 	url = https://github.com/vekhyat/lyra
 	install = lyra-git.install

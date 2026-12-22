@@ -2,6 +2,7 @@ name: Release
 
 # GitHub release of the Linux tarball and AppImage.
 # Tag pushes (v*) build and publish that tag. workflow_dispatch builds the tag named in the input.
+# The build and the ci.yml checks run side by side; nothing is published unless both pass.
 # Apple's FairPlay libraries are never packaged: scripts/package-lyra.sh refuses them, and
 # the upload step scans the archives again before anything is attached.
 on:
@@ -15,15 +16,24 @@ on:
         required: true
         type: string
 
-# contents: write creates the draft release and uploads assets. No other scope is used.
+# Only the publish job can write: it creates the release and uploads the assets.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  checks:
+    name: Checks
+    permissions:
+      contents: read
+      actions: write # the Cargo cache
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
   package:
     name: Linux AppImage and tarball
     runs-on: ubuntu-24.04
@@ -181,6 +191,42 @@ jobs:
           sha256sum -- Lyra-*-x86_64.AppImage Lyra-*-x86_64.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+
+      - name: Hand the packages to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-packages
+          path: |
+            dist/Lyra-*-x86_64.AppImage
+            dist/Lyra-*-x86_64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: [checks, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # For CHANGELOG.md, which the release notes come from.
+      - name: Check out the release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Fetch the packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-packages
+          path: dist
+
+      - name: Verify the packages
+        run: cd dist && sha256sum -c SHA256SUMS
 
       - name: Publish GitHub release with packages
         env:

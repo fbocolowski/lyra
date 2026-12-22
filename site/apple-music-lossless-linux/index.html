@@ -49,20 +49,19 @@
 <main class="guide prose">
   <h1>How to play Apple Music lossless on Linux</h1>
   <p class="date">Updated 23 December 2026. Written by the developer of Lyra, one of the apps below.</p>
-  <p>Apple has no Linux app, and its web player does not offer lossless on Linux. To hear Apple Music in Lossless or Hi-Res Lossless you need a client that plays Apple's ALAC streams itself. Lyra and Adam both do this. You need an Apple Music subscription for either one.</p>
+  <p>Apple has no Linux app, and its web player does not offer lossless on Linux. To hear Apple Music in Lossless or Hi-Res Lossless you need a client that plays Apple's ALAC streams itself. Lyra does this. You need an Apple Music subscription.</p>
 
   <h2>Which Linux apps play lossless</h2>
   <div class="table"><table>
     <thead><tr><th scope="col">App</th><th scope="col">Lossless on Linux</th><th scope="col">How it plays music</th></tr></thead>
     <tbody>
       <tr><th scope="row"><a href="../">Lyra</a></th><td>Yes, up to 24-bit/192 kHz</td><td>Its own Rust player, through PipeWire</td></tr>
-      <tr><th scope="row"><a href="https://github.com/silentone12725/Adam-desktop">Adam</a></th><td>Yes, up to 192 kHz</td><td>Its own playback engine</td></tr>
       <tr><th scope="row"><a href="https://github.com/wimpysworld/sidra">Sidra</a></th><td><a href="https://github.com/wimpysworld/sidra/wiki/Home#audio-quality">No</a></td><td>Apple's web player in Electron</td></tr>
       <tr><th scope="row"><a href="https://cider.sh">Cider</a></th><td><a href="https://itch.io/t/4481725/loseless">No</a>, as of the team's 2025 reply</td><td>Apple's MusicKit</td></tr>
       <tr><th scope="row"><a href="https://music.apple.com">Web player</a></th><td><a href="https://github.com/wimpysworld/sidra/wiki/Home#audio-quality">No</a></td><td>Your browser</td></tr>
     </tbody>
   </table></div>
-  <p>Lossless is not the only reason to pick an app. Sidra also runs on macOS and Windows, and it stays with Apple's official web player. Lyra and Adam use Apple's Android playback libraries, which Apple does not support on Linux.</p>
+  <p>Lossless is not the only reason to pick an app. Sidra also runs on macOS and Windows, and it stays with Apple's official web player. Lyra uses Apple's Android playback libraries, which Apple does not support on Linux.</p>
 
   <h2>Why web-based apps can't do it</h2>
   <p>Apple encrypts its lossless streams with FairPlay. Web-based clients use MusicKit, Apple's toolkit for third-party apps, and the Cider team says MusicKit does not give them access to those streams. A setting inside such an app cannot change that.</p>

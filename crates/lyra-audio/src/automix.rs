@@ -15,12 +15,10 @@ const OUTRO_DECAY_DB: f64 = -28.0;
 const SILENCE_DB: f64 = -48.0;
 /// Threshold above which Track B's musical intro has begun.
 const INTRO_ONSET_DB: f64 = -42.0;
-/// Threshold indicating continuous high-energy segue on sequential same-album tracks.
-const CONTINUOUS_SEGUE_DB: f64 = -24.0;
 /// Quiet / sparse passage RMS threshold below which bass-swap beat-matching backs off.
 const QUIET_PASSAGE_DB: f64 = -34.0;
-/// Maximum relative tempo difference for beat-matched AutoMix (~15%).
-const MAX_TEMPO_DIFF_RATIO: f64 = 0.15;
+/// Maximum relative tempo difference for beat-matched AutoMix (3%).
+const MAX_TEMPO_DIFF_RATIO: f64 = 0.03;
 /// Minimum autocorrelation confidence to treat a track as rhythmically beat-driven.
 const MIN_TEMPO_CONFIDENCE: f64 = 0.22;
 /// Adaptive AutoMix overlap window bounds in seconds.
@@ -480,17 +478,9 @@ pub fn plan_transition(
         };
     }
 
-    let outro = analyze_outro(tail_a, rate_a, channels);
-    let intro = analyze_intro(head_b, rate_b, channels);
-
-    // Preserve bit-exact gapless transitions on continuous same-album segues
-    // (e.g. live albums or concept albums with sustained energy across the boundary).
-    if same_album
-        && outro.trailing_silence_frames == 0
-        && intro.skip_frames == 0
-        && outro.end_rms_db > CONTINUOUS_SEGUE_DB
-        && intro.start_rms_db > CONTINUOUS_SEGUE_DB
-    {
+    // Always preserve bit-exact gapless transitions on sequential tracks from the same album
+    // (even when edges fade below -24 dB or have short quiet tails).
+    if same_album {
         return AutoMixPlan {
             a_fade_start_in_tail: tail_frames,
             overlap_frames_a: 0,
@@ -502,6 +492,9 @@ pub fn plan_transition(
             tempo_b: None,
         };
     }
+
+    let outro = analyze_outro(tail_a, rate_a, channels);
+    let intro = analyze_intro(head_b, rate_b, channels);
 
     let a_active_end = tail_frames.saturating_sub(outro.trailing_silence_frames);
     let b_available_after_skip = head_frames_b.saturating_sub(intro.skip_frames);
@@ -713,8 +706,9 @@ mod tests {
     #[test]
     fn tempo_estimation_and_beat_alignment_work_on_compatible_beats() {
         let rate = 44_100;
+        // 120 BPM vs 122 BPM (~1.64% apart, inside the strict 3% tolerance).
         let tail_a = beat_track(rate, 120.0, 10.0, 0.0, 0.6);
-        let head_b = beat_track(rate, 124.0, 10.0, 0.12, 0.6);
+        let head_b = beat_track(rate, 122.0, 10.0, 0.12, 0.6);
 
         let ta = estimate_tempo(&tail_a, rate, 2).expect("tempo A");
         let tb = estimate_tempo(&head_b, rate, 2).expect("tempo B");
@@ -724,8 +718,8 @@ mod tests {
             ta.bpm
         );
         assert!(
-            (tb.bpm - 124.0).abs() < 3.0,
-            "expected ~124 BPM, got {:.1}",
+            (tb.bpm - 122.0).abs() < 3.0,
+            "expected ~122 BPM, got {:.1}",
             tb.bpm
         );
         assert!(
@@ -811,8 +805,40 @@ mod tests {
     }
 
     #[test]
-    fn continuous_same_album_segue_stays_gapless_in_automix() {
+    fn tempo_tolerance_rejects_drift_above_three_percent() {
+        assert!(compatible_tempo(120.0, 123.0).is_some()); // 2.44%
+        assert!(compatible_tempo(120.0, 61.0).is_some()); // 1.64% half-time
+        assert!(compatible_tempo(120.0, 125.0).is_none()); // 4.0% > 3%
+        assert!(compatible_tempo(120.0, 130.0).is_none()); // 7.7% > 3%
+
         let rate = 44_100;
+        // 120 BPM vs 130 BPM (~7.7% apart): must NOT beat-match under 3% tolerance.
+        let tail_a = beat_track(rate, 120.0, 10.0, 0.0, 0.6);
+        let head_b = beat_track(rate, 130.0, 10.0, 0.0, 0.6);
+        let plan = plan_transition(
+            &tail_a,
+            rate,
+            rate as usize * 180,
+            &head_b,
+            rate,
+            Some(rate as usize * 180),
+            2,
+            false,
+        );
+        assert!(
+            !plan.beat_matched,
+            "7.7% tempo difference must not beat-match"
+        );
+        assert!(
+            !plan.bass_swap,
+            "non-beat-matched fallback must disable bass-swap"
+        );
+    }
+
+    #[test]
+    fn sequential_same_album_tracks_always_stay_gapless_in_automix_even_with_quiet_edges() {
+        let rate = 44_100;
+        // Loud continuous segue.
         let tail_a = stereo_tone(rate, 440.0, 0.4, 8.0);
         let head_b = stereo_tone(rate, 440.0, 0.4, 8.0);
         let plan = plan_transition(
@@ -828,5 +854,26 @@ mod tests {
         assert_eq!(plan.overlap_frames_a, 0);
         assert_eq!(plan.b_intro_skip_frames, 0);
         assert_eq!(plan.a_trim_end_frames, 0);
+
+        // Quiet edges well below -24 dB (e.g. -38 dB fade-out + silence + -38 dB intro):
+        // must STILL remain bit-exact gapless for sequential same-album tracks!
+        let mut quiet_tail_a = stereo_tone(rate, 440.0, 0.012, 6.0);
+        quiet_tail_a.extend(vec![0i32; (rate as usize) * 2]);
+        let mut quiet_head_b = vec![0i32; (rate as usize) * 2];
+        quiet_head_b.extend(stereo_tone(rate, 520.0, 0.012, 6.0));
+        let quiet_plan = plan_transition(
+            &quiet_tail_a,
+            rate,
+            rate as usize * 180,
+            &quiet_head_b,
+            rate,
+            Some(rate as usize * 180),
+            2,
+            true,
+        );
+        assert_eq!(quiet_plan.overlap_frames_a, 0);
+        assert_eq!(quiet_plan.b_intro_skip_frames, 0);
+        assert_eq!(quiet_plan.a_trim_end_frames, 0);
+        assert_eq!(quiet_plan.a_fade_start_in_tail, quiet_tail_a.len() / 2);
     }
 }

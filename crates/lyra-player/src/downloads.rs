@@ -13,7 +13,7 @@ use lyra_core::{
     Artwork, Error, PlaybackPref, Result,
     downloads::{Collection, Progress},
 };
-use lyra_fairplay::FairPlay;
+use lyra_fairplay::{FairPlay, WarmKeyResult};
 use lyra_stream::{downloads::Store, hls, library, stream::Track};
 
 use super::{NativePlayback, RESTORE_WAIT, audio_err, stream_err, wants_for};
@@ -64,8 +64,40 @@ pub(super) fn startup_preserve_key_store(store: Option<&Store>, offline_mode: bo
     false
 }
 
+/// Verifies that a pinned FairPlay download still has a valid non-expired cached lease before
+/// relying on a preserved offline key in `mpl_db/kvs.sqlitedb`. Unencrypted library uploads
+/// and online playback always pass.
+pub(super) fn verify_offline_download_lease(
+    store: Option<&Store>,
+    track: &Track,
+    offline_mode: bool,
+) -> Result<()> {
+    if !offline_mode || track.is_library_file() || !track.is_downloaded() {
+        return Ok(());
+    }
+    let Some(store) = store else {
+        return Ok(());
+    };
+    if store.offline_status(&track.song.id).is_playable_offline() {
+        Ok(())
+    } else {
+        Err(Error::DownloadKey)
+    }
+}
+
+/// Evaluates whether per-key [`WarmKeyResult`] outcomes warrant stamping a new 4-hour lease
+/// in `leases.json`. Requires every key to succeed AND at least one fresh online acquisition
+/// (never stamps a fresh 4-hour lease when all keys were reused from the in-memory cache).
+fn should_stamp_fresh_lease(outcomes: &[WarmKeyResult]) -> bool {
+    !outcomes.is_empty()
+        && outcomes.iter().all(|&r| r != WarmKeyResult::Failed)
+        && outcomes.contains(&WarmKeyResult::AcquiredFresh)
+}
+
 /// Pre-authorizes every `skd://` key of a pinned FairPlay track while online so
 /// Apple's `SVFootHillSessionCtrl::getPersistentKey` caches the lease in `kvs.sqlitedb`.
+/// Returns `true` ONLY when every key succeeded AND at least one fresh online key acquisition
+/// actually ran (so already-in-memory key reuse does not falsely stamp a brand-new 4-hour lease).
 pub(super) fn warm_download_lease(fairplay: &Arc<FairPlay>, track: &Track) -> bool {
     if track.is_library_file() {
         return true;
@@ -84,12 +116,15 @@ pub(super) fn warm_download_lease(fairplay: &Arc<FairPlay>, track: &Track) -> bo
     if keys.is_empty() {
         return false;
     }
-    keys.into_iter()
-        .all(|uri| fairplay.warm_key_sync(hls::key_adam_id(&track.song.id, uri), uri))
+    let outcomes: Vec<WarmKeyResult> = keys
+        .into_iter()
+        .map(|uri| fairplay.warm_key_sync_fresh(hls::key_adam_id(&track.song.id, uri), uri))
+        .collect();
+    should_stamp_fresh_lease(&outcomes)
 }
 
 /// Refreshes a downloaded FairPlay track's cached lease timestamp in `leases.json`
-/// after opening it online.
+/// after opening it online, ONLY when a fresh online key acquisition actually ran.
 pub(super) fn refresh_download_lease_async(
     store: Option<Store>,
     fairplay: Arc<FairPlay>,
@@ -408,6 +443,7 @@ mod tests {
             current_meta: TrackMeta::default(),
             settings: Arc::default(),
             loudness_cache: Arc::new(Mutex::new(crate::loudness_cache::LoudnessCache::in_memory())),
+            loudness_saver: Arc::default(),
             bridge: None,
         };
         let promoted = prebuf
@@ -437,6 +473,79 @@ mod tests {
         store.record_lease_at("42", true, Some(1)).unwrap();
         assert!(!startup_preserve_key_store(Some(&store), false));
         assert_eq!(store.offline_status("42"), OfflineStatus::NeedsOnlineKey);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_lease_stamp_requires_actual_online_acquisition_not_in_memory_reuse() {
+        // Fresh track key alongside reused prefetch key -> stamp fresh 4-hour lease.
+        assert!(should_stamp_fresh_lease(&[
+            WarmKeyResult::ReusedInMemory,
+            WarmKeyResult::AcquiredFresh,
+        ]));
+        // All keys reused from in-memory cache -> do NOT stamp a new 4-hour lease!
+        assert!(!should_stamp_fresh_lease(&[
+            WarmKeyResult::ReusedInMemory,
+            WarmKeyResult::ReusedInMemory,
+        ]));
+        // Any failure -> never stamp a lease.
+        assert!(!should_stamp_fresh_lease(&[
+            WarmKeyResult::AcquiredFresh,
+            WarmKeyResult::Failed,
+        ]));
+        assert!(!should_stamp_fresh_lease(&[]));
+    }
+
+    #[test]
+    fn verify_offline_download_lease_checks_lease_age_before_relying_on_preserved_key() {
+        let root = temp_dir("verify-lease-age");
+        let store = Store::in_dir(root.clone());
+        let drm_track = Track {
+            song: Song {
+                id: "42".into(),
+                name: "Catalog".into(),
+                artist: String::new(),
+                album: String::new(),
+                duration_ms: 120_000,
+                enhanced_hls: None,
+                audio_traits: Vec::new(),
+            },
+            variant: Selected::Aac(lyra_stream::hls::AacVariant {
+                url: "https://example.com/media.m3u8".into(),
+                bitrate_kbps: 256,
+            }),
+            media: Some(lyra_stream::hls::CbcsMedia {
+                file_url: "file:///tmp/fake-download.mp4".into(),
+                init_range: None,
+                ranges: vec![(0, 100)],
+                durations: vec![4.0],
+                key_uris: vec!["skd://itunes.apple.com/42".into()],
+            }),
+            aac: None,
+        };
+
+        // Missing or expired lease in Offline Mode -> rejected with DownloadKey.
+        assert!(matches!(
+            verify_offline_download_lease(Some(&store), &drm_track, true),
+            Err(Error::DownloadKey)
+        ));
+        store.record_lease_at("42", true, Some(1)).unwrap();
+        assert!(matches!(
+            verify_offline_download_lease(Some(&store), &drm_track, true),
+            Err(Error::DownloadKey)
+        ));
+        // Online mode still allows opening (can re-authorize online).
+        assert!(verify_offline_download_lease(Some(&store), &drm_track, false).is_ok());
+
+        // Fresh lease -> allowed in Offline Mode.
+        store.record_lease("42", true, true).unwrap();
+        assert!(verify_offline_download_lease(Some(&store), &drm_track, true).is_ok());
+
+        // Unencrypted pinned upload -> always allowed offline regardless of leases.
+        let upload = pin_fixture_upload(&store, "i.UploadOfflineCheck");
+        let upload_track = store.track(&upload.id).unwrap().unwrap();
+        assert!(verify_offline_download_lease(Some(&store), &upload_track, true).is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
     }

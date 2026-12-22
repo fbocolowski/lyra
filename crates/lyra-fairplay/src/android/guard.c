@@ -15,6 +15,16 @@
 #include <string.h>
 
 static __thread sigjmp_buf *volatile innermost;
+#if defined(__aarch64__)
+/*
+ * Android Bionic stores its stack canary at TPIDR_EL0+0x28 (bytes 40..47), whereas glibc
+ * places executable Variant-I TLS variables at TPIDR_EL0 + max(16, p_align). Keeping a
+ * 64-byte-aligned thread-local padding symbol forces PT_TLS p_align >= 64 so executable TLS
+ * starts at TPIDR_EL0+0x40+ and cannot collide with Apple's stack canary slot.
+ */
+_Alignas(64) __thread unsigned char lyra_aarch64_tls_canary_pad[64]
+    __attribute__((used, aligned(64)));
+#endif
 /* The SIGABRT disposition before ours, for aborts outside any guard. */
 static struct sigaction previous;
 static pthread_once_t installed = PTHREAD_ONCE_INIT;
@@ -34,6 +44,10 @@ static void on_abort(int sig)
  * never swapped per call. */
 static void install(void)
 {
+#if defined(__aarch64__)
+    /* Retain the 64-byte-aligned TLS symbol across linker --gc-sections. */
+    __asm__ volatile("" : : "r"(lyra_aarch64_tls_canary_pad));
+#endif
     struct sigaction ours;
     memset(&ours, 0, sizeof ours);
     ours.sa_handler = on_abort;

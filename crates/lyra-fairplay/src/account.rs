@@ -9,8 +9,8 @@
 
 use crate::signin::{self, Failure, FailureKind, Login, Secret};
 use crate::{
-    Ask, Error, FairPlay, Paths, SIGN_IN_CANCELLED, StartOptions, lock, session, signout,
-    wait_timeout, wait_timeout_while,
+    Ask, Error, EvictionCallback, FairPlay, Paths, SIGN_IN_CANCELLED, StartOptions, lock, session,
+    signout, wait_timeout, wait_timeout_while,
 };
 use lyra_core::{DrmAccount, DrmAuthStep, LosslessStatus};
 use std::path::Path;
@@ -251,6 +251,7 @@ struct Inner {
     timing: Timing,
     offline_mode: AtomicBool,
     preserve_key_store: AtomicBool,
+    on_key_store_evicted: Mutex<Option<EvictionCallback>>,
     state: Mutex<State>,
     changed: Condvar,
     /// One sign-out at a time.
@@ -334,6 +335,7 @@ impl Account {
                 timing,
                 offline_mode: AtomicBool::new(opts.offline_mode),
                 preserve_key_store: AtomicBool::new(opts.preserve_key_store),
+                on_key_store_evicted: Mutex::new(None),
                 state: Mutex::new(State {
                     snap,
                     ..State::default()
@@ -360,6 +362,16 @@ impl Account {
 
     pub fn offline_mode(&self) -> bool {
         self.inner.offline_mode.load(Ordering::Acquire)
+    }
+
+    /// Registers a callback invoked whenever the active FairPlay session evicts `kvs.sqlitedb`
+    /// (persisting across startup/restore so `leases.json` stays synchronized with the key store).
+    pub fn set_on_key_store_evicted(&self, cb: impl Fn() + Send + Sync + 'static) {
+        let cb: EvictionCallback = Arc::new(cb);
+        *lock(&self.inner.on_key_store_evicted) = Some(cb.clone());
+        if let Some(fp) = lock(&self.inner.state).fairplay.clone() {
+            fp.set_on_key_store_evicted_arc(cb);
+        }
     }
 
     /// Completes a sign-out left on disk, then, if a saved session exists, starts FairPlay
@@ -557,8 +569,11 @@ impl Inner {
         st.job = None;
         match result {
             Ok(fairplay) => {
-                if fairplay.is_some() {
-                    st.fairplay = fairplay;
+                if let Some(fp) = fairplay {
+                    if let Some(cb) = lock(&self.on_key_store_evicted).clone() {
+                        fp.set_on_key_store_evicted_arc(cb);
+                    }
+                    st.fairplay = Some(fp);
                 }
                 st.snap = Snapshot {
                     auth: Auth::LoggedIn,
@@ -779,8 +794,11 @@ impl Inner {
                     log::warn!("could not write the session-ready marker: {e}");
                 }
                 signin::note_outcome(self.base(), true, None);
-                if fairplay.is_some() {
-                    st.fairplay = fairplay;
+                if let Some(fp) = fairplay {
+                    if let Some(cb) = lock(&self.on_key_store_evicted).clone() {
+                        fp.set_on_key_store_evicted_arc(cb);
+                    }
+                    st.fairplay = Some(fp);
                 }
                 st.snap.fairplay = Fp::Ready;
                 st.snap.broken = false;

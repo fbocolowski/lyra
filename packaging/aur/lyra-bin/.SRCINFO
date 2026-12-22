@@ -21,6 +21,6 @@ pkgbase = lyra-bin
 	options = !strip
 	options = !debug
 	source_x86_64 = Lyra-0.6.0-x86_64.tar.gz::https://github.com/vekhyat/lyra/releases/download/v0.6.0/Lyra-0.6.0-x86_64.tar.gz
-	sha256sums_x86_64 = SKIP
+	sha256sums_x86_64 = 20caf6c4f568bd6bda16dfcf2c4444ec0da24494aaa519e5be12ccfd09ebdf7c
 
 pkgname = lyra-bin

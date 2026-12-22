@@ -29,10 +29,8 @@ conflicts=('lyra-git')
 options=('!strip' '!debug')
 install="${pkgname}.install"
 
-# TODO(release): Replace 'SKIP' below with the exact SHA-256 from the release's SHA256SUMS
-# asset, then regenerate .SRCINFO (`makepkg --printsrcinfo > .SRCINFO`).
 source_x86_64=("Lyra-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/Lyra-${pkgver}-x86_64.tar.gz")
-sha256sums_x86_64=('SKIP')
+sha256sums_x86_64=('20caf6c4f568bd6bda16dfcf2c4444ec0da24494aaa519e5be12ccfd09ebdf7c')
 
 package() {
     local src="$srcdir/lyra"

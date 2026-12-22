@@ -2,7 +2,7 @@
 
 <img src="packaging/lyra.svg" width="96" height="96" alt="Lyra icon" />
 
-# Lyra
+# Lyra: lossless Apple Music for Linux
 
 **A native Apple Music app for Linux with Hi-Res Lossless audio.**
 
@@ -12,7 +12,7 @@
 [![Platform](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64%20(experimental)-1f2937?style=for-the-badge)](#install)
 [![Support Lyra on Buy Me a Coffee](https://img.shields.io/badge/Support_Lyra-41414A?style=for-the-badge&logo=buymeacoffee&logoColor=FFDD00)](https://buymeacoffee.com/vekhyat)
 
-[Install](#install) · [Getting started](#getting-started) · [Features](#features) ·
+[Website](https://vekhyat.github.io/lyra/) · [Install](#install) · [Getting started](#getting-started) · [Features](#features) ·
 [Roadmap](#roadmap) · [FAQ](#faq) · [For developers](#for-developers)
 
 <br />
@@ -33,6 +33,9 @@ Lyra is a desktop app for Apple Music on Linux. It plays Lossless and Hi-Res Los
 audio at up to 24-bit/192 kHz directly through PipeWire, displays word-by-word synced
 lyrics, and lets you browse, search and download your music. Lyra is a native Linux
 program, not a web browser wrapper or an Electron app.
+
+The guide to [playing Apple Music lossless on Linux](https://vekhyat.github.io/lyra/apple-music-lossless-linux/)
+compares the available apps and shows how to check the sample rate reaching your DAC.
 
 > [!IMPORTANT]
 > Lyra is an independent, unofficial client. Apple Inc. does not make, support or
@@ -387,6 +390,7 @@ crates/
 android/          libhybris runtime, linker shim, Android stubs, FairPlay lockfiles
 packaging/        Linux desktop entry, scalable SVG icon, and Arch/CachyOS AUR PKGBUILDs
 scripts/          Build, packaging, installation, FairPlay setup, and lint scripts
+site/             Website published to vekhyat.github.io/lyra
 install.sh        One-line release installer for end users
 ```
 

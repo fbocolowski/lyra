@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lyra: Apple Music for Linux with Hi-Res Lossless</title>
+<meta name="description" content="Lyra is a free, open source Apple Music client for Linux. It plays Lossless and Hi-Res Lossless up to 24-bit/192 kHz, with synced lyrics and Dolby Atmos.">
+<link rel="canonical" href="https://vekhyat.github.io/lyra/">
+<link rel="icon" href="lyra.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Lyra">
+<meta property="og:title" content="Lyra: Apple Music for Linux with Hi-Res Lossless">
+<meta property="og:description" content="Lyra is a free, open source Apple Music client for Linux. It plays Lossless and Hi-Res Lossless up to 24-bit/192 kHz, with synced lyrics and Dolby Atmos.">
+<meta property="og:url" content="https://vekhyat.github.io/lyra/">
+<meta property="og:image" content="https://vekhyat.github.io/lyra/og.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="Lyra&#x27;s Home page with the library sidebar, a Hi-Res Lossless song playing and synced lyrics alongside">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+ "@context": "https://schema.org",
+ "@graph": [
+  {
+   "@type": "WebSite",
+   "name": "Lyra",
+   "url": "https://vekhyat.github.io/lyra/"
+  },
+  {
+   "@type": "SoftwareApplication",
+   "name": "Lyra",
+   "alternateName": "Lyra for Linux",
+   "description": "Lyra is a free, open source Apple Music client for Linux. It plays Lossless and Hi-Res Lossless up to 24-bit/192 kHz, with synced lyrics and Dolby Atmos.",
+   "url": "https://vekhyat.github.io/lyra/",
+   "image": "https://vekhyat.github.io/lyra/og.png",
+   "screenshot": "https://vekhyat.github.io/lyra/images/home-dark.webp",
+   "applicationCategory": "MultimediaApplication",
+   "operatingSystem": "Linux",
+   "downloadUrl": "https://github.com/vekhyat/lyra/releases/latest",
+   "license": "https://opensource.org/license/mit",
+   "isAccessibleForFree": true,
+   "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+   },
+   "sameAs": [
+    "https://github.com/vekhyat/lyra"
+   ]
+  }
+ ]
+}
+</script>
+<meta name="theme-color" content="#0c121d">
+<script src="app.js" type="module"></script>
+</head>
+<body class="home">
+<section class="hero" data-track="Hi-Res Lossless">
+  <div class="art-blur" aria-hidden="true"></div>
+  <header class="site-head wrap">
+    <a class="brand" href="./" aria-label="Lyra home"><svg viewBox="0 0 82 36" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d=" M1 1H8.5V20H20V26H1Z"/> <path fill="currentColor" fill-rule="evenodd" transform="translate(6 0)" d=" M10 8H17.5L23.2 20.2L28.5 8H36L26.4 28.3C24.4 32.5 22.1 34 16.8 34H12V29H16.1C18.3 29 19 28.5 19.6 26.8Z M37 8H43.7V12C45.2 8.9 48.1 7.4 53 7.6V13.6C47.5 13 44 14.7 44 19.5V26H37Z M53.7 13.5C54.4 9.5 58.1 7.4 64.5 7.4C71.5 7.4 75 9.9 75 15.1V26H68.5V23.5C66.9 25.4 64.2 26.6 60.4 26.6C55.4 26.6 52.5 24.4 52.5 20.9C52.5 17.2 55.4 15.4 61 15L68.2 14.5C68.2 12.6 66.9 11.5 64.1 11.5C61.9 11.5 60.6 12.2 60.2 13.5Z M68.2 18L62.9 18.4C60.4 18.6 59.3 19.2 59.3 20.5C59.3 21.7 60.5 22.4 62.5 22.4C65.7 22.4 68.2 20.9 68.2 18.6Z"/></svg></a>
+    <nav aria-label="Main">
+      <a href="install-apple-music-linux/">Install</a>
+      <a href="apple-music-lossless-linux/">Lossless guide</a>
+      <a href="https://github.com/vekhyat/lyra">GitHub</a>
+    </nav>
+  </header>
+  <div class="now-playing wrap">
+    <div class="sleeve">
+      <img class="cover" src="covers/record.webp" width="960" height="960" fetchpriority="high" alt="A red vinyl record with a cream label playing on a turntable, the needle in its groove">
+    </div>
+    <div class="sung">
+      <h1><span class="line"><span class="w" style="--n:0">Apple</span> <span class="w" style="--n:1">Music</span></span> <span class="line"><span class="w" style="--n:2">on</span> <span class="w" style="--n:3">Linux,</span> <span class="w" style="--n:4">in</span></span> <span class="line"><span class="w" style="--n:5">Hi-Res</span> <span class="w" style="--n:6">Lossless</span></span></h1>
+      <p class="lede">Lyra is a free, unofficial Apple Music app for Linux. It is a native desktop program that plays Apple's lossless streams at up to <span class="nowrap">24-bit/192 kHz</span>.</p>
+      <div class="command">
+        <code id="cmd" tabindex="0">curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash</code>
+        <button type="button" data-copy="cmd">Copy command</button>
+      </div>
+      <p class="alt">Paste it in a terminal, or <a href="https://github.com/vekhyat/lyra/releases/latest">download the AppImage</a>. You need an Apple Music subscription.</p>
+    </div>
+  </div>
+</section>
+<main>
+<section class="wrap window" data-track="The app" aria-label="The app">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="images/home-light.webp">
+    <img class="shot" src="images/home-dark.webp" width="2560" height="1656" alt="Lyra's Home page with the library sidebar, a Hi-Res Lossless song playing and synced lyrics alongside">
+  </picture>
+</section>
+<section class="block wrap" data-track="Every bit">
+  <h2 class="big">How much sound each format carries</h2>
+  <p class="narrow">Lossless streams are packed smaller on the way to you, then Lyra unpacks every bit. These are the rates after unpacking, next to the lossy stream most Linux apps play.</p>
+  <ol class="rates">
+    <li style="--w:2.78%"><span class="bar"></span><strong>256 kbps</strong><span>AAC, lossy</span><span class="fmt">Apple Music's standard stream</span></li>
+    <li style="--w:15.31%"><span class="bar"></span><strong>1,411 kbps</strong><span>Lossless, CD quality</span><span class="fmt">16-bit/44.1 kHz</span></li>
+    <li style="--w:25.00%"><span class="bar"></span><strong>2,304 kbps</strong><span>Lossless</span><span class="fmt">24-bit/48 kHz</span></li>
+    <li style="--w:50.00%"><span class="bar"></span><strong>4,608 kbps</strong><span>Hi-Res Lossless</span><span class="fmt">24-bit/96 kHz</span></li>
+    <li style="--w:100.00%"><span class="bar"></span><strong>9,216 kbps</strong><span>Hi-Res Lossless</span><span class="fmt">24-bit/192 kHz</span></li>
+  </ol>
+</section>
+<section class="wrap" data-track="Features">
+  <ul class="lines" aria-label="Features">
+    <li><h2>Lossless, up to 24-bit/192 kHz</h2><p>Lyra streams Apple's ALAC files and sends them to PipeWire. Click the format badge in the playback bar to see the codec, bit depth and sample rate.</p></li>
+    <li><h2>Lyrics that follow every word</h2><p>Read along in a side drawer or in full-screen Now Playing. Sing-Along (Beta) lowers the vocals so you can take over.</p></li>
+    <li><h2>Dolby Atmos on speakers or headphones</h2><p>Play 5.1 and 7.1 surround on a multichannel receiver, or try the binaural mix (Beta) on ordinary headphones.</p></li>
+    <li><h2>No gaps between tracks</h2><p>Live albums run straight through. You can also crossfade songs, or let AutoMix (Beta) line up the beats.</p></li>
+    <li><h2>Your library, playlists and radio</h2><p>Browse the full Apple Music catalog, reorder your queue, build Smart Playlists (Beta) and download albums.</p></li>
+    <li><h2>At home on a Linux desktop</h2><p>Media keys, lock-screen controls and the system tray work. So do Last.fm scrobbling (Beta), Discord status and a terminal player called lyra-cli.</p></li>
+  </ul>
+</section>
+<section class="wrap window" data-track="Sing along" aria-label="Full-screen lyrics">
+  <img class="shot" src="images/now-playing.webp" width="2560" height="1656" loading="lazy" alt="Full-screen Now Playing with word-by-word lyrics and Sing-Along lowering the vocals">
+</section>
+<section class="block wrap" data-track="Themes">
+  <h2 class="big">Pick a theme and watch this page change</h2>
+  <p class="narrow">These are the seven color themes built into Lyra. You can also write your own, or set any accent color.</p>
+  <div class="themes">
+    <div class="picker" role="group" aria-label="Color theme">
+      <button type="button" class="theme" data-theme-name="" aria-pressed="true">My system</button>
+      <button type="button" class="theme" data-theme-name="midnight" aria-pressed="false">Midnight</button>
+      <button type="button" class="theme" data-theme-name="nord" aria-pressed="false">Nord</button>
+      <button type="button" class="theme" data-theme-name="mocha" aria-pressed="false">Catppuccin Mocha</button>
+      <button type="button" class="theme" data-theme-name="latte" aria-pressed="false">Catppuccin Latte</button>
+      <button type="button" class="theme" data-theme-name="rose" aria-pressed="false">Rosé Pine</button>
+      <button type="button" class="theme" data-theme-name="gruvbox" aria-pressed="false">Gruvbox Dark</button>
+      <button type="button" class="theme" data-theme-name="solarized" aria-pressed="false">Solarized Dark</button>
+    </div>
+    <div class="mock" role="img" aria-label="A small drawing of Lyra in the chosen theme">
+      <div class="side"><i class="on"></i><i></i><i></i><i></i><i></i></div>
+      <div class="body">
+        <strong>Recently played</strong>
+        <div class="tiles">
+          <div class="tile"><img src="covers/record-small.webp" width="320" height="320" loading="lazy" alt=""><b>Midnight Arcade</b><span>Neon Tides</span></div>
+          <div class="tile"><img src="covers/microphone.webp" width="320" height="320" loading="lazy" alt=""><b>Velvet Static</b><span>Kairo</span></div>
+          <div class="tile"><img src="covers/drums.webp" width="320" height="320" loading="lazy" alt=""><b>Low Orbit</b><span>The Satellites</span></div>
+          <div class="tile"><img src="covers/violin.webp" width="320" height="320" loading="lazy" alt=""><b>Glass Gardens</b><span>Aurelie Vance</span></div>
+        </div>
+      </div>
+      <div class="mini"><img src="covers/record-small.webp" width="240" height="240" loading="lazy" alt=""><div><b>Halo</b><span>Neon Tides</span></div><em></em><small>ALAC 24-bit/192 kHz</small></div>
+    </div>
+  </div>
+</section>
+<section class="block wrap duo" data-track="Mini and terminal">
+  <div>
+    <h2>Shrink it</h2>
+    <p>The MiniPlayer comes as a square or a strip, with lyrics if you want them.</p>
+    <img src="images/miniplayer.webp" width="2560" height="1340" loading="lazy" alt="The MiniPlayer as a square, as a strip and with lyrics open">
+  </div>
+  <div>
+    <h2>Or stay in the terminal</h2>
+    <p>Browse and play your library without opening a window. Scripts can control playback too.</p>
+    <img src="images/terminal.webp" width="2560" height="1300" loading="lazy" alt="Lyra's terminal player with a song from the library playing">
+  </div>
+</section>
+<section class="block wrap" data-track="Install">
+  <h2 class="big">Install Lyra on your distribution</h2>
+  <div class="command">
+    <code id="cmd2" tabindex="0">curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash</code>
+    <button type="button" data-copy="cmd2">Copy command</button>
+  </div>
+  <div class="install">
+    <div><h3>Any x86_64 desktop</h3><p>The command above installs Lyra in your home folder and checks the download first. It needs PipeWire, which Ubuntu 24.04, Fedora, Linux Mint and Pop!_OS already use.</p></div>
+    <div><h3>AppImage</h3><p><a href="https://github.com/vekhyat/lyra/releases/latest">Download the AppImage</a>, allow it to run as a program in its file properties, then double-click it.</p></div>
+    <div><h3>Arch Linux and CachyOS</h3><p>Build a package with <code>makepkg</code> from the <a href="https://github.com/vekhyat/lyra/tree/main/packaging/aur">PKGBUILDs in the repository</a>.</p></div>
+  </div>
+  <p class="alt">The <a href="install-apple-music-linux/">install guide</a> has every step for Ubuntu, Fedora and Arch, plus how to update and uninstall.</p>
+</section>
+<section class="block wrap" data-track="Questions">
+  <h2>Why other Linux apps don't play lossless</h2>
+  <p class="narrow">Most of them play through Apple's web player, which has no lossless on Linux. The <a href="apple-music-lossless-linux/">guide to Apple Music lossless on Linux</a> compares the options and shows how to check what reaches your DAC.</p>
+  <h2 class="next">Questions</h2>
+  <div>
+  <details><summary>Is there an official Apple Music app for Linux?</summary><p>No. Apple makes Apple Music apps for its own devices, Android and Windows, and a web player at music.apple.com, but no Linux app. Lyra is an unofficial client.</p></details>
+  <details><summary>Do I need an Apple Music subscription?</summary><p>Yes. Lyra is free, but streaming needs an active Apple Music subscription. You sign in with your own Apple ID.</p></details>
+  <details><summary>Does Lyra really play lossless on Linux?</summary><p>Yes. It streams Apple&#x27;s ALAC files at up to 24-bit/192 kHz and sends them to PipeWire. The playback bar shows the format of the current song.</p></details>
+  <details><summary>Which Linux distributions work?</summary><p>The prebuilt releases run on 64-bit x86_64 desktops with PipeWire, such as Ubuntu 24.04 or newer, Fedora, Arch Linux, CachyOS, Linux Mint and Pop!_OS. ARM64 support is experimental and has to be built from source.</p></details>
+  <details><summary>Is Lyra an Electron app or a web wrapper?</summary><p>No. It is written in Rust and draws its interface on the GPU. It does not open the Apple Music website.</p></details>
+  <details><summary>Where does Lyra keep my Apple ID?</summary><p>In your system keyring. If your desktop has no keyring, Lyra uses a file in ~/.config/lyra that only your user can read.</p></details>
+  <details><summary>Can I listen offline?</summary><p>Songs you uploaded to your iCloud Music Library play offline with no time limit. Downloaded Apple Music songs play for about 4 hours offline, then need a short connection to renew Apple&#x27;s playback key.</p></details>
+  </div>
+</section>
+</main>
+<footer>
+  <div class="wrap">
+    <p>Lyra is an independent, unofficial client. Apple Inc. does not make, support or endorse it. Apple Music is a trademark of Apple Inc.</p>
+    <p><a href="https://github.com/vekhyat/lyra">Source code</a> under the MIT License. <a href="https://github.com/vekhyat/lyra/issues">Report a bug</a>. <a href="https://github.com/vekhyat/lyra/blob/main/CHANGELOG.md">Release notes</a>.</p>
+  </div>
+</footer>
+<div class="playbar" role="group" aria-label="Page player" hidden>
+  <img class="thumb" src="covers/record-small.webp" width="44" height="44" alt="">
+  <div class="title"><b id="track">Hi-Res Lossless</b><span>Lyra</span></div>
+  <div class="keys">
+    <button type="button" id="prev" aria-label="Previous section"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12L3 12zM21 6v12l-9-6z"/></svg></button>
+    <button type="button" id="play" aria-label="Scroll through the page"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="i-play" d="M7 4v16l13-8z"/><path class="i-pause" d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg></button>
+    <button type="button" id="next" aria-label="Next section"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6v12l9-6zM12 6v12l9-6z"/></svg></button>
+  </div>
+  <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Position on the page">
+  <button type="button" class="get" data-copy="cmd">Copy install command</button>
+</div>
+</body>
+</html>

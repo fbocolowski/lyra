@@ -12,6 +12,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - Lyra's own window frame (Beta) is now off by default on KDE Plasma, because it leaves the window without a shadow and without a resize area outside its edge. You can still turn it on in Settings. Thanks to @dmitthedazed for testing it (#16).
 
+### Fixed
+- Song lists in `lyra-cli tui` show each song's length instead of cutting it off.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

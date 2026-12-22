@@ -1444,7 +1444,8 @@ impl TuiApp {
 }
 
 fn format_track_rows(tracks: &[Track], active_id: Option<&str>, width: usize) -> Vec<String> {
-    let title_w = width.saturating_sub(48).max(14);
+    // Marker and number (7), three gaps (6), artist, album and duration (5) share the row.
+    let title_w = width.saturating_sub(52).max(14);
     let artist_w = 18;
     let album_w = 16;
     tracks
@@ -1675,6 +1676,10 @@ mod tests {
 
         // Also verify narrow 48x12 viewport does not panic, preserves height, and scrolls on G/g.
         app.handle_key(Key::Char('1'), &mut backend);
+        // Song rows fit the width, so the duration at the end is not cut off.
+        let songs = strip_ansi(&app.render_frame(100, 24));
+        let first = songs.lines().find(|l| l.contains("Signal")).unwrap();
+        assert!(first.trim_end().ends_with("2:30"), "{first}");
         app.handle_key(Key::Char('G'), &mut backend);
         let small = strip_ansi(&app.render_frame(48, 12));
         assert_eq!(small.lines().count(), 12);

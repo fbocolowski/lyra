@@ -7,6 +7,7 @@ mod decode;
 mod devices;
 mod eac3;
 mod eq;
+mod limiter;
 pub mod loudness;
 pub mod mixer;
 mod output;
@@ -1104,8 +1105,8 @@ impl Player {
         self.controls.volume()
     }
 
-    /// Takes effect from the next PipeWire buffer. None (or a flat equalizer)
-    /// is an exact bypass.
+    /// Glides to the new settings from the next PipeWire buffer. None (or a flat equalizer)
+    /// ends in an exact bypass. Boosts that would clip are limited instead.
     pub fn set_equalizer(&self, eq: Option<Equalizer>) {
         *lock(&self.controls.equalizer) = eq;
         self.controls

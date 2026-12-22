@@ -468,8 +468,12 @@ fn feed(
     let mut meter = LoudnessMeter::new(rate, channels);
     let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
     let mut next_meter_publish = meter_publish_step;
+    let eq_lookahead = match controls.equalizer() {
+        Some(eq) if !eq.is_flat() => EqFilter::lookahead_frames(rate),
+        _ => 0,
+    };
     let mut prefill = Prefill {
-        left: prefill_frames(rate),
+        left: prefill_frames(rate) + eq_lookahead,
         sent_any: !carry.is_empty(),
         sync,
     };
@@ -973,7 +977,12 @@ impl RenderState {
     }
 }
 
-type ReturnedRt = (Consumer<i32>, Consumer<ScheduledGain>, PendingGains);
+type ReturnedRt = (
+    Consumer<i32>,
+    Consumer<ScheduledGain>,
+    PendingGains,
+    EqFilter,
+);
 
 /// Owned exclusively by the RT `process` callback listener.
 struct RtState {
@@ -988,17 +997,22 @@ struct RtState {
     vocal_reducer: VocalReducer,
     sing_along_bypassed: Arc<AtomicBool>,
     eq_rx: Consumer<Option<Equalizer>>,
-    eq: EqFilter,
+    eq: Option<EqFilter>,
     shared: Arc<RenderState>,
 }
 
-// Dropping the listener on the control thread after disconnect hands
-// unconsumed PCM and pending gain transitions back for a new stream. No locks or messages on the RT path.
+// Dropping the listener on the control thread after disconnect hands unconsumed PCM, pending gain
+// transitions and the equalizer, which holds frames it read ahead, back for a new stream.
+// No locks or messages on the RT path.
 impl Drop for RtState {
     fn drop(&mut self) {
-        if let (Some(reader), Some(gain_rx)) = (self.reader.take(), self.gain_sched_rx.take()) {
+        if let (Some(reader), Some(gain_rx), Some(eq)) = (
+            self.reader.take(),
+            self.gain_sched_rx.take(),
+            self.eq.take(),
+        ) {
             let pending = std::mem::take(&mut self.pending_gains);
-            self.returned.set(Some((reader, gain_rx, pending)));
+            self.returned.set(Some((reader, gain_rx, pending, eq)));
         }
     }
 }
@@ -1089,23 +1103,23 @@ fn render(
 ) -> Result<()> {
     let mut current = output.clone();
     let mut pending_gains = PendingGains::default();
+    let mut eq = EqFilter::with_settings(rate, controls.equalizer().as_ref());
     loop {
-        let Some((description, (remaining, remaining_gains, remaining_pending))) = render_stream(
+        let Some((description, remaining)) = render_stream(
             rate,
             channels,
             current,
             reader,
             gain_sched_rx,
             pending_gains,
+            eq,
             sync.clone(),
             controls,
         )?
         else {
             return Ok(());
         };
-        reader = remaining;
-        gain_sched_rx = remaining_gains;
-        pending_gains = remaining_pending;
+        (reader, gain_sched_rx, pending_gains, eq) = remaining;
         *lock(&controls.disconnected) = Some(description);
         controls.paused.store(true, Ordering::Release);
         (controls.notify)();
@@ -1160,6 +1174,7 @@ fn render_stream(
     reader: Consumer<i32>,
     gain_sched_rx: Consumer<ScheduledGain>,
     pending_gains: PendingGains,
+    mut eq: EqFilter,
     sync: Arc<FeedSync>,
     controls: &Controls,
 ) -> Result<Option<Interrupted>> {
@@ -1242,7 +1257,6 @@ fn render_stream(
     let (mut sing_tx, sing_rx) = RingBuffer::<SingAlongSettings>::new(16);
 
     let mut eq_seen = controls.equalizer_version.load(Ordering::Acquire);
-    let mut eq = EqFilter::new(rate);
     eq.set(controls.equalizer().as_ref());
     let (mut eq_tx, eq_rx) = RingBuffer::<Option<Equalizer>>::new(16);
 
@@ -1287,7 +1301,7 @@ fn render_stream(
         vocal_reducer,
         sing_along_bypassed: controls.sing_along_bypassed.clone(),
         eq_rx,
-        eq,
+        eq: Some(eq),
         shared: shared.clone(),
     };
     let _rt_listener = stream
@@ -1353,8 +1367,9 @@ fn render_stream(
             while let Ok(next_eq) = rt.eq_rx.pop() {
                 latest_eq = Some(next_eq);
             }
+            let eq = rt.eq.as_mut().expect("equalizer lives until disconnect");
             if let Some(next_eq) = latest_eq {
-                rt.eq.set(next_eq.as_ref());
+                eq.set(next_eq.as_ref());
             }
             if s.hold.load(Ordering::Acquire) {
                 // Pausing: PipeWire drops the buffers still queued when the
@@ -1367,7 +1382,7 @@ fn render_stream(
             let reader = rt.reader.as_mut().expect("reader lives until disconnect");
             let available = reader.slots() / rt.channels;
             let finished = s.sync.done.load(Ordering::Acquire);
-            if available < n && !finished {
+            if available < eq.frames_needed(n) && !finished {
                 // Transient decoder/network stall: output silence without consuming
                 // a partial quantum so we do not glitch mid-buffer or abort the track.
                 dst[..n * stride].fill(0);
@@ -1376,14 +1391,15 @@ fn render_stream(
                 return;
             }
             let frame_cursor = s.frames.load(Ordering::Relaxed);
-            let written_frames = render_pcm_scheduled(
+            let written_frames = render_frames(
                 reader,
                 rt.channels,
                 frame_cursor,
+                finished,
                 &mut rt.pending_gains,
                 &mut rt.normalizer,
                 &mut rt.vocal_reducer,
-                &mut rt.eq,
+                eq,
                 &mut dst[..n * stride],
             );
             rt.sing_along_bypassed.store(
@@ -1395,7 +1411,10 @@ fn render_stream(
             dst[written_frames * stride..n * stride].fill(0);
             write_chunk(data, stride, chunk_size);
             s.frames.fetch_add(written_frames as u64, Ordering::Release);
-            if s.sync.done.load(Ordering::Acquire) && reader.slots() < rt.channels {
+            if s.sync.done.load(Ordering::Acquire)
+                && reader.slots() < rt.channels
+                && eq.held_frames() == 0
+            {
                 s.ended.store(true, Ordering::Release);
             }
         })
@@ -1581,9 +1600,70 @@ fn render_stream(
     }
 }
 
-/// Renders up to `dst.len() / (channels * 4)` frames while executing any frame-accurate
-/// [`ScheduledGain`] events at their exact sample boundary inside the quantum.
+/// Renders up to `dst.len() / (channels * 4)` frames through the equalizer, or straight into
+/// `dst` while it is bypassed. `output_frame` is the source position of the first frame of `dst`;
+/// the equalizer reads ahead of it. `finished` means that the reader gets no more frames.
 #[allow(clippy::too_many_arguments)]
+fn render_frames(
+    reader: &mut Consumer<i32>,
+    channels: usize,
+    output_frame: u64,
+    finished: bool,
+    pending_gains: &mut PendingGains,
+    normalizer: &mut GainNormalizer,
+    vocal_reducer: &mut VocalReducer,
+    eq: &mut EqFilter,
+    dst: &mut [u8],
+) -> usize {
+    let stride = channels * size_of::<i32>();
+    let total_frames = dst.len() / stride;
+    let mut block = [0u8; EqFilter::BLOCK * MAX_CHANNELS * size_of::<i32>()];
+    let mut rendered = 0usize;
+    while rendered < total_frames {
+        let source_frame = output_frame + (rendered + eq.held_frames()) as u64;
+        let remaining = total_frames - rendered;
+        let bypassed = eq.is_bypassed();
+        let out = if bypassed {
+            &mut dst[rendered * stride..total_frames * stride]
+        } else {
+            &mut block[..eq.frames_wanted(remaining) * stride]
+        };
+        let read = render_pcm_scheduled(
+            reader,
+            channels,
+            source_frame,
+            pending_gains,
+            normalizer,
+            vocal_reducer,
+            out,
+        );
+        if bypassed {
+            return rendered + read;
+        }
+        let samples = block[..read * stride].as_chunks::<4>().0;
+        eq.push(samples.iter().map(|&s| i32::from_le_bytes(s)), channels);
+        let ended = finished && reader.slots() < channels;
+        let slots = dst[rendered * stride..].chunks_exact_mut(stride);
+        let mut popped = 0;
+        for slot in slots {
+            let Some(frame) = eq.pop(ended, channels) else {
+                break;
+            };
+            for (bytes, sample) in slot.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
+                *bytes = sample.to_le_bytes();
+            }
+            popped += 1;
+        }
+        rendered += popped;
+        if read == 0 && popped == 0 {
+            break;
+        }
+    }
+    rendered
+}
+
+/// Renders up to `dst.len() / (channels * 4)` source frames while executing any frame-accurate
+/// [`ScheduledGain`] events at their exact sample boundary inside the quantum.
 fn render_pcm_scheduled(
     reader: &mut Consumer<i32>,
     channels: usize,
@@ -1591,7 +1671,6 @@ fn render_pcm_scheduled(
     pending_gains: &mut PendingGains,
     normalizer: &mut GainNormalizer,
     vocal_reducer: &mut VocalReducer,
-    eq: &mut EqFilter,
     dst: &mut [u8],
 ) -> usize {
     let stride = channels * size_of::<i32>();
@@ -1619,7 +1698,7 @@ fn render_pcm_scheduled(
             continue;
         }
         let out_slice = &mut dst[rendered * stride..(rendered + run_frames) * stride];
-        let done = render_pcm(reader, channels, normalizer, vocal_reducer, eq, out_slice);
+        let done = render_pcm(reader, channels, normalizer, vocal_reducer, out_slice);
         rendered += done;
         frame_cursor += done as u64;
         if done < run_frames {
@@ -1634,7 +1713,6 @@ fn render_pcm(
     channels: usize,
     normalizer: &mut GainNormalizer,
     vocal_reducer: &mut VocalReducer,
-    eq: &mut EqFilter,
     dst: &mut [u8],
 ) -> usize {
     let stride = channels * size_of::<i32>();
@@ -1645,19 +1723,14 @@ fn render_pcm(
     let (first, second) = chunk.as_slices();
     let norm_active = !normalizer.is_bypassed();
     let vocal_active = vocal_reducer.needs_processing(channels);
-    let eq_active = !eq.is_bypassed();
     if channels == 2 && first.len().is_multiple_of(2) {
         let (head, tail) = dst[..count * stride].split_at_mut((first.len() / 2) * stride);
         for (samples, output) in [(first, head), (second, tail)] {
             let frames = samples.as_chunks::<2>().0;
             let slots = output.as_chunks_mut::<8>().0;
             if !norm_active && !vocal_active {
-                if eq_active {
-                    eq.process_to_le_bytes(frames, slots);
-                } else {
-                    for (&[l, r], slot) in frames.iter().zip(slots) {
-                        *slot = (u64::from(l as u32) | (u64::from(r as u32) << 32)).to_le_bytes();
-                    }
+                for (&[l, r], slot) in frames.iter().zip(slots) {
+                    *slot = (u64::from(l as u32) | (u64::from(r as u32) << 32)).to_le_bytes();
                 }
             } else {
                 for (&frame, slot) in frames.iter().zip(slots) {
@@ -1667,9 +1740,6 @@ fn render_pcm(
                     }
                     if vocal_active {
                         f = vocal_reducer.process_stereo_frame(f);
-                    }
-                    if eq_active {
-                        f = eq.filter_frame(f);
                     }
                     *slot = (u64::from(f[0] as u32) | (u64::from(f[1] as u32) << 32)).to_le_bytes();
                 }
@@ -1686,9 +1756,6 @@ fn render_pcm(
             }
             if vocal_active {
                 vocal_reducer.process_channels(&mut scratch[..channels], channels);
-            }
-            if eq_active {
-                eq.process_channels(&mut scratch[..channels], channels);
             }
             for &sample in &scratch[..channels] {
                 dst[out_offset..out_offset + 4].copy_from_slice(&sample.to_le_bytes());
@@ -1838,10 +1905,18 @@ mod tests {
             reference.process(expected.as_flattened_mut());
             let mut output = [0xaa; 5 * STRIDE];
 
-            assert_eq!(
-                render_pcm(&mut reader, 2, &mut norm, &mut vr, &mut eq, &mut output),
-                4
+            let written = render_frames(
+                &mut reader,
+                2,
+                0,
+                true,
+                &mut PendingGains::default(),
+                &mut norm,
+                &mut vr,
+                &mut eq,
+                &mut output,
             );
+            assert_eq!(written, 4);
             let expected: Vec<_> = expected
                 .as_flattened()
                 .iter()
@@ -1882,10 +1957,18 @@ mod tests {
             reference.process_channels(expected.as_flattened_mut(), CH);
             let mut output = [0xaa; 4 * STRIDE];
 
-            assert_eq!(
-                render_pcm(&mut reader, CH, &mut norm, &mut vr, &mut eq, &mut output),
-                3
+            let written = render_frames(
+                &mut reader,
+                CH,
+                0,
+                true,
+                &mut PendingGains::default(),
+                &mut norm,
+                &mut vr,
+                &mut eq,
+                &mut output,
             );
+            assert_eq!(written, 3);
             let expected: Vec<_> = expected
                 .as_flattened()
                 .iter()
@@ -1908,13 +1991,13 @@ mod tests {
         let (mut writer, mut reader) = RingBuffer::new((FRAMES + 31) * 2);
         let mut norm = GainNormalizer::new(192_000, false, 0.0);
         let mut vr = VocalReducer::new(192_000, SingAlongSettings::default());
-        let mut eq = EqFilter::new(192_000);
+        let mut pending = PendingGains::default();
         for active in [false, true] {
             let settings = Equalizer {
                 preamp_db: -6.0,
                 bands_db: [3.0; 10],
             };
-            eq.set(active.then_some(&settings));
+            let mut eq = EqFilter::with_settings(192_000, active.then_some(&settings));
             let cpu_ns = || {
                 thread::sleep(Duration::from_millis(1));
                 std::fs::read_to_string("/proc/thread-self/schedstat")
@@ -1932,8 +2015,18 @@ mod tests {
                     writer
                         .push_entire_slice(std::hint::black_box(input.as_flattened()))
                         .unwrap();
-                    let n = render_pcm(&mut reader, 2, &mut norm, &mut vr, &mut eq, &mut dst);
-                    assert_eq!(n, FRAMES);
+                    let n = render_frames(
+                        &mut reader,
+                        2,
+                        0,
+                        false,
+                        &mut pending,
+                        &mut norm,
+                        &mut vr,
+                        &mut eq,
+                        &mut dst,
+                    );
+                    assert!(n + EqFilter::lookahead_frames(192_000) >= FRAMES);
                     std::hint::black_box(&dst);
                 }
                 *elapsed = (cpu_ns() - start) as f64 / (1000 * ITERATIONS) as f64;
@@ -2098,7 +2191,6 @@ mod tests {
         // Start at 0 dB; schedule an exact -6.0206 dB (0.5x) snap at frame 4!
         let mut norm = GainNormalizer::new(48_000, true, 0.0);
         let mut vr = VocalReducer::new(48_000, SingAlongSettings::default());
-        let mut eq = EqFilter::new(48_000);
         let mut pending = PendingGains::default();
         pending.push(ScheduledGain {
             at_frame: 4,
@@ -2113,7 +2205,6 @@ mod tests {
             &mut pending,
             &mut norm,
             &mut vr,
-            &mut eq,
             &mut dst,
         );
         assert_eq!(written, 8);
@@ -2133,6 +2224,157 @@ mod tests {
                 "post-boundary frame {f} = {}",
                 samples[f * 2]
             );
+        }
+    }
+
+    const QUANTUM: usize = 1024;
+
+    /// Plays `source` in callbacks of [`QUANTUM`] frames, as the RT callback does. `before` runs
+    /// ahead of each one.
+    fn play_through(
+        source: &[i32],
+        channels: usize,
+        pending: &mut PendingGains,
+        normalizer: &mut GainNormalizer,
+        vocal: &mut VocalReducer,
+        eq: &mut EqFilter,
+        mut before: impl FnMut(usize, &mut EqFilter),
+    ) -> Vec<i32> {
+        let (mut writer, mut reader) = RingBuffer::new(source.len());
+        writer.push_entire_slice(source).unwrap();
+        let stride = channels * size_of::<i32>();
+        let mut played = Vec::new();
+        let mut frames = 0;
+        for callback in 0.. {
+            before(callback, eq);
+            let finished = reader.slots() / channels < eq.frames_needed(QUANTUM);
+            let mut dst = vec![0; QUANTUM * stride];
+            let n = render_frames(
+                &mut reader,
+                channels,
+                frames,
+                finished,
+                pending,
+                normalizer,
+                vocal,
+                eq,
+                &mut dst,
+            );
+            assert!(
+                finished || n == QUANTUM,
+                "callback {callback} came up short"
+            );
+            frames += n as u64;
+            let samples = dst[..n * stride].as_chunks::<4>().0;
+            played.extend(samples.iter().map(|&b| i32::from_le_bytes(b)));
+            if reader.is_empty() && eq.held_frames() == 0 {
+                break;
+            }
+        }
+        played
+    }
+
+    #[test]
+    fn switching_the_equalizer_live_neither_skips_nor_repeats_frames() {
+        let loud = Equalizer {
+            preamp_db: 0.0,
+            bands_db: [7.0; 10],
+        };
+        for channels in [2usize, 6, 8] {
+            let source: Vec<i32> = (0..48_000 * channels as i64)
+                .map(|i| ((i * 7_919_993) % (1 << 32) - (1 << 31)) as i32)
+                .collect();
+            let mut eq = EqFilter::new(48_000);
+            let played = play_through(
+                &source,
+                channels,
+                &mut PendingGains::default(),
+                &mut GainNormalizer::new(48_000, false, 0.0),
+                &mut VocalReducer::new(48_000, SingAlongSettings::default()),
+                &mut eq,
+                |callback, eq| match callback {
+                    4 => eq.set(Some(&loud)),
+                    10 => eq.set(None),
+                    _ => {}
+                },
+            );
+            assert_eq!(played.len(), source.len());
+            let differ = |&i: &usize| played[i] != source[i];
+            let first = (0..source.len()).find(differ).unwrap() / channels;
+            let last = (0..source.len()).rfind(differ).unwrap() / channels;
+            assert!(first >= 4 * QUANTUM, "changed before it was on: {first}");
+            assert!(
+                (10 * QUANTUM..30 * QUANTUM).contains(&last),
+                "exact again from frame {last}"
+            );
+            assert!(eq.is_bypassed());
+        }
+    }
+
+    #[test]
+    fn scheduled_gain_lands_on_its_frame_while_the_equalizer_reads_ahead() {
+        let source = [100_000i32; 4096 * 2];
+        let mut pending = PendingGains::default();
+        pending.push(ScheduledGain {
+            at_frame: 1500,
+            gain_db: -6.020_6,
+            snap: true,
+        });
+        let quieter = Equalizer {
+            preamp_db: -6.020_6,
+            ..Equalizer::default()
+        };
+        let played = play_through(
+            &source,
+            2,
+            &mut pending,
+            &mut GainNormalizer::new(48_000, true, 0.0),
+            &mut VocalReducer::new(48_000, SingAlongSettings::default()),
+            &mut EqFilter::with_settings(48_000, Some(&quieter)),
+            |_, _| {},
+        );
+        assert_eq!(played.len(), source.len());
+        for (frame, samples) in played.as_chunks::<2>().0.iter().enumerate() {
+            let want = if frame < 1500 { 50_000 } else { 25_000 };
+            assert!(
+                samples.iter().all(|s| (s - want).abs() <= 2),
+                "frame {frame}: {samples:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sound_check_and_sing_along_feed_the_equalizer_without_clipping() {
+        let dance = Equalizer {
+            preamp_db: 0.0,
+            bands_db: lyra_core::EqualizerPreset::Dance.bands(),
+        };
+        // A hot 60 Hz tone, wider than mono so Sing-Along stays on.
+        let source: Vec<i32> = (0..48_000)
+            .flat_map(|i| {
+                let phase = 2.0 * std::f64::consts::PI * 60.0 * f64::from(i) / 48_000.0;
+                [phase.sin(), phase.cos()].map(|x| (x * f64::from(i32::MAX)) as i32)
+            })
+            .collect();
+        for gain_db in [-9.0, 0.0, 12.0] {
+            let sing_along = SingAlongSettings {
+                enabled: true,
+                vocal_level: 0.2,
+            };
+            let played = play_through(
+                &source,
+                2,
+                &mut PendingGains::default(),
+                &mut GainNormalizer::new(48_000, true, gain_db),
+                &mut VocalReducer::new(48_000, sing_along),
+                &mut EqFilter::with_settings(48_000, Some(&dance)),
+                |_, _| {},
+            );
+            assert_eq!(played.len(), source.len());
+            let peak = played.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            let peak = f64::from(peak) / 2_147_483_648.0;
+            assert!(peak <= crate::loudness::CEILING_LINEAR + 1e-8, "{peak}");
+            assert!(peak > 0.7, "{gain_db} dB: only {peak}");
         }
     }
 }

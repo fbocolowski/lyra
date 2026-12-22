@@ -1108,25 +1108,27 @@ pub(crate) fn song_row(
     }
     .child_opt(lead);
 
-    if let Some(d) = drag {
-        if d.from == i {
-            r = r.fill(t.accent.alpha(0.16));
-        } else if d.to == i {
-            let (top, bottom) = if d.to < d.from {
-                (Some(0.0), None)
-            } else {
-                (None, Some(0.0))
-            };
-            r = r.child(
-                el().pin(Some(10.0), top, Some(10.0), bottom)
-                    .h(2.0)
-                    .radius(1.0)
-                    .fill(t.accent)
-                    .a11y_hidden(),
-            );
-        }
+    let dragging_this = drag.is_some_and(|d| d.from == i);
+    if let Some(d) = drag
+        && d.from != i
+        && d.to == i
+    {
+        let (top, bottom) = if d.to < d.from {
+            (Some(0.0), None)
+        } else {
+            (None, Some(0.0))
+        };
+        r = r.child(
+            el().pin(Some(10.0), top, Some(10.0), bottom)
+                .h(2.0)
+                .radius(1.0)
+                .fill(t.accent)
+                .a11y_hidden(),
+        );
     }
-    if current {
+    if dragging_this {
+        r = r.fill(t.accent.alpha(0.16));
+    } else if current {
         r = r.fill(active_fill);
     } else if !i.is_multiple_of(2) {
         r = r.fill(t.row_alt);
@@ -1477,13 +1479,14 @@ fn collection_footer(
     copyright: Option<&str>,
     t: Theme,
 ) -> El {
+    let songs_word = if count == 1 { "song" } else { "songs" };
     col()
         .key(key)
         .w_full()
         .pt(20.0)
         .gap(4.0)
         .child(kit::label(
-            format!("{count} songs, {}", fmt_total(total_ms)),
+            format!("{count} {songs_word}, {}", fmt_total(total_ms)),
             theme::SMALL,
             t.text3,
         ))
@@ -1560,7 +1563,9 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
             let (total, traits) = summarize_playlist_tracks(&p.tracks);
             let pid = p.id.clone();
             let pid_add = p.id.clone();
-            let mut meta = format!("{} songs, {}", p.tracks.len(), fmt_total(total));
+            let count = p.tracks.len();
+            let songs_word = if count == 1 { "song" } else { "songs" };
+            let mut meta = format!("{count} {songs_word}, {}", fmt_total(total));
             if s.has_custom_order(&p.id) {
                 meta.push_str(" · Custom order on this computer");
             }

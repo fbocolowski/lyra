@@ -242,7 +242,6 @@ impl Queue {
 
     /// Total number of upcoming user-queued tracks on a track station, including any sitting
     /// after rewound station history following Previous.
-    #[allow(dead_code)]
     pub fn station_user_queued_count(&self) -> usize {
         if !self.is_track_station() {
             return 0;

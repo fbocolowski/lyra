@@ -25,7 +25,7 @@ pub(super) fn page(s: &Lyra, tab: LibTab, w: f32, t: Theme) -> El {
         LibTab::Recent => collection(
             s,
             "Recently added",
-            "items",
+            ("item", "items"),
             &s.recent,
             "lib-recent",
             w,
@@ -57,11 +57,15 @@ const fn choice(
     }
 }
 
+fn count_label(n: usize, (singular, plural): (&str, &str)) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filtered_page<T>(
     tab: LibTab,
     title: &str,
-    unit: &str,
+    unit: (&str, &str),
     load: &Load<Vec<T>>,
     indices: Option<Arc<[usize]>>,
     filter: El,
@@ -72,9 +76,7 @@ fn filtered_page<T>(
     ready: impl FnOnce(&[T], Arc<[usize]>) -> El,
     t: Theme,
 ) -> El {
-    let subtitle = indices
-        .as_ref()
-        .map(|shown| format!("{} {unit}", shown.len()));
+    let subtitle = indices.as_ref().map(|shown| count_label(shown.len(), unit));
     let body = match (load, indices) {
         (Load::Failed(err), _) => pages::failed(keys.0, err, t),
         (Load::Ready(all), _) if all.is_empty() => empty(),
@@ -113,7 +115,7 @@ fn albums(s: &Lyra, w: f32, t: Theme) -> El {
     filtered_page(
         LibTab::Albums,
         "Albums",
-        "albums",
+        ("album", "albums"),
         &s.lib_albums,
         indices,
         filter,
@@ -162,7 +164,7 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
     );
     let subtitle = indices
         .as_ref()
-        .map(|shown| format!("{} songs", shown.len()));
+        .map(|shown| count_label(shown.len(), ("song", "songs")));
     let body = match (&s.lib_songs, indices) {
         (Load::Failed(err), _) => pages::failed("songs-failed", err, t),
         (Load::Ready(all), _) if all.is_empty() => kit::empty_state(
@@ -366,7 +368,7 @@ fn artists(s: &Lyra, w: f32, t: Theme) -> El {
     filtered_page(
         LibTab::Artists,
         "Artists",
-        "artists",
+        ("artist", "artists"),
         &s.lib_artists,
         indices,
         filter,
@@ -434,7 +436,7 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
             .label(a.name.as_str())
             .focusable(true)
             .hover(if on { Color::TRANSPARENT } else { t.hover })
-            .on_press(move |s: &mut Lyra| s.select_library_artist(&id))
+            .on_press(move |s: &mut Lyra| s.open_library_artist(&id))
             .child(kit::artwork(s, a.artwork.as_ref(), 28.0, 28.0, 14.0, t))
             .child(
                 text(a.name.as_str())
@@ -449,18 +451,42 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
         }
         list = list.child(r);
     }
-    let detail = match selected.or_else(|| shown.first().map(|&i| all[i].id.as_str())) {
-        Some(id) => artist_detail(s, id, detail_w, t),
-        None => empty_filter(t),
-    };
     if stacked {
-        col()
-            .key("artist-panes")
-            .w_full()
-            .gap(20.0)
-            .child(list)
-            .child(detail)
+        if s.lib_artist_detail_open
+            && let Some(id) = selected
+        {
+            let back = row()
+                .key("lib-artist-back")
+                .h(30.0)
+                .px(8.0)
+                .gap(5.0)
+                .center_y()
+                .radius(7.0)
+                .role("button")
+                .label("All Artists")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover(t.hover)
+                .press(t.press)
+                .motion(theme::SNAP)
+                .on_press(|s: &mut Lyra| s.lib_artist_detail_open = false)
+                .child(ic(&icons::BACK, 13.0, t.accent_text))
+                .child(kit::label("All Artists", theme::BODY_STRONG, t.accent_text));
+            col()
+                .key("artist-panes")
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(back)
+                .child(artist_detail(s, id, detail_w, t))
+        } else {
+            col().key("artist-panes").w_full().child(list)
+        }
     } else {
+        let detail = match selected.or_else(|| shown.first().map(|&i| all[i].id.as_str())) {
+            Some(id) => artist_detail(s, id, detail_w, t),
+            None => empty_filter(t),
+        };
         let detail_pane = el()
             .key("artist-detail-pane")
             .grow(1.0)
@@ -602,7 +628,10 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
 }
 
 fn made_for_you(s: &Lyra, w: f32, t: Theme) -> El {
-    let subtitle = s.made_for_you.ready().map(|m| format!("{} mixes", m.len()));
+    let subtitle = s
+        .made_for_you
+        .ready()
+        .map(|m| count_label(m.len(), ("mix", "mixes")));
     let heavy = (!s.heavy_rotation.is_empty()).then(|| {
         pages::shelf(
             s,
@@ -648,7 +677,7 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
     });
     let subtitle = indices
         .as_ref()
-        .map(|shown| format!("{} playlists", shown.len()));
+        .map(|shown| count_label(shown.len(), ("playlist", "playlists")));
     let filter = filter_field(
         "filter-playlists",
         &s.playlists_filter,
@@ -908,14 +937,14 @@ fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> E
 fn collection<T>(
     s: &Lyra,
     title: &str,
-    unit: &str,
+    unit: (&str, &str),
     load: &Load<Vec<T>>,
     key: &'static str,
     w: f32,
     t: Theme,
     item_at: impl for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + Clone + 'static,
 ) -> El {
-    let subtitle = load.ready().map(|v| format!("{} {unit}", v.len()));
+    let subtitle = load.ready().map(|v| count_label(v.len(), unit));
     let body = match load {
         Load::Ready(list) if list.is_empty() => empty_library(&icons::ALBUM, t),
         Load::Ready(list) => {
@@ -1801,5 +1830,43 @@ mod tests {
         check_alignment(&mut rt_bp, "breakpoint-queue-open", true);
         rt_bp.click("queue-toggle");
         check_alignment(&mut rt_bp, "breakpoint-queue-close", false);
+    }
+
+    #[test]
+    fn narrow_library_artists_shows_list_then_detail_with_back_button() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Artists));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (640.0, 700.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        // Initially stacked narrow view shows the artist list, NOT detail buried below it.
+        assert!(rt.find("artist-list").is_some());
+        assert!(rt.find("artist-detail").is_none());
+        assert!(rt.find("lib-artist-back").is_none());
+
+        // Clicking an artist reveals their detail view with an All Artists back button.
+        let first_artist_key = rt
+            .elements()
+            .into_iter()
+            .find_map(|e| {
+                e.key
+                    .filter(|k| k.starts_with("lib-artist-") && k != "lib-artist-back")
+            })
+            .expect("first library artist row");
+        rt.click(&first_artist_key);
+        rt.frame(0.1);
+        assert!(rt.find("artist-detail").is_some());
+        assert!(rt.find("lib-artist-back").is_some());
+        assert!(rt.find("artist-list").is_none());
+
+        // Clicking All Artists returns cleanly to the list.
+        rt.click("lib-artist-back");
+        rt.frame(0.1);
+        assert!(rt.find("artist-list").is_some());
+        assert!(rt.find("artist-detail").is_none());
     }
 }

@@ -5,19 +5,22 @@
 use rune::text::icon_coverage;
 
 use super::{
-    AIRPLAY, ALBUM, ARTIST, BACK, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK, CLOSE, DOLBY, EXPAND,
-    FORWARD, HOME, LOCK, LYRICS, MADE, MIC, MINI_SQUARE, MINI_STRIP, MORE, NEXT, NOTE, PAUSE, PIN,
-    PLAY, PLAYLIST, PLUS, PREV, QUEUE, RADIO, REPEAT, REPEAT_ONE, SEARCH, SETTINGS, SHUFFLE,
-    SIDEBAR, SLIDERS, STAR, VIEW_GRID, VIEW_LIST, VOLUME, VOLUME_LOW, WAVE,
+    AIRPLAY, ALBUM, ALERT, ARTIST, BACK, BLUETOOTH, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK,
+    CLOSE, DAC, DISPLAY, DOLBY, DOWNLOAD, EXPAND, FORWARD, GRIP, HEADPHONES, HOME, INFINITY, INFO,
+    LOCK, LYRICS, MADE, MIC, MINI_SQUARE, MINI_STRIP, MORE, NEXT, NOTE, PAUSE, PIN, PLAY, PLAYLIST,
+    PLUS, PREV, QUEUE, RADIO, REPEAT, REPEAT_ONE, SEARCH, SETTINGS, SHUFFLE, SIDEBAR, SLIDERS,
+    SPEAKER, STAR, VIEW_GRID, VIEW_LIST, VOLUME, VOLUME_LOW, WAVE,
 };
 
-fn all() -> [&'static rune::Icon; 43] {
+fn all() -> [&'static rune::Icon; 53] {
     [
         &AIRPLAY,
+        &ALERT,
         &PLAY,
         &PAUSE,
         &NEXT,
         &PREV,
+        &INFINITY,
         &SHUFFLE,
         &REPEAT,
         &REPEAT_ONE,
@@ -35,6 +38,7 @@ fn all() -> [&'static rune::Icon; 43] {
         &SIDEBAR,
         &BACK,
         &FORWARD,
+        &DOWNLOAD,
         &CHEVRON_DOWN,
         &CHEVRON_RIGHT,
         &LYRICS,
@@ -42,10 +46,12 @@ fn all() -> [&'static rune::Icon; 43] {
         &QUEUE,
         &VOLUME,
         &VOLUME_LOW,
+        &GRIP,
         &MORE,
         &CLOSE,
         &EXPAND,
         &CHECK,
+        &INFO,
         &PLUS,
         &LOCK,
         &WAVE,
@@ -56,6 +62,11 @@ fn all() -> [&'static rune::Icon; 43] {
         &MINI_SQUARE,
         &VIEW_GRID,
         &VIEW_LIST,
+        &SPEAKER,
+        &HEADPHONES,
+        &DISPLAY,
+        &DAC,
+        &BLUETOOTH,
     ]
 }
 

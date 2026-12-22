@@ -59,6 +59,12 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if tx.text_focused() {
         if e.key == Key::Escape {
+            if let Some(ed) = &mut s.smart_playlist_editor
+                && ed.open_picker.is_some()
+            {
+                ed.open_picker = None;
+                return true;
+            }
             s.search_focused = false;
             s.suggestions_dismissed = true;
             s.sort_menu = None;
@@ -101,7 +107,15 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.search_focused = false;
             s.suggestions_dismissed = true;
         }
-        Key::Escape if s.smart_playlist_editor.is_some() => s.close_smart_playlist_editor(),
+        Key::Escape if s.smart_playlist_editor.is_some() => {
+            if let Some(ed) = &mut s.smart_playlist_editor
+                && ed.open_picker.is_some()
+            {
+                ed.open_picker = None;
+            } else {
+                s.close_smart_playlist_editor();
+            }
+        }
         Key::Escape if s.duplicates.is_some() => s.close_duplicates(),
         Key::Escape if s.info_sheet.is_some() => s.close_track_info(),
         Key::Escape if s.eq_preset_menu_open => s.eq_preset_menu_open = false,

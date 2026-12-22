@@ -115,6 +115,7 @@ impl Lyra {
                         ),
                         kind: super::ToastKind::Info,
                         until: self.clock + 6.0,
+                        action: None,
                     });
                 }
                 UpdateUi::Available(release)

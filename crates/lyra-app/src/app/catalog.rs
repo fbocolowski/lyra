@@ -1513,6 +1513,13 @@ impl Lyra {
         self.load_library_artist(id);
     }
 
+    /// Selects a library artist from user interaction and reveals their detail view on narrow
+    /// (`< 720 px`) stacked layouts.
+    pub fn open_library_artist(&mut self, id: &str) {
+        self.lib_artist_detail_open = true;
+        self.select_library_artist(id);
+    }
+
     pub fn load_library_artist(&mut self, id: &str) {
         self.spawn_cached_load(
             "library artist",

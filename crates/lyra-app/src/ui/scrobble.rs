@@ -3,7 +3,9 @@
 
 use rune::{El, col, el, row, secret_input, text_input};
 
-use super::settings::{card_head, field, maybe_press, status_line, status_row, toggle_row};
+use super::settings::{
+    card_head_badge, field, maybe_press, settings_card, status_line, status_row, toggle_row,
+};
 use crate::app::{LastFmStatus, Lyra};
 use crate::icons;
 use crate::theme::{self, Theme};
@@ -12,8 +14,9 @@ use crate::ui::kit::{self, ChildOpt, accent_btn, secondary_btn};
 pub const LASTFM_API_ACCOUNT_URL: &str = "https://www.last.fm/api/account/create";
 
 pub(super) fn card(s: &Lyra, w: f32, t: Theme) -> El {
-    let base = kit::surface_card("lastfm", t).child(card_head(
+    let base = settings_card("lastfm", t).child(card_head_badge(
         "Last.fm Scrobbling",
+        Some(kit::beta_badge("lastfm-beta", t)),
         "Scrobble songs you play in Lyra to your Last.fm profile. Plays queue offline when you lose connection.",
         t,
     ));

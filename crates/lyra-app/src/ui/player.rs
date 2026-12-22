@@ -22,6 +22,8 @@ use crate::ui::menu::{self, MenuTarget};
 use crate::ui::{BAR_H, INSET, PANEL_R, TOP, now_palette};
 
 const NP_ART: &str = "np-art";
+/// Shared label for live stream radio stations across all player chrome surfaces.
+const LIVE_STATION_LABEL: &str = "Live radio · Not yet supported";
 
 /// Outer corner radius of the bottom playback bar, matching the sidebar and inspector (`PANEL_R`).
 const BAR_R: f32 = PANEL_R;
@@ -143,6 +145,13 @@ pub(super) fn scrubber_track(
         .label("Song position")
         .range_value((frac * 100.0) as f64, 0.0, 100.0)
         .focusable(true)
+        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
+            s.seek_by(f64::from(delta) * 5_000.0);
+        })
+        .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut rune::Tx| {
+            let target = if max { s.progress.duration_ms() } else { 0.0 };
+            s.seek_ms(target);
+        })
         .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
             scrub_drag(s, d, tx, dur);
         })
@@ -160,7 +169,11 @@ pub(super) fn scrubber_track(
 
 /// Widest label the clock can show for this track. Live text does not relayout, so the
 /// box has to fit `h:mm:ss` up front. Tabular figures keep the width steady as digits change.
-fn clock_sample<'a>(current: &'a str, duration_ms: f64, remaining: bool) -> Cow<'a, str> {
+pub(super) fn clock_sample<'a>(
+    current: &'a str,
+    duration_ms: f64,
+    remaining: bool,
+) -> Cow<'a, str> {
     let cap: Cow<'static, str> = if duration_ms <= 0.0 {
         Cow::Borrowed(if remaining { "-:--" } else { "00:00:00" })
     } else if remaining {
@@ -175,7 +188,7 @@ fn clock_sample<'a>(current: &'a str, duration_ms: f64, remaining: bool) -> Cow<
     }
 }
 
-fn clock_label(key: &str, sample: &str, live: &rune::LiveText, color: Color) -> El {
+pub(super) fn clock_label(key: &str, sample: &str, live: &rune::LiveText, color: Color) -> El {
     text(sample)
         .key(key)
         .font(theme::NUM_TINY)
@@ -208,7 +221,9 @@ pub(super) fn drawer_body(
             .on_scroll_offset(move |pos| {
                 crate::ui::lyrics::note_scroll(&hand, pos);
             })
-            .on_layout_tx(|app: &mut Lyra, rect, tx| app.note_drawer_lyric_box(rect[2], tx));
+            .on_layout_tx(|app: &mut Lyra, rect, tx| {
+                app.note_drawer_lyric_box(rect[2], rect[3], tx)
+            });
     }
     let content = scroll.child(body);
     if panel == Panel::Lyrics {
@@ -644,7 +659,7 @@ fn tahoe_now_playing(
                             t.text,
                         ))
                         .child(
-                            kit::label_trunc("Station · Live", theme::TINY, t.text2)
+                            kit::label_trunc(LIVE_STATION_LABEL, theme::TINY, t.text2)
                                 .key("station-unplayable"),
                         ),
                 );
@@ -1177,7 +1192,7 @@ fn station_hold(s: &Lyra, station: &lyra_core::Station, side: f32, t: Theme) -> 
                     t.text,
                 ))
                 .child(
-                    kit::label_trunc("Station · Not yet playable", theme::CARD_SUB, t.text2)
+                    kit::label_trunc(LIVE_STATION_LABEL, theme::CARD_SUB, t.text2)
                         .key("station-unplayable"),
                 ),
         )
@@ -1337,6 +1352,13 @@ pub(super) fn volume_slider(
                 .label("Volume")
                 .range_value((v * 100.0) as f64, 0.0, 100.0)
                 .focusable(true)
+                .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
+                    s.nudge_volume(delta as f32 * 0.05);
+                })
+                .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut rune::Tx| {
+                    s.set_volume(if max { 1.0 } else { 0.0 });
+                    s.save_soon();
+                })
                 .on_drag(|s: &mut Lyra, d: &mut rune::Drag, _tx: &mut rune::Tx| {
                     let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
                     if d.phase == Phase::Up {
@@ -1589,17 +1611,63 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     } else {
         0
     };
+    let station_user_queued_total = if is_station {
+        s.queue.station_user_queued_count()
+    } else {
+        0
+    };
     if is_station {
-        c = c
-            .child(section("Playing next"))
-            .child_opt((station_user_queued == 0).then(|| {
-                text("This station plays in order.")
-                    .key("station-queue-note")
-                    .font(theme::SMALL)
-                    .color(hdr_color)
-                    .px(8.0)
-                    .pb(6.0)
-            }));
+        if s.queue.is_track_station() && station_user_queued_total > 0 {
+            let (ink, fill) = if on_dark {
+                (Color::WHITE.alpha(0.9), Color::WHITE.alpha(0.12))
+            } else {
+                (t.text2, t.control)
+            };
+            c = c.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .pl(8.0)
+                    .pr(4.0)
+                    .pt(9.0)
+                    .pb(3.0)
+                    .child(
+                        text("Playing next")
+                            .font(theme::SIDEBAR_SECTION)
+                            .color(hdr_color)
+                            .grow(1.0),
+                    )
+                    .child(
+                        el().key("clear-queue")
+                            .role("button")
+                            .label("Clear Queue")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(11.0)
+                            .h(26.0)
+                            .center()
+                            .radius(13.0)
+                            .fill(fill)
+                            .hover(t.hover)
+                            .press(t.press)
+                            .press_scale(0.96)
+                            .motion(theme::SNAP)
+                            .child(text("Clear Queue").font(theme::SMALL).color(ink))
+                            .on_press(|s: &mut Lyra| s.clear_queue()),
+                    ),
+            );
+        } else {
+            c = c
+                .child(section("Playing next"))
+                .child_opt((station_user_queued == 0).then(|| {
+                    text("This station plays in order.")
+                        .key("station-queue-note")
+                        .font(theme::SMALL)
+                        .color(hdr_color)
+                        .px(8.0)
+                        .pb(6.0)
+                }));
+        }
     }
     for (k, tr) in up.iter().enumerate() {
         if suggestions && explicit > 0 && k == explicit {
@@ -1744,16 +1812,48 @@ fn queue_row(
             .font(theme::NUM)
             .color(time_c),
     );
-    if let Some(k) = k.filter(|_| s.queue.station().is_none()) {
-        let remaining = s.queue.remaining();
-        if k < remaining || s.repeat() == Repeat::Off {
-            let (start, end) = if k < remaining {
-                (0, remaining)
-            } else {
-                (remaining, remaining + s.queue.suggestion_count())
-            };
-            let end = end.min(QUEUE_LIMIT);
-            if end > start + 1 {
+    if let Some(k) = k {
+        if s.queue.station().is_none() {
+            let remaining = s.queue.remaining();
+            if k < remaining || s.repeat() == Repeat::Off {
+                let (start, end) = if k < remaining {
+                    (0, remaining)
+                } else {
+                    (remaining, remaining + s.queue.suggestion_count())
+                };
+                let end = end.min(QUEUE_LIMIT);
+                if end > start + 1 {
+                    if s.queue_drag.as_ref().is_some_and(|d| {
+                        d.from == k && d.dy.abs() >= super::playlists::REORDER_SLOP
+                    }) {
+                        r = r.fill(if on_dark {
+                            Color::srgb(0x343438)
+                        } else {
+                            t.sidebar_sel
+                        });
+                    }
+                    r = draggable_song(r, s, k, tr.id.clone(), start, end);
+                }
+                r = r.child(menu::more_button(
+                    format!("queue-more-{k}"),
+                    "Queue options",
+                    26.0,
+                    MenuTarget::Queue {
+                        k,
+                        id: tr.id.clone(),
+                    },
+                    sub_c,
+                    t,
+                ));
+            }
+            r = r
+                .role("button")
+                .label(tr.title.as_str())
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| s.jump_upcoming(k));
+        } else if s.queue.is_track_station() && k < s.queue.station_user_queued() {
+            let end = s.queue.station_user_queued().min(QUEUE_LIMIT);
+            if end > 1 {
                 if s.queue_drag
                     .as_ref()
                     .is_some_and(|d| d.from == k && d.dy.abs() >= super::playlists::REORDER_SLOP)
@@ -1764,7 +1864,7 @@ fn queue_row(
                         t.sidebar_sel
                     });
                 }
-                r = draggable_song(r, s, k, tr.id.clone(), start, end);
+                r = draggable_song(r, s, k, tr.id.clone(), 0, end);
             }
             r = r.child(menu::more_button(
                 format!("queue-more-{k}"),
@@ -1778,11 +1878,6 @@ fn queue_row(
                 t,
             ));
         }
-        r = r
-            .role("button")
-            .label(tr.title.as_str())
-            .focusable(true)
-            .on_press(move |s: &mut Lyra| s.jump_upcoming(k));
     }
     r
 }
@@ -1867,7 +1962,7 @@ fn fs_live(s: &Lyra, station: &lyra_core::Station, w: f32, h: f32, t: Theme) -> 
         )
         .child(kit::label("Station", theme::BODY, Color::WHITE.alpha(0.72)))
         .child(kit::label(
-            "Not yet playable",
+            LIVE_STATION_LABEL,
             theme::SMALL,
             Color::WHITE.alpha(0.55),
         ))
@@ -2956,5 +3051,37 @@ mod tests {
         let mut rt = Runtime::new(idle, crate::ui::view, (1440.0, 900.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("macos-lcd-idle").is_some());
+    }
+
+    #[test]
+    fn track_station_user_queued_rows_offer_menu_and_clear_queue() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.go(Page::Radio);
+        s.play_station("ra.pop");
+        s.play_next(vec![Track {
+            id: "u-next".into(),
+            title: "Queued Song".into(),
+            artist: "Artist".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        }]);
+        s.panel = Panel::Queue;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        // User-queued row 0 has options button and Clear Queue is present.
+        assert!(rt.find("queue-more-0").is_some());
+        assert!(rt.find("queue-more-1").is_none());
+        assert!(rt.find("clear-queue").is_some());
+
+        // Clicking Clear Queue clears only user-queued rows, preserving station tracks.
+        rt.click("clear-queue");
+        rt.frame(0.1);
+        assert_eq!(rt.state.queue.station_user_queued(), 0);
+        assert!(rt.state.queue.station_remaining() > 0);
+        assert!(rt.find("clear-queue").is_none());
     }
 }

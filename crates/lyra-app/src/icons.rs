@@ -48,7 +48,7 @@ fill!(
 stroke!(
     INFINITY,
     "autoplay",
-    "M12 12C9 8 8 6.8 5.8 6.8C0.6 6.8 0.6 17.2 5.8 17.2C10.3 17.2 13.7 6.8 18.2 6.8C23.4 6.8 23.4 17.2 18.2 17.2C16 17.2 15 16 12 12Z"
+    "M12 12C9.5 8.5 8.5 7.4 6.6 7.4C2.6 7.4 2.6 16.6 6.6 16.6C10.4 16.6 13.6 7.4 17.4 7.4C21.4 7.4 21.4 16.6 17.4 16.6C15.5 16.6 14.5 15.5 12 12Z"
 );
 stroke!(
     SHUFFLE,
@@ -162,7 +162,11 @@ stroke!(
     "volume-low",
     "M4 9.5H7.5L12 5.5V18.5L7.5 14.5H4ZM15.5 9C16.4 9.8 17 10.8 17 12C17 13.2 16.4 14.2 15.5 15"
 );
-stroke!(GRIP, "grip", "M5 9H19M5 15H19");
+fill!(
+    GRIP,
+    "grip",
+    "M5 7.5H19C19.6 7.5 20 7.9 20 8.5V9C20 9.6 19.6 10 19 10H5C4.4 10 4 9.6 4 9V8.5C4 7.9 4.4 7.5 5 7.5ZM5 14H19C19.6 14 20 14.4 20 15V15.5C20 16.1 19.6 16.5 19 16.5H5C4.4 16.5 4 16.1 4 15.5V15C4 14.4 4.4 14 5 14Z"
+);
 // Filled discs. A 0.1-unit stroke with a round cap is under a pixel at 14 pt
 // (max coverage 10/255 at 11 px) so the button painted blank.
 pub static MORE: Icon = Icon {
@@ -177,6 +181,24 @@ stroke!(
     "M14 4H20V10M10 20H4V14M20 4L13.5 10.5M4 20L10.5 13.5"
 );
 stroke!(CHECK, "check", "M5 12.5L10 17.5L19 7");
+pub static INFO: Icon = Icon {
+    name: "info",
+    view: 24.0,
+    body: concat!(
+        r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/>"#,
+        r#"<path d="M12 11.2V16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+        r#"<circle cx="12" cy="8.1" r="1.15" fill="currentColor"/>"#,
+    ),
+};
+pub static ALERT: Icon = Icon {
+    name: "alert",
+    view: 24.0,
+    body: concat!(
+        r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/>"#,
+        r#"<path d="M12 7.5V12.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+        r#"<circle cx="12" cy="16.1" r="1.15" fill="currentColor"/>"#,
+    ),
+};
 stroke!(PLUS, "plus", "M12 6V18M6 12H18");
 stroke!(
     LOCK,

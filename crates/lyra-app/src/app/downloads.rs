@@ -112,6 +112,18 @@ pub struct Job {
     pending: Arc<Mutex<Progress>>,
 }
 
+#[cfg(test)]
+impl Job {
+    pub fn for_test(pin: Pin, title: impl Into<String>, progress: Progress) -> Self {
+        Self {
+            pin,
+            title: title.into(),
+            progress,
+            pending: Arc::new(Mutex::new(progress)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CacheAction {
     Size,

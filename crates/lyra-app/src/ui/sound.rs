@@ -7,7 +7,7 @@ use lyra_core::{
     AudioOutputDevice, EQ_BAND_LABELS, EqualizerPreset, MAX_CROSSFADE_SECS, MIN_CROSSFADE_SECS,
     OutputKind, QualityPref, StreamQuality, TransitionMode,
 };
-use rune::{Align, Color, Cursor, Drag, El, Phase, Side, Tx, col, el, row};
+use rune::{Align, Color, Cursor, Drag, El, Phase, ScrollSpec, Side, Tx, col, el, row};
 
 use crate::app::{Load, Lyra};
 use crate::icons;
@@ -114,9 +114,19 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
         )));
     match &s.output_devices {
         Load::Ready(devices) if !devices.is_empty() => {
+            let mut list = col()
+                .key("output-dev-scroll")
+                .w_full()
+                .max_h(280.0)
+                .gap(2.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(12.0);
             for (idx, dev) in devices.iter().enumerate() {
-                body = body.child(device_row(format!("out-dev-{idx}"), dev, true, t));
+                list = list.child(device_row(format!("out-dev-{idx}"), dev, true, t));
             }
+            body = body.child(list);
         }
         Load::Ready(_) => {
             body = body.child(el().px(10.0).py(10.0).child(kit::label(
@@ -473,11 +483,7 @@ fn transition_segmented(s: &Lyra, t: Theme) -> El {
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
                 .radius(6.0)
-                .fill(if t.dark {
-                    Color::srgb(0x3A3A3D)
-                } else {
-                    Color::WHITE
-                })
+                .fill(t.seg_active)
                 .shadow(0.5, 2.0, t.shadow_soft)
                 .motion(theme::SNAP)
                 .a11y_hidden(),
@@ -529,6 +535,18 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
                             f64::from(MAX_CROSSFADE_SECS),
                         )
                         .focusable(true)
+                        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+                            let next =
+                                ((s.crossfade_secs + delta as f32 * 0.5) * 2.0).round() / 2.0;
+                            s.set_crossfade_secs(next);
+                        })
+                        .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut Tx| {
+                            s.set_crossfade_secs(if max {
+                                MAX_CROSSFADE_SECS
+                            } else {
+                                MIN_CROSSFADE_SECS
+                            });
+                        })
                         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
                             let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
                             let raw = MIN_CROSSFADE_SECS + f * span;
@@ -570,10 +588,23 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
 }
 
 fn transitions_section(s: &Lyra, t: Theme) -> El {
+    let is_automix = matches!(s.transition_mode, TransitionMode::AutoMix);
     let subtitle = match s.transition_mode {
-        TransitionMode::Gapless => "Bit-exact playback with zero silence between tracks.",
+        TransitionMode::Gapless => "No gap between tracks.",
         TransitionMode::Crossfade { .. } => "Smooth equal-power blend between consecutive songs.",
-        TransitionMode::AutoMix => "Matches energy, tempo, and basslines between songs.",
+        TransitionMode::AutoMix => {
+            "Picks a transition point and blends the bass. Results vary by song."
+        }
+    };
+    let title_el = if is_automix {
+        row()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(kit::label("Playback transitions", theme::BODY, t.text))
+            .child(kit::beta_badge("automix-beta", t))
+    } else {
+        kit::label("Playback transitions", theme::BODY, t.text)
     };
     let mut section = col().key("settings-transitions").w_full().gap(10.0).child(
         row()
@@ -581,12 +612,11 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
             .flex_wrap()
             .center_y()
             .gap(12.0)
-            .child(
-                flex_col()
-                    .gap(2.0)
-                    .child(kit::label("Playback transitions", theme::BODY, t.text))
-                    .child(kit::label_wrap(subtitle, theme::SMALL, t.text3)),
-            )
+            .child(flex_col().gap(2.0).child(title_el).child(kit::label_wrap(
+                subtitle,
+                theme::SMALL,
+                t.text3,
+            )))
             .child(transition_segmented(s, t)),
     );
     match s.transition_mode {
@@ -648,7 +678,7 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
                     .fill(t.surface_alt)
                     .border(1.0, t.sep_subtle)
                     .child(kit::label_wrap(
-                        "Analyzes outro decay, intro silence, and tempo to beat-match compatible tracks with a smooth low-end blend over 3–10 s, falling back to an energy-matched crossfade for quiet or divergent passages.",
+                        "Picks a transition point and blends the bass over 3–10 s, falling back to a smooth crossfade when tracks diverge. Results vary by song.",
                         theme::SMALL,
                         t.text3,
                     )),
@@ -660,9 +690,9 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
 
 fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
     const OPTIONS: [(f32, &str, &str); 3] = [
+        (-18.0, "-18 LUFS", "loudness-target-18"),
         (-16.0, "-16 LUFS", "loudness-target-16"),
         (-14.0, "-14 LUFS", "loudness-target-14"),
-        (-18.0, "-18 LUFS", "loudness-target-18"),
     ];
     let idx = OPTIONS
         .iter()
@@ -672,7 +702,7 @@ fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
                 .abs()
                 .total_cmp(&(b.0 - target_lufs).abs())
         })
-        .map_or(0, |(i, _)| i);
+        .map_or(1, |(i, _)| i);
     let (width, seg_h, pad) = (252.0, 32.0, 2.0);
     let each = (width - pad * 2.0) / 3.0;
     let mut segs = row().key("loudness-target-segs");
@@ -688,6 +718,23 @@ fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
                 .label(lbl)
                 .checked(on)
                 .focusable(true)
+                .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+                    let presets = [-18.0_f32, -16.0, -14.0];
+                    let cur = presets
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            (**a - s.loudness_norm.target_lufs)
+                                .abs()
+                                .total_cmp(&(**b - s.loudness_norm.target_lufs).abs())
+                        })
+                        .map_or(1, |(p, _)| p) as i32;
+                    let next = (cur + delta.signum()).clamp(0, 2) as usize;
+                    s.set_loudness_target_lufs(presets[next]);
+                })
+                .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut Tx| {
+                    s.set_loudness_target_lufs(if max { -14.0 } else { -18.0 });
+                })
                 .on_press(move |s: &mut Lyra| s.set_loudness_target_lufs(lufs))
                 .child(kit::label(
                     lbl,
@@ -713,11 +760,7 @@ fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
                 .radius(6.0)
-                .fill(if t.dark {
-                    Color::srgb(0x3A3A3D)
-                } else {
-                    Color::WHITE
-                })
+                .fill(t.seg_active)
                 .shadow(0.5, 2.0, t.shadow_soft)
                 .motion(theme::SNAP)
                 .a11y_hidden(),
@@ -758,7 +801,7 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
         } else if (ln.target_lufs - (-18.0)).abs() < 0.5 {
             "Quiet (-18 LUFS) — preserves extra dynamic headroom for relaxed listening."
         } else {
-            "Apple Music (-16 LUFS) — balanced loudness matching Apple Sound Check and EBU R128."
+            "Apple Music (-16 LUFS) — balanced loudness matching Apple Sound Check."
         };
         section = section.child(
             col()
@@ -781,7 +824,7 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
                                 .gap(1.0)
                                 .child(kit::label("Target loudness", theme::BODY, t.text))
                                 .child(kit::label(
-                                    "Apple Music (-16) · Streaming (-14) · Quiet (-18)",
+                                    "Quiet (-18) · Apple Music (-16) · Streaming (-14)",
                                     theme::SMALL,
                                     t.text3,
                                 )),
@@ -828,6 +871,14 @@ fn sing_along_slider(level: f32, t: Theme) -> El {
                         .label("Vocal level")
                         .range_value(f64::from(pct), 0.0, 100.0)
                         .focusable(true)
+                        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+                            s.set_sing_along_vocal_level(
+                                s.sing_along.vocal_level + delta as f32 * 0.05,
+                            );
+                        })
+                        .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut Tx| {
+                            s.set_sing_along_vocal_level(if max { 1.0 } else { 0.0 });
+                        })
                         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
                             let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
                             if d.phase == Phase::Up {
@@ -868,11 +919,21 @@ fn sing_along_slider(level: f32, t: Theme) -> El {
 
 fn sing_along_section(s: &Lyra, t: Theme) -> El {
     let sa = s.sing_along;
+    let bypassed = sa.enabled && s.status.sing_along_bypassed;
     let pct = (sa.vocal_level.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let sub: Cow<'_, str> = if sa.enabled {
+    let sub: Cow<'_, str> = if bypassed {
+        Cow::Borrowed("On · Bypassed for this track (mono / unsupported)")
+    } else if sa.enabled {
         Cow::Owned(format!("On · Vocal level {pct}%"))
     } else {
-        Cow::Borrowed("Lowers center-panned vocals in real time on stereo tracks.")
+        Cow::Borrowed("Reduces center-panned vocals in stereo mixes. Results vary by track.")
+    };
+    let sub_color = if bypassed {
+        t.amber
+    } else if sa.enabled {
+        t.accent_text
+    } else {
+        t.text3
     };
     let mut section = col().key("settings-sing-along").w_full().gap(10.0).child(
         row()
@@ -882,12 +943,15 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
             .child(
                 flex_col()
                     .gap(2.0)
-                    .child(kit::label("Sing-Along", theme::BODY, t.text))
-                    .child(kit::label_wrap(
-                        sub.as_ref(),
-                        theme::SMALL,
-                        if sa.enabled { t.accent_text } else { t.text3 },
-                    )),
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(kit::label("Sing-Along", theme::BODY, t.text))
+                            .child(kit::beta_badge("sing-along-beta", t)),
+                    )
+                    .child(kit::label_wrap(sub.as_ref(), theme::SMALL, sub_color)),
             )
             .child(
                 switch("settings-sing-along-switch", "Sing-Along", sa.enabled, t)
@@ -906,8 +970,16 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
                 .fill(t.surface_alt)
                 .border(1.0, t.sep_subtle)
                 .child(sing_along_slider(sa.vocal_level, t))
+                .child_opt(bypassed.then(|| {
+                    kit::label_wrap(
+                        "Bypassed for this track (mono / unsupported).",
+                        theme::SMALL_STRONG,
+                        t.amber,
+                    )
+                    .key("settings-sing-along-bypassed")
+                }))
                 .child(kit::label_wrap(
-                    "Lowers center-panned vocals on stereo tracks while keeping bass and stereo instruments intact. Automatically bypasses mono and surround (5.1/7.1) audio.",
+                    "Reduces center-panned vocals in stereo mixes while keeping bass and stereo instruments intact. Results vary by track; automatically bypasses mono and surround (5.1/7.1) audio.",
                     theme::SMALL,
                     t.text3,
                 )),
@@ -1001,8 +1073,8 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
     }
 }
 
-pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
-    let sheet_w = (win_w - 48.0).clamp(440.0, 628.0);
+pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
+    let sheet_w = (win_w - 48.0).clamp(320.0, 628.0);
     let eq = &s.equalizer;
     let header = row()
         .key("eq-header")
@@ -1064,9 +1136,9 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
                 .radius(8.0)
                 .on_press(|s: &mut Lyra| s.reset_equalizer()),
         );
-    let track_h = 156.0;
+    let track_h = (win_h - 280.0).clamp(100.0, 156.0);
     let mid_y = track_h / 2.0;
-    let fader_w = ((sheet_w - 44.0 - 28.0 - 44.0 - 12.0 - 24.0) / 11.0).clamp(28.0, 40.0);
+    let fader_w = ((sheet_w - 44.0 - 28.0 - 44.0 - 12.0 - 24.0) / 11.0).clamp(24.0, 40.0);
     let zero_line_c = if t.dark {
         Color::WHITE.alpha(0.15)
     } else {
@@ -1091,18 +1163,12 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
         .child(eq_fader(
             "eq-preamp",
             "Pre",
+            EqTarget::Preamp,
             eq.preamp,
             eq.enabled,
             track_h,
             fader_w,
             t,
-            |s, db, commit| {
-                s.set_equalizer_preamp_preview(db);
-                if commit {
-                    s.equalizer.enabled = true;
-                    s.commit_equalizer();
-                }
-            },
         ))
         .child(
             el().w(12.0)
@@ -1114,18 +1180,12 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
         faders = faders.child(eq_fader(
             &format!("eq-band-{i}"),
             lbl,
+            EqTarget::Band(i),
             eq.bands[i],
             eq.enabled,
             track_h,
             fader_w,
             t,
-            move |s, db, commit| {
-                s.set_equalizer_band_preview(i, db);
-                if commit {
-                    s.equalizer.enabled = true;
-                    s.commit_equalizer();
-                }
-            },
         ));
     }
     let fader_stage = el()
@@ -1186,6 +1246,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, t: Theme) -> El {
         "eq-scrim",
         "eq-sheet",
         "Equalizer",
+        win_h,
         t,
         |s| {
             if s.eq_preset_menu_open {
@@ -1248,16 +1309,42 @@ fn eq_preset_popover(s: &Lyra, t: Theme) -> El {
     )
 }
 
+#[derive(Clone, Copy)]
+enum EqTarget {
+    Preamp,
+    Band(usize),
+}
+
+impl EqTarget {
+    fn get(self, s: &Lyra) -> f32 {
+        match self {
+            Self::Preamp => s.equalizer.preamp,
+            Self::Band(i) => s.equalizer.bands[i],
+        }
+    }
+
+    fn apply(self, s: &mut Lyra, db: f32, commit: bool) {
+        match self {
+            Self::Preamp => s.set_equalizer_preamp_preview(db),
+            Self::Band(i) => s.set_equalizer_band_preview(i, db),
+        }
+        if commit {
+            s.equalizer.enabled = true;
+            s.commit_equalizer();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eq_fader(
     key: &str,
     lbl: &str,
+    target: EqTarget,
     db: f32,
     enabled: bool,
     track_h: f32,
     col_w: f32,
     t: Theme,
-    on_change: impl Fn(&mut Lyra, f32, bool) + 'static,
 ) -> El {
     let clamped = db.clamp(-12.0, 12.0);
     let thumb = 14.0;
@@ -1265,15 +1352,26 @@ fn eq_fader(
     let mid_y = track_h / 2.0;
     let knob_c = thumb_y + thumb / 2.0;
     let track_x = (col_w - 4.0) / 2.0;
+    let a11y_label = match target {
+        EqTarget::Preamp => Cow::Borrowed("Preamp"),
+        EqTarget::Band(_) => Cow::Owned(format!("{lbl} Hz")),
+    };
     let slider = el()
         .key(key)
         .size(col_w, track_h)
         .role("slider")
-        .label(format!("{lbl} Hz"))
+        .label(a11y_label.as_ref())
         .range_value(f64::from(clamped), -12.0, 12.0)
         .focusable(true)
+        .on_step(move |s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+            let next = target.get(s) + delta as f32 * 0.5;
+            target.apply(s, next, true);
+        })
+        .on_step_limit(move |s: &mut Lyra, max: bool, _tx: &mut Tx| {
+            target.apply(s, if max { 12.0 } else { -12.0 }, true);
+        })
         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
-            on_change(
+            target.apply(
                 s,
                 12.0 - (d.y / d.h.max(1.0)).clamp(0.0, 1.0) * 24.0,
                 d.phase == Phase::Up,
@@ -1435,5 +1533,63 @@ mod tests {
         assert!(!rt.state.quality_popover_open);
         assert!(rt.find("quality-popover").is_none());
         assert_eq!(rt.state.page, Page::Settings);
+    }
+
+    #[test]
+    fn eq_preamp_label_keyboard_sliders_automix_beta_and_sing_along_bypass() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        app.set_transition_mode(lyra_core::TransitionMode::AutoMix);
+        app.sing_along.enabled = true;
+        app.status.sing_along_bypassed = true;
+        app.open_equalizer();
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2400.0), Env::default());
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        rt.frame(0.2);
+
+        // Preamp has accessible label "Preamp" (never "Pre Hz") and responds to keyboard stepping.
+        let preamp = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("eq-preamp"))
+            .expect("eq-preamp");
+        assert_eq!(preamp.label.as_deref(), Some("Preamp"));
+
+        rt.update(|s, tx| {
+            tx.focus("eq-preamp", true);
+            let _ = s;
+        });
+        rt.frame(0.05);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.05);
+        assert!((rt.state.equalizer.preamp - 0.5).abs() < 1e-4);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::End,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.05);
+        assert!((rt.state.equalizer.preamp - 12.0).abs() < 1e-4);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Home,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.05);
+        assert!((rt.state.equalizer.preamp - (-12.0)).abs() < 1e-4);
+
+        // Close EQ and check Settings playback Beta badges & Sing-Along bypass note.
+        rt.update(|s, _| s.close_equalizer());
+        rt.frame(0.1);
+        assert!(rt.find("automix-beta").is_some());
+        assert!(rt.find("sing-along-beta").is_some());
+        assert!(rt.find("settings-sing-along-bypassed").is_some());
+        assert!(rt.find("offline-beta").is_some());
+        assert!(rt.find("lastfm-beta").is_some());
     }
 }

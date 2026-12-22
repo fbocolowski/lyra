@@ -397,6 +397,8 @@ pub struct Theme {
     pub text3: Color,
     /// Neutral control background (switches off, secondary buttons).
     pub control: Color,
+    /// Active segmented control indicator fill over `surface_alt`.
+    pub seg_active: Color,
     /// Slider / scrubber unfilled track.
     pub track: Color,
     /// Accent fill for Play / Shuffle buttons, progress fill, active switches.
@@ -477,6 +479,11 @@ impl Theme {
             text2: ink.alpha(pick!(0.64, 0.68)),
             text3: ink.alpha(pick!(0.52, 0.55)),
             control: ink.alpha(pick!(0.11, 0.075)),
+            seg_active: if dark {
+                Color::srgb(0x3A3A3D)
+            } else {
+                Color::WHITE
+            },
             track: ink.alpha(pick!(0.18, 0.16)),
             accent,
             accent_text,
@@ -550,6 +557,7 @@ impl Theme {
             text2,
             text3,
             control: ink.alpha(pick!(0.12, 0.08)),
+            seg_active: if dark { surface.mix(text, 0.10) } else { bg },
             track: ink.alpha(pick!(0.18, 0.16)),
             accent,
             accent_text,
@@ -1199,6 +1207,65 @@ mod tests {
                     "dark={dark} accent={accent:?} recent-searches-clear contrast {clear_cr:.2} < {WCAG_AA_TEXT}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn beta_badge_and_seg_active_clear_contrast_across_all_palettes() {
+        fn composite_srgb(fg: Color, bg: Color) -> Color {
+            let a = fg.a.clamp(0.0, 1.0);
+            let enc = |c: f32| {
+                let c = c.clamp(0.0, 1.0);
+                if c <= 0.0031308 {
+                    12.92 * c
+                } else {
+                    1.055 * c.powf(1.0 / 2.4) - 0.055
+                }
+            };
+            let dec = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let mix = |f: f32, b: f32| dec(enc(f) * a + enc(b) * (1.0 - a));
+            Color {
+                r: mix(fg.r, bg.r),
+                g: mix(fg.g, bg.g),
+                b: mix(fg.b, bg.b),
+                a: 1.0,
+            }
+        }
+
+        let mut themes: Vec<(String, Theme)> = vec![
+            (
+                "standard-dark".into(),
+                Theme::resolve(true, 1.0, Accent::Red),
+            ),
+            (
+                "standard-light".into(),
+                Theme::resolve(false, 1.0, Accent::Red),
+            ),
+        ];
+        for p in crate::custom_theme::builtin_themes() {
+            themes.push((p.id.clone(), Theme::resolve_custom(&p, 1.0, Accent::Red)));
+        }
+
+        for (name, t) in themes {
+            for (surf_name, base) in [("bg", t.bg), ("surface", t.surface)] {
+                let badge_bg = composite_srgb(t.control, base);
+                let cr = contrast_ratio(t.text, badge_bg);
+                assert!(
+                    cr >= 5.4,
+                    "{name} beta_badge on {surf_name} contrast {cr:.2} < 5.4"
+                );
+            }
+            let seg_cr = contrast_ratio(t.text, t.seg_active);
+            assert!(
+                seg_cr >= WCAG_AA_TEXT,
+                "{name} text on seg_active contrast {seg_cr:.2} < {WCAG_AA_TEXT}"
+            );
         }
     }
 }

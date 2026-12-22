@@ -274,12 +274,15 @@ impl Lyra {
         } else {
             format!("Hid {removed} duplicates in Lyra. Your Apple Music library isn't changed.")
         };
-        self.show_toast(msg);
+        if removed > 0 {
+            self.show_undo_toast(msg, super::ToastAction::UndoHideDuplicates);
+        } else {
+            self.show_toast(msg);
+        }
     }
 
     /// Reverses the most recent [`Self::hide_selected_duplicates`] action, restoring those
     /// hidden Library Songs duplicates without disturbing earlier hidden entries.
-    #[allow(dead_code)]
     pub fn undo_hide_duplicates(&mut self) -> bool {
         let Some(keys) = self.last_hidden_duplicates.take() else {
             return false;

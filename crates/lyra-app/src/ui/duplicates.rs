@@ -16,8 +16,9 @@ use crate::ui::kit::{
 };
 
 /// Modal Liquid Glass sheet for reviewing and cleaning duplicate tracks.
-pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
-    let sheet_w = (win_w - 48.0).clamp(440.0, 680.0);
+pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme) -> El {
+    let sheet_w = (win_w - 48.0).clamp(360.0, 680.0);
+    let body_h = (win_h - 48.0 - 246.0).clamp(150.0, 340.0);
     let report = &state.report;
     let redundant = report.redundant_count();
     let kept_count = report.kept_track_indices(report.total_tracks).len();
@@ -43,7 +44,13 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
         .child(
             flex_col()
                 .gap(2.0)
-                .child(kit::label("Duplicate Finder", theme::H3, t.text))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(kit::label("Duplicate Finder", theme::H3, t.text))
+                        .child(kit::beta_badge("dup-modal-beta", t)),
+                )
                 .child(kit::label_trunc(subtitle, theme::SMALL, t.text2)),
         )
         .child(
@@ -92,14 +99,15 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
         empty_body(
             report.mode,
             is_library && !s.hidden_duplicates.is_empty(),
+            body_h,
             t,
         )
     } else {
         let mut groups_col = col()
             .key("dup-groups-scroll")
             .w_full()
-            .min_h(340.0)
-            .max_h(340.0)
+            .min_h(body_h)
+            .max_h(body_h)
             .gap(10.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
@@ -119,8 +127,17 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
         format!("{redundant} copies marked for removal")
     };
 
+    let undo_btn = (is_library && s.last_hidden_duplicates.is_some()).then(|| {
+        secondary_btn("dup-undo-hidden", None, "Undo", t)
+            .h(30.0)
+            .px(12.0)
+            .on_press(|s: &mut Lyra| {
+                s.undo_hide_duplicates();
+            })
+    });
+
     let actions = if report.groups.is_empty() {
-        row().gap(8.0).center_y().child(
+        row().gap(8.0).center_y().child_opt(undo_btn).child(
             accent_btn("dup-done", None, "Done", t)
                 .h(30.0)
                 .px(18.0)
@@ -185,9 +202,24 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
             .gap(8.0)
             .center_y()
             .flex_wrap()
+            .child_opt(undo_btn)
             .child(save_btn)
             .child_opt(remove_btn)
     };
+
+    let status_block = col()
+        .gap(2.0)
+        .shrink()
+        .min_w(0.0)
+        .child(kit::label(status_text, theme::SMALL_STRONG, t.text2).key("dup-status"))
+        .child_opt(is_library.then(|| {
+            kit::label(
+                "Your Apple Music library isn't changed.",
+                theme::TINY,
+                t.text3,
+            )
+            .key("dup-library-note")
+        }));
 
     let footer = row()
         .key("dup-footer")
@@ -195,7 +227,7 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
         .flex_wrap()
         .center_y()
         .gap(10.0)
-        .child(kit::label(status_text, theme::SMALL_STRONG, t.text2).key("dup-status"))
+        .child(status_block)
         .child(el().grow(1.0))
         .child(actions);
 
@@ -217,6 +249,7 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, t: Theme) -> El {
         "dup-scrim",
         "dup-sheet",
         "Duplicate Finder",
+        win_h,
         t,
         Lyra::close_duplicates,
     )
@@ -284,11 +317,7 @@ fn mode_segmented(active: DuplicateMode, disabled: bool, t: Theme) -> El {
                 .size(each, seg_h - pad * 2.0)
                 .absolute(pad + idx as f32 * each, pad)
                 .radius(5.0)
-                .fill(if t.dark {
-                    Color::srgb(0x3A3A3D)
-                } else {
-                    Color::WHITE
-                })
+                .fill(t.seg_active)
                 .shadow(0.5, 2.0, t.shadow_soft)
                 .motion(theme::SNAP)
                 .a11y_hidden(),
@@ -296,7 +325,7 @@ fn mode_segmented(active: DuplicateMode, disabled: bool, t: Theme) -> El {
         .child(segs)
 }
 
-fn empty_body(mode: DuplicateMode, has_hidden: bool, t: Theme) -> El {
+fn empty_body(mode: DuplicateMode, has_hidden: bool, body_h: f32, t: Theme) -> El {
     let hint = match mode {
         DuplicateMode::ExactOnly => {
             "No identical track IDs appear more than once. Switch to Exact + Fuzzy to also find remasters and alternate editions."
@@ -306,8 +335,9 @@ fn empty_body(mode: DuplicateMode, has_hidden: bool, t: Theme) -> El {
     col()
         .key("dup-empty")
         .w_full()
-        .min_h(340.0)
-        .py(36.0)
+        .min_h(body_h)
+        .max_h(body_h)
+        .py(20.0)
         .gap(10.0)
         .center()
         .child(
@@ -440,7 +470,7 @@ fn entry_row(
 
     let (pill_label, pill_icon, pill_fill, pill_border, pill_ink) = if entry.keep {
         (
-            "Keep",
+            "Keeping",
             &icons::CHECK,
             t.green.alpha(0.16),
             t.green.alpha(0.45),
@@ -448,7 +478,7 @@ fn entry_row(
         )
     } else {
         (
-            "Remove",
+            "Removing",
             &icons::CLOSE,
             t.red.alpha(0.15),
             t.red.alpha(0.42),
@@ -458,7 +488,7 @@ fn entry_row(
 
     let mut toggle = row()
         .key(format!("dup-toggle-{g}-{e}"))
-        .min_w(82.0)
+        .min_w(94.0)
         .h(26.0)
         .px(10.0)
         .gap(5.0)
@@ -824,5 +854,53 @@ mod tests {
             (y_with_groups - y_empty).abs() < 0.5,
             "dup-toolbar y must remain stable when switching to 0 duplicates: before={y_with_groups}, after={y_empty}"
         );
+    }
+
+    #[test]
+    fn duplicate_finder_shows_beta_badge_honest_pills_inline_undo_and_fits_560x520() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_songs = Load::Ready(vec![
+            track("10", "Signal", "Neon Tides", 200_000, true),
+            track("10", "Signal", "Neon Tides", 200_000, true),
+            track("20", "Drift", "Sable", 210_000, true),
+        ]);
+        app.open_library_duplicates();
+
+        let mut rt = Runtime::new(app, crate::ui::view, (560.0, 520.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        assert!(rt.find("dup-modal-beta").is_some());
+        assert!(rt.find("dup-library-note").is_some());
+        let elems = rt.elements();
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("Keeping")));
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("Removing")));
+        assert!(!elems.iter().any(|e| e.text.as_deref() == Some("Keep")));
+        assert!(!elems.iter().any(|e| e.text.as_deref() == Some("Remove")));
+
+        // Sheet and footer stay completely inside 560x520 viewport.
+        let sheet = rt.presented("dup-sheet").expect("dup-sheet").0;
+        let footer = rt.presented("dup-footer").expect("dup-footer").0;
+        assert!(
+            sheet[1] >= 0.0 && sheet[1] + sheet[3] <= 520.0,
+            "dup-sheet clipped at 560x520: {sheet:?}"
+        );
+        assert!(
+            footer[1] >= 0.0 && footer[1] + footer[3] <= 520.0,
+            "dup-footer clipped at 560x520: {footer:?}"
+        );
+
+        // Hide duplicate -> inline Undo appears and restores it cleanly.
+        rt.click("dup-remove-selected");
+        rt.frame(0.1);
+        assert_eq!(rt.state.lib_songs.ready().unwrap().len(), 2);
+        assert!(rt.find("dup-undo-hidden").is_some());
+
+        rt.click("dup-undo-hidden");
+        rt.frame(0.1);
+        assert_eq!(rt.state.lib_songs.ready().unwrap().len(), 3);
+        assert!(rt.find("dup-undo-hidden").is_none());
     }
 }

@@ -962,6 +962,12 @@ pub struct PlayerStatus {
     pub quality: Option<StreamQuality>,
     /// Track ID currently playing in the backend (updates on seamless transitions).
     pub track_id: Option<String>,
+    /// Monotonic counter incremented on every seamless engine track transition (handles `A -> A`
+    /// repeats and duplicate-ID consecutive tracks where `track_id` does not change).
+    pub transition_seq: u64,
+    /// True when Sing-Along vocal reduction is enabled by the user but bypassed by the audio
+    /// engine for the active track (e.g. mono or unsupported channel layout).
+    pub sing_along_bypassed: bool,
 }
 
 /// FairPlay/lossless readiness, from the native playback stack's DRM status.

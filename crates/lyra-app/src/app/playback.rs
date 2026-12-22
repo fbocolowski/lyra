@@ -1855,6 +1855,7 @@ mod tests {
             quality: Some(hi_res.clone()),
             track_id: Some("b".into()),
             disconnected_output: None,
+            ..Default::default()
         };
         assert!(app.on_status(seq, Ok(flipped)));
         assert_eq!(app.now.as_ref().unwrap().id, "b");

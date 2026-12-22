@@ -539,6 +539,7 @@ impl Opening {
             disconnected_output: None,
             quality: Some(self.quality.clone()),
             track_id: Some(self.id.clone()),
+            ..Default::default()
         }
     }
 }
@@ -593,6 +594,7 @@ impl PlaybackState {
                         .flatten(),
                     quality: Some(lock(&c.live).quality.clone()),
                     track_id: Some(c.id.clone()),
+                    ..Default::default()
                 }
             }
         })

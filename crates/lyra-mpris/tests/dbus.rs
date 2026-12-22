@@ -84,8 +84,10 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             bitrate_kbps: None,
             channels: Some(2),
             spatial: false,
+            ..Default::default()
         }),
         track_id: None,
+        ..Default::default()
     };
 
     mpris.update(Some(&track), &lossless_status, 0.75, true, false);
@@ -285,8 +287,10 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             bitrate_kbps: None,
             channels: Some(2),
             spatial: false,
+            ..Default::default()
         }),
         track_id: None,
+        ..Default::default()
     };
     mpris.update(Some(&track), &seeked_paused_status, 0.42, true, false);
 
@@ -321,6 +325,7 @@ fn dbus_mpris_service_roundtrip_and_commands() {
             bitrate_kbps: Some(256),
             channels: Some(2),
             spatial: false,
+            ..Default::default()
         }),
         ..seeked_paused_status
     };
@@ -360,6 +365,7 @@ fn stale_status_does_not_rewind_volume_or_seek() {
         disconnected_output: None,
         quality: None,
         track_id: None,
+        ..Default::default()
     };
     mpris.update(Some(&track), &playing, 0.8, false, false);
 
@@ -440,8 +446,10 @@ fn dbus_lyra_control_interface_roundtrip() {
             bitrate_kbps: None,
             channels: Some(2),
             spatial: false,
+            ..Default::default()
         }),
         track_id: Some(track.id.clone()),
+        ..Default::default()
     };
 
     mpris.update(Some(&track), &status, 0.80, true, false);

@@ -1545,6 +1545,7 @@ impl Playback for MockPlayback {
             disconnected_output: None,
             quality: None,
             track_id: Some(track.id.clone()),
+            ..Default::default()
         })
     }
 

@@ -12,11 +12,11 @@ prebuilt releases via `lyra-bin`, and `x86_64` / experimental `aarch64` source b
 | [`lyra-bin/`](lyra-bin/) | `lyra-bin` | Prebuilt GitHub Release tarball (`Lyra-<version>-x86_64.tar.gz`, `x86_64` only until ARM64 release assets are published) |
 | [`lyra-git/`](lyra-git/) | `lyra-git` | Builds latest `main` directly from source via `scripts/build-lyra.sh` (`x86_64` and experimental `aarch64`) |
 
-> **Why `lyra-bin` and `lyra-git` (and not `lyra-music-bin`)?**
-> An unrelated project already uses the name `lyra-music-bin` on the AUR. Naming these
-> packages `lyra-bin` and `lyra-git` avoids any naming collision with unrelated AUR
-> packages. (`lyra-git` provides both `lyra` and `lyra-cli`; `lyra-bin` will also provide
-> `lyra-cli` starting with the first release tarball that bundles it.)
+> **Why `lyra-bin` and `lyra-git` (and not `lyra` or `lyra-music-bin`)?**
+> Unrelated projects already use both names on the AUR: `lyra` is a C++ command line
+> parser library, and `lyra-music-bin` is a different music app. These packages neither
+> provide nor conflict with either one. `lyra-bin` and `lyra-git` both provide `lyra-cli`
+> and conflict with each other, so only one can be installed at a time.
 
 ## Building and installing locally with `makepkg`
 
@@ -28,8 +28,7 @@ makepkg -si
 ```
 
 > **Maintainer note:** Before publishing a new release to the AUR, bump `pkgver`, replace
-> `'SKIP'` in `sha256sums_x86_64` with the hash from the release's `SHA256SUMS` asset,
-> add `'lyra-cli'` to `provides=()` once the release tarball bundles `lyra-cli`, and
+> the hash in `sha256sums_x86_64` with the one from the release's `SHA256SUMS` asset, and
 > regenerate `.SRCINFO` with `makepkg --printsrcinfo > .SRCINFO`.
 
 ### From source (`lyra-git`)
@@ -39,7 +38,7 @@ cd packaging/aur/lyra-git
 makepkg -si
 ```
 
-> Note: Building `lyra-git` requires a Rust toolchain matching [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+> Note: Building `lyra-git` requires a Rust toolchain matching [`rust-toolchain.toml`](../../rust-toolchain.toml).
 > If your system `rust` package is older, install `rustup` so `cargo` automatically uses
 > the pinned toolchain.
 

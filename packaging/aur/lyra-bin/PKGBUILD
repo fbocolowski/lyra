@@ -1,8 +1,9 @@
 # Maintainer: Vekhyat Jain <https://github.com/vekhyat>
-# Note: Packaged as `lyra-bin` to avoid colliding with the unrelated `lyra-music-bin` AUR package.
+# Note: `lyra` (a C++ command line parser) and `lyra-music-bin` on the AUR are unrelated projects,
+# so this package neither provides nor conflicts with them.
 
 pkgname=lyra-bin
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback'
 # Add 'aarch64' once GitHub Releases publish prebuilt ARM64 tarballs.
@@ -23,17 +24,13 @@ optdepends=(
     'libsecret: system keyring storage for Apple Music & Last.fm credentials'
     'xdg-desktop-portal: Wayland file pickers and link opening'
 )
-# TODO(release): Add 'lyra-cli' to provides=() once the next release tarball ships lyra-cli
-# (v0.5.0 prebuilt tarballs do not bundle lyra-cli).
-provides=('lyra')
-conflicts=('lyra' 'lyra-git')
+provides=('lyra-cli')
+conflicts=('lyra-git')
 options=('!strip' '!debug')
 install="${pkgname}.install"
 
-# TODO(release): Before publishing to the AUR, bump pkgver to the target release tag,
-# replace 'SKIP' below with the exact SHA-256 from that release's SHA256SUMS asset,
-# add 'lyra-cli' to provides=() once bundled, and regenerate .SRCINFO
-# (`makepkg --printsrcinfo > .SRCINFO`).
+# TODO(release): Replace 'SKIP' below with the exact SHA-256 from the release's SHA256SUMS
+# asset, then regenerate .SRCINFO (`makepkg --printsrcinfo > .SRCINFO`).
 source_x86_64=("Lyra-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/Lyra-${pkgver}-x86_64.tar.gz")
 sha256sums_x86_64=('SKIP')
 
@@ -45,9 +42,7 @@ package() {
 
     # Runtime payload
     install -Dm755 "$src/lyra" "$libdir/lyra"
-    if [ -f "$src/lyra-cli" ]; then
-        install -Dm755 "$src/lyra-cli" "$libdir/lyra-cli"
-    fi
+    install -Dm755 "$src/lyra-cli" "$libdir/lyra-cli"
     install -Dm755 "$src/libhybris-core.so" "$libdir/libhybris-core.so"
     install -Dm644 "$src/hybris-linker/q.so" "$libdir/hybris-linker/q.so"
     install -Dm755 "$src/fetch-fairplay-libs.sh" "$libdir/fetch-fairplay-libs.sh"
@@ -61,9 +56,7 @@ package() {
 
     # Launcher symlinks (/proc/self/exe resolves into /usr/lib/lyra so sibling libs work)
     ln -sfn '../lib/lyra/lyra' "$pkgdir/usr/bin/lyra"
-    if [ -f "$libdir/lyra-cli" ]; then
-        ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra-cli"
-    fi
+    ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra-cli"
 
     # Desktop entry
     install -dm755 "$pkgdir/usr/share/applications"

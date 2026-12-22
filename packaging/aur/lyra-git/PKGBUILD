@@ -1,8 +1,9 @@
 # Maintainer: Vekhyat Jain <https://github.com/vekhyat>
-# Note: Packaged as `lyra-git` to avoid colliding with the unrelated `lyra-music-bin` AUR package.
+# Note: `lyra` (a C++ command line parser) and `lyra-music-bin` on the AUR are unrelated projects,
+# so this package neither provides nor conflicts with them.
 
 pkgname=lyra-git
-pkgver=0.5.0.r0.g0000000
+pkgver=0.6.0.r0.g0000000
 pkgrel=1
 pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback and CLI (git)'
 arch=('x86_64' 'aarch64')
@@ -31,8 +32,8 @@ makedepends=(
     'clang'
     'librsvg'
 )
-provides=('lyra' 'lyra-cli')
-conflicts=('lyra' 'lyra-bin')
+provides=('lyra-cli')
+conflicts=('lyra-bin')
 options=('!lto' '!strip')
 install="${pkgname}.install"
 source=("${pkgname}::git+${url}.git")
@@ -44,7 +45,7 @@ pkgver() {
         set -o pipefail
         git describe --long --tags --abbrev=7 2>/dev/null \
             | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' \
-        || printf '0.5.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+        || printf '0.6.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
     )
 }
 

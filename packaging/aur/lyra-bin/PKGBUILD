@@ -3,7 +3,7 @@
 # so this package neither provides nor conflicts with them.
 
 pkgname=lyra-bin
-pkgver=0.6.1
+pkgver=0.6.2
 pkgrel=1
 pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback'
 # Add 'aarch64' once GitHub Releases publish prebuilt ARM64 tarballs.
@@ -30,7 +30,7 @@ options=('!strip' '!debug')
 install="${pkgname}.install"
 
 source_x86_64=("Lyra-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/Lyra-${pkgver}-x86_64.tar.gz")
-sha256sums_x86_64=('e421eb03a97d637af5851b5b098a8d2b40b431d669845f57ece22f4be0c20c68')
+sha256sums_x86_64=('3dfe1fe67af406f6527b180bcf8f947e09b2eb2d841c5db29bfe7d230bae7ecd')
 
 package() {
     local src="$srcdir/lyra"
@@ -53,12 +53,13 @@ package() {
     done
 
     # Launcher symlinks (/proc/self/exe resolves into /usr/lib/lyra so sibling libs work)
-    ln -sfn '../lib/lyra/lyra' "$pkgdir/usr/bin/lyra"
+    ln -sfn '../lib/lyra/lyra' "$pkgdir/usr/bin/lyra-desktop"
+    ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra"
     ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra-cli"
 
     # Desktop entry
     install -dm755 "$pkgdir/usr/share/applications"
-    sed 's|^Exec=.*|Exec=/usr/bin/lyra %U|' "$src/packaging/lyra.desktop" \
+    sed 's|^Exec=.*|Exec=/usr/bin/lyra-desktop %U|' "$src/packaging/lyra.desktop" \
         > "$pkgdir/usr/share/applications/lyra.desktop"
     chmod 644 "$pkgdir/usr/share/applications/lyra.desktop"
 

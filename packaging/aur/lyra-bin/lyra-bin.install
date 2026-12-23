@@ -5,8 +5,8 @@ post_install() {
     be redistributed in the package. Lyra will download and verify them
     automatically on first launch, or you can fetch them manually at any time:
       /usr/lib/lyra/fetch-fairplay-libs.sh
-  * Terminal control and headless TUI are available via `lyra-cli`
-    (try `lyra-cli --help` or `lyra-cli tui`).
+  * `lyra` opens the terminal player (`lyra --help` lists its commands).
+    `lyra-desktop` opens the window, and so does the app menu.
 EOF
 }
 

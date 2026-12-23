@@ -126,11 +126,32 @@ fn set_environment(linker_dir: &Path, lib64: &Path) {
     // Bionic's own libraries (libc, libm, libz, libcurl, ...) come from lib64.
     set("HYBRIS_LD_LIBRARY_PATH", lib64, true);
     set("HYBRIS_ANDROID_LIB64", lib64, true);
-    // Bionic warns on every time-zone lookup without these. Neither holds tzdata.
-    set("ANDROID_ROOT", &lib64.join(".."), false);
+    // Bionic looks for time zones under the data folder, then under the root. It prints a
+    // warning when a variable is unset or the root, which it tries last, has no file.
+    let root = lib64.join("..");
+    if let Err(e) = write_empty_tzdata(&root) {
+        log::debug!("no time-zone file for Bionic: {e}");
+    }
+    set("ANDROID_ROOT", &root, false);
     set("ANDROID_DATA", &lib64.join("../../data"), false);
     // Resolve names through the system resolver, not Android's netd.
     set("ANDROID_DNS_MODE", Path::new("local"), true);
+}
+
+/// A tzdata file that lists no zones: the version, then the offsets of the index, the data and
+/// the zone table, all at the end of this header.
+const EMPTY_TZDATA: [u8; 24] = *b"tzdata2026a\0\0\0\0\x18\0\0\0\x18\0\0\0\x18";
+
+/// Gives Bionic a time-zone file to read. Every lookup then finds nothing and Bionic uses GMT,
+/// as it does with no file, but without printing to the terminal Lyra was started from.
+fn write_empty_tzdata(root: &Path) -> std::io::Result<()> {
+    let dir = root.join("usr/share/zoneinfo");
+    let file = dir.join("tzdata");
+    if file.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(file, EMPTY_TZDATA)
 }
 
 fn path_in(dir: &Path, name: &str) -> Result<CString, String> {
@@ -213,5 +234,23 @@ mod tests {
             unsafe { memchr_chk(buf.as_ptr().cast(), i32::from(b'a'), 7, 6) }
         });
         assert!(aborted.is_err());
+    }
+
+    #[test]
+    fn bionic_gets_a_time_zone_file_and_an_existing_one_is_kept() {
+        let root = crate::tests::TempDir::new("tzdata");
+        write_empty_tzdata(&root.0).unwrap();
+        let file = root.0.join("usr/share/zoneinfo/tzdata");
+        let bytes = std::fs::read(&file).unwrap();
+        // Bionic checks the magic, the version's NUL and that the index comes before the data.
+        assert_eq!(&bytes[..6], b"tzdata");
+        assert_eq!(bytes[11], 0);
+        for offset in bytes[12..].chunks(4) {
+            assert_eq!(u32::from_be_bytes(offset.try_into().unwrap()), 24);
+        }
+
+        std::fs::write(&file, b"real zones").unwrap();
+        write_empty_tzdata(&root.0).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"real zones");
     }
 }

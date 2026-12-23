@@ -273,17 +273,24 @@ pub(crate) fn spawn_monitor(mut prebuffer: Prebuffer, mut supervisor: Option<Sup
         .spawn(move || {
             let mut attempted = None;
             let mut failed_promote = None;
+            let mut analysis_wait_since = None;
             let mut monitor_transitions = 0u64;
             while !cancels.is_stopped() {
                 let seen = cancels.wake.stamp();
-                prebuffer.sync_transition(
+                if prebuffer.sync_transition(
                     &mut supervisor,
                     &mut attempted,
                     &mut failed_promote,
                     &mut monitor_transitions,
-                );
+                ) {
+                    analysis_wait_since = None;
+                }
                 let prebuf_poll = prebuffer.prepare_next(&mut attempted);
-                let promote_wait = prebuffer.promote_next(monitor_transitions, &mut failed_promote);
+                let promote_wait = prebuffer.promote_next(
+                    monitor_transitions,
+                    &mut failed_promote,
+                    &mut analysis_wait_since,
+                );
                 let adapt_poll = supervisor.as_mut().is_some_and(|s| s.tick(&prebuffer));
                 if cancels.is_stopped() {
                     break;

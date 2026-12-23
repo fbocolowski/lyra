@@ -7,12 +7,14 @@
 #![forbid(unsafe_code)]
 
 mod adapt;
+mod analysis;
 mod downloads;
 pub mod loudness_cache;
 mod prebuffer;
 mod recent;
 
 use adapt::{Live, Renditions, Supervisor};
+use analysis::{Analyses, Lookup};
 pub use downloads::{OFFLINE_LEASE_TTL_SECS, OfflineStatus, download_store, media_cache};
 use loudness_cache::{CacheSaver, LoudnessCache};
 use lyra_audio::{
@@ -20,7 +22,7 @@ use lyra_audio::{
     QueueHandle,
 };
 use lyra_core::{
-    AudioOutputDevice, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
+    AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
     LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
     PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode, StreamQuality, Track,
     TransitionMode,
@@ -176,6 +178,7 @@ impl Cancels {
 /// same-album transitions cleanly.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TrackMeta {
+    pub id: String,
     pub album_id: Option<String>,
     pub album: String,
     pub track_number: Option<u32>,
@@ -185,6 +188,7 @@ pub(crate) struct TrackMeta {
 impl TrackMeta {
     pub(crate) fn from_track(track: &Track) -> Self {
         Self {
+            id: track.id.clone(),
             album_id: track.album_id.clone(),
             album: track.album.clone(),
             track_number: track.track_number,
@@ -629,6 +633,7 @@ impl Opening {
             quality: Some(self.quality.clone()),
             track_id: Some(self.id.clone()),
             transition_seq,
+            blend: None,
             sing_along_bypassed: false,
         }
     }
@@ -680,6 +685,13 @@ impl PlaybackState {
                 };
                 let seq = c.transition_base + c.player.transition_seq();
                 c.global_transition_seq.fetch_max(seq, Ordering::AcqRel);
+                let blend = matches!(state, PlayerState::Playing | PlayerState::Paused)
+                    .then(|| c.player.blend())
+                    .flatten()
+                    .map(|b| Blend {
+                        transition_seq: c.transition_base + b.transition_seq,
+                        ..b
+                    });
                 PlayerStatus {
                     state,
                     position: if state == PlayerState::Ended {
@@ -694,6 +706,7 @@ impl PlaybackState {
                     quality: Some(lock(&c.live).quality.clone()),
                     track_id: Some(c.id.clone()),
                     transition_seq: seq,
+                    blend,
                     sing_along_bypassed: c.player.sing_along_bypassed(),
                 }
             }
@@ -848,6 +861,7 @@ pub struct NativePlayback {
     transition_seq: Arc<AtomicU64>,
     resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
+    analyses: Arc<Analyses>,
 }
 
 impl Default for NativePlayback {
@@ -941,6 +955,7 @@ impl NativePlayback {
             loudness_saver: Arc::default(),
             transition_seq: Arc::new(AtomicU64::new(0)),
             resolved: Arc::default(),
+            analyses: Arc::default(),
             recent: Arc::default(),
         }
     }
@@ -966,6 +981,8 @@ impl NativePlayback {
             recent: self.recent.clone(),
             account: self.account.clone(),
             resolved: self.resolved.clone(),
+            analyses: self.analyses.clone(),
+            monitor_wake: self.monitor_wake.clone(),
             store: self.store.clone(),
             offline_mode: self.offline_mode.clone(),
         }
@@ -1489,12 +1506,30 @@ pub(crate) struct Resolver {
     pub(crate) account: Arc<Mutex<Option<Arc<Account>>>>,
     pub(crate) resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
+    analyses: Arc<Analyses>,
+    monitor_wake: Signal,
     store: Option<lyra_stream::downloads::Store>,
     offline_mode: Arc<AtomicBool>,
     generation: u64,
 }
 
 impl Resolver {
+    /// Apple's analysis of a catalog song. Loads in the background, so ask again while it does.
+    pub(crate) fn analysis(&self, id: &str) -> Lookup {
+        let in_catalog = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        if !in_catalog || self.offline_mode.load(Ordering::Acquire) {
+            return Lookup::Missing;
+        }
+        let (agent, creds) = (self.agent.clone(), self.creds.clone());
+        let (account, id_) = (self.account.clone(), id.to_owned());
+        self.analyses
+            .get_with_wake(id, Some(self.monitor_wake.clone()), move || {
+                let (dev, user, storefront) = tokens(creds, &account).map_err(|e| e.to_string())?;
+                lyra_stream::catalog::analysis(&agent, &dev, &user, &storefront, &id_)
+                    .map_err(|e| e.to_string())
+            })
+    }
+
     pub(crate) fn recent(&self) -> Result<MutexGuard<'_, Recent>> {
         let cache = lock(&self.recent);
         if cache.generation != self.generation {
@@ -3686,6 +3721,7 @@ mod tests {
         assert_eq!(lock(&pb.settings).transition_mode, TransitionMode::AutoMix);
 
         let t1 = TrackMeta {
+            id: String::new(),
             album_id: Some("alb-1".into()),
             album: "Album".into(),
             track_number: Some(1),
@@ -3705,6 +3741,7 @@ mod tests {
             ..t1.clone()
         };
         let other_album = TrackMeta {
+            id: String::new(),
             album_id: Some("alb-2".into()),
             album: "Other".into(),
             track_number: Some(2),

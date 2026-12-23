@@ -20,6 +20,9 @@ pub mod mock;
 mod mock_art;
 pub mod play;
 pub mod proxy;
+mod song_analysis;
+
+pub use song_analysis::{LOUDNESS_STEP, MusicalKey, SongAnalysis};
 
 /// Desktop entry basename, window class and themed icon name (packaging/lyra.desktop).
 pub const DESKTOP_ID: &str = "lyra";
@@ -395,6 +398,16 @@ pub struct StationTracks {
     pub has_more: bool,
 }
 
+/// What the user was playing from when AutoPlay starts. Apple builds the station from this as
+/// well as from the songs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoplayContainer {
+    pub id: String,
+    /// Apple's resource type, such as `albums` or `library-playlists`. `None` for a song played
+    /// on its own, where `id` is the song.
+    pub kind: Option<&'static str>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Artist {
     pub id: String,
@@ -517,6 +530,8 @@ pub struct SearchResults {
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
     pub playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub stations: Vec<Station>,
 }
 
 /// A catalog genre (`GET /v1/catalog/{storefront}/genres`).
@@ -834,12 +849,12 @@ impl TransitionMode {
         }
     }
 
-    /// Maximum lookahead / overlap window in seconds required by this transition mode.
+    /// How long before the end of a song, in seconds, this mode may already start the next one.
     pub fn effective_window_secs(self) -> f32 {
         match self {
             Self::Gapless => 0.0,
             Self::Crossfade { secs, .. } => Self::clamp_crossfade_secs(secs),
-            Self::AutoMix => 10.0,
+            Self::AutoMix => 50.0,
         }
     }
 
@@ -951,6 +966,31 @@ impl SingAlongSettings {
     }
 }
 
+/// Two songs being heard at once while one mixes into the next. Absent for a gapless join.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blend {
+    pub from_id: String,
+    pub to_id: String,
+    /// The transition that made the overlap: Crossfade or AutoMix.
+    pub mode: TransitionMode,
+    /// How much of the overlap has played, and how long it is.
+    pub elapsed: Duration,
+    pub length: Duration,
+    /// The incoming song is the active track once [`PlayerStatus::transition_seq`] reaches this,
+    /// which is halfway through the overlap. Tells the sides apart when both ids are the same.
+    pub transition_seq: u64,
+}
+
+impl Blend {
+    /// How far the overlap has played, `0.0..=1.0`.
+    pub fn progress(&self) -> f32 {
+        if self.length.is_zero() {
+            return 1.0;
+        }
+        (self.elapsed.as_secs_f64() / self.length.as_secs_f64()).min(1.0) as f32
+    }
+}
+
 /// Polled transport state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerStatus {
@@ -965,6 +1005,8 @@ pub struct PlayerStatus {
     /// Monotonic counter incremented on every seamless engine track transition (handles `A -> A`
     /// repeats and duplicate-ID consecutive tracks where `track_id` does not change).
     pub transition_seq: u64,
+    /// The overlap being heard right now, if any. Its progress stands still while paused.
+    pub blend: Option<Blend>,
     /// True when Sing-Along vocal reduction is enabled by the user but bypassed by the audio
     /// engine for the active track (e.g. mono or unsupported channel layout).
     pub sing_along_bypassed: bool,
@@ -1095,6 +1137,18 @@ pub trait Catalog: Send + Sync {
     fn library_playlists(&self) -> Result<Vec<Playlist>>;
     fn library_albums(&self) -> Result<Vec<Album>>;
     fn library_songs(&self, offset: usize) -> Result<Vec<Track>>;
+    /// Every library song, handed over a page at a time as the pages arrive, so a list can
+    /// show the first songs before the last ones load. Stops when `on_page` returns `false`.
+    fn library_songs_paged(&self, on_page: &mut dyn FnMut(Vec<Track>) -> bool) -> Result<()> {
+        let mut offset = 0;
+        loop {
+            let page = self.library_songs(offset)?;
+            offset += page.len();
+            if page.is_empty() || !on_page(page) {
+                return Ok(());
+            }
+        }
+    }
     /// `GET /v1/me/recent/played`.
     fn recently_played(&self) -> Result<Vec<Item>>;
     /// `GET /v1/me/library/recently-added`. This is the Library "Recently Added" list,
@@ -1150,7 +1204,11 @@ pub trait Catalog: Send + Sync {
         Err(Error::NotFound)
     }
     /// Create the continuous AutoPlay feed for the tail of the playback queue.
-    fn autoplay_station(&self, _ids: &[String]) -> Result<String> {
+    fn autoplay_station(
+        &self,
+        _ids: &[String],
+        _container: Option<&AutoplayContainer>,
+    ) -> Result<String> {
         Err(Error::NotFound)
     }
     /// Top up the continuous queue without replacing the remaining picks.
@@ -1576,7 +1634,7 @@ mod tests {
             TransitionMode::crossfade(6.5, true).effective_window_secs(),
             6.5
         );
-        assert_eq!(TransitionMode::AutoMix.effective_window_secs(), 10.0);
+        assert_eq!(TransitionMode::AutoMix.effective_window_secs(), 50.0);
         assert_eq!(TransitionMode::Gapless.label(), "Gapless");
         assert_eq!(TransitionMode::crossfade(4.0, true).label(), "Crossfade");
         assert_eq!(TransitionMode::AutoMix.label(), "AutoMix");

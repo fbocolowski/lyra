@@ -1,5 +1,6 @@
 //! Apple Music catalog lookup: song metadata and its enhanced-HLS master URL.
 
+use lyra_core::{MusicalKey, SongAnalysis};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,6 +47,46 @@ pub fn song(
     storefront: &str,
     id: &str,
 ) -> Result<Song> {
+    let body = get_song(
+        agent,
+        developer_token,
+        media_user_token,
+        storefront,
+        id,
+        "extend=extendedAssetUrls",
+    )?;
+    parse_song(id, &body)
+}
+
+/// The beats, bars, phrases, singing, keys and loudness Apple's own AutoMix plans with. `None`
+/// when Apple has not analysed the song.
+pub fn analysis(
+    agent: &ureq::Agent,
+    developer_token: &str,
+    media_user_token: &str,
+    storefront: &str,
+    id: &str,
+) -> Result<Option<SongAnalysis>> {
+    let body = get_song(
+        agent,
+        developer_token,
+        media_user_token,
+        storefront,
+        id,
+        "include=audio-analysis,flexml-analysis&extend=supportsSmartTransitions\
+         &extend[audio-analysis]=fades,loudnessCurve",
+    )?;
+    parse_analysis(&body)
+}
+
+fn get_song(
+    agent: &ureq::Agent,
+    developer_token: &str,
+    media_user_token: &str,
+    storefront: &str,
+    id: &str,
+    query: &str,
+) -> Result<Vec<u8>> {
     let storefront = storefront.to_ascii_lowercase();
     if storefront.len() != 2 || !storefront.bytes().all(|b| b.is_ascii_lowercase()) {
         return Err(Error::Catalog("invalid storefront".into()));
@@ -59,10 +100,8 @@ pub fn song(
     if !header_safe(media_user_token) {
         return Err(Error::Catalog("invalid media-user-token".into()));
     }
-    let url = format!(
-        "https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{id}?extend=extendedAssetUrls"
-    );
-    let body = crate::retry("catalog request", || {
+    let url = format!("https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{id}?{query}");
+    crate::retry("catalog request", || {
         fetch_song(
             agent,
             &url,
@@ -71,8 +110,7 @@ pub fn song(
             id,
             &storefront,
         )
-    })?;
-    parse_song(id, &body)
+    })
 }
 
 fn fetch_song(
@@ -171,6 +209,90 @@ fn parse_song(id: &str, body: &[u8]) -> Result<Song> {
     })
 }
 
+/// Apple scores every beat for structure. From here up, a beat starts a phrase or a section.
+const PHRASE_SCORE: f64 = 600.0;
+/// A song with fewer beats than this has no pulse to work with.
+const MIN_BEATS: usize = 8;
+
+fn parse_analysis(body: &[u8]) -> Result<Option<SongAnalysis>> {
+    let json: Value =
+        serde_json::from_slice(body).map_err(|_| Error::Catalog("invalid JSON response".into()))?;
+    let Some(song) = json.pointer("/data/0") else {
+        return Ok(None);
+    };
+    let related = |name: &str| song.pointer(&format!("/relationships/{name}/data/0/attributes"));
+    let Some(audio) = related("audio-analysis") else {
+        return Ok(None);
+    };
+    let secs = |v: &Value| v.as_f64().map(|ms| ms / 1000.0);
+    let numbers = |v: Option<&Value>| -> Vec<f64> {
+        let list = v.and_then(Value::as_array);
+        list.map(|l| l.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default()
+    };
+    let times = |at: &str| -> Vec<f64> {
+        let ms = numbers(audio.pointer(at));
+        ms.into_iter().map(|ms| ms / 1000.0).collect()
+    };
+    let span = |v: &Value| {
+        let from = secs(&v["startInMilliseconds"])?;
+        let to = secs(&v["endInMilliseconds"])?;
+        (to > from).then_some((from, to))
+    };
+    let key = |at: &str| {
+        let key = audio.pointer(at)?;
+        MusicalKey::parse(key["tonic"].as_str()?, key["mode"].as_str()?)
+    };
+
+    let beats = times("/beats/beatsInMilliseconds");
+    let bars = times("/beats/barsInMilliseconds");
+    let events = related("flexml-analysis").map(|flex| {
+        let at = numbers(flex.pointer("/videoEvents/timeInSeconds"));
+        let score = numbers(flex.pointer("/videoEvents/score"));
+        at.into_iter().zip(score)
+    });
+    // Marks are rounded differently from beats, so take the bar each one means.
+    let phrases = events
+        .into_iter()
+        .flatten()
+        .filter(|&(_, score)| score >= PHRASE_SCORE)
+        .filter_map(|(at, _)| bars.iter().copied().find(|bar| (bar - at).abs() < 0.12))
+        .collect();
+    let has_pulse = beats.len() >= MIN_BEATS && beats.is_sorted() && bars.is_sorted();
+    Ok(Some(SongAnalysis {
+        mixable: song
+            .pointer("/attributes/supportsSmartTransitions")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        duration: song
+            .pointer("/attributes/durationInMillis")
+            .and_then(secs)
+            .unwrap_or(0.0),
+        beats: if has_pulse { beats } else { Vec::new() },
+        bars: if has_pulse { bars } else { Vec::new() },
+        phrases: if has_pulse { phrases } else { Vec::new() },
+        vocals: audio["vocalActivity"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| {
+                matches!(
+                    v["strength"].as_str(),
+                    Some("medium" | "high" | "very-high")
+                )
+            })
+            .filter_map(span)
+            .collect(),
+        loudness: numbers(audio.pointer("/loudnessCurve/value"))
+            .into_iter()
+            .map(|db| db as f32)
+            .collect(),
+        fade_out: audio.pointer("/fades/fadeOut").and_then(span),
+        key_start: key("/key/beginning"),
+        key_end: key("/key/ending"),
+    }))
+}
+
 /// Visible ASCII only, so a token can never break or inject a header.
 pub(crate) fn header_safe(value: &str) -> bool {
     value.bytes().all(|b| b.is_ascii_graphic())
@@ -209,6 +331,48 @@ mod tests {
             }
         );
         assert!(s.lossless() && s.hi_res());
+    }
+
+    #[test]
+    fn maps_the_analysis_automix_plans_with() {
+        let beats: Vec<u32> = (0..12).map(|i| 100 + i * 500).collect();
+        let body = serde_json::json!({"data": [{"attributes": {
+            "durationInMillis": 201_570, "supportsSmartTransitions": true
+        }, "relationships": {
+            "audio-analysis": {"data": [{"attributes": {
+                "beats": {"beatsInMilliseconds": beats, "barsInMilliseconds": [100, 2100, 4100]},
+                "fades": {"fadeOut": {"startInMilliseconds": 194_240, "endInMilliseconds": 201_280}},
+                "key": {"beginning": {"tonic": "F", "mode": "minor"}, "ending": {"tonic": "C", "mode": "minor"}},
+                "loudnessCurve": {"value": [-18.5, -12, -11.1]},
+                "vocalActivity": [
+                    {"startInMilliseconds": 0, "endInMilliseconds": 900, "strength": "very-low"},
+                    {"startInMilliseconds": 2000, "endInMilliseconds": 3000, "strength": "very-high"}
+                ]
+            }}]},
+            "flexml-analysis": {"data": [{"attributes": {
+                "videoEvents": {"timeInSeconds": [0.1, 0.6, 4.08], "score": [875, 200, 650]}
+            }}]}
+        }}]});
+        let a = parse_analysis(body.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        assert!(a.mixable);
+        assert_eq!(a.duration, 201.57);
+        assert_eq!((a.beats.len(), a.beats[1]), (12, 0.6));
+        assert_eq!(a.bars, [0.1, 2.1, 4.1]);
+        assert_eq!(a.phrases, [0.1, 4.1]);
+        assert_eq!(a.vocals, [(2.0, 3.0)]);
+        assert_eq!(a.fade_out, Some((194.24, 201.28)));
+        assert_eq!(a.loudness.len(), 3);
+        assert_eq!(a.key_end, MusicalKey::parse("C", "minor"));
+
+        let refused =
+            br#"{"data":[{"attributes":{"supportsSmartTransitions":false},"relationships":
+            {"audio-analysis":{"data":[{"attributes":{}}]}}}]}"#;
+        assert!(!parse_analysis(refused).unwrap().unwrap().mixable);
+        for missing in [&br#"{"data":[]}"#[..], br#"{"data":[{"attributes":{}}]}"#] {
+            assert_eq!(parse_analysis(missing).unwrap(), None);
+        }
     }
 
     #[test]

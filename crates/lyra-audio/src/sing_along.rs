@@ -1,35 +1,16 @@
-//! Real-time vocal reduction ("Sing-Along" mode) for stereo and discrete 5.1/7.1 surround.
-//!
-//! - **Stereo (`channels == 2`)**: Splits `(L, R)` into `Mid = 0.5 * (L + R)` and
-//!   `Side = 0.5 * (L - R)`, leaving `Side` completely untouched (`0 dB`, `0°` phase shift) and
-//!   processing `Mid` through a constant-pole 4th-order Cytomic SVF band-cut (2 cascaded low-shelf
-//!   stages at 180 Hz + 2 cascaded high-shelf stages at 4500 Hz). Because the poles stay fixed and
-//!   the output taps converge smoothly to exact unity at `vocal_level == 1.0`, there is:
-//!   - **zero toggle-transition notch** at 180 Hz / 4.5 kHz,
-//!   - **true bit-exact dry bypass** (zero phase shift, zero peak inflation) when disabled or when
-//!     `vocal_level >= 0.995`, and
-//!   - **automatic mono / near-mono detection** (`L ≈ R` over a ~150 ms rolling window with
-//!     hysteresis) that smoothly fades to transparent dry bypass and reports `is_bypassed() == true`.
-//! - **Discrete 5.1 / 7.1 surround (`channels == 6 || channels == 8`)**: Smoothly attenuates the
-//!   discrete center channel (SMPTE index 2: `FC`) by `vocal_level` while leaving all other
-//!   channels bit-exact, reporting `bypassed = false`.
-//! - **Unsupported channel layouts** (`channels` not in `{2, 6, 8}`): Bit-exact pass-through,
-//!   reporting `bypassed = true` when Sing-Along is enabled.
+//! Stereo vocal separation and discrete 5.1/7.1 center attenuation.
+
+mod spectrum;
+use spectrum::Spectrum;
 
 use lyra_core::SingAlongSettings;
 
-use crate::mixer::soft_clip_to_i32;
-
 const FULL_SCALE: f64 = 2_147_483_648.0;
-const LOW_CROSSOVER_HZ: f64 = 180.0;
-const HIGH_CROSSOVER_HZ: f64 = 4_500.0;
+
 /// Exponential parameter-smoothing time constant (~20 ms) for click-free slider drags and toggles.
 const SMOOTH_TAU_SECS: f64 = 0.020;
 /// Vocal level at or above which stereo/multichannel processing blends smoothly to true dry bypass.
 const TRUE_BYPASS_VOCAL_LEVEL: f64 = 0.995;
-/// Minimum vocal-band floor linear gain (~ -36.5 dB) when `vocal_level == 0.0` so the constant-pole
-/// 4th-order high-shelf compensation stays finite and numerically exact in `f64`.
-const VOCAL_FLOOR: f64 = 0.015;
 /// Rolling energy detector time constant (~50 ms) paired with a 150 ms hold window for mono detection.
 const MONO_ENERGY_TAU_SECS: f64 = 0.050;
 /// Consecutive mono frames required before latching mono bypass (~150 ms).
@@ -53,57 +34,6 @@ fn snap_denormal(v: f64) -> f64 {
     if v.abs() < DENORMAL_FLOOR { 0.0 } else { v }
 }
 
-/// Constant-pole 2nd-order Cytomic TPT State-Variable Filter (Butterworth Q = 1/√2).
-///
-/// Implements the exact bilinear transform of:
-/// `H(s) = (1 + √2·m·s + m²·s²) / (1 + √2·s + s²)`
-/// where `s = j · tan(π f / fs) / tan(π fc / fs)`.
-///
-/// - Poles are fixed (`a1, a2, a3` never mutate), making sample-by-sample modulation of `m`
-///   unconditionally stable and click-free.
-/// - At `m == 1.0`, `y == x` identically (`0.0 dB`, `0.0°` phase shift) regardless of state.
-#[derive(Clone, Copy, Debug, Default)]
-struct ConstPoleSvf {
-    a1: f64,
-    a2: f64,
-    a3: f64,
-    ic1: f64,
-    ic2: f64,
-}
-
-impl ConstPoleSvf {
-    fn new(rate: f64, cutoff_hz: f64) -> Self {
-        let g = (std::f64::consts::PI * cutoff_hz / rate).tan();
-        let k = std::f64::consts::SQRT_2;
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
-        Self {
-            a1,
-            a2,
-            a3,
-            ic1: 0.0,
-            ic2: 0.0,
-        }
-    }
-
-    #[inline(always)]
-    fn step(&mut self, x: f64, m: f64) -> f64 {
-        let v3 = x - self.ic2;
-        let v1 = self.a1 * self.ic1 + self.a2 * v3;
-        let v2 = self.ic2 + self.a2 * self.ic1 + self.a3 * v3;
-        self.ic1 = snap_denormal(2.0 * v1 - self.ic1);
-        self.ic2 = snap_denormal(2.0 * v2 - self.ic2);
-        let m2 = m * m;
-        m2 * x + std::f64::consts::SQRT_2 * m * (1.0 - m) * v1 + (1.0 - m2) * v2
-    }
-
-    fn reset(&mut self) {
-        self.ic1 = 0.0;
-        self.ic2 = 0.0;
-    }
-}
-
 /// Real-time stereo Mid/Side & 5.1/7.1 center-channel vocal reducer for Sing-Along mode.
 #[derive(Clone, Debug)]
 pub struct VocalReducer {
@@ -113,10 +43,7 @@ pub struct VocalReducer {
     /// Smoothed effective vocal gain (`0.0..=1.0`; `1.0` = transparent dry bypass).
     current_vocal_gain: f64,
     smooth_coeff: f64,
-    /// Constant-pole 4th-order low-shelf stages (180 Hz) on `Mid`.
-    mid_low: [ConstPoleSvf; 2],
-    /// Constant-pole 4th-order high-shelf stages (4500 Hz) on `Mid`.
-    mid_high: [ConstPoleSvf; 2],
+    spectrum: Spectrum,
     /// Mono / near-mono detector state on 2-channel audio.
     mono_coeff: f64,
     mono_enter_frames: u32,
@@ -141,8 +68,6 @@ impl VocalReducer {
     pub fn new(rate: u32, initial: SingAlongSettings) -> Self {
         let initial = initial.normalized();
         let fs = f64::from(rate.max(8_000));
-        let high_hz = HIGH_CROSSOVER_HZ.min(fs * 0.42);
-        let low_hz = LOW_CROSSOVER_HZ.min(high_hz * 0.4);
         let smooth_coeff = (1.0 - (-1.0 / (fs * SMOOTH_TAU_SECS)).exp()).clamp(1e-6, 1.0);
         let mono_coeff = (1.0 - (-1.0 / (fs * MONO_ENERGY_TAU_SECS)).exp()).clamp(1e-6, 1.0);
         let mono_enter_frames = (fs * MONO_ENTER_HOLD_SECS).round().max(1.0) as u32;
@@ -158,11 +83,7 @@ impl VocalReducer {
             user_vocal_level,
             current_vocal_gain: initial_gain,
             smooth_coeff,
-            mid_low: [ConstPoleSvf::new(fs, low_hz), ConstPoleSvf::new(fs, low_hz)],
-            mid_high: [
-                ConstPoleSvf::new(fs, high_hz),
-                ConstPoleSvf::new(fs, high_hz),
-            ],
+            spectrum: Spectrum::new(rate),
             mono_coeff,
             mono_enter_frames,
             mono_exit_frames,
@@ -178,15 +99,80 @@ impl VocalReducer {
     /// Updates Sing-Along enable state and vocal level with click-free smoothing.
     pub fn set(&mut self, settings: SingAlongSettings) {
         let settings = settings.normalized();
-        let was_disabled_bypass = !self.enabled && self.settled_dry();
+        let active = self.active();
         self.enabled = settings.enabled;
         self.user_vocal_level = f64::from(settings.vocal_level);
-        if settings.enabled && was_disabled_bypass {
-            // Start from clean zero filter state at unity gain (`m = 1.0`, zero click) and
-            // ramp smoothly down toward the requested vocal level.
-            self.reset_filter_state();
-            self.current_vocal_gain = 1.0;
+        if !active && self.active() {
+            self.spectrum.reset_analysis();
         }
+    }
+
+    fn active(&self) -> bool {
+        (self.enabled && self.user_vocal_level < TRUE_BYPASS_VOCAL_LEVEL) || !self.settled_dry()
+    }
+
+    pub(crate) fn lookahead_frames(
+        rate: u32,
+        channels: usize,
+        settings: SingAlongSettings,
+    ) -> usize {
+        if channels == 2
+            && settings.enabled
+            && f64::from(settings.vocal_level) < TRUE_BYPASS_VOCAL_LEVEL
+        {
+            Spectrum::size(rate) - 1
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn held_frames(&self) -> usize {
+        self.spectrum.held()
+    }
+
+    pub(crate) fn frames_needed(&self, count: usize, channels: usize) -> usize {
+        if channels == 2 && self.active() {
+            self.spectrum.needed(count)
+        } else {
+            count.saturating_sub(self.held_frames())
+        }
+    }
+
+    pub(crate) fn buffering(&self) -> bool {
+        self.active() || self.held_frames() > 0
+    }
+
+    pub(crate) fn frames_wanted(&self) -> usize {
+        if self.active() {
+            self.spectrum.wanted()
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn push(&mut self, frame: [i32; 2]) {
+        self.spectrum.push(frame)
+    }
+
+    pub(crate) fn pop(&mut self, ended: bool) -> Option<[i32; 2]> {
+        let (frame, removed) = self.spectrum.pop(ended, self.active())?;
+        self.last_channels = 2;
+        if self.enabled {
+            self.observe(frame);
+        }
+        let level = self.advance_vocal_gain(self.target_gain_for(2));
+        // Limit the common subtraction, preserving L-R exactly even at full scale.
+        let delta = ((1. - level) * f64::from(removed) * FULL_SCALE).round() as i64;
+        let delta = delta.clamp(
+            i64::from(frame[0].max(frame[1])) - i64::from(i32::MAX),
+            i64::from(frame[0].min(frame[1])) - i64::from(i32::MIN),
+        );
+        Some(frame.map(|s| (i64::from(s) - delta) as i32))
+    }
+
+    pub(crate) fn observe(&mut self, frame: [i32; 2]) {
+        let [l, r] = frame.map(|s| f64::from(s) / FULL_SCALE);
+        self.update_mono_detector(0.5 * (l + r), 0.5 * (l - r));
     }
 
     #[inline]
@@ -251,15 +237,6 @@ impl VocalReducer {
         !self.settled_dry()
     }
 
-    fn reset_filter_state(&mut self) {
-        for s in &mut self.mid_low {
-            s.reset();
-        }
-        for s in &mut self.mid_high {
-            s.reset();
-        }
-    }
-
     /// Updates the rolling mid/side RMS mono detector with one stereo frame.
     #[inline(always)]
     fn update_mono_detector(&mut self, mid: f64, side: f64) {
@@ -309,65 +286,35 @@ impl VocalReducer {
         self.current_vocal_gain
     }
 
-    /// Processes a single stereo frame `[L, R]` on the real-time audio path.
-    #[inline(always)]
-    pub fn process_stereo_frame(&mut self, frame: [i32; 2]) -> [i32; 2] {
-        self.last_channels = 2;
-        let l = f64::from(frame[0]) / FULL_SCALE;
-        let r = f64::from(frame[1]) / FULL_SCALE;
-        let mid = 0.5 * (l + r);
-        let side = 0.5 * (l - r);
-
-        if self.enabled {
-            self.update_mono_detector(mid, side);
-        }
-
-        let target = self.target_gain_for(2);
-        let v = self.advance_vocal_gain(target);
-
-        // True bit-exact dry bypass (zero phase shift, zero peak inflation, zero soft-clipper).
-        if target >= 1.0 && v >= 1.0 {
-            self.reset_filter_state();
-            return frame;
-        }
-
-        let v_eff = VOCAL_FLOOR + (1.0 - VOCAL_FLOOR) * v;
-        let high_gain = 0.85 + 0.15 * v;
-        // Two cascaded 2nd-order stages per corner: each takes the 4th root of its band gain.
-        let low_m = v_eff.sqrt().sqrt();
-        let high_m = (high_gain / v_eff).sqrt().sqrt();
-
-        let y0 = self.mid_low[0].step(mid, low_m);
-        let y1 = self.mid_low[1].step(y0, low_m);
-        let y2 = self.mid_high[0].step(y1, high_m);
-        let mid_out = self.mid_high[1].step(y2, high_m);
-
-        // Side stays completely untouched (0 dB, 0° phase shift).
-        let out_l = mid_out + side;
-        let out_r = mid_out - side;
-
-        [soft_clip_to_i32(out_l), soft_clip_to_i32(out_r)]
-    }
-
-    /// Processes interleaved stereo full-scale `i32` samples in place.
+    /// Processes a complete stereo buffer, padding the final analysis window with silence.
     pub fn process(&mut self, samples: &mut [i32]) {
         self.process_channels(samples, 2);
     }
 
-    /// Processes interleaved full-scale `i32` PCM in place.
-    /// - Stereo (`channels == 2`): Mid/Side constant-pole 4th-order vocal cut + mono detection.
-    /// - 5.1 / 7.1 Atmos (`channels == 6 || channels == 8`): smooth discrete center-channel (`FC`)
-    ///   attenuation leaving all other channels bit-exact.
-    /// - Unsupported channel counts: exact bit-for-bit pass-through.
+    /// Processes a complete interleaved buffer. Playback streams via push/pop instead.
     pub fn process_channels(&mut self, samples: &mut [i32], channels: usize) {
         self.last_channels = channels;
         if channels == 2 {
-            if !self.needs_processing(2) {
-                return;
+            let frames = samples.as_chunks_mut::<2>().0;
+            let mut read = 0;
+            let mut written = 0;
+            while written < frames.len() && self.buffering() {
+                let count = self.frames_wanted().min(frames.len() - read);
+                for &frame in &frames[read..read + count] {
+                    self.push(frame);
+                }
+                read += count;
+                while let Some(frame) = self.pop(read == frames.len()) {
+                    frames[written] = frame;
+                    written += 1;
+                }
             }
-            for frame in samples.as_chunks_mut::<2>().0 {
-                *frame = self.process_stereo_frame(*frame);
+            if self.enabled {
+                for &frame in &frames[written..] {
+                    self.observe(frame);
+                }
             }
+            self.spectrum.reset_analysis();
             return;
         }
 
@@ -623,77 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn toggle_and_vocal_level_sweep_have_no_crossover_notch_at_180hz_or_4500hz() {
-        let rate = 48_000;
-        // Measure short 25 ms windows across toggle transitions (OFF->ON, ON->OFF) and vocal_level
-        // sweeps at both crossover frequencies (180 Hz and 4500 Hz) in a stereo mix.
-        for &freq in &[180.0, 4_500.0] {
-            // 1. Toggle OFF -> ON at vocal_level = 1.0 and vocal_level = 0.5:
-            //    old dry/wet LR4 created a -25 dB notch mid-fade!
-            for &target_v in &[1.0_f32, 0.5] {
-                let mut vr = VocalReducer::new(rate, SingAlongSettings::default());
-                let full = stereo_mix(rate, freq, 0.35, 900.0, 0.25, 0.4);
-                let mut buf = full.clone();
-                let split = (rate as usize / 10) * 2; // toggle at 100 ms
-                vr.process(&mut buf[..split]);
-                vr.set(SingAlongSettings {
-                    enabled: true,
-                    vocal_level: target_v,
-                });
-                vr.process(&mut buf[split..]);
-
-                // Inspect 25 ms slices through the transition (100 ms .. 300 ms).
-                let win = rate as usize / 40; // 25 ms
-                let (in_mid_db, _) = mid_side_rms_dbfs(&full[..win * 2], 0);
-                let mut min_delta = f64::INFINITY;
-                for start_frame in (rate as usize / 10..rate as usize * 3 / 10).step_by(win) {
-                    let slice = &buf[start_frame * 2..(start_frame + win) * 2];
-                    let (out_mid_db, _) = mid_side_rms_dbfs(slice, 0);
-                    min_delta = min_delta.min(out_mid_db - in_mid_db);
-                }
-                let max_expected_drop = if target_v >= 0.995 { -0.2 } else { -4.5 };
-                assert!(
-                    min_delta > max_expected_drop,
-                    "freq={freq} Hz target_v={target_v}: unexpected notch during toggle-on (min delta {min_delta:.2} dB)"
-                );
-            }
-
-            // 2. Toggle ON (vocal_level = 0.0) -> OFF: mid-fade must rise monotonically without a ~25 dB dip!
-            let mut vr = VocalReducer::new(
-                rate,
-                SingAlongSettings {
-                    enabled: true,
-                    vocal_level: 0.0,
-                },
-            );
-            let full = stereo_mix(rate, freq, 0.35, 900.0, 0.25, 0.4);
-            let mut buf = full.clone();
-            let split = (rate as usize / 10) * 2;
-            vr.process(&mut buf[..split]);
-            vr.set(SingAlongSettings {
-                enabled: false,
-                vocal_level: 0.0,
-            });
-            vr.process(&mut buf[split..]);
-
-            let win = rate as usize / 40;
-            let (in_mid_db, _) = mid_side_rms_dbfs(&full[..win * 2], 0);
-            let mut min_delta = f64::INFINITY;
-            for start_frame in (rate as usize / 10..rate as usize * 3 / 10).step_by(win) {
-                let slice = &buf[start_frame * 2..(start_frame + win) * 2];
-                let (out_mid_db, _) = mid_side_rms_dbfs(slice, 0);
-                min_delta = min_delta.min(out_mid_db - in_mid_db);
-            }
-            // At v=0.0 steady state, 180 Hz is -5.9 dB and 4500 Hz is -7.3 dB; during fade to OFF
-            // it must NEVER dip anywhere near -25 dB (must stay above -9 dB).
-            assert!(
-                min_delta > -9.0,
-                "freq={freq} Hz: unexpected notch during toggle-off (min delta {min_delta:.2} dB)"
-            );
-        }
-    }
-
-    #[test]
     fn six_and_eight_channel_atmos_scales_center_channel_only_and_reports_not_bypassed() {
         let rate = 48_000;
         let frames = rate as usize / 2; // 0.5 s
@@ -792,24 +668,118 @@ mod tests {
             );
         }
     }
+    const ON: SingAlongSettings = SingAlongSettings {
+        enabled: true,
+        vocal_level: 0.0,
+    };
 
     #[test]
-    fn filter_states_snap_denormals_to_zero_on_silence() {
+    fn separates_center_harmonics_from_panned_tone_and_center_hit() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let frames = rate as usize / 2;
+            let hit = frames / 2;
+            let wave =
+                |i: usize, hz: f64| (std::f64::consts::TAU * hz * i as f64 / f64::from(rate)).sin();
+            let mut mix: Vec<i32> = (0..frames)
+                .flat_map(|i| {
+                    let center = 0.16 * wave(i, 1000.)
+                        + 0.06 * wave(i, 7500.)
+                        + if i == hit { 0.5 } else { 0. };
+                    let instrument = 0.20 * wave(i, 450.);
+                    [center + instrument, center + 0.25 * instrument]
+                        .map(|s| (s * FULL_SCALE) as i32)
+                })
+                .collect();
+            let original = mix.clone();
+            VocalReducer::new(rate, ON).process(&mut mix);
+            let gain = |hz| {
+                let projection = |buf: &[i32]| {
+                    (rate as usize / 10..rate as usize * 2 / 10)
+                        .map(|i| (f64::from(buf[2 * i]) + f64::from(buf[2 * i + 1])) * wave(i, hz))
+                        .sum::<f64>()
+                };
+                (projection(&mix) / projection(&original)).abs()
+            };
+            for hz in [1000., 7500.] {
+                assert!(gain(hz) < 0.055, "{rate} Hz: voice {hz} gain {}", gain(hz));
+            }
+            assert!(
+                (gain(450.) - 1.).abs() < 0.05,
+                "{rate} Hz: pan gain {}",
+                gain(450.)
+            );
+            let peak = f64::from(mix[2 * hit]) / FULL_SCALE - 0.20 * wave(hit, 450.);
+            assert!(peak > 0.30, "{rate} Hz: drum peak {peak}");
+        }
+    }
+
+    #[test]
+    fn near_mono_and_unity_level_are_transparent() {
+        let mut audio = stereo_mix(48_000, 700., 0.4, 300., 0.01, 0.6);
+        let original = audio.clone();
+        let mut vr = VocalReducer::new(48_000, ON);
+        vr.process(&mut audio);
+        assert!(vr.is_source_bypassed(2));
+        assert_eq!(audio[48000..], original[48000..]);
         let mut vr = VocalReducer::new(
             48_000,
             SingAlongSettings {
-                enabled: true,
-                vocal_level: 0.1,
+                vocal_level: 0.995,
+                ..ON
             },
         );
-        // Excite filters with a tiny impulse, then feed silence until decayed.
-        let _ = vr.process_stereo_frame([1000, 1000]);
-        for _ in 0..48_000 {
-            let _ = vr.process_stereo_frame([0, 0]);
-        }
-        for s in vr.mid_low.iter().chain(vr.mid_high.iter()) {
-            assert!(s.ic1 == 0.0 || s.ic1.abs() >= DENORMAL_FLOOR);
-            assert!(s.ic2 == 0.0 || s.ic2.abs() >= DENORMAL_FLOOR);
+        assert!(!vr.buffering());
+        let before = audio.clone();
+        vr.process(&mut audio);
+        assert_eq!(audio, before);
+        assert!(vr.is_source_bypassed(2));
+    }
+
+    #[test]
+    #[ignore = "run with --release --ignored --nocapture"]
+    fn vocal_hop_cost() {
+        use std::{hint::black_box, time::Instant};
+        for rate in [48_000, 192_000] {
+            let mut vr = VocalReducer::new(rate, ON);
+            let n = Spectrum::size(rate);
+            let source = stereo_mix(rate, 950., 0.35, 440., 0.25, 0.1);
+            let frames = source.as_chunks::<2>().0;
+            let cpu_ns = || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::fs::read_to_string("/proc/thread-self/schedstat")
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            let mut times = Vec::with_capacity(2000);
+            let mut cpu_start = 0;
+            for i in 0..2050 {
+                if i == 50 {
+                    cpu_start = cpu_ns();
+                }
+                let start = Instant::now();
+                for &frame in &frames[..vr.frames_wanted()] {
+                    vr.push(frame);
+                }
+                for _ in 0..n / 4 {
+                    black_box(vr.pop(false).unwrap());
+                }
+                if i >= 50 {
+                    times.push(start.elapsed());
+                }
+            }
+            let cpu_us = (cpu_ns() - cpu_start) as f64 / 2_000_000.;
+            times.sort_unstable();
+            eprintln!(
+                "{rate} Hz, {} frames/hop: {cpu_us:.2} us CPU, median {:?}, p99 {:?}, max {:?}",
+                n / 4,
+                times[1000],
+                times[1980],
+                times[1999]
+            );
         }
     }
 }

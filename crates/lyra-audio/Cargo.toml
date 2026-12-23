@@ -19,4 +19,5 @@ openjoc-api = { version = "0.22.1", default-features = false }
 openjoc-eac3 = "0.22.1"
 thiserror.workspace = true
 rtrb = "0.3"
+rustfft = "6.4"
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }

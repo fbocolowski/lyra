@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 use crate::Format;
+use crate::automix::{plan::MixPlan, render};
 use crate::{Decoder, LoudnessMeter, Result, automix, frames_time};
 use lyra_core::TransitionMode;
 use std::time::Duration;
@@ -313,6 +314,8 @@ pub(crate) struct PreparedTransition {
     pub b_offset_at_flip: Duration,
     /// Remaining unconsumed frames of Track B already decoded into memory (at `rate_b`).
     pub b_remainder: Vec<i32>,
+    /// How many frames of Track B come before whatever its decoder returns next (at `rate_b`).
+    pub b_frames: u64,
     /// Reference loudness gain (`max(gain_a_db, gain_b_db)`) used during `overlap` when
     /// Track A and Track B have distinct Sound Check gains.
     pub overlap_ref_db: Option<f32>,
@@ -340,6 +343,96 @@ pub(crate) fn predecode_head(
         }
     }
     Ok((pcm, false))
+}
+
+/// Prepares a blend planned from Apple's analysis. `tail_a` ends on the plan's last frame of
+/// Track A, and is long enough to hold the whole blend.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_planned(
+    tail_a: &[i32],
+    rate: u32,
+    channels: u8,
+    decoder_b: &mut Decoder,
+    plan: &MixPlan,
+    gain_a_db: f32,
+    gain_b_db: f32,
+    meter_b: Option<&mut LoudnessMeter>,
+) -> Result<PreparedTransition> {
+    let ch = usize::from(channels).max(1);
+    let frames = |secs: f64| (secs * f64::from(rate)).round() as usize;
+    let spare = if plan.beats {
+        0.2
+    } else {
+        render::MAX_SILENCE_SECS + 0.2
+    };
+    let (head_b, _) = predecode_head(decoder_b, frames(plan.last().to + spare))?;
+    if let Some(m) = meter_b {
+        m.add_frames(&head_b);
+    }
+    let split = tail_a.len() / ch - planned_tail_frames(plan, rate);
+    let (from_gain, to_gain, ref_db) = overlap_compensation_gains(gain_a_db, gain_b_db);
+    let blend = render::render(
+        plan,
+        &render::Songs {
+            from: &tail_a[split * ch..],
+            to: &head_b,
+            channels: ch,
+            rate,
+            from_gain,
+            to_gain,
+        },
+    );
+    let (overlap, b_start) = match blend {
+        Some(blend) => (blend.samples, blend.to_frame),
+        // Track B is shorter than Apple says.
+        None => {
+            let mixed = mix_overlap_with_gains(
+                &tail_a[split * ch..],
+                rate,
+                &head_b,
+                rate,
+                0,
+                ch,
+                (tail_a.len() / ch - split).min(head_b.len() / ch / 2),
+                false,
+                gain_a_db,
+                gain_b_db,
+            );
+            (mixed.samples, mixed.consumed_b_frames)
+        }
+    };
+    let length = overlap.len() / ch;
+    let flip = length / 2;
+    let has_gain_comp = (gain_a_db - gain_b_db).abs() > 0.05;
+    Ok(PreparedTransition {
+        a_prefix: tail_a[..split * ch].to_vec(),
+        overlap,
+        flip_offset_in_overlap: flip,
+        // Exact from the blend's end on, where Track B is back at its own tempo.
+        b_offset_at_flip: frames_time(
+            (b_start as u64).saturating_sub((length - flip) as u64),
+            rate,
+        ),
+        b_remainder: head_b[b_start * ch..].to_vec(),
+        b_frames: (head_b.len() / ch) as u64,
+        overlap_ref_db: (length > 0 && has_gain_comp).then_some(ref_db),
+    })
+}
+
+/// The start of a track from its first sound on, and how far into the track that is.
+pub(crate) fn skip_silence(decoder: &mut Decoder) -> Result<(Vec<i32>, Duration)> {
+    let format = decoder.format();
+    let ch = usize::from(format.channels).max(1);
+    let most = (render::MAX_SILENCE_SECS * f64::from(format.rate)) as usize;
+    let (mut pcm, _) = predecode_head(decoder, most)?;
+    let skip = render::silence(&pcm, ch, format.rate, 0.0) * f64::from(format.rate);
+    pcm.drain(..skip as usize * ch);
+    Ok((pcm, frames_time(skip as u64, format.rate)))
+}
+
+/// Frames of Track A a planned blend runs over.
+pub(crate) fn planned_tail_frames(plan: &MixPlan, rate: u32) -> usize {
+    ((plan.last().from - plan.first().from) * f64::from(rate)).round() as usize
 }
 
 /// Prepares the complete transition between `tail_a` (Track A's buffered tail) and `decoder_b`.
@@ -380,6 +473,7 @@ pub(crate) fn prepare_transition(
             flip_offset_in_overlap: 0,
             b_offset_at_flip: Duration::ZERO,
             b_remainder: Vec::new(),
+            b_frames: 0,
             overlap_ref_db: None,
         });
     }
@@ -399,6 +493,7 @@ pub(crate) fn prepare_transition(
             flip_offset_in_overlap: 0,
             b_offset_at_flip: Duration::ZERO,
             b_remainder: Vec::new(),
+            b_frames: 0,
             overlap_ref_db: None,
         }),
         TransitionMode::Crossfade { secs, .. } => {
@@ -418,6 +513,7 @@ pub(crate) fn prepare_transition(
                     flip_offset_in_overlap: 0,
                     b_offset_at_flip: Duration::ZERO,
                     b_remainder: Vec::new(),
+                    b_frames: 0,
                     overlap_ref_db: None,
                 });
             }
@@ -473,6 +569,7 @@ pub(crate) fn prepare_transition(
                 flip_offset_in_overlap: flip_offset,
                 b_offset_at_flip: frames_time(flip_offset as u64, rate_a),
                 b_remainder,
+                b_frames: head_b_frames as u64,
                 overlap_ref_db: (actual_overlap_frames > 0 && has_gain_comp).then_some(ref_db),
             })
         }
@@ -529,6 +626,7 @@ pub(crate) fn prepare_transition(
                 flip_offset_in_overlap: flip_offset,
                 b_offset_at_flip,
                 b_remainder,
+                b_frames: head_b_frames as u64,
                 overlap_ref_db: (actual_overlap_frames > 0 && has_gain_comp).then_some(ref_db),
             })
         }
@@ -632,7 +730,7 @@ pub(crate) fn stitch_decoders(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
 
@@ -652,7 +750,7 @@ mod tests {
     }
 
     /// Creates a valid 32-bit signed PCM WAV container in memory for any sample rate & length.
-    fn wav_32bit_stereo(rate: u32, samples: &[i32]) -> Vec<u8> {
+    pub(crate) fn wav_32bit_stereo(rate: u32, samples: &[i32]) -> Vec<u8> {
         let data_bytes = (samples.len() * 4) as u32;
         let riff_size = 36 + data_bytes;
         let byte_rate = rate * 2 * 4;

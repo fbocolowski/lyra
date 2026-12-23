@@ -5,12 +5,13 @@ use crate::{
     Cancel, Cancels, CheckedDevices, DEVICE_CACHE_TTL, LiveUpdate, Prefetched, PromotedCurrent,
     PromotedMonitor, Resolver, Settings, TrackMeta, TransitionBridge,
     adapt::{Live, Renditions, Supervisor, bitrate},
+    analysis::Lookup,
     lock,
     loudness_cache::{CacheSaver, LoudnessCache},
     record_completed_if_eligible, resolve_known_loudness, stream_quality, track_want,
 };
 use lyra_audio::{ChannelLayout, Decoder, Handoff, QueuedTrack};
-use lyra_core::{PlaybackPref, StreamQuality};
+use lyra_core::{PlaybackPref, StreamQuality, TransitionMode};
 use lyra_fairplay::FairPlay;
 use lyra_stream::{
     fmp4::SoundCheck,
@@ -31,6 +32,10 @@ const STREAM_LEAD: Duration = Duration::from_secs(5);
 const FILE_LEAD: Duration = Duration::from_millis(125);
 const PROMOTE_FLOOR_SECS: f32 = 15.0;
 const PROMOTE_EXTRA_SECS: f32 = 6.0;
+/// AutoMix waits for Apple's analysis of both songs until at least this much of the current
+/// track remains, capped by [`ANALYSIS_WAIT_MAX`] so a slow API never blocks promotion.
+const ANALYSIS_PATIENCE: Duration = Duration::from_secs(8);
+const ANALYSIS_WAIT_MAX: Duration = Duration::from_secs(4);
 
 /// The opening of an encrypted track, kept for the next player to consume.
 pub(crate) struct Head {
@@ -188,6 +193,19 @@ impl Prebuffer {
         let Some((generation, id, track)) = next else {
             return false;
         };
+        // Warm Apple's AutoMix analysis as soon as we know both track IDs (minutes before the
+        // transition), so seeking or late promotion finds both analyses already in memory.
+        if lock(&self.settings).transition_mode == TransitionMode::AutoMix {
+            let same_album = lock(&self.resolver.resolved)
+                .next_meta
+                .as_ref()
+                .filter(|(mid, _, _)| mid == &id)
+                .is_some_and(|(_, meta, _)| self.current_meta.same_album_sequential(meta));
+            if !same_album {
+                let _ = self.resolver.analysis(&self.current_meta.id);
+                let _ = self.resolver.analysis(&id);
+            }
+        }
         // Files decode directly from their seekable reader. Their PCM must have
         // a head start before the next entry uses the network.
         let settle = if self.remaining.is_zero() {
@@ -198,11 +216,15 @@ impl Prebuffer {
         if self.decoded.decoded() < settle {
             return true;
         }
+        let margin = if self.remaining.is_zero() {
+            STREAM_MARGIN
+        } else {
+            STREAM_MARGIN.min(self.remaining / 2)
+        };
         let live = lock(&self.live);
         let filling = live.download.as_ref().is_some_and(|dl| {
             !dl.is_complete()
-                && (dl.buffered() as f64 * 8.0)
-                    < bitrate(live.track()) * STREAM_MARGIN.as_secs_f64()
+                && (dl.buffered() as f64 * 8.0) < bitrate(live.track()) * margin.as_secs_f64()
         });
         drop(live);
         if filling {
@@ -225,6 +247,7 @@ impl Prebuffer {
         &self,
         monitor_transitions: u64,
         failed_promote: &mut Option<u64>,
+        analysis_wait_since: &mut Option<(u64, std::time::Instant)>,
     ) -> Option<Duration> {
         if self.cancels.is_stopped() {
             return None;
@@ -251,7 +274,15 @@ impl Prebuffer {
                 .as_ref()
                 .filter(|(mid, _, _)| mid == &id)
                 .map(|(_, m, d)| (m.clone(), *d))
-                .unwrap_or_else(|| (TrackMeta::default(), track.song.duration_ms));
+                .unwrap_or_else(|| {
+                    (
+                        TrackMeta {
+                            id: id.clone(),
+                            ..TrackMeta::default()
+                        },
+                        track.song.duration_ms,
+                    )
+                });
             let head_ready = cache
                 .head
                 .as_ref()
@@ -279,9 +310,11 @@ impl Prebuffer {
         let promote_window = Duration::from_secs_f32(
             (mode.effective_window_secs() + PROMOTE_EXTRA_SECS).max(PROMOTE_FLOOR_SECS),
         );
+        let mut analyses_due = true;
         if !self.duration.is_zero() {
             let decoded_pos = self.offset + self.decoded.decoded();
             let left = self.duration.saturating_sub(decoded_pos);
+            analyses_due = left <= ANALYSIS_PATIENCE;
             if left > promote_window {
                 let wait = left
                     .saturating_sub(promote_window)
@@ -297,6 +330,35 @@ impl Prebuffer {
         };
         let b_duration = Duration::from_millis(duration_ms);
         let same_album = self.current_meta.same_album_sequential(&next_meta);
+
+        let mut analyses = None;
+        if mode == TransitionMode::AutoMix && !same_album {
+            let playing = self.resolver.analysis(&self.current_meta.id);
+            let next = self.resolver.analysis(&id);
+            match (playing, next) {
+                (Lookup::Known(playing), Lookup::Known(next)) => {
+                    *analysis_wait_since = None;
+                    analyses = Some((playing, next));
+                }
+                (Lookup::Loading, _) | (_, Lookup::Loading) if !analyses_due => {
+                    let started = match *analysis_wait_since {
+                        Some((g, at)) if g == generation => at,
+                        _ => {
+                            let now = std::time::Instant::now();
+                            *analysis_wait_since = Some((generation, now));
+                            now
+                        }
+                    };
+                    if started.elapsed() < ANALYSIS_WAIT_MAX {
+                        return Some(Duration::from_millis(250));
+                    }
+                    *analysis_wait_since = None;
+                }
+                _ => {
+                    *analysis_wait_since = None;
+                }
+            }
+        }
 
         let promoted = if track.is_library_file() {
             self.promote_library_file(generation, &id, desired, track, b_duration)
@@ -335,6 +397,7 @@ impl Prebuffer {
             same_album,
             duration: (!b_duration.is_zero()).then_some(b_duration),
             loudness_gain_db,
+            analyses,
         };
 
         {

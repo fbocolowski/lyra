@@ -867,6 +867,12 @@ impl Catalog for MockCatalog {
                 .filter(|&i| contains_ci(PLAYLIST_TITLES[i], q))
                 .map(playlist)
                 .collect(),
+            stations: LIVE_STATIONS
+                .iter()
+                .chain(RECENT_STATIONS.iter())
+                .filter(|row| contains_ci(row.1, q) || contains_ci(row.2, q))
+                .map(station)
+                .collect(),
         })
     }
 
@@ -1344,7 +1350,11 @@ impl Catalog for MockCatalog {
         self.station(&format!("station-artist-{id}"))
     }
 
-    fn autoplay_station(&self, ids: &[String]) -> Result<String> {
+    fn autoplay_station(
+        &self,
+        ids: &[String],
+        _: Option<&crate::AutoplayContainer>,
+    ) -> Result<String> {
         self.station_for_song(ids.last().ok_or(Error::NotFound)?)
             .map(|s| s.id)
     }
@@ -1375,9 +1385,24 @@ struct MockTransport {
     transition_mode: TransitionMode,
     loudness_norm: LoudnessSettings,
     sing_along: SingAlongSettings,
+    /// The song [`Playback::prefetch`] queued.
+    next: Option<Track>,
+    mix: Option<MockMix>,
+    transitions: u64,
 }
 
-/// A clock that pretends to play.
+/// An AutoMix overlap in progress. Once begun it no longer depends on the queue.
+struct MockMix {
+    from_id: String,
+    to: Track,
+    flipped: bool,
+}
+
+/// Length of the overlap [`MockPlayback`] pretends to mix under AutoMix.
+pub const MOCK_MIX: Duration = Duration::from_secs(6);
+
+/// A clock that pretends to play. Under AutoMix the last [`MOCK_MIX`] of a song overlaps the
+/// prefetched next one, which takes over halfway, as in the audio engine.
 #[derive(Default)]
 pub struct MockPlayback {
     t: Mutex<MockTransport>,
@@ -1390,6 +1415,53 @@ impl MockPlayback {
                 .filter(|_| t.playing)
                 .map(|s| s.elapsed())
                 .unwrap_or_default()
+    }
+
+    /// Starts, advances or ends the pretend AutoMix overlap at the current playhead.
+    fn mix(t: &mut MockTransport) -> Option<Blend> {
+        let pos = Self::pos(t);
+        if t.mix.is_none()
+            && t.transition_mode == TransitionMode::AutoMix
+            && let (Some(from), Some(to)) = (&t.track, &t.next)
+        {
+            let long = |tr: &Track| Duration::from_millis(tr.duration_ms) >= MOCK_MIX * 2;
+            let same_album = from.album_id.is_some() && from.album_id == to.album_id;
+            let duration = Duration::from_millis(from.duration_ms);
+            if !same_album && long(from) && long(to) && pos >= duration - MOCK_MIX && pos < duration
+            {
+                t.mix = Some(MockMix {
+                    from_id: from.id.clone(),
+                    to: to.clone(),
+                    flipped: false,
+                });
+            }
+        }
+        let mix = t.mix.as_mut()?;
+        let mut elapsed = pos;
+        if !mix.flipped {
+            let duration = t.track.as_ref().map_or(0, |tr| tr.duration_ms);
+            elapsed = (pos + MOCK_MIX).saturating_sub(Duration::from_millis(duration));
+            if elapsed >= MOCK_MIX / 2 {
+                mix.flipped = true;
+                t.track = Some(mix.to.clone());
+                t.next = None;
+                t.offset = elapsed;
+                t.started = t.playing.then(Instant::now);
+                t.transitions += 1;
+            }
+        }
+        if elapsed >= MOCK_MIX {
+            t.mix = None;
+            return None;
+        }
+        Some(Blend {
+            from_id: mix.from_id.clone(),
+            to_id: mix.to.id.clone(),
+            mode: TransitionMode::AutoMix,
+            elapsed,
+            length: MOCK_MIX,
+            transition_seq: t.transitions + u64::from(!mix.flipped),
+        })
     }
 
     /// Returns the currently configured transition mode on this mock backend.
@@ -1426,6 +1498,8 @@ impl Playback for MockPlayback {
             start_ms
         };
         t.track = Some(track.clone());
+        t.next = None;
+        t.mix = None;
         t.offset = Duration::from_millis(start_ms);
         t.started = Some(Instant::now());
         t.playing = true;
@@ -1496,6 +1570,8 @@ impl Playback for MockPlayback {
     fn stop(&self) -> Result<()> {
         let mut t = lock(&self.t);
         t.track = None;
+        t.next = None;
+        t.mix = None;
         t.started = None;
         t.offset = Duration::ZERO;
         t.playing = false;
@@ -1508,6 +1584,7 @@ impl Playback for MockPlayback {
             Some(tr) if tr.duration_ms > 0 => ms.min(tr.duration_ms),
             _ => ms,
         };
+        t.mix = None;
         t.offset = Duration::from_millis(ms);
         if t.playing {
             t.started = Some(Instant::now());
@@ -1520,7 +1597,8 @@ impl Playback for MockPlayback {
     }
 
     fn status(&self) -> Result<PlayerStatus> {
-        let t = lock(&self.t);
+        let mut t = lock(&self.t);
+        let blend = Self::mix(&mut t);
         let Some(track) = &t.track else {
             return Ok(PlayerStatus::default());
         };
@@ -1545,11 +1623,14 @@ impl Playback for MockPlayback {
             disconnected_output: None,
             quality: None,
             track_id: Some(track.id.clone()),
+            transition_seq: t.transitions,
+            blend,
             ..Default::default()
         })
     }
 
-    fn prefetch(&self, _: &[Track], _: PlaybackPref) -> Result<()> {
+    fn prefetch(&self, upcoming: &[Track], _: PlaybackPref) -> Result<()> {
+        lock(&self.t).next = upcoming.first().cloned();
         Ok(())
     }
 
@@ -2042,6 +2123,53 @@ mod tests {
         assert_eq!(pb.transition_mode(), TransitionMode::AutoMix);
         pb.stop().unwrap();
         assert_eq!(pb.status().unwrap().track_id, None);
+    }
+
+    #[test]
+    fn mock_automix_overlaps_the_next_song_and_hands_over_halfway() {
+        let (a, b) = (album_track(0, 0), album_track(1, 0));
+        let mix_start = Duration::from_millis(a.duration_ms) - MOCK_MIX;
+        let playing = |mode| {
+            let pb = MockPlayback::default();
+            pb.set_transition_mode(mode).unwrap();
+            pb.play(&a, PlaybackPref::default(), mix_start.as_millis() as u64)
+                .unwrap();
+            pb.prefetch(std::slice::from_ref(&b), PlaybackPref::default())
+                .unwrap();
+            pb.advance(Duration::from_millis(1_200));
+            pb
+        };
+
+        let pb = playing(TransitionMode::AutoMix);
+        let st = pb.status().unwrap();
+        let blend = st.blend.expect("overlap started");
+        assert_eq!((&blend.from_id, &blend.to_id), (&a.id, &b.id));
+        assert_eq!(st.track_id.as_ref(), Some(&a.id));
+        assert!((blend.progress() - 0.2).abs() < 0.02);
+        assert_eq!(blend.transition_seq, st.transition_seq + 1);
+
+        // Once mixed, the song stays committed even when the queue no longer has it.
+        pb.prefetch(&[], PlaybackPref::default()).unwrap();
+        pb.advance(Duration::from_millis(3_000));
+        let st = pb.status().unwrap();
+        let blend = st.blend.expect("second half");
+        assert_eq!(st.track_id.as_ref(), Some(&b.id));
+        assert!((blend.progress() - 0.7).abs() < 0.02);
+        assert_eq!(blend.transition_seq, st.transition_seq);
+        assert!(st.position.abs_diff(blend.elapsed) < Duration::from_millis(50));
+
+        pb.advance(Duration::from_millis(2_000));
+        let st = pb.status().unwrap();
+        assert_eq!(st.blend, None);
+        assert_eq!(st.track_id.as_ref(), Some(&b.id));
+
+        let seeked = playing(TransitionMode::AutoMix);
+        assert!(seeked.status().unwrap().blend.is_some());
+        seeked.seek(10_000).unwrap();
+        assert_eq!(seeked.status().unwrap().blend, None);
+
+        let gapless = playing(TransitionMode::Gapless);
+        assert_eq!(gapless.status().unwrap().blend, None);
     }
 
     #[test]

@@ -11,6 +11,8 @@ mod limiter;
 pub mod loudness;
 pub mod mixer;
 mod output;
+mod overlap;
+mod rates;
 pub mod sing_along;
 mod volume;
 
@@ -20,7 +22,7 @@ pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cache
 pub use eac3::ChannelLayout;
 pub use eq::{EQ_BANDS_HZ, EqFilter, Equalizer};
 pub use loudness::{GainNormalizer, LoudnessMeter, compute_gain_db};
-pub use lyra_core::{LoudnessSettings, SingAlongSettings, TransitionMode};
+pub use lyra_core::{Blend, LoudnessSettings, SingAlongSettings, TransitionMode};
 pub use mixer::{BassSwapFilter, MixedOverlap, equal_power_gains, mix_overlap, soft_clip_to_i32};
 pub use sing_along::VocalReducer;
 pub use volume::volume_gain;
@@ -94,6 +96,9 @@ impl symphonia::core::io::MediaSource for LibrarySource {
     }
 }
 
+use automix::plan::{Decision, MixPlan};
+use lyra_core::SongAnalysis;
+use overlap::{Overlap, Overlaps};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -212,6 +217,69 @@ pub struct QueuedTrack {
     pub duration: Option<Duration>,
     /// Known Sound Check / cached loudness gain in dB for Track B, if available.
     pub loudness_gain_db: Option<f32>,
+    /// Apple's analysis of the playing song and of this one, for AutoMix. Without it the
+    /// transition is planned from the last and first seconds of audio.
+    pub analyses: Option<(Arc<SongAnalysis>, Arc<SongAnalysis>)>,
+}
+
+/// How a queued track joins on to the playing one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Join {
+    /// Right behind its last frame.
+    Gapless,
+    /// Over its last frames, this many at most.
+    Tail(usize),
+    /// Where Apple's analysis of both songs says.
+    Planned(MixPlan),
+    /// As the plan's ending dies away, without overlap: the output has to stop for a moment to
+    /// change to this track's sample rate.
+    Apart(MixPlan),
+}
+
+/// A queued track, and how it joins once that is decided.
+struct Queued {
+    track: QueuedTrack,
+    planned: Option<Decision>,
+}
+
+impl Queued {
+    /// `position` is how far into the playing song the decode thread is, in seconds.
+    fn join(&mut self, rate: u32, channels: u8, position: f64) -> Join {
+        let track = &self.track;
+        let format = track.decoder.format();
+        let secs = mixer::lookahead_secs(
+            track.mode,
+            track.same_album,
+            rate,
+            format.rate,
+            channels,
+            format.channels,
+        );
+        let apart = format.rate != rate
+            && format.channels == channels
+            && track.mode == TransitionMode::AutoMix
+            && !track.same_album;
+        if secs == 0.0 && !apart {
+            return Join::Gapless;
+        }
+        if track.mode == TransitionMode::AutoMix
+            && let Some((from, to)) = &track.analyses
+        {
+            let decision = self
+                .planned
+                .get_or_insert_with(|| automix::plan::decide(from, to, position, apart));
+            match decision {
+                Decision::LeaveWhole => return Join::Gapless,
+                Decision::Mix(plan) if apart => return Join::Apart(plan.clone()),
+                Decision::Mix(plan) => return Join::Planned(plan.clone()),
+                Decision::Unknown => {}
+            }
+        }
+        if apart {
+            return Join::Gapless;
+        }
+        Join::Tail((secs * f64::from(rate)).round() as usize)
+    }
 }
 
 /// Completed online EBU R128 loudness measurement for a track that finished decoding
@@ -264,6 +332,8 @@ struct TrackClock {
     segment_start_frame: u64,
     /// Pending audible track boundaries in monotonic `at_frame` order.
     boundaries: VecDeque<TrackBoundary>,
+    /// Mixed overlaps in this segment that have not finished playing.
+    overlaps: Overlaps,
 }
 
 /// Shared between the handle, the PipeWire thread and the decode thread.
@@ -302,6 +372,8 @@ struct Controls {
     failure: Mutex<Option<String>>,
     /// Active track identity, format, duration, and segment-relative clock.
     clock: Mutex<TrackClock>,
+    /// Lock-free frame where a mixed overlap next starts or ends (`u64::MAX` when none).
+    overlap_edge: AtomicU64,
     /// Lock-free earliest pending boundary frame (`u64::MAX` when none).
     next_boundary_frame: AtomicU64,
     /// Number of audible track transitions completed on this player.
@@ -309,7 +381,7 @@ struct Controls {
     /// Fast lock-free flag indicating whether `next_track` holds a queued track.
     has_next: AtomicBool,
     /// Prepared next track awaiting transition at Track A's tail.
-    next_track: Mutex<Option<QueuedTrack>>,
+    next_track: Mutex<Option<Queued>>,
     /// Incremented by the decode thread when it takes `next_track` to begin transitioning.
     next_consumed: AtomicU64,
     /// The rate `submitted` counts at.
@@ -360,7 +432,9 @@ impl Controls {
                 played_before: Duration::ZERO,
                 segment_start_frame: 0,
                 boundaries: VecDeque::new(),
+                overlaps: Overlaps::default(),
             }),
+            overlap_edge: AtomicU64::new(u64::MAX),
             next_boundary_frame: AtomicU64::new(u64::MAX),
             transitions: AtomicU64::new(0),
             has_next: AtomicBool::new(false),
@@ -386,6 +460,45 @@ impl Controls {
         clock.boundaries.push_back(boundary);
         let next = clock.boundaries.front().map_or(u64::MAX, |b| b.at_frame);
         self.next_boundary_frame.store(next, Ordering::Release);
+    }
+
+    /// Registers a mixed overlap the decode thread is about to queue in this segment.
+    pub(crate) fn push_overlap(&self, overlap: Overlap) {
+        let mut clock = lock(&self.clock);
+        clock.overlaps.push(overlap);
+        let edge = clock
+            .overlaps
+            .next_edge(self.submitted.load(Ordering::Acquire));
+        self.overlap_edge.store(edge, Ordering::Release);
+    }
+
+    /// Called by the output loop with the frames played. Notifies when an overlap starts or
+    /// ends, so the app does not wait for its next poll.
+    pub(crate) fn announce_overlap(&self, frames: u64) {
+        if frames < self.overlap_edge.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut clock = lock(&self.clock);
+            let edge = clock.overlaps.next_edge(frames);
+            self.overlap_edge.store(edge, Ordering::Release);
+        }
+        if !self.stopped.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+    }
+
+    /// The overlap being heard at the frames PipeWire has played.
+    pub(crate) fn blend(&self) -> Option<Blend> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        // Read under the lock: a new segment restarts the frame count while holding it.
+        let clock = lock(&self.clock);
+        clock.overlaps.heard(
+            self.submitted.load(Ordering::Acquire),
+            self.rate.load(Ordering::Acquire),
+        )
     }
 
     /// Advances active track metadata when PipeWire's consumed frame count crosses any
@@ -463,6 +576,8 @@ impl Controls {
             }
             self.next_boundary_frame.store(u64::MAX, Ordering::Release);
             self.overlap_end_frame.store(0, Ordering::Release);
+            flipped |= clock.overlaps.clear();
+            self.overlap_edge.store(u64::MAX, Ordering::Release);
             clock.format.rate = rate;
             clock.format.channels = channels;
         }
@@ -491,6 +606,8 @@ impl Controls {
             clock.boundaries.clear();
             self.next_boundary_frame.store(u64::MAX, Ordering::Release);
             self.overlap_end_frame.store(0, Ordering::Release);
+            clock.overlaps.clear();
+            self.overlap_edge.store(u64::MAX, Ordering::Release);
             clock.track_id = (!track_id.is_empty()).then_some(track_id);
             clock.format = format;
             clock.duration = duration;
@@ -597,7 +714,10 @@ impl Controls {
 
     pub(crate) fn queue_next(&self, mut next: QueuedTrack) {
         next.mode = next.mode.normalized();
-        *lock(&self.next_track) = Some(next);
+        *lock(&self.next_track) = Some(Queued {
+            track: next,
+            planned: None,
+        });
         self.has_next.store(true, Ordering::Release);
         self.wake();
     }
@@ -614,44 +734,51 @@ impl Controls {
     pub(crate) fn set_transition_mode(&self, mode: TransitionMode) {
         let mode = mode.normalized();
         if let Some(next) = lock(&self.next_track).as_mut() {
-            next.mode = mode;
+            next.track.mode = mode;
+            next.planned = None;
             self.wake();
         }
     }
 
-    /// Lookahead tail frames needed for the currently queued next track, or `0` for gapless.
-    pub(crate) fn peek_next_lookahead(&self, rate: u32, channels: u8) -> usize {
-        if !self.has_next.load(Ordering::Acquire) {
-            return 0;
-        }
-        let slot = lock(&self.next_track);
-        let Some(next) = slot.as_ref() else {
-            return 0;
-        };
-        let next_fmt = next.decoder.format();
-        let secs = mixer::lookahead_secs(
-            next.mode,
-            next.same_album,
-            rate,
-            next_fmt.rate,
-            channels,
-            next_fmt.channels,
-        );
-        (secs * f64::from(rate)).round() as usize
-    }
-
-    /// Consumes the queued next track on the decode thread and increments `next_consumed`.
-    pub(crate) fn take_next(&self) -> Option<QueuedTrack> {
+    /// How the queued next track joins the playing one, `None` without one. `position` is how far
+    /// into the playing song the decode thread is, in seconds.
+    pub(crate) fn peek_join(&self, rate: u32, channels: u8, position: f64) -> Option<Join> {
         if !self.has_next.load(Ordering::Acquire) {
             return None;
         }
         let mut slot = lock(&self.next_track);
+        Some(slot.as_mut()?.join(rate, channels, position))
+    }
+
+    /// Gives up on a blend whose start has passed, for one over the song's last seconds.
+    pub(crate) fn drop_plan(&self) {
+        if let Some(next) = lock(&self.next_track).as_mut() {
+            next.planned = Some(Decision::Unknown);
+        }
+    }
+
+    /// Consumes the queued next track on the decode thread and increments `next_consumed`.
+    pub(crate) fn take_next(&self) -> Option<QueuedTrack> {
+        self.take_next_if(|_| true)
+    }
+
+    /// Consumes the queued next track if it still joins with `plan`.
+    pub(crate) fn take_planned(&self, plan: &MixPlan) -> Option<QueuedTrack> {
+        self.take_next_if(|next| matches!(&next.planned, Some(Decision::Mix(p)) if p == plan))
+    }
+
+    fn take_next_if(&self, wanted: impl FnOnce(&Queued) -> bool) -> Option<QueuedTrack> {
+        if !self.has_next.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = lock(&self.next_track);
+        if !slot.as_ref().is_some_and(wanted) {
+            return None;
+        }
         let taken = slot.take();
         self.has_next.store(false, Ordering::Release);
-        if taken.is_some() {
-            self.next_consumed.fetch_add(1, Ordering::AcqRel);
-        }
-        taken
+        self.next_consumed.fetch_add(1, Ordering::AcqRel);
+        taken.map(|next| next.track)
     }
 
     fn active_track_id(&self) -> Option<String> {
@@ -845,7 +972,7 @@ impl Controls {
 
     pub(crate) fn update_queued_loudness_gain(&self, gain_db: Option<f32>) {
         if let Some(next) = lock(&self.next_track).as_mut() {
-            next.loudness_gain_db = gain_db.filter(|g| g.is_finite());
+            next.track.loudness_gain_db = gain_db.filter(|g| g.is_finite());
         }
     }
 
@@ -1044,6 +1171,13 @@ impl Player {
     /// Monotonic counter incremented whenever this player seamlessly advances across a track boundary.
     pub fn transition_seq(&self) -> u64 {
         self.controls.transition_seq()
+    }
+
+    /// The overlap between two songs being heard right now, `None` outside one. Follows the
+    /// frames played, so it stands still while paused. Its `transition_seq` counts as
+    /// [`Self::transition_seq`] does.
+    pub fn blend(&self) -> Option<Blend> {
+        self.controls.blend()
     }
 
     /// True when Sing-Along is enabled by the user, yet currently bypassed because the active

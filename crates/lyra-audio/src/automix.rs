@@ -7,6 +7,10 @@
 //!   or fall back cleanly to an energy-matched smooth equal-power crossfade when tempos
 //!   diverge or passages are quiet, classical, or spoken-word.
 
+pub mod plan;
+pub(crate) mod render;
+mod stretch;
+
 const FULL_SCALE: f64 = 2_147_483_648.0;
 const MIN_DB: f64 = -96.0;
 /// Threshold below which Track A's outro is considered decaying out.

@@ -7,6 +7,37 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-23
+
+### Added
+- Search your own library from the Search page, also in Offline Mode. You can filter results by songs, albums, artists, playlists or stations, and catalog results show what you already have in your library.
+- The search field completes what you type. Press Tab or the right arrow key to accept.
+- Interface font setting: Lyra's bundled Inter, your system font, Rounded, Serif, Mono, or any installed or loaded font.
+- Lyrics size and lyrics weight settings.
+- While a crossfade or AutoMix (Beta) blends two songs, the next cover moves across the current one in full-screen Now Playing, the playback bar and the MiniPlayer. "Mixing" shows in place of the audio quality while AutoMix blends. With reduced motion on, the covers crossfade instead.
+
+### Changed
+- Typing `lyra` in a terminal now opens the terminal player. The new `lyra-desktop` command opens the window. The app menu uses it already, but change your own shortcuts and key bindings that run `lyra`.
+- Search results appear on the page as you type, with nothing over them. The suggestions box is off by default, and its entries can be clicked again. Turn it on in Settings under Search.
+- Search shows one entry for a song that has several editions, unless you search for an edition by name.
+- AutoPlay plays Apple's picks in Apple's order, based on the album or playlist you started from. Lyra no longer reorders them, replaces them after you skip, or fills in from your library and search.
+- AutoMix plans each blend from Apple Music's own analysis of both songs. It starts on a phrase, matches tempos up to 16% apart without changing the pitch, swaps the bass on a bar line and avoids two voices at once. Songs that do not match in tempo crossfade or play over the fading ending. Songs Apple marks as unsuitable are left whole.
+- Sing-Along keeps more of the band. It finds the singer by frequency and stereo position, so bass, drums and panned instruments stay fuller. If the level was left at 100%, switching it on starts at 15%. Doubled or wide vocals can still be heard.
+- Sing-Along and the lyrics font moved into one options button in the lyrics header.
+- In full-screen Now Playing, the audio quality sits between the elapsed and remaining time.
+- Font settings have their own card in Settings.
+- The terminal player shows your first songs as soon as they arrive and adds the rest as they load.
+
+### Fixed
+- Search finds up to 25 albums, artists and playlists. Apple had started to leave most of them out of the kind of search Lyra used.
+- Lyra plays at the song's own sample rate while another app uses the same output, if your PipeWire settings allow that rate. PipeWire used to keep the other app's rate and resample the music.
+- AutoPlay tries again by itself after a network error.
+- "No lyrics available" no longer flashes while a new song's lyrics load.
+- Libraries with more than 4,000 songs load without repeated pages.
+- The terminal player no longer stays blank and ignores keys while your library loads, opens an album or searches.
+- A song started in the terminal player while your library loads is followed by all your songs, not only the ones loaded so far.
+- Starting Lyra from a terminal no longer prints `__bionic_open_tzdata` or `stopped pagination after 1 pages`. Warnings no longer print over the terminal player. They go to `~/.local/state/lyra/lyra-cli.log`.
+
 ## [0.6.1] - 2026-12-22
 
 ### Changed

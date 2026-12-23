@@ -63,8 +63,8 @@ curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
 ```
 
 The script downloads the latest release, verifies it against the release `SHA256SUMS`
-file, installs `lyra` and `lyra-cli` in your home folder, and adds Lyra to your
-application menu.
+file, installs Lyra in your home folder, and adds it to your application menu. Typing
+`lyra` in a terminal opens the terminal player, and `lyra-desktop` opens the window.
 
 Lyra updates itself when a new release is available. Open Settings and go to Software
 update to download, verify and install the update in place. This works for both the
@@ -134,9 +134,10 @@ steps and dependency details.
   drawer or in full-screen Now Playing, which colors its background from the album art.
 - **Sing-Along (Beta).** Lower the vocals in real time right beside the synced lyrics
   so you can sing along. Mono and surround tracks bypass vocal reduction automatically.
-- **Lyrics fonts.** Pick from 8 built-in typography presets (Sans, Serif, Poetic,
-  Editorial, Display, Script, Rounded and Mono), type any installed system font name,
-  or drop `.ttf`, `.otf` or `.ttc` files into `~/.config/lyra/fonts/`.
+- **Fonts.** Pick from 8 lyrics fonts (Sans, Serif, Poetic, Editorial, Display, Script,
+  Rounded and Mono) and set their size and weight. Change the font of the rest of Lyra
+  too. Both accept any installed font by name, or `.ttf`, `.otf` and `.ttc` files from
+  `~/.config/lyra/fonts/`.
 
 ### Themes and appearance
 
@@ -169,8 +170,8 @@ steps and dependency details.
 </table>
 
 - **Catalog and library views.** Browse Home, New, Radio with live stations, Search
-  with instant local library and recent suggestions, Artists, Albums, Songs, Made for
-  You, Favorite Songs and Playlists.
+  with results as you type in the catalog or your own library, Artists, Albums, Songs,
+  Made for You, Favorite Songs and Playlists.
 - **Browsing and sorting.** Albums mark popular songs with a star, newly added songs
   show an unplayed dot until you listen, artist pages let you expand the full Top Songs
   list, and the Songs tab sorts by Date Added.
@@ -180,8 +181,8 @@ steps and dependency details.
 - **Smart Playlists (Beta) and Duplicate Finder (Beta).** Build automatic playlists
   from rules such as genre, artist, play count or date added, and scan your library or
   playlists to clean up repeated tracks.
-- **Smarter AutoPlay and Last.fm (Beta).** Continuous AutoPlay avoids recently played
-  repeats and spaces out artists. Optional Last.fm scrobbling (Beta) is available in
+- **AutoPlay and Last.fm (Beta).** When your queue ends, AutoPlay continues with the songs
+  Apple Music picks, in Apple's order. Optional Last.fm scrobbling (Beta) is available in
   Settings with keyring credential storage and offline queuing.
 
 ### Downloads and offline mode
@@ -199,10 +200,10 @@ steps and dependency details.
 
 <img src="assets/screenshots/terminal.webp" alt="The lyra-cli terminal interface playing a song from the library" width="100%" />
 
-- **Command-line tool and terminal UI (`lyra-cli`).** Control a running Lyra window
-  from your terminal or scripts (`lyra-cli status`, `play`, `pause`, `next`, `seek`,
-  `vol`). You can also try standalone terminal playback (Beta) and the Interactive TUI
-  (Beta) with `lyra-cli tui`.
+- **Terminal player and command-line tool (Beta).** Type `lyra` to browse and play your
+  library in the terminal. It controls the Lyra window if one is open and plays on its own
+  if not. Scripts can use `lyra status`, `play`, `pause`, `next`, `seek` and `vol`.
+  `lyra-cli` is the same command.
 - **Desktop integration.** Media keys, lock-screen controls, system tray controls,
   track notifications and automatic idle suspend inhibition work out of the box. Turn
   on Discord Rich Presence in Settings under Desktop & MiniPlayer to show the current
@@ -229,7 +230,7 @@ to suggest something new or vote on upcoming work.
 
 ### Listening and discovery
 
-- [x] Improved AutoPlay recommendations and instant local search suggestions.
+- [x] AutoPlay with Apple Music's own picks.
 - [x] Sing-Along (Beta) vocal reduction alongside synced lyrics.
 - [x] Last.fm scrobbling (Beta) in Settings with keyring storage and offline queuing.
 
@@ -244,15 +245,15 @@ to suggest something new or vote on upcoming work.
 
 - [x] Offline Mode (Beta) with zero-network playback for uploaded tracks and short-term
   (~4 hour) offline playback for downloaded Apple Music catalog tracks.
-- [x] `lyra-cli` for D-Bus remote control, standalone terminal playback (Beta) and an
-  Interactive TUI (Beta).
+- [x] Terminal player (`lyra`), D-Bus remote control and standalone terminal playback
+  (Beta).
 - [ ] Prebuilt Linux ARM64 (`aarch64`) CI releases (experimental build-from-source today).
 - [ ] Windows app.
 
 ### Customization and security
 
 - [x] Built-in color themes, custom JSON palettes, custom accent hex colors and custom
-  lyrics fonts.
+  interface and lyrics fonts.
 - [x] Full security audit and hardening pass (see [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md)).
 
 ## FAQ
@@ -299,9 +300,10 @@ full technical breakdown.
 
 While a lossless song plays, run `pw-top` in a terminal and compare Lyra's stream
 format with your audio output format. For a USB DAC, you can also check
-`/proc/asound/card*/pcm*p/sub*/hw_params`. If another app plays on the same device,
-PipeWire may keep that app's sample rate. The standalone `lyra-audio` tool supports
-`--exclusive`, while the desktop Lyra app does not have an exclusive DAC mode yet.
+`/proc/asound/card*/pcm*p/sub*/hw_params`. Lyra asks PipeWire for each
+song's own sample rate, also while another app plays on the same device. PipeWire agrees
+if the rate is in `default.clock.allowed-rates`, and resamples otherwise. The standalone
+`lyra-audio` tool supports `--exclusive`, while the desktop Lyra app does not have an exclusive DAC mode yet.
 
 </details>
 

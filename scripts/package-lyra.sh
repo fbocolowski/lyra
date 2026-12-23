@@ -322,7 +322,7 @@ if [ "$BUILD_APPIMAGE" -eq 1 ]; then
     copy_runtime_payload "$APPDIR/usr/lib/lyra"
 
     mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
-    ln -sfn "../lib/lyra/lyra" "$APPDIR/usr/bin/lyra"
+    ln -sfn "../lib/lyra/lyra" "$APPDIR/usr/bin/lyra-desktop"
 
     install -m 644 "$DESKTOP_SRC" "$APPDIR/lyra.desktop"
     install -m 644 "$DESKTOP_SRC" "$APPDIR/usr/share/applications/lyra.desktop"

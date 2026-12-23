@@ -95,7 +95,7 @@ fi
 if [ "$UNINSTALL" -eq 1 ]; then
     echo "Uninstalling Lyra from $PREFIX ..."
     rm -rf -- "$PREFIX/lib/lyra"
-    rm -f -- "$PREFIX/bin/lyra" "$PREFIX/bin/lyra-cli"
+    rm -f -- "$PREFIX/bin/lyra" "$PREFIX/bin/lyra-cli" "$PREFIX/bin/lyra-desktop"
     # Older installs used <prefix>/share even when XDG_DATA_HOME was set.
     for data in "$DATA_DIR" "$PREFIX/share"; do
         rm -f -- "$data/applications/lyra.desktop"

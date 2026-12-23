@@ -87,12 +87,13 @@ package() {
     done
 
     # Launcher symlinks (/proc/self/exe resolves into /usr/lib/lyra so sibling libs work)
-    ln -sfn '../lib/lyra/lyra' "$pkgdir/usr/bin/lyra"
+    ln -sfn '../lib/lyra/lyra' "$pkgdir/usr/bin/lyra-desktop"
+    ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra"
     ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra-cli"
 
     # Desktop entry
     install -dm755 "$pkgdir/usr/share/applications"
-    sed 's|^Exec=.*|Exec=/usr/bin/lyra %U|' packaging/lyra.desktop \
+    sed 's|^Exec=.*|Exec=/usr/bin/lyra-desktop %U|' packaging/lyra.desktop \
         > "$pkgdir/usr/share/applications/lyra.desktop"
     chmod 644 "$pkgdir/usr/share/applications/lyra.desktop"
 

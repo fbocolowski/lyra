@@ -9,7 +9,8 @@
 # Installs:
 #   <prefix>/lib/lyra/                                  runtime payload
 #   <prefix>/lib/lyra/android-stubs/                    project-built Android stubs
-#   <prefix>/bin/lyra                                   symlink -> ../lib/lyra/lyra
+#   <prefix>/bin/lyra, lyra-cli                         symlinks -> ../lib/lyra/lyra-cli
+#   <prefix>/bin/lyra-desktop                           symlink -> ../lib/lyra/lyra
 #   <prefix>/share/applications/lyra.desktop            desktop entry
 #   <prefix>/share/icons/hicolor/*/apps/lyra.{png,svg}  application icons
 # For ~/.local, XDG_DATA_HOME overrides <prefix>/share.
@@ -30,7 +31,7 @@ die() {
 }
 
 usage() {
-    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 expand_tilde() {
@@ -153,7 +154,7 @@ do_uninstall() {
     echo "Uninstalling Lyra from $PREFIX ..."
 
     rm -rf -- "$LIB_DIR"
-    rm -f -- "$BIN_DIR/lyra" "$BIN_DIR/lyra-cli"
+    rm -f -- "$BIN_DIR/lyra" "$BIN_DIR/lyra-cli" "$BIN_DIR/lyra-desktop"
     remove_data_assets "$DATA_DIR"
     remove_legacy_data_assets
 
@@ -277,11 +278,15 @@ if [ -f "$LICENSE_FILE" ]; then
 fi
 chmod +x "$LIB_DIR/lyra"
 
-# Launcher symlink: Linux resolves /proc/self/exe to $LIB_DIR/lyra so sibling
-# dependencies such as libhybris-core.so resolve automatically.
-ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lyra"
+# Launcher symlinks: Linux resolves /proc/self/exe into $LIB_DIR so sibling
+# dependencies such as libhybris-core.so resolve automatically. `lyra` typed in a
+# terminal opens the terminal player; the app menu starts `lyra-desktop`.
+ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lyra-desktop"
 if [ -x "$LIB_DIR/lyra-cli" ]; then
+    ln -sfn "../lib/lyra/lyra-cli" "$BIN_DIR/lyra"
     ln -sfn "../lib/lyra/lyra-cli" "$BIN_DIR/lyra-cli"
+else
+    ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lyra"
 fi
 
 # An older install may have put its launcher under <prefix>/share.
@@ -289,9 +294,9 @@ remove_legacy_data_assets
 
 # The desktop session and portal may not have the user's shell PATH. Quote
 # the absolute launcher for Exec, then escape backslashes for the key file.
-launcher="$(cd "$BIN_DIR" && pwd)/lyra"
+launcher="$(cd "$BIN_DIR" && pwd)/lyra-desktop"
 if [[ "$launcher" == *[=%]* || "$launcher" == *[$'\r\n']* ]]; then
-    echo "note: unusual prefix, using PATH to find lyra in the desktop session" >&2
+    echo "note: unusual prefix, using PATH to find lyra-desktop in the desktop session" >&2
     install -m 644 "$PKG_DIR/lyra.desktop" "$APPS_DIR/lyra.desktop"
 else
     quoted="$(printf '%s' "$launcher" | sed 's/["`$\\]/\\&/g; s/\\/\\\\/g')"
@@ -334,9 +339,9 @@ fi
 
 echo ""
 echo "Lyra installed to $LIB_DIR"
-echo "  Launcher : $BIN_DIR/lyra"
+echo "  Window   : $BIN_DIR/lyra-desktop"
 if [ -L "$BIN_DIR/lyra-cli" ]; then
-    echo "  CLI      : $BIN_DIR/lyra-cli"
+    echo "  Terminal : $BIN_DIR/lyra (also lyra-cli)"
 fi
 echo "  Desktop  : $APPS_DIR/lyra.desktop"
 echo "  Icons    : $ICON_THEME_DIR"

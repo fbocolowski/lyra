@@ -128,7 +128,7 @@ prefix_src="$WORK/prefix-src"
 bash "$REPO/scripts/install-lyra.sh" --prefix "$prefix_src" --src "$payload"
 [ -x "$prefix_src/lib/lyra/fetch-fairplay-libs.sh" ] || fail "installed helper path changed"
 assert_drm_payload "$prefix_src/lib/lyra"
-assert_desktop "$prefix_src/share" "\"$prefix_src/bin/lyra\""
+assert_desktop "$prefix_src/share" "\"$prefix_src/bin/lyra-desktop\""
 run_helper "$prefix_src/lib/lyra/fetch-fairplay-libs.sh" "install"
 
 echo "==> package tarball and AppImage from fake payload"
@@ -156,7 +156,7 @@ assert_drm_payload "$WORK/tar-root/lyra"
 prefix_tar="$WORK/user home/.local"
 data_home="$WORK/user data"
 HOME="$WORK/user home" XDG_DATA_HOME="$data_home" bash "$WORK/tar-root/lyra/install.sh"
-assert_desktop "$data_home" "\"$prefix_tar/bin/lyra\""
+assert_desktop "$data_home" "\"$prefix_tar/bin/lyra-desktop\""
 if python3 -c 'from gi.repository import Gio' 2>/dev/null; then
     # Match the host portal's lookup with the user bin directory absent from PATH.
     XDG_DATA_HOME="$data_home" python3 - "$data_home" <<'PY'
@@ -191,7 +191,7 @@ if [ "$extracted" -eq 0 ]; then
     (cd "$extract" && "$appimage" --appimage-extract >/dev/null)
 fi
 app_lib="$extract/squashfs-root/usr/lib/lyra"
-assert_desktop "$extract/squashfs-root/usr/share" lyra
+assert_desktop "$extract/squashfs-root/usr/share" lyra-desktop
 cmp "$extract/squashfs-root/lyra.desktop" "$extract/squashfs-root/usr/share/applications/lyra.desktop"
 cmp "$extract/squashfs-root/.DirIcon" "$extract/squashfs-root/lyra.png"
 [ -x "$app_lib/fetch-fairplay-libs.sh" ] || fail "AppImage omitted helper"

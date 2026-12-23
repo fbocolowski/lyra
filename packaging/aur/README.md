@@ -59,8 +59,8 @@ makepkg -si
 
 - `/usr/lib/lyra/` — `lyra`, `lyra-cli`, `libhybris-core.so`, `hybris-linker/q.so`,
   `android-stubs/`, `fetch-fairplay-libs.sh`, `fairplay-libs.lock`, `NOTICE.libhybris`
-- `/usr/bin/lyra` & `/usr/bin/lyra-cli` — symlinks into `/usr/lib/lyra/`
-- `/usr/share/applications/lyra.desktop` — application menu launcher (`Exec=/usr/bin/lyra %U`)
+- `/usr/bin/lyra` & `/usr/bin/lyra-cli` — the terminal player, `/usr/bin/lyra-desktop` — the window; symlinks into `/usr/lib/lyra/`
+- `/usr/share/applications/lyra.desktop` — application menu launcher (`Exec=/usr/bin/lyra-desktop %U`)
 - `/usr/share/icons/hicolor/` — scalable SVG and 64/128/256/512 px PNG icons
 - `/usr/share/licenses/<pkgname>/` — MIT `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `NOTICE.libhybris`
 
@@ -74,7 +74,7 @@ Both packages install `lyra-cli` alongside the desktop app:
 
 - Control a running desktop instance over D-Bus / MPRIS2 (`lyra-cli status`,
   `lyra-cli play`, `lyra-cli pause`, `lyra-cli next`, etc.)
-- Launch the interactive terminal UI (`lyra-cli tui`)
+- Launch the interactive terminal UI (`lyra`)
 
 ## First-run FairPlay setup
 

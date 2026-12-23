@@ -5,10 +5,13 @@
 //!   and remote (`RemoteClient` + `Catalog`) execution.
 //! - [`TuiApp`] is a pure state machine whose key handling and frame rendering are completely
 //!   decoupled from TTY I/O so they can be verified headlessly in unit tests.
+//! - Nothing on the UI thread waits for the network: [`Loader`] fetches lists on their own
+//!   threads and [`PlayerWorker`] runs the playback backend on another.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::Duration;
 
 use lyra_core::{
     Album, Catalog, Playback, PlaybackPref, PlayerState, Playlist, SearchResults, StreamQuality,
@@ -23,7 +26,7 @@ use crate::format::{
     truncate_text,
 };
 use crate::remote::{RemoteClient, RemoteControl};
-use crate::standalone::{fetch_favorites, fetch_library_songs, format_core_err};
+use crate::standalone::{fetch_favorites, format_core_err};
 use crate::term::{Key, KeyReader, TerminalGuard, terminal_size, termination_signal, write_frame};
 
 fn unavailable_track_message(title: &str) -> String {
@@ -106,14 +109,12 @@ pub trait TuiBackend {
     fn mode_label(&self) -> &'static str;
     fn status(&mut self) -> Result<ControlStatus, String>;
     fn queue(&mut self) -> Result<Vec<QueueEntry>, String>;
-    fn search(&mut self, query: &str) -> Result<SearchResults, String>;
-    fn library_songs(&mut self) -> Result<Vec<Track>, String>;
-    fn library_albums(&mut self) -> Result<Vec<Album>, String>;
-    fn library_playlists(&mut self) -> Result<Vec<Playlist>, String>;
-    fn library_favorites(&mut self) -> Result<Vec<Track>, String>;
-    fn album(&mut self, id: &str) -> Result<Album, String>;
-    fn playlist(&mut self, id: &str) -> Result<Playlist, String>;
+    /// Where [`Loader`] fetches lists from.
+    fn catalog(&self) -> Arc<dyn Catalog>;
     fn play_tracks(&mut self, tracks: Vec<Track>, start_index: usize) -> Result<(), String>;
+    /// Adds songs to the end of the queue. A Lyra window has no command for this, so in remote
+    /// mode its queue keeps the songs it was started with.
+    fn append_tracks(&mut self, _tracks: Vec<Track>) {}
     fn play_queue_index(&mut self, index: usize) -> Result<(), String>;
     fn toggle_play(&mut self) -> Result<(), String>;
     fn next(&mut self) -> Result<(), String>;
@@ -123,6 +124,8 @@ pub trait TuiBackend {
     fn playback_error(&self) -> Option<&str> {
         None
     }
+    /// Asks for a fresh status and queue soon.
+    fn refresh(&mut self) {}
     fn tick(&mut self) {}
     fn shutdown(&mut self) {}
 }
@@ -312,32 +315,8 @@ impl TuiBackend for StandaloneTuiBackend {
             .collect())
     }
 
-    fn search(&mut self, query: &str) -> Result<SearchResults, String> {
-        self.catalog.search(query).map_err(format_core_err)
-    }
-
-    fn library_songs(&mut self) -> Result<Vec<Track>, String> {
-        fetch_library_songs(self.catalog.as_ref())
-    }
-
-    fn library_albums(&mut self) -> Result<Vec<Album>, String> {
-        self.catalog.library_albums().map_err(format_core_err)
-    }
-
-    fn library_playlists(&mut self) -> Result<Vec<Playlist>, String> {
-        self.catalog.library_playlists().map_err(format_core_err)
-    }
-
-    fn library_favorites(&mut self) -> Result<Vec<Track>, String> {
-        fetch_favorites(self.catalog.as_ref())
-    }
-
-    fn album(&mut self, id: &str) -> Result<Album, String> {
-        self.catalog.album(id).map_err(format_core_err)
-    }
-
-    fn playlist(&mut self, id: &str) -> Result<Playlist, String> {
-        self.catalog.playlist(id).map_err(format_core_err)
+    fn catalog(&self) -> Arc<dyn Catalog> {
+        Arc::clone(&self.catalog)
     }
 
     fn play_tracks(&mut self, tracks: Vec<Track>, start_index: usize) -> Result<(), String> {
@@ -345,6 +324,19 @@ impl TuiBackend for StandaloneTuiBackend {
         self.queue = playable;
         self.auto_advance_blocked = false;
         self.start_index(mapped_start)
+    }
+
+    fn append_tracks(&mut self, tracks: Vec<Track>) {
+        let had = self.queue.len();
+        self.queue
+            .extend(tracks.into_iter().filter(Track::playable));
+        // The player prepares the next two songs, which may only have arrived now.
+        if let Some(cur) = self.current
+            && self.queue.len() > had
+            && had < cur + 3
+        {
+            self.prefetch_from(cur);
+        }
     }
 
     fn play_queue_index(&mut self, index: usize) -> Result<(), String> {
@@ -477,32 +469,8 @@ impl<R: RemoteControl> TuiBackend for RemoteTuiBackend<R> {
         self.remote.queue()
     }
 
-    fn search(&mut self, query: &str) -> Result<SearchResults, String> {
-        self.catalog.search(query).map_err(format_core_err)
-    }
-
-    fn library_songs(&mut self) -> Result<Vec<Track>, String> {
-        fetch_library_songs(self.catalog.as_ref())
-    }
-
-    fn library_albums(&mut self) -> Result<Vec<Album>, String> {
-        self.catalog.library_albums().map_err(format_core_err)
-    }
-
-    fn library_playlists(&mut self) -> Result<Vec<Playlist>, String> {
-        self.catalog.library_playlists().map_err(format_core_err)
-    }
-
-    fn library_favorites(&mut self) -> Result<Vec<Track>, String> {
-        fetch_favorites(self.catalog.as_ref())
-    }
-
-    fn album(&mut self, id: &str) -> Result<Album, String> {
-        self.catalog.album(id).map_err(format_core_err)
-    }
-
-    fn playlist(&mut self, id: &str) -> Result<Playlist, String> {
-        self.catalog.playlist(id).map_err(format_core_err)
+    fn catalog(&self) -> Arc<dyn Catalog> {
+        Arc::clone(&self.catalog)
     }
 
     fn play_tracks(&mut self, tracks: Vec<Track>, start_index: usize) -> Result<(), String> {
@@ -542,6 +510,367 @@ impl<R: RemoteControl> TuiBackend for RemoteTuiBackend<R> {
     }
 }
 
+// ── Playback Worker ──────────────────────────────────────────────────────────
+
+enum PlayerCmd {
+    PlayTracks(Vec<Track>, usize),
+    AppendTracks(Vec<Track>),
+    PlayQueueIndex(usize),
+    Toggle,
+    Next,
+    Prev,
+    SeekBy(i64),
+    VolumeBy(i16),
+    /// Only publish a fresh snapshot.
+    Refresh,
+    Quit,
+}
+
+struct PlayerSnapshot {
+    status: Result<ControlStatus, String>,
+    queue: Result<Vec<QueueEntry>, String>,
+    error: Option<String>,
+}
+
+struct PlayerShared {
+    snapshot: Mutex<PlayerSnapshot>,
+    /// Bumped with every snapshot, so the UI knows when to read it.
+    revision: AtomicU64,
+    /// The Queue tab is open. The queue can be long, so it is only copied when shown.
+    queue_wanted: AtomicBool,
+}
+
+impl PlayerShared {
+    fn snapshot(&self) -> MutexGuard<'_, PlayerSnapshot> {
+        self.snapshot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn publish(&self, backend: &mut dyn TuiBackend, command_error: Option<String>) {
+        let status = backend.status();
+        let queue = self
+            .queue_wanted
+            .swap(false, Ordering::AcqRel)
+            .then(|| backend.queue());
+        let error = command_error.or_else(|| backend.playback_error().map(str::to_string));
+        let mut snapshot = self.snapshot();
+        snapshot.status = status;
+        snapshot.error = error;
+        if let Some(queue) = queue {
+            snapshot.queue = queue;
+        }
+        drop(snapshot);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Shows `song` as loading, or the current one when the next song is not known yet.
+    fn publish_loading(&self, song: Option<QueueEntry>) {
+        let mut snapshot = self.snapshot();
+        snapshot.error = None;
+        if let Ok(status) = &mut snapshot.status {
+            status.state = "Loading".to_string();
+            if let Some(song) = song {
+                status.track_id = Some(song.id);
+                status.title = Some(song.title);
+                status.artist = Some(song.artist);
+                status.album = Some(song.album);
+                status.duration_ms = song.duration_ms;
+                status.position_ms = 0;
+                status.quality = None;
+            }
+        }
+        drop(snapshot);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// How often the worker reads the player's position and moves on to the next song.
+const PLAYER_TICK: Duration = Duration::from_millis(250);
+/// How long quitting waits for the player to stop. Starting a song can take longer.
+const PLAYER_QUIT: Duration = Duration::from_secs(1);
+
+/// Runs a playback backend on its own thread: starting a song waits for Apple's servers, and
+/// the interface stays usable meanwhile. Commands return at once; their result shows up in the
+/// next snapshot.
+struct PlayerWorker {
+    mode_label: &'static str,
+    catalog: Arc<dyn Catalog>,
+    commands: mpsc::Sender<PlayerCmd>,
+    stopped: mpsc::Receiver<()>,
+    shared: Arc<PlayerShared>,
+    error: Option<String>,
+}
+
+impl PlayerWorker {
+    fn spawn(mut backend: Box<dyn TuiBackend + Send>) -> std::io::Result<Self> {
+        let (commands, inbox) = mpsc::channel();
+        let (stopped_tx, stopped) = mpsc::channel();
+        let shared = Arc::new(PlayerShared {
+            snapshot: Mutex::new(PlayerSnapshot {
+                status: Ok(TuiApp::idle_status()),
+                queue: Ok(Vec::new()),
+                error: None,
+            }),
+            revision: AtomicU64::new(0),
+            queue_wanted: AtomicBool::new(false),
+        });
+        let worker = Self {
+            mode_label: backend.mode_label(),
+            catalog: backend.catalog(),
+            commands,
+            stopped,
+            shared: Arc::clone(&shared),
+            error: None,
+        };
+        std::thread::Builder::new()
+            .name("lyra-cli-player".into())
+            .spawn(move || {
+                Self::run(backend.as_mut(), &inbox, &shared);
+                backend.shutdown();
+                let _ = stopped_tx.send(());
+            })?;
+        Ok(worker)
+    }
+
+    fn run(backend: &mut dyn TuiBackend, inbox: &mpsc::Receiver<PlayerCmd>, shared: &PlayerShared) {
+        // A failed command stays on screen until another one runs.
+        let mut command_error = None;
+        shared.publish(backend, None);
+        loop {
+            let command = inbox.recv_timeout(PLAYER_TICK);
+            // These can wait for the network before the backend reports anything.
+            match &command {
+                Ok(PlayerCmd::PlayTracks(tracks, start)) => shared
+                    .publish_loading(tracks.get(*start).map(|t| QueueEntry::from_track(t, true))),
+                Ok(PlayerCmd::PlayQueueIndex(index)) => {
+                    let song = match &shared.snapshot().queue {
+                        Ok(queue) => queue.get(*index).cloned(),
+                        Err(_) => None,
+                    };
+                    shared.publish_loading(song);
+                }
+                Ok(PlayerCmd::Next | PlayerCmd::Prev) => shared.publish_loading(None),
+                _ => {}
+            }
+            let result = match command {
+                Ok(PlayerCmd::PlayTracks(tracks, start)) => backend.play_tracks(tracks, start),
+                Ok(PlayerCmd::PlayQueueIndex(index)) => backend.play_queue_index(index),
+                Ok(PlayerCmd::Toggle) => backend.toggle_play(),
+                Ok(PlayerCmd::Next) => backend.next(),
+                Ok(PlayerCmd::Prev) => backend.prev(),
+                Ok(PlayerCmd::SeekBy(ms)) => backend.seek_relative_ms(ms),
+                Ok(PlayerCmd::VolumeBy(pct)) => backend.adjust_volume(pct),
+                Ok(PlayerCmd::AppendTracks(tracks)) => {
+                    backend.append_tracks(tracks);
+                    shared.publish(backend, command_error.clone());
+                    continue;
+                }
+                Ok(PlayerCmd::Refresh) => {
+                    shared.publish(backend, command_error.clone());
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    backend.tick();
+                    shared.publish(backend, command_error.clone());
+                    continue;
+                }
+                Ok(PlayerCmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            command_error = result.err();
+            shared.publish(backend, command_error.clone());
+        }
+    }
+
+    fn revision(&self) -> u64 {
+        self.shared.revision.load(Ordering::Acquire)
+    }
+
+    fn send(&self, command: PlayerCmd) -> Result<(), String> {
+        self.commands
+            .send(command)
+            .map_err(|_| "the player stopped; restart lyra-cli".to_string())
+    }
+}
+
+impl TuiBackend for PlayerWorker {
+    fn mode_label(&self) -> &'static str {
+        self.mode_label
+    }
+
+    fn catalog(&self) -> Arc<dyn Catalog> {
+        Arc::clone(&self.catalog)
+    }
+
+    fn status(&mut self) -> Result<ControlStatus, String> {
+        let snapshot = self.shared.snapshot();
+        self.error.clone_from(&snapshot.error);
+        snapshot.status.clone()
+    }
+
+    fn queue(&mut self) -> Result<Vec<QueueEntry>, String> {
+        self.shared.queue_wanted.store(true, Ordering::Release);
+        self.shared.snapshot().queue.clone()
+    }
+
+    fn refresh(&mut self) {
+        let _ = self.send(PlayerCmd::Refresh);
+    }
+
+    fn play_tracks(&mut self, tracks: Vec<Track>, start_index: usize) -> Result<(), String> {
+        self.send(PlayerCmd::PlayTracks(tracks, start_index))
+    }
+
+    fn append_tracks(&mut self, tracks: Vec<Track>) {
+        let _ = self.send(PlayerCmd::AppendTracks(tracks));
+    }
+
+    fn play_queue_index(&mut self, index: usize) -> Result<(), String> {
+        self.send(PlayerCmd::PlayQueueIndex(index))
+    }
+
+    fn toggle_play(&mut self) -> Result<(), String> {
+        self.send(PlayerCmd::Toggle)
+    }
+
+    fn next(&mut self) -> Result<(), String> {
+        self.send(PlayerCmd::Next)
+    }
+
+    fn prev(&mut self) -> Result<(), String> {
+        self.send(PlayerCmd::Prev)
+    }
+
+    fn seek_relative_ms(&mut self, delta_ms: i64) -> Result<(), String> {
+        self.send(PlayerCmd::SeekBy(delta_ms))
+    }
+
+    fn adjust_volume(&mut self, delta_pct: i16) -> Result<(), String> {
+        self.send(PlayerCmd::VolumeBy(delta_pct))
+    }
+
+    fn playback_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn shutdown(&mut self) {
+        if self.send(PlayerCmd::Quit).is_ok() {
+            let _ = self.stopped.recv_timeout(PLAYER_QUIT);
+        }
+    }
+}
+
+// ── Catalog Loader ───────────────────────────────────────────────────────────
+
+/// What a list is loaded for. Each has at most one load running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Songs,
+    Albums,
+    Playlists,
+    Favorites,
+    Search,
+    Detail,
+}
+
+const SLOTS: usize = 6;
+
+/// A finished load, or one page of the songs.
+enum Loaded {
+    Songs(Vec<Track>),
+    /// No more song pages follow.
+    SongsEnd(Result<(), String>),
+    Albums(Result<Vec<Album>, String>),
+    Playlists(Result<Vec<Playlist>, String>),
+    Favorites(Result<Vec<Track>, String>),
+    Search(String, Result<SearchResults, String>),
+    Album(TuiTab, Result<Album, String>),
+    Playlist(TuiTab, Result<Playlist, String>),
+}
+
+struct LoadMsg {
+    slot: Slot,
+    ticket: u64,
+    loaded: Loaded,
+}
+
+/// Fetches lists on background threads. A slot's newer load replaces the older one, whose
+/// answer is then dropped.
+struct Loader {
+    tx: mpsc::Sender<LoadMsg>,
+    rx: mpsc::Receiver<LoadMsg>,
+    /// The ticket each slot waits for.
+    waiting: [Option<u64>; SLOTS],
+    tickets: u64,
+}
+
+impl Loader {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            waiting: [None; SLOTS],
+            tickets: 0,
+        }
+    }
+
+    fn is_loading(&self, slot: Slot) -> bool {
+        self.waiting[slot as usize].is_some()
+    }
+
+    fn cancel(&mut self, slot: Slot) {
+        self.waiting[slot as usize] = None;
+    }
+
+    /// Runs `fetch` on its own thread. It hands over results through the callback, which
+    /// returns `false` once nobody reads them.
+    fn start(
+        &mut self,
+        slot: Slot,
+        catalog: Arc<dyn Catalog>,
+        fetch: impl FnOnce(&dyn Catalog, &mut dyn FnMut(Loaded) -> bool) + Send + 'static,
+    ) -> Result<(), String> {
+        self.tickets += 1;
+        let ticket = self.tickets;
+        let tx = self.tx.clone();
+        std::thread::Builder::new()
+            .name("lyra-cli-load".into())
+            .spawn(move || {
+                fetch(catalog.as_ref(), &mut |loaded| {
+                    tx.send(LoadMsg {
+                        slot,
+                        ticket,
+                        loaded,
+                    })
+                    .is_ok()
+                });
+            })
+            .map_err(|e| format!("cannot start loading: {e}"))?;
+        self.waiting[slot as usize] = Some(ticket);
+        Ok(())
+    }
+
+    /// The next result somebody still waits for.
+    fn take(&mut self) -> Option<Loaded> {
+        loop {
+            let msg = self.rx.try_recv().ok()?;
+            if let Some(loaded) = self.accept(msg) {
+                return Some(loaded);
+            }
+        }
+    }
+
+    fn accept(&mut self, msg: LoadMsg) -> Option<Loaded> {
+        let waiting = &mut self.waiting[msg.slot as usize];
+        if *waiting != Some(msg.ticket) {
+            return None;
+        }
+        if !matches!(msg.loaded, Loaded::Songs(_)) {
+            *waiting = None;
+        }
+        Some(msg.loaded)
+    }
+}
+
 // ── TUI State Machine ────────────────────────────────────────────────────────
 
 /// Headless-testable state machine for the interactive terminal UI.
@@ -564,9 +893,22 @@ pub struct TuiApp {
     pub playback_error: Option<String>,
     pub notice: Option<String>,
     pub should_quit: bool,
+    loader: Loader,
+    /// The songs being loaded replace the list on screen, which stays until the first page.
+    songs_reloading: bool,
+    /// The queue was started from the songs while they were loading, so the rest joins it.
+    songs_join_queue: bool,
 }
 
 impl TuiApp {
+    fn idle_status() -> ControlStatus {
+        ControlStatus {
+            state: "Stopped".to_string(),
+            volume: 0.8,
+            ..ControlStatus::default()
+        }
+    }
+
     pub fn new(mode_label: &'static str) -> Self {
         Self {
             mode_label,
@@ -583,18 +925,17 @@ impl TuiApp {
             playlists: None,
             favorites: None,
             queue: Vec::new(),
-            now_playing: ControlStatus {
-                state: "Stopped".to_string(),
-                volume: 0.8,
-                ..ControlStatus::default()
-            },
+            now_playing: Self::idle_status(),
             playback_error: None,
             notice: None,
             should_quit: false,
+            loader: Loader::new(),
+            songs_reloading: false,
+            songs_join_queue: false,
         }
     }
 
-    /// Loads initial status and the default tab.
+    /// Reads the initial status and starts loading the default tab.
     pub fn init(&mut self, backend: &mut dyn TuiBackend) {
         self.refresh_status(backend);
         self.ensure_tab_loaded(backend, false);
@@ -664,106 +1005,197 @@ impl TuiApp {
         self.scroll = 0;
         self.search_editing = false;
         self.notice = None;
+        self.loader.cancel(Slot::Detail);
         self.ensure_tab_loaded(backend, tab == TuiTab::Queue);
     }
 
     fn ensure_tab_loaded(&mut self, backend: &mut dyn TuiBackend, force: bool) {
         match self.tab {
-            TuiTab::Songs => {
-                if force || self.songs.is_none() {
-                    match backend.library_songs() {
-                        Ok(list) => self.songs = Some(list),
-                        Err(e) => {
-                            self.songs = Some(Vec::new());
-                            self.notice = Some(e);
-                        }
-                    }
+            TuiTab::Songs if force || self.songs.is_none() => {
+                if !self.loader.is_loading(Slot::Songs) {
+                    self.songs_reloading = true;
+                    self.load(Slot::Songs, backend, |catalog, send| {
+                        let end = catalog
+                            .library_songs_paged(&mut |page| send(Loaded::Songs(page)))
+                            .map_err(format_core_err);
+                        send(Loaded::SongsEnd(end));
+                    });
                 }
             }
-            TuiTab::Albums => {
-                if force || self.albums.is_none() {
-                    match backend.library_albums() {
-                        Ok(list) => self.albums = Some(list),
-                        Err(e) => {
-                            self.albums = Some(Vec::new());
-                            self.notice = Some(e);
-                        }
-                    }
+            TuiTab::Albums if force || self.albums.is_none() => {
+                if !self.loader.is_loading(Slot::Albums) {
+                    self.load(Slot::Albums, backend, |catalog, send| {
+                        send(Loaded::Albums(
+                            catalog.library_albums().map_err(format_core_err),
+                        ));
+                    });
                 }
             }
-            TuiTab::Playlists => {
-                if force || self.playlists.is_none() {
-                    match backend.library_playlists() {
-                        Ok(list) => self.playlists = Some(list),
-                        Err(e) => {
-                            self.playlists = Some(Vec::new());
-                            self.notice = Some(e);
-                        }
-                    }
+            TuiTab::Playlists if force || self.playlists.is_none() => {
+                if !self.loader.is_loading(Slot::Playlists) {
+                    self.load(Slot::Playlists, backend, |catalog, send| {
+                        send(Loaded::Playlists(
+                            catalog.library_playlists().map_err(format_core_err),
+                        ));
+                    });
                 }
             }
-            TuiTab::Favorites => {
-                if force || self.favorites.is_none() {
-                    match backend.library_favorites() {
-                        Ok(list) => self.favorites = Some(list),
-                        Err(e) => {
-                            self.favorites = Some(Vec::new());
-                            self.notice = Some(e);
-                        }
-                    }
+            TuiTab::Favorites if force || self.favorites.is_none() => {
+                if !self.loader.is_loading(Slot::Favorites) {
+                    self.load(Slot::Favorites, backend, |catalog, send| {
+                        send(Loaded::Favorites(fetch_favorites(catalog)));
+                    });
                 }
             }
-            TuiTab::Queue => match backend.queue() {
-                Ok(list) => self.queue = list,
-                Err(e) => self.notice = Some(e),
-            },
-            TuiTab::Search => {
-                if force && !self.search_query.trim().is_empty() {
-                    self.run_search(backend);
+            TuiTab::Queue => {
+                match backend.queue() {
+                    Ok(list) => self.queue = list,
+                    Err(e) => self.notice = Some(e),
                 }
+                backend.refresh();
+            }
+            TuiTab::Search if force => self.run_search(backend),
+            _ => {}
+        }
+        self.clamp_selection();
+    }
+
+    fn load(
+        &mut self,
+        slot: Slot,
+        backend: &dyn TuiBackend,
+        fetch: impl FnOnce(&dyn Catalog, &mut dyn FnMut(Loaded) -> bool) + Send + 'static,
+    ) {
+        if let Err(e) = self.loader.start(slot, backend.catalog(), fetch) {
+            self.notice = Some(e);
+        }
+    }
+
+    /// Shows what finished loading. Returns whether anything changed.
+    pub fn poll_loads(&mut self, backend: &mut dyn TuiBackend) -> bool {
+        let mut changed = false;
+        while let Some(loaded) = self.loader.take() {
+            self.apply(loaded, backend);
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply(&mut self, loaded: Loaded, backend: &mut dyn TuiBackend) {
+        /// A failed load keeps the list from before, if there was one.
+        fn settle<T>(
+            list: &mut Option<Vec<T>>,
+            result: Result<Vec<T>, String>,
+            notice: &mut Option<String>,
+        ) {
+            match result {
+                Ok(items) => *list = Some(items),
+                Err(e) => {
+                    list.get_or_insert_default();
+                    *notice = Some(e);
+                }
+            }
+        }
+        match loaded {
+            Loaded::Songs(page) => {
+                if std::mem::take(&mut self.songs_reloading) {
+                    self.songs = None;
+                }
+                if self.songs_join_queue {
+                    backend.append_tracks(page.clone());
+                }
+                self.songs.get_or_insert_default().extend(page);
+            }
+            Loaded::SongsEnd(result) => {
+                self.songs_join_queue = false;
+                if std::mem::take(&mut self.songs_reloading) && result.is_ok() {
+                    self.songs = None;
+                }
+                self.songs.get_or_insert_default();
+                if let Err(e) = result {
+                    self.notice = Some(e);
+                }
+            }
+            Loaded::Albums(result) => settle(&mut self.albums, result, &mut self.notice),
+            Loaded::Playlists(result) => settle(&mut self.playlists, result, &mut self.notice),
+            Loaded::Favorites(result) => settle(&mut self.favorites, result, &mut self.notice),
+            Loaded::Search(query, result) => self.show_results(&query, result),
+            Loaded::Album(return_to, result) => {
+                self.show_detail(result.map(|album| DetailView::Album {
+                    id: album.id,
+                    title: album.title,
+                    artist: album.artist,
+                    tracks: album.tracks,
+                    return_to,
+                }));
+            }
+            Loaded::Playlist(return_to, result) => {
+                self.show_detail(result.map(|pl| DetailView::Playlist {
+                    id: pl.id,
+                    title: pl.title,
+                    curator: pl.curator,
+                    tracks: pl.tracks,
+                    return_to,
+                }));
             }
         }
         self.clamp_selection();
     }
 
-    fn run_search(&mut self, backend: &mut dyn TuiBackend) {
-        let q = self.search_query.trim().to_string();
-        if q.is_empty() {
-            self.search_rows.clear();
-            self.search_error = None;
-            self.selected = 0;
-            self.scroll = 0;
-            return;
-        }
-        match backend.search(&q) {
-            Ok(res) => {
-                let mut rows = Vec::new();
-                for t in res.songs.into_iter().take(20) {
-                    rows.push(SearchRow::Track(t));
-                }
-                for a in res.albums.into_iter().take(10) {
-                    rows.push(SearchRow::Album(a));
-                }
-                for p in res.playlists.into_iter().take(10) {
-                    rows.push(SearchRow::Playlist(p));
-                }
-                self.search_rows = rows;
-                self.search_error = None;
+    fn show_detail(&mut self, detail: Result<DetailView, String>) {
+        match detail {
+            Ok(detail) => {
+                self.detail = Some(detail);
                 self.selected = 0;
                 self.scroll = 0;
-                if self.search_rows.is_empty() {
-                    self.notice = Some(format!("No results for \"{q}\""));
-                } else {
-                    self.notice = None;
-                }
-            }
-            Err(e) => {
-                self.search_rows.clear();
-                self.selected = 0;
-                self.scroll = 0;
-                self.search_error = Some(e);
                 self.notice = None;
             }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    /// Whether the list on screen is still loading.
+    fn is_loading(&self) -> bool {
+        self.detail.is_none()
+            && match self.tab {
+                TuiTab::Songs => self.loader.is_loading(Slot::Songs),
+                TuiTab::Albums => self.loader.is_loading(Slot::Albums),
+                TuiTab::Playlists => self.loader.is_loading(Slot::Playlists),
+                TuiTab::Favorites => self.loader.is_loading(Slot::Favorites),
+                TuiTab::Search => self.loader.is_loading(Slot::Search),
+                TuiTab::Queue => false,
+            }
+    }
+
+    fn run_search(&mut self, backend: &mut dyn TuiBackend) {
+        self.search_rows.clear();
+        self.search_error = None;
+        self.notice = None;
+        self.selected = 0;
+        self.scroll = 0;
+        let query = self.search_query.trim().to_string();
+        if query.is_empty() {
+            self.loader.cancel(Slot::Search);
+            return;
+        }
+        self.load(Slot::Search, backend, |catalog, send| {
+            let result = catalog.search(&query).map_err(format_core_err);
+            send(Loaded::Search(query, result));
+        });
+    }
+
+    fn show_results(&mut self, query: &str, result: Result<SearchResults, String>) {
+        match result {
+            Ok(res) => {
+                let songs = res.songs.into_iter().take(20).map(SearchRow::Track);
+                let albums = res.albums.into_iter().take(10).map(SearchRow::Album);
+                let playlists = res.playlists.into_iter().take(10).map(SearchRow::Playlist);
+                self.search_rows = songs.chain(albums).chain(playlists).collect();
+                if self.search_rows.is_empty() && self.tab == TuiTab::Search {
+                    self.notice = Some(format!("No results for \"{query}\""));
+                }
+            }
+            Err(e) => self.search_error = Some(e),
         }
     }
 
@@ -803,6 +1235,7 @@ impl TuiApp {
                 self.detail = None;
                 self.search_editing = true;
                 self.notice = None;
+                self.loader.cancel(Slot::Detail);
             }
             Key::Char('1') => self.switch_tab(TuiTab::Songs, backend),
             Key::Char('2') => self.switch_tab(TuiTab::Albums, backend),
@@ -829,7 +1262,10 @@ impl TuiApp {
                 }
             }
             Key::Esc | Key::Backspace | Key::Char('h') => {
-                if let Some(detail) = self.detail.take() {
+                if self.loader.is_loading(Slot::Detail) {
+                    self.loader.cancel(Slot::Detail);
+                    self.notice = None;
+                } else if let Some(detail) = self.detail.take() {
                     self.tab = match detail {
                         DetailView::Album { return_to, .. }
                         | DetailView::Playlist { return_to, .. } => return_to,
@@ -933,6 +1369,11 @@ impl TuiApp {
             self.notice = Some(unavailable_track_message(&chosen.title));
             return;
         }
+        // While a reload still shows the old list, the pages to come repeat it.
+        self.songs_join_queue = self.tab == TuiTab::Songs
+            && self.detail.is_none()
+            && self.loader.is_loading(Slot::Songs)
+            && !self.songs_reloading;
         match backend.play_tracks(tracks, start_index) {
             Ok(()) => {
                 self.notice = None;
@@ -975,23 +1416,15 @@ impl TuiApp {
                 }
             }
             TuiTab::Albums => {
-                let id = self
-                    .albums
-                    .as_ref()
-                    .and_then(|list| list.get(self.selected))
-                    .map(|a| a.id.clone());
-                if let Some(id) = id {
-                    self.open_album(&id, TuiTab::Albums, backend);
+                let album = self.albums.as_ref().and_then(|l| l.get(self.selected));
+                if let Some((id, title)) = album.map(|a| (a.id.clone(), a.title.clone())) {
+                    self.open_album(id, &title, TuiTab::Albums, backend);
                 }
             }
             TuiTab::Playlists => {
-                let id = self
-                    .playlists
-                    .as_ref()
-                    .and_then(|list| list.get(self.selected))
-                    .map(|p| p.id.clone());
-                if let Some(id) = id {
-                    self.open_playlist(&id, TuiTab::Playlists, backend);
+                let playlist = self.playlists.as_ref().and_then(|l| l.get(self.selected));
+                if let Some((id, title)) = playlist.map(|p| (p.id.clone(), p.title.clone())) {
+                    self.open_playlist(id, &title, TuiTab::Playlists, backend);
                 }
             }
             TuiTab::Queue => {
@@ -1026,10 +1459,10 @@ impl TuiApp {
                         self.play_selected_tracks(tracks, track_idx, backend);
                     }
                     Some(SearchRow::Album(album)) => {
-                        self.open_album(&album.id, TuiTab::Search, backend);
+                        self.open_album(album.id, &album.title, TuiTab::Search, backend);
                     }
                     Some(SearchRow::Playlist(pl)) => {
-                        self.open_playlist(&pl.id, TuiTab::Search, backend);
+                        self.open_playlist(pl.id, &pl.title, TuiTab::Search, backend);
                     }
                     None => {}
                 }
@@ -1037,40 +1470,32 @@ impl TuiApp {
         }
     }
 
-    fn open_album(&mut self, id: &str, return_to: TuiTab, backend: &mut dyn TuiBackend) {
-        match backend.album(id) {
-            Ok(album) => {
-                self.detail = Some(DetailView::Album {
-                    id: album.id,
-                    title: album.title,
-                    artist: album.artist,
-                    tracks: album.tracks,
-                    return_to,
-                });
-                self.selected = 0;
-                self.scroll = 0;
-                self.notice = None;
-            }
-            Err(e) => self.notice = Some(e),
-        }
+    fn open_album(
+        &mut self,
+        id: String,
+        title: &str,
+        return_to: TuiTab,
+        backend: &mut dyn TuiBackend,
+    ) {
+        self.notice = Some(format!("Opening {title}…"));
+        self.load(Slot::Detail, backend, move |catalog, send| {
+            let album = catalog.album(&id).map_err(format_core_err);
+            send(Loaded::Album(return_to, album));
+        });
     }
 
-    fn open_playlist(&mut self, id: &str, return_to: TuiTab, backend: &mut dyn TuiBackend) {
-        match backend.playlist(id) {
-            Ok(pl) => {
-                self.detail = Some(DetailView::Playlist {
-                    id: pl.id,
-                    title: pl.title,
-                    curator: pl.curator,
-                    tracks: pl.tracks,
-                    return_to,
-                });
-                self.selected = 0;
-                self.scroll = 0;
-                self.notice = None;
-            }
-            Err(e) => self.notice = Some(e),
-        }
+    fn open_playlist(
+        &mut self,
+        id: String,
+        title: &str,
+        return_to: TuiTab,
+        backend: &mut dyn TuiBackend,
+    ) {
+        self.notice = Some(format!("Opening {title}…"));
+        self.load(Slot::Detail, backend, move |catalog, send| {
+            let playlist = catalog.playlist(&id).map_err(format_core_err);
+            send(Loaded::Playlist(return_to, playlist));
+        });
     }
 
     /// Renders a complete ANSI terminal frame sized to `width x height`.
@@ -1179,7 +1604,12 @@ impl TuiApp {
                 TuiTab::Queue => "Up Next Queue",
                 TuiTab::Search => "Search",
             };
-            (format!(" {title} ({count})"), "\x1b[1m")
+            let text = match (self.is_loading(), count) {
+                (false, _) => format!(" {title} ({count})"),
+                (true, 0) => format!(" {title}"),
+                (true, _) => format!(" {title} ({count}, loading more…)"),
+            };
+            (text, "\x1b[1m")
         };
         let _ = writeln!(
             out,
@@ -1204,6 +1634,8 @@ impl TuiApp {
                 )
             } else {
                 let text = match self.tab {
+                    TuiTab::Search if self.is_loading() => "  Searching…",
+                    _ if self.is_loading() => "  Loading…",
                     TuiTab::Search if self.search_query.trim().is_empty() => {
                         "  Press '/' to search Apple Music catalog."
                     }
@@ -1493,14 +1925,17 @@ pub fn strip_ansi(input: &str) -> String {
 }
 
 /// Runs the interactive TUI event loop on the current terminal until the user quits.
-pub fn run_tui(backend: &mut dyn TuiBackend) -> Result<(), String> {
-    let _guard = TerminalGuard::enter_raw(true)
-        .map_err(|e| format!("failed to enter terminal UI raw mode: {e}"))?;
+pub fn run_tui(
+    _terminal: &TerminalGuard,
+    backend: Box<dyn TuiBackend + Send>,
+) -> Result<(), String> {
+    let mut backend =
+        PlayerWorker::spawn(backend).map_err(|e| format!("cannot start the player: {e}"))?;
     let mut app = TuiApp::new(backend.mode_label());
-    app.init(backend);
+    app.init(&mut backend);
 
     let mut reader = KeyReader::new();
-    let mut last_poll = Instant::now();
+    let mut last_revision = None;
     let mut last_size = (0usize, 0usize);
     let mut needs_draw = true;
 
@@ -1514,10 +1949,11 @@ pub fn run_tui(backend: &mut dyn TuiBackend) -> Result<(), String> {
             needs_draw = true;
         }
 
-        if last_poll.elapsed() >= Duration::from_millis(250) {
-            backend.tick();
-            app.refresh_status(backend);
-            last_poll = Instant::now();
+        needs_draw |= app.poll_loads(&mut backend);
+        let revision = Some(backend.revision());
+        if revision != last_revision {
+            last_revision = revision;
+            app.refresh_status(&mut backend);
             needs_draw = true;
         }
 
@@ -1529,23 +1965,15 @@ pub fn run_tui(backend: &mut dyn TuiBackend) -> Result<(), String> {
             needs_draw = false;
         }
 
-        if app.should_quit || termination_signal().is_some() {
-            break Ok(());
-        }
-
         match reader.read_timeout(Duration::from_millis(60)) {
             Ok(Some(key)) => {
-                app.handle_key(key, backend);
+                app.handle_key(key, &mut backend);
                 needs_draw = true;
                 if app.should_quit {
                     break Ok(());
                 }
             }
-            Ok(None) => {
-                if termination_signal().is_some() {
-                    break Ok(());
-                }
-            }
+            Ok(None) => {}
             Err(e) => break Err(format!("terminal input error: {e}")),
         }
     };
@@ -1567,11 +1995,35 @@ mod tests {
         )
     }
 
+    /// Waits until everything the app asked for has loaded.
+    fn settle(app: &mut TuiApp, backend: &mut dyn TuiBackend) {
+        while app.loader.waiting.iter().any(Option::is_some) {
+            let msg = app
+                .loader
+                .rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a load never finished");
+            if let Some(loaded) = app.loader.accept(msg) {
+                app.apply(loaded, backend);
+            }
+        }
+    }
+
+    fn open(app: &mut TuiApp, backend: &mut dyn TuiBackend) {
+        app.init(backend);
+        settle(app, backend);
+    }
+
+    fn press(app: &mut TuiApp, key: Key, backend: &mut dyn TuiBackend) {
+        app.handle_key(key, backend);
+        settle(app, backend);
+    }
+
     #[test]
     fn tui_navigation_tabs_drilldown_playback_and_controls() {
         let mut backend = mock_backend();
         let mut app = TuiApp::new(backend.mode_label());
-        app.init(&mut backend);
+        open(&mut app, &mut backend);
 
         // Initial tab is Songs with 100 mock tracks.
         assert_eq!(app.tab, TuiTab::Songs);
@@ -1579,14 +2031,14 @@ mod tests {
         assert_eq!(app.selected, 0);
 
         // Navigate down/up, End/Home, and play selected song.
-        app.handle_key(Key::Char('j'), &mut backend);
-        app.handle_key(Key::Down, &mut backend);
+        press(&mut app, Key::Char('j'), &mut backend);
+        press(&mut app, Key::Down, &mut backend);
         assert_eq!(app.selected, 2);
-        app.handle_key(Key::Char('k'), &mut backend);
+        press(&mut app, Key::Char('k'), &mut backend);
         assert_eq!(app.selected, 1);
 
         // Play song #2 (index 1).
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         assert_eq!(app.now_playing.state, "Playing");
         assert!(app.now_playing.title.is_some());
         assert_eq!(
@@ -1595,47 +2047,47 @@ mod tests {
         );
 
         // Space toggles pause/resume.
-        app.handle_key(Key::Char(' '), &mut backend);
+        press(&mut app, Key::Char(' '), &mut backend);
         assert_eq!(app.now_playing.state, "Paused");
-        app.handle_key(Key::Char(' '), &mut backend);
+        press(&mut app, Key::Char(' '), &mut backend);
         assert_eq!(app.now_playing.state, "Playing");
 
         // Next track & volume adjustment.
         let first_id = app.now_playing.track_id.clone();
-        app.handle_key(Key::Char('n'), &mut backend);
+        press(&mut app, Key::Char('n'), &mut backend);
         assert_ne!(app.now_playing.track_id, first_id);
-        app.handle_key(Key::Char('+'), &mut backend);
+        press(&mut app, Key::Char('+'), &mut backend);
         assert!((app.now_playing.volume - 0.85).abs() < 1e-6);
-        app.handle_key(Key::Char('-'), &mut backend);
-        app.handle_key(Key::Char('-'), &mut backend);
+        press(&mut app, Key::Char('-'), &mut backend);
+        press(&mut app, Key::Char('-'), &mut backend);
         assert!((app.now_playing.volume - 0.75).abs() < 1e-6);
 
         // Switch to Queue tab (5) and inspect upcoming tracks.
-        app.handle_key(Key::Char('5'), &mut backend);
+        press(&mut app, Key::Char('5'), &mut backend);
         assert_eq!(app.tab, TuiTab::Queue);
         assert!(!app.queue.is_empty());
         assert!(app.queue[0].current);
 
         // Switch to Albums (2), drill into album-0, then go back via Esc.
-        app.handle_key(Key::Char('2'), &mut backend);
+        press(&mut app, Key::Char('2'), &mut backend);
         assert_eq!(app.tab, TuiTab::Albums);
         assert_eq!(app.current_len(), 10);
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         assert!(matches!(app.detail, Some(DetailView::Album { .. })));
-        app.handle_key(Key::Esc, &mut backend);
+        press(&mut app, Key::Esc, &mut backend);
         assert!(app.detail.is_none());
         assert_eq!(app.tab, TuiTab::Albums);
 
         // Switch to Playlists (3) and Favorites (4).
-        app.handle_key(Key::Char('3'), &mut backend);
+        press(&mut app, Key::Char('3'), &mut backend);
         assert_eq!(app.tab, TuiTab::Playlists);
         assert!(!app.playlists.as_ref().unwrap().is_empty());
-        app.handle_key(Key::Char('4'), &mut backend);
+        press(&mut app, Key::Char('4'), &mut backend);
         assert_eq!(app.tab, TuiTab::Favorites);
 
         // Quit sets should_quit.
         assert!(!app.should_quit);
-        app.handle_key(Key::Char('q'), &mut backend);
+        press(&mut app, Key::Char('q'), &mut backend);
         assert!(app.should_quit);
     }
 
@@ -1643,23 +2095,23 @@ mod tests {
     fn tui_search_input_and_rendering_buffers_work_headlessly() {
         let mut backend = mock_backend();
         let mut app = TuiApp::new(backend.mode_label());
-        app.init(&mut backend);
+        open(&mut app, &mut backend);
 
         // Press '/' to enter search editing, type "Neonx", Backspace, Enter.
-        app.handle_key(Key::Char('/'), &mut backend);
+        press(&mut app, Key::Char('/'), &mut backend);
         assert_eq!(app.tab, TuiTab::Search);
         assert!(app.search_editing);
         for ch in ['N', 'e', 'o', 'n', 'x'] {
-            app.handle_key(Key::Char(ch), &mut backend);
+            press(&mut app, Key::Char(ch), &mut backend);
         }
-        app.handle_key(Key::Backspace, &mut backend);
+        press(&mut app, Key::Backspace, &mut backend);
         assert_eq!(app.search_query, "Neon");
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         assert!(!app.search_editing);
         assert!(!app.search_rows.is_empty());
 
         // Play first search result (a song).
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         assert_eq!(app.now_playing.state, "Playing");
 
         // Render at standard 100x24 size and inspect plain lines.
@@ -1675,93 +2127,32 @@ mod tests {
         assert!(lines[23].contains("[q] Quit"));
 
         // Also verify narrow 48x12 viewport does not panic, preserves height, and scrolls on G/g.
-        app.handle_key(Key::Char('1'), &mut backend);
+        press(&mut app, Key::Char('1'), &mut backend);
         // Song rows fit the width, so the duration at the end is not cut off.
         let songs = strip_ansi(&app.render_frame(100, 24));
         let first = songs.lines().find(|l| l.contains("Signal")).unwrap();
         assert!(first.trim_end().ends_with("2:30"), "{first}");
-        app.handle_key(Key::Char('G'), &mut backend);
+        press(&mut app, Key::Char('G'), &mut backend);
         let small = strip_ansi(&app.render_frame(48, 12));
         assert_eq!(small.lines().count(), 12);
         assert_eq!(app.selected, 99);
         assert!(app.scroll > 0);
-        app.handle_key(Key::Char('g'), &mut backend);
+        press(&mut app, Key::Char('g'), &mut backend);
         let _ = app.render_frame(48, 12);
         assert_eq!(app.selected, 0);
         assert_eq!(app.scroll, 0);
     }
 
-    struct FailingSearchBackend {
-        inner: StandaloneTuiBackend,
-    }
-
-    impl TuiBackend for FailingSearchBackend {
-        fn mode_label(&self) -> &'static str {
-            self.inner.mode_label()
-        }
-        fn status(&mut self) -> Result<ControlStatus, String> {
-            self.inner.status()
-        }
-        fn queue(&mut self) -> Result<Vec<QueueEntry>, String> {
-            self.inner.queue()
-        }
-        fn search(&mut self, _query: &str) -> Result<SearchResults, String> {
-            Err("catalog timeout (HTTP 503)".to_string())
-        }
-        fn library_songs(&mut self) -> Result<Vec<Track>, String> {
-            self.inner.library_songs()
-        }
-        fn library_albums(&mut self) -> Result<Vec<Album>, String> {
-            self.inner.library_albums()
-        }
-        fn library_playlists(&mut self) -> Result<Vec<Playlist>, String> {
-            self.inner.library_playlists()
-        }
-        fn library_favorites(&mut self) -> Result<Vec<Track>, String> {
-            self.inner.library_favorites()
-        }
-        fn album(&mut self, id: &str) -> Result<Album, String> {
-            self.inner.album(id)
-        }
-        fn playlist(&mut self, id: &str) -> Result<Playlist, String> {
-            self.inner.playlist(id)
-        }
-        fn play_tracks(&mut self, tracks: Vec<Track>, start_index: usize) -> Result<(), String> {
-            self.inner.play_tracks(tracks, start_index)
-        }
-        fn play_queue_index(&mut self, index: usize) -> Result<(), String> {
-            self.inner.play_queue_index(index)
-        }
-        fn toggle_play(&mut self) -> Result<(), String> {
-            self.inner.toggle_play()
-        }
-        fn next(&mut self) -> Result<(), String> {
-            self.inner.next()
-        }
-        fn prev(&mut self) -> Result<(), String> {
-            self.inner.prev()
-        }
-        fn seek_relative_ms(&mut self, delta_ms: i64) -> Result<(), String> {
-            self.inner.seek_relative_ms(delta_ms)
-        }
-        fn adjust_volume(&mut self, delta_pct: i16) -> Result<(), String> {
-            self.inner.adjust_volume(delta_pct)
-        }
-    }
-
     #[test]
     fn tui_displays_search_errors_instead_of_no_results() {
-        let mut backend = FailingSearchBackend {
-            inner: mock_backend(),
-        };
+        let mut backend = mock_backend();
         let mut app = TuiApp::new(backend.mode_label());
-        app.init(&mut backend);
-
-        app.handle_key(Key::Char('/'), &mut backend);
-        for ch in ['D', 'a', 'f', 't'] {
-            app.handle_key(Key::Char(ch), &mut backend);
-        }
-        app.handle_key(Key::Enter, &mut backend);
+        open(&mut app, &mut backend);
+        press(&mut app, Key::Char('/'), &mut backend);
+        app.search_query = "Daft".into();
+        app.search_editing = false;
+        let failed = Err("catalog timeout (HTTP 503)".into());
+        app.apply(Loaded::Search("Daft".into(), failed), &mut backend);
 
         let plain = strip_ansi(&app.render_frame(100, 24));
         assert!(
@@ -1774,10 +2165,139 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lists_fill_in_page_by_page_and_the_screen_never_waits() {
+        let song = |id: &str| Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            ..Track::default()
+        };
+        let mut app = TuiApp::new("MOCK");
+        app.loader.waiting[Slot::Songs as usize] = Some(1);
+        app.songs_reloading = true;
+        let pb = Arc::new(ScriptedPlayback::new(PlayerState::Idle, None));
+        let mut backend = StandaloneTuiBackend::new(
+            Arc::new(lyra_core::mock::MockCatalog::default()),
+            pb,
+            AudioDefaults::default(),
+            true,
+        );
+        let page = |app: &mut TuiApp, backend: &mut StandaloneTuiBackend, ticket, loaded| {
+            app.loader
+                .tx
+                .send(LoadMsg {
+                    slot: Slot::Songs,
+                    ticket,
+                    loaded,
+                })
+                .unwrap();
+            app.poll_loads(backend)
+        };
+        assert!(strip_ansi(&app.render_frame(100, 24)).contains("Loading…"));
+
+        assert!(page(
+            &mut app,
+            &mut backend,
+            1,
+            Loaded::Songs(vec![song("1")])
+        ));
+        let plain = strip_ansi(&app.render_frame(100, 24));
+        assert!(plain.contains("Song 1"), "{plain}");
+        assert!(plain.contains("(1, loading more…)"), "{plain}");
+
+        // Songs that arrive after one from the list was started join its queue.
+        app.activate_selected(&mut backend);
+        assert_eq!(backend.queue().unwrap().len(), 1);
+
+        // An answer to a replaced load is dropped.
+        assert!(!page(
+            &mut app,
+            &mut backend,
+            0,
+            Loaded::Songs(vec![song("old")])
+        ));
+        assert!(page(
+            &mut app,
+            &mut backend,
+            1,
+            Loaded::Songs(vec![song("2")])
+        ));
+        assert!(page(&mut app, &mut backend, 1, Loaded::SongsEnd(Ok(()))));
+        let plain = strip_ansi(&app.render_frame(100, 24));
+        assert!(plain.contains("Library Songs (2)"), "{plain}");
+
+        let queued = |backend: &mut StandaloneTuiBackend| -> Vec<String> {
+            let queue = backend.queue().unwrap();
+            queue.into_iter().map(|entry| entry.id).collect()
+        };
+        assert_eq!(queued(&mut backend), ["1", "2"]);
+
+        // Reloading keeps the list until the first new page, and a failure keeps it too.
+        app.loader.waiting[Slot::Songs as usize] = Some(2);
+        app.songs_reloading = true;
+        assert_eq!(app.current_len(), 2);
+        assert!(page(
+            &mut app,
+            &mut backend,
+            2,
+            Loaded::SongsEnd(Err("offline".into()))
+        ));
+        assert_eq!(app.current_len(), 2);
+        assert_eq!(app.notice.as_deref(), Some("offline"));
+
+        // A song started from the old list during a reload already has the whole list queued.
+        app.loader.waiting[Slot::Songs as usize] = Some(3);
+        app.songs_reloading = true;
+        app.activate_selected(&mut backend);
+        let all = Loaded::Songs(vec![song("1"), song("2")]);
+        assert!(page(&mut app, &mut backend, 3, all));
+        assert_eq!(queued(&mut backend), ["1", "2"]);
+    }
+
+    #[test]
+    fn the_player_worker_answers_at_once_while_a_song_starts() {
+        let (release, gate) = mpsc::channel();
+        let pb = Arc::new(ScriptedPlayback {
+            gate: std::sync::Mutex::new(Some(gate)),
+            ..ScriptedPlayback::new(PlayerState::Idle, None)
+        });
+        let backend = StandaloneTuiBackend::new(
+            Arc::new(lyra_core::mock::MockCatalog::default()),
+            Arc::clone(&pb) as Arc<dyn Playback>,
+            AudioDefaults::default(),
+            true,
+        );
+        let mut worker = PlayerWorker::spawn(Box::new(backend)).unwrap();
+        let mut app = TuiApp::new(worker.mode_label());
+        open(&mut app, &mut worker);
+        let wait_for = |app: &mut TuiApp, worker: &mut PlayerWorker, state: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while app.now_playing.state != state {
+                assert!(std::time::Instant::now() < deadline, "never became {state}");
+                std::thread::sleep(Duration::from_millis(5));
+                app.refresh_status(worker);
+            }
+        };
+
+        // `play` is blocked, yet the song shows as loading and keys still work.
+        press(&mut app, Key::Enter, &mut worker);
+        wait_for(&mut app, &mut worker, "Loading");
+        assert!(app.now_playing.title.is_some());
+        press(&mut app, Key::Char('2'), &mut worker);
+        assert_eq!(app.current_len(), 10);
+
+        release.send(()).unwrap();
+        wait_for(&mut app, &mut worker, "Playing");
+        assert_eq!(pb.play_calls.lock().unwrap().len(), 1);
+        worker.shutdown();
+    }
+
     struct ScriptedPlayback {
         state: std::sync::Mutex<PlayerState>,
         fail_track_id: std::sync::Mutex<Option<String>>,
         play_calls: std::sync::Mutex<Vec<String>>,
+        /// `play` waits for this once.
+        gate: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
     }
 
     impl ScriptedPlayback {
@@ -1786,6 +2306,7 @@ mod tests {
                 state: std::sync::Mutex::new(state),
                 fail_track_id: std::sync::Mutex::new(fail_track_id.map(str::to_string)),
                 play_calls: std::sync::Mutex::new(Vec::new()),
+                gate: std::sync::Mutex::new(None),
             }
         }
     }
@@ -1798,6 +2319,9 @@ mod tests {
             _start_ms: u64,
         ) -> lyra_core::Result<StreamQuality> {
             self.play_calls.lock().unwrap().push(track.id.clone());
+            if let Some(gate) = self.gate.lock().unwrap().take() {
+                let _ = gate.recv();
+            }
             if self.fail_track_id.lock().unwrap().as_deref() == Some(track.id.as_str()) {
                 return Err(lyra_core::Error::Network("stream failed".into()));
             }
@@ -1859,7 +2383,7 @@ mod tests {
     #[test]
     fn tui_displays_playback_errors_in_status_bar_and_guards_failed_auto_advance() {
         let catalog = Arc::new(lyra_core::mock::MockCatalog::default());
-        let songs = fetch_library_songs(catalog.as_ref()).unwrap();
+        let songs = catalog.library_songs(0).unwrap();
         let playable: Vec<Track> = songs.into_iter().filter(Track::playable).collect();
         let first_id = playable[0].id.clone();
         let second_id = playable[1].id.clone();
@@ -1872,7 +2396,7 @@ mod tests {
             true,
         );
         let mut app = TuiApp::new(backend.mode_label());
-        app.init(&mut backend);
+        open(&mut app, &mut backend);
 
         // Play track 0 -> succeeds.
         backend.play_tracks(playable, 0).unwrap();
@@ -1909,7 +2433,7 @@ mod tests {
             true,
         );
         let mut err_app = TuiApp::new(err_backend.mode_label());
-        err_app.init(&mut err_backend);
+        open(&mut err_app, &mut err_backend);
         let err_plain = strip_ansi(&err_app.render_frame(100, 24));
         assert!(
             err_plain.contains("! Playback error"),
@@ -1921,18 +2445,18 @@ mod tests {
     fn tui_unavailable_track_shows_notice_instead_of_playing_index_zero() {
         let mut backend = mock_backend();
         let mut app = TuiApp::new(backend.mode_label());
-        app.init(&mut backend);
+        open(&mut app, &mut backend);
 
         // Open Albums -> album-0, where index 2 is Availability::Unavailable in MockCatalog.
-        app.handle_key(Key::Char('2'), &mut backend);
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Char('2'), &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         assert!(matches!(app.detail, Some(DetailView::Album { .. })));
 
-        app.handle_key(Key::Down, &mut backend);
-        app.handle_key(Key::Down, &mut backend);
+        press(&mut app, Key::Down, &mut backend);
+        press(&mut app, Key::Down, &mut backend);
         assert_eq!(app.selected, 2);
 
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         assert_eq!(
             app.now_playing.state, "Stopped",
             "must not silently play index 0 when pressing Enter on an unavailable track"
@@ -2019,25 +2543,25 @@ mod tests {
         let catalog = Arc::new(lyra_core::mock::MockCatalog::default());
         let mut backend = RemoteTuiBackend::new(remote, catalog);
         let mut app = TuiApp::new(backend.mode_label());
-        app.init(&mut backend);
+        open(&mut app, &mut backend);
 
         // Open album-0 (10 tracks; indices 2 and 3 are Unavailable/Unreleased -> 8 playable).
-        app.handle_key(Key::Char('2'), &mut backend);
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Char('2'), &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
 
         // Pressing Enter on index 2 (unavailable) or index 3 (unreleased) sends zero remote calls.
-        app.handle_key(Key::Down, &mut backend);
-        app.handle_key(Key::Down, &mut backend);
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Down, &mut backend);
+        press(&mut app, Key::Down, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         assert!(backend.remote.played.lock().unwrap().is_empty());
 
-        app.handle_key(Key::Down, &mut backend);
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Down, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         assert!(backend.remote.played.lock().unwrap().is_empty());
 
         // Moving to index 4 (playable -> mapped index 2 among playable tracks) sends full list!
-        app.handle_key(Key::Down, &mut backend);
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Down, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         {
             let calls = backend.remote.played.lock().unwrap();
             assert_eq!(calls.len(), 1);
@@ -2047,9 +2571,9 @@ mod tests {
         }
 
         // Queue tab index 1 preserves the full queue via PlayTracks.
-        app.handle_key(Key::Char('5'), &mut backend);
-        app.handle_key(Key::Down, &mut backend);
-        app.handle_key(Key::Enter, &mut backend);
+        press(&mut app, Key::Char('5'), &mut backend);
+        press(&mut app, Key::Down, &mut backend);
+        press(&mut app, Key::Enter, &mut backend);
         {
             let calls = backend.remote.played.lock().unwrap();
             assert_eq!(calls.len(), 2);

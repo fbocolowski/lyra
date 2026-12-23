@@ -9,6 +9,9 @@ mod term;
 mod tui;
 
 use std::io::{self, IsTerminal, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 
 use cli::{CliAction, Command, GlobalOptions, ModeOverride};
 use standalone::Standalone;
@@ -90,6 +93,8 @@ fn dispatch(opts: GlobalOptions, command: Command) -> (i32, bool) {
         Command::Default => {
             if io::stdout().is_terminal() {
                 Command::Tui
+            } else if started_as_lyra_without_a_terminal() {
+                return (open_desktop_app(), false);
             } else {
                 write_stdout_line(cli::help_text());
                 return (0, false);
@@ -136,6 +141,29 @@ fn dispatch(opts: GlobalOptions, command: Command) -> (i32, bool) {
         | Command::Queue => run_transport_command(opts, &command),
         Command::Default => unreachable!(),
     }
+}
+
+/// Whether `lyra` was started by a launcher, a key binding or autostart rather than typed in a
+/// terminal. `lyra` used to be the desktop app, and those still mean the window.
+fn started_as_lyra_without_a_terminal() -> bool {
+    let typed = io::stdin().is_terminal() || io::stderr().is_terminal();
+    !typed && std::env::args_os().next().is_some_and(is_lyra)
+}
+
+fn is_lyra(program: std::ffi::OsString) -> bool {
+    Path::new(&program).file_name() == Some("lyra".as_ref())
+}
+
+/// Replaces this process with the desktop app, which is installed beside it.
+fn open_desktop_app() -> i32 {
+    let opened = std::env::current_exe().and_then(|exe| {
+        let mut app = std::process::Command::new(exe.with_file_name("lyra"));
+        #[cfg(unix)]
+        return Err(app.exec());
+        #[cfg(not(unix))]
+        app.spawn().map(drop)
+    });
+    report(opened.map_err(|e| format!("cannot open the Lyra window: {e}")))
 }
 
 fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
@@ -216,43 +244,46 @@ fn run_tui_command(opts: GlobalOptions) -> (i32, bool) {
     };
 
     if use_remote {
-        let client = match remote::RemoteClient::connect() {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("lyra-cli: {err}");
-                return (1, false);
-            }
-        };
-        let runner = Standalone::new(false);
-        let mut backend = tui::RemoteTuiBackend::new(client, runner.catalog());
-        return match tui::run_tui(&mut backend) {
-            Ok(()) => (0, false),
-            Err(err) => {
-                eprintln!("lyra-cli: {err}");
-                (1, false)
-            }
-        };
+        let result = remote::RemoteClient::connect().and_then(|client| {
+            let terminal = enter_tui()?;
+            let catalog = Standalone::new(false).catalog();
+            tui::run_tui(
+                &terminal,
+                Box::new(tui::RemoteTuiBackend::new(client, catalog)),
+            )
+        });
+        return (report(result), false);
     }
 
     let mut runner = Standalone::new(opts.mock);
-    let playback = match runner.ensure_playback() {
-        Ok(pb) => pb,
+    // The full screen opens first: the player's libraries print to the terminal as they start.
+    let result = enter_tui().and_then(|terminal| {
+        let playback = runner.ensure_playback()?;
+        let backend = tui::StandaloneTuiBackend::new(
+            runner.catalog(),
+            playback,
+            runner.audio_defaults(),
+            runner.is_mock(),
+        );
+        tui::run_tui(&terminal, Box::new(backend))
+    });
+    (report(result), runner.native_playback_started())
+}
+
+fn enter_tui() -> Result<term::TerminalGuard, String> {
+    let terminal = term::TerminalGuard::enter_raw(true)
+        .map_err(|e| format!("failed to enter terminal UI raw mode: {e}"))?;
+    let _ = term::write_frame("  Starting Lyra…");
+    Ok(terminal)
+}
+
+/// Prints a failure and returns the exit code.
+fn report(result: Result<(), String>) -> i32 {
+    match result {
+        Ok(()) => 0,
         Err(err) => {
             eprintln!("lyra-cli: {err}");
-            return (1, runner.native_playback_started());
-        }
-    };
-    let mut backend = tui::StandaloneTuiBackend::new(
-        runner.catalog(),
-        playback,
-        runner.audio_defaults(),
-        runner.is_mock(),
-    );
-    match tui::run_tui(&mut backend) {
-        Ok(()) => (0, runner.native_playback_started()),
-        Err(err) => {
-            eprintln!("lyra-cli: {err}");
-            (1, runner.native_playback_started())
+            1
         }
     }
 }
@@ -270,6 +301,14 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
         }
+    }
+
+    #[test]
+    fn only_the_lyra_command_stands_in_for_the_desktop_app() {
+        assert!(is_lyra("lyra".into()));
+        assert!(is_lyra("/home/me/.local/bin/lyra".into()));
+        assert!(!is_lyra("lyra-cli".into()));
+        assert!(!is_lyra("/usr/bin/lyra-cli".into()));
     }
 
     #[test]

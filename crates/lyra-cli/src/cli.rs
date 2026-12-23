@@ -170,7 +170,8 @@ pub fn help_text() -> &'static str {
 lyra-cli — Command-line controller, headless player, and terminal UI for Lyra
 
 USAGE:
-    lyra-cli [OPTIONS] [COMMAND]
+    lyra [OPTIONS] [COMMAND]        (`lyra-cli` is the same command)
+    lyra-desktop                    Open the Lyra window
 
 MODE & OUTPUT OPTIONS:
     --remote              Control a running Lyra GUI over session D-Bus

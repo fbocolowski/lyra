@@ -105,7 +105,10 @@ fn parse_csi(buf: &[u8]) -> Option<(Key, usize)> {
 #[cfg(unix)]
 mod unix {
     use std::cell::UnsafeCell;
-    use std::io::{self, Write};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, IsTerminal, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Mutex, Once};
     use std::time::Duration;
@@ -115,6 +118,8 @@ mod unix {
     struct SavedTerminal {
         termios: libc::termios,
         alt_screen: bool,
+        /// The terminal's stderr while it is redirected to the log.
+        stderr: Option<OwnedFd>,
         prev_sigterm: Option<libc::sigaction>,
         prev_sigint: Option<libc::sigaction>,
     }
@@ -199,6 +204,49 @@ mod unix {
         }
     }
 
+    /// `~/.local/state/lyra/lyra-cli.log`, started over by each full-screen run.
+    fn open_log() -> io::Result<File> {
+        let dir = dirs::state_dir()
+            .ok_or(io::ErrorKind::NotFound)?
+            .join("lyra");
+        std::fs::create_dir_all(&dir)?;
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dir.join("lyra-cli.log"))
+    }
+
+    /// Points stderr at the log so that warnings, and what Apple's libraries print, do not land
+    /// in the middle of the screen. Returns the terminal's stderr, or `None` when stderr is
+    /// already going somewhere else.
+    fn redirect_stderr() -> Option<OwnedFd> {
+        if !io::stderr().is_terminal() {
+            return None;
+        }
+        let log = open_log().or_else(|_| File::options().write(true).open("/dev/null"));
+        let log = log.ok()?;
+        // SAFETY: duplicates an open descriptor; the result is checked and owned here.
+        unsafe {
+            let saved = libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3);
+            if saved < 0 {
+                return None;
+            }
+            let saved = OwnedFd::from_raw_fd(saved);
+            (libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO) >= 0).then_some(saved)
+        }
+    }
+
+    fn restore_stderr(saved: Option<&OwnedFd>) {
+        if let Some(saved) = saved {
+            // SAFETY: both descriptors are open.
+            unsafe {
+                libc::dup2(saved.as_raw_fd(), libc::STDERR_FILENO);
+            }
+        }
+    }
+
     fn install_panic_hook() {
         PANIC_HOOK.call_once(|| {
             let prev = std::panic::take_hook();
@@ -219,6 +267,7 @@ mod unix {
         let Some(saved) = saved else {
             return;
         };
+        restore_stderr(saved.stderr.as_ref());
         restore_signal_handler(libc::SIGTERM, saved.prev_sigterm);
         restore_signal_handler(libc::SIGINT, saved.prev_sigint);
         if !RAW_SAVED_READY.swap(false, Ordering::AcqRel) {
@@ -280,6 +329,7 @@ mod unix {
                 *slot = Some(SavedTerminal {
                     termios: orig,
                     alt_screen,
+                    stderr: alt_screen.then(redirect_stderr).flatten(),
                     prev_sigterm,
                     prev_sigint,
                 });

@@ -41,6 +41,7 @@ pub(crate) fn into_search(env: RawSearchEnvelope) -> SearchResults {
         albums: env.albums,
         artists: env.artists,
         playlists: env.playlists,
+        stations: env.stations,
     });
     SearchResults {
         top: sections
@@ -72,6 +73,12 @@ pub(crate) fn into_search(env: RawSearchEnvelope) -> SearchResults {
             .data
             .into_iter()
             .filter_map(|r| into_playlist(r, Vec::new()))
+            .collect(),
+        stations: sections
+            .stations
+            .data
+            .into_iter()
+            .filter_map(crate::radio::into_station)
             .collect(),
     }
 }
@@ -1632,6 +1639,29 @@ mod tests {
         let tracks = library_tracks_from_response(&load("library_song.json"));
         assert_eq!(tracks[4].id, "1440857781");
         assert_eq!(tracks[5].id, "i.upload");
+    }
+
+    #[test]
+    fn search_sections_are_read_under_the_web_players_names() {
+        let section = |kind: &str, name: &str| {
+            serde_json::json!({"data": [{"id": "1", "type": kind, "attributes": {
+                "name": name, "artistName": "A", "playParams": {"id": "1", "kind": "song"}
+            }}]})
+        };
+        let found = map_search(&serde_json::json!({"results": {
+            "top": section("artists", "Top"),
+            "song": section("songs", "Song"),
+            "album": section("albums", "Album"),
+            "artist": section("artists", "Artist"),
+            "playlist": section("playlists", "Playlist"),
+            "station": section("stations", "Station"),
+        }}));
+        assert_eq!(found.top[0].title(), "Top");
+        assert_eq!(found.songs[0].title, "Song");
+        assert_eq!(found.albums[0].title, "Album");
+        assert_eq!(found.artists[0].name, "Artist");
+        assert_eq!(found.playlists[0].title, "Playlist");
+        assert_eq!(found.stations[0].name, "Station");
     }
 
     #[test]

@@ -98,19 +98,12 @@ impl AppleMusic {
     }
 
     /// MusicKit web creates AutoPlay separately from the catalog song's radio station.
-    pub(crate) fn create_continuous_station(&self, ids: &[String]) -> lyra_core::Result<String> {
-        let data: Vec<_> = ids
-            .iter()
-            .filter(|id| !id.trim().is_empty())
-            .map(|id| {
-                let kind = if id.starts_with("i.") {
-                    "library-songs"
-                } else {
-                    "songs"
-                };
-                serde_json::json!({"id": id, "type": kind})
-            })
-            .collect();
+    pub(crate) fn create_continuous_station(
+        &self,
+        ids: &[String],
+        container: Option<&lyra_core::AutoplayContainer>,
+    ) -> lyra_core::Result<String> {
+        let data = continuous_seeds(ids, container);
         if data.is_empty() {
             return Err(lyra_core::Error::NotFound);
         }
@@ -222,6 +215,35 @@ impl AppleMusic {
 
 fn tracks_unavailable() -> lyra_core::Error {
     lyra_core::Error::Other(TRACKS_UNAVAILABLE.into())
+}
+
+/// The seed songs, each with the album or playlist they were played from, as MusicKit sends them.
+fn continuous_seeds(
+    ids: &[String],
+    container: Option<&lyra_core::AutoplayContainer>,
+) -> Vec<Value> {
+    let meta = container.map(|from| {
+        let mut fields = serde_json::json!({"id": from.id});
+        if let Some(kind) = from.kind {
+            fields["type"] = kind.into();
+        }
+        serde_json::json!({"container": fields})
+    });
+    ids.iter()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| {
+            let kind = if id.starts_with("i.") {
+                "library-songs"
+            } else {
+                "songs"
+            };
+            let mut seed = serde_json::json!({"id": id, "type": kind});
+            if let Some(meta) = &meta {
+                seed["meta"] = meta.clone();
+            }
+            seed
+        })
+        .collect()
 }
 
 fn next_tracks_url(id: &str, limit: usize) -> lyra_core::Result<String> {
@@ -386,6 +408,31 @@ mod tests {
         let encoded = next_tracks_url("ra/a b", 1).unwrap();
         assert!(encoded.contains("/next-tracks/ra%2Fa%20b?limit=1&"));
         assert!(next_tracks_url("", 10).is_err());
+    }
+
+    #[test]
+    fn autoplay_seeds_name_the_album_or_playlist_they_came_from() {
+        let ids = ["1".to_string(), " ".into(), "i.Upload".into()];
+        let from = |id: &str, kind| lyra_core::AutoplayContainer {
+            id: id.into(),
+            kind,
+        };
+        let playlist = serde_json::json!({"container": {"id": "p.1", "type": "library-playlists"}});
+        assert_eq!(
+            continuous_seeds(&ids, Some(&from("p.1", Some("library-playlists")))),
+            [
+                serde_json::json!({"id": "1", "type": "songs", "meta": playlist}),
+                serde_json::json!({"id": "i.Upload", "type": "library-songs", "meta": playlist}),
+            ]
+        );
+        assert_eq!(
+            continuous_seeds(&ids[..1], Some(&from("1", None))),
+            [serde_json::json!({"id": "1", "type": "songs", "meta": {"container": {"id": "1"}}})]
+        );
+        assert_eq!(
+            continuous_seeds(&ids[..1], None),
+            [serde_json::json!({"id": "1", "type": "songs"})]
+        );
     }
 
     #[test]

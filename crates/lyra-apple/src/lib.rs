@@ -864,6 +864,20 @@ impl AppleMusic {
         max_pages: usize,
         mut on_item: impl FnMut(T),
     ) -> lyra_core::Result<()> {
+        self.each_page_typed(first_url, carry_query, max_pages, |page| {
+            page.into_iter().for_each(&mut on_item);
+            true
+        })
+    }
+
+    /// [`Self::paged_typed_query`] by the page. Stops when `on_page` returns `false`.
+    fn each_page_typed<T: DeserializeOwned>(
+        &self,
+        first_url: &str,
+        carry_query: &[(&str, &str)],
+        max_pages: usize,
+        mut on_page: impl FnMut(Vec<T>) -> bool,
+    ) -> lyra_core::Result<()> {
         let mut next = Some(self.absolute_url(first_url));
         let mut seen = HashSet::new();
         for _ in 0..max_pages {
@@ -882,11 +896,12 @@ impl AppleMusic {
             let extra = missing_page_query(&url, carry_query);
             let page: ApiPage<T> = self.fetch_typed(&url, &extra)?;
             next = page.next;
-            for item in page.data {
-                on_item(item);
+            if !on_page(page.data) {
+                return Ok(());
             }
         }
-        if next.is_some() {
+        // Callers that ask for fewer pages mean to stop early.
+        if next.is_some() && max_pages >= MAX_PAGES {
             log::warn!("stopped pagination after {max_pages} pages");
         }
         Ok(())
@@ -896,23 +911,93 @@ impl AppleMusic {
         &self,
         path: &str,
         query: &[(&str, &str)],
-        mut f: impl FnMut(T) -> Option<U>,
+        f: impl FnMut(T) -> Option<U>,
     ) -> lyra_core::Result<Vec<U>> {
-        let page: ApiPage<T> = self.get_query_typed(path, query)?;
-        let mut out = Vec::with_capacity(page.data.len());
-        for item in page.data {
-            if let Some(mapped) = f(item) {
-                out.push(mapped);
+        let mut out = Vec::new();
+        self.collect_typed_paged(path, query, f, &mut |page, _raw_len| {
+            out.extend(page);
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// Library songs from `offset`, by the page. Passes `(mapped_tracks, raw_row_count)` to
+    /// `on_page` so callers advancing `offset` count Apple's raw rows rather than post-filter items.
+    /// Stops when `on_page` returns `false`.
+    fn library_songs_from(
+        &self,
+        offset: usize,
+        on_page: &mut dyn FnMut(Vec<Track>, usize) -> bool,
+    ) -> lyra_core::Result<()> {
+        self.require_user()?;
+        let offset = offset.to_string();
+        let limit = ("limit", "100");
+        let from = ("offset", offset.as_str());
+        let with_albums = ("include[library-songs]", "catalog,albums");
+        // `LibrarySongs.Attributes` omits `dateAdded` on Apple's API, whereas the song's
+        // parent `library-albums` relationship carries `dateAdded` and Apple Music Web's
+        // `sort=-dateAdded` orders the listing newest-added first (also keeping the newest
+        // tracks when a large library hits `MAX_PAGES`). Scoped `include[library-songs]`
+        // avoids expanding catalog albums for every row. Fall back on HTTP 400 so an API
+        // restriction on `sort`/`fields` never blocks loading the Songs tab.
+        let queries: [&[(&str, &str)]; 3] = [
+            &[
+                limit,
+                from,
+                with_albums,
+                ("fields[library-albums]", "dateAdded"),
+                ("sort", "-dateAdded"),
+            ],
+            &[limit, from, with_albums],
+            &[limit, from, ("include", "catalog")],
+        ];
+        let mut delivered = false;
+        for (i, query) in queries.iter().enumerate() {
+            let result = self.collect_typed_paged(
+                "/v1/me/library/songs",
+                query,
+                map::into_track,
+                &mut |page, raw_len| {
+                    delivered = true;
+                    on_page(page, raw_len)
+                },
+            );
+            match result {
+                // Starting over after a page has gone out would repeat its songs.
+                Err(lyra_core::Error::Network(msg))
+                    if msg == "HTTP 400" && !delivered && i + 1 < queries.len() =>
+                {
+                    log::warn!(
+                        "library songs query {} unavailable ({msg}), falling back",
+                        i + 1
+                    );
+                }
+                other => return other,
             }
         }
-        if let Some(next) = page.next {
-            self.paged_typed_query(&next, query, MAX_PAGES, |item| {
-                if let Some(mapped) = f(item) {
-                    out.push(mapped);
-                }
-            })?;
+        Ok(())
+    }
+
+    /// [`Self::collect_typed`] by the page. Passes `(mapped_items, raw_row_count)` to `on_page`.
+    /// Stops when `on_page` returns `false`.
+    fn collect_typed_paged<T: DeserializeOwned, U>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        mut f: impl FnMut(T) -> Option<U>,
+        on_page: &mut dyn FnMut(Vec<U>, usize) -> bool,
+    ) -> lyra_core::Result<()> {
+        let page: ApiPage<T> = self.get_query_typed(path, query)?;
+        let mut deliver = |data: Vec<T>| {
+            let raw_len = data.len();
+            on_page(data.into_iter().filter_map(&mut f).collect(), raw_len)
+        };
+        if deliver(page.data)
+            && let Some(next) = page.next
+        {
+            self.each_page_typed(&next, query, MAX_PAGES, deliver)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn collect_catalog_typed_max<T: DeserializeOwned, U>(
@@ -1359,9 +1444,12 @@ impl Catalog for AppleMusic {
             &format!("/v1/catalog/{sf}/search"),
             &[
                 ("term", query),
-                ("types", "songs,albums,artists,playlists"),
+                ("types", "songs,albums,artists,playlists,stations"),
                 ("limit", "25"),
-                ("with", "topResults"),
+                // As Apple's web player asks. With `topResults`, Apple leaves out most albums,
+                // artists and playlists: 3, 1 and 0 of them for "the end of the world".
+                ("with", "serverBubbles"),
+                ("platform", "web"),
                 ("include[songs]", "albums,artists,library"),
                 ("include[albums]", "library"),
                 ("include[playlists]", "library"),
@@ -1596,50 +1684,32 @@ impl Catalog for AppleMusic {
     }
 
     fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
-        self.require_user()?;
-        let offset = offset.to_string();
-        // `LibrarySongs.Attributes` omits `dateAdded` on Apple's API, whereas the song's
-        // parent `library-albums` relationship carries `dateAdded` and Apple Music Web's
-        // `sort=-dateAdded` orders the listing newest-added first (also keeping the newest
-        // tracks when a large library hits `MAX_PAGES`). Scoped `include[library-songs]`
-        // avoids expanding catalog albums for every row. Fall back on HTTP 400 so an API
-        // restriction on `sort`/`fields` never blocks loading the Songs tab.
-        let primary = [
-            ("limit", "100"),
-            ("offset", offset.as_str()),
-            ("include[library-songs]", "catalog,albums"),
-            ("fields[library-albums]", "dateAdded"),
-            ("sort", "-dateAdded"),
-        ];
-        match self.collect_typed("/v1/me/library/songs", &primary, map::into_track) {
-            Ok(tracks) => Ok(tracks),
-            Err(lyra_core::Error::Network(msg)) if msg == "HTTP 400" => {
-                log::warn!("library songs sort/fields unavailable ({msg}), falling back");
-                let with_albums = [
-                    ("limit", "100"),
-                    ("offset", offset.as_str()),
-                    ("include[library-songs]", "catalog,albums"),
-                ];
-                match self.collect_typed("/v1/me/library/songs", &with_albums, map::into_track) {
-                    Ok(tracks) => Ok(tracks),
-                    Err(lyra_core::Error::Network(msg2)) if msg2 == "HTTP 400" => {
-                        log::warn!(
-                            "library songs album include unavailable ({msg2}), falling back"
-                        );
-                        self.collect_typed(
-                            "/v1/me/library/songs",
-                            &[
-                                ("limit", "100"),
-                                ("offset", offset.as_str()),
-                                ("include", "catalog"),
-                            ],
-                            map::into_track,
-                        )
-                    }
-                    Err(err) => Err(err),
-                }
+        let mut out = Vec::new();
+        self.library_songs_from(offset, &mut |page, _raw_len| {
+            out.extend(page);
+            true
+        })?;
+        Ok(out)
+    }
+
+    fn library_songs_paged(
+        &self,
+        on_page: &mut dyn FnMut(Vec<Track>) -> bool,
+    ) -> lyra_core::Result<()> {
+        let mut offset = 0;
+        loop {
+            let (mut pages, mut raw_rows, mut wanted) = (0, 0, true);
+            self.library_songs_from(offset, &mut |page, raw_len| {
+                pages += 1;
+                raw_rows += raw_len;
+                wanted = on_page(page);
+                wanted
+            })?;
+            // Fewer pages than one request may follow means Apple has no more.
+            if !wanted || raw_rows == 0 || pages <= MAX_PAGES {
+                return Ok(());
             }
-            Err(err) => Err(err),
+            offset += raw_rows;
         }
     }
 
@@ -1785,8 +1855,12 @@ impl Catalog for AppleMusic {
     fn station_for_artist(&self, id: &str) -> lyra_core::Result<lyra_core::Station> {
         self.load_artist_station(id)
     }
-    fn autoplay_station(&self, ids: &[String]) -> lyra_core::Result<String> {
-        self.create_continuous_station(ids)
+    fn autoplay_station(
+        &self,
+        ids: &[String],
+        container: Option<&lyra_core::AutoplayContainer>,
+    ) -> lyra_core::Result<String> {
+        self.create_continuous_station(ids, container)
     }
     fn autoplay_tracks(
         &self,
@@ -2335,7 +2409,7 @@ fn paginate_max_with(
         next = next_link(&page);
         out.extend(take_data_array(&mut page));
     }
-    if next.is_some() {
+    if next.is_some() && max_pages >= MAX_PAGES {
         log::warn!(
             "stopped pagination after {max_pages} pages; returning {} resources",
             out.len()
@@ -3375,7 +3449,7 @@ mod network_and_cache_tests {
             if path.starts_with("/v1/storefronts/") {
                 return Some((200, sf_json.clone()));
             }
-            thread::sleep(Duration::from_millis(45));
+            thread::sleep(Duration::from_millis(80));
             if path.contains("/charts") {
                 Some((200, charts_json.clone()))
             } else if path.contains("/genres") {
@@ -3394,7 +3468,7 @@ mod network_and_cache_tests {
         assert_eq!(home.genres.len(), 3);
         assert!(!home.charts.is_empty());
         assert_eq!(server.total_requests(), 2);
-        assert!(browse_ms < 88, "browse was not parallel: {browse_ms}ms");
+        assert!(browse_ms < 145, "browse was not parallel: {browse_ms}ms");
 
         server.clear_requests();
         let pop = client.genre("14").unwrap();
@@ -3868,6 +3942,19 @@ mod network_and_cache_tests {
             "next page must not duplicate offset: {}",
             recorded[1]
         );
+
+        // By the page: each arrives on its own, and refusing one skips the pages after it.
+        let mut pages = Vec::new();
+        client
+            .library_songs_paged(&mut |page| {
+                pages.push(page.into_iter().map(|t| t.id).collect::<Vec<_>>());
+                true
+            })
+            .unwrap();
+        assert_eq!(pages, [["9001"], ["9002"]]);
+        assert_eq!(server.count_matching("/v1/me/library/songs"), 4);
+        client.library_songs_paged(&mut |_| false).unwrap();
+        assert_eq!(server.count_matching("/v1/me/library/songs"), 5);
     }
 
     #[test]

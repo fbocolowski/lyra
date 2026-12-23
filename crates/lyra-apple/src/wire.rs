@@ -503,11 +503,19 @@ impl<'de> Deserialize<'de> for RawSection {
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct RawSearchSections {
+    // `with=serverBubbles` names each section after one of its items.
+    #[serde(alias = "top")]
     pub top_results: RawSection,
+    #[serde(alias = "song")]
     pub songs: RawSection,
+    #[serde(alias = "album")]
     pub albums: RawSection,
+    #[serde(alias = "artist")]
     pub artists: RawSection,
+    #[serde(alias = "playlist")]
     pub playlists: RawSection,
+    #[serde(alias = "station")]
+    pub stations: RawSection,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -520,6 +528,7 @@ pub(crate) struct RawSearchEnvelope {
     pub albums: RawSection,
     pub artists: RawSection,
     pub playlists: RawSection,
+    pub stations: RawSection,
 }
 
 wire_struct!(

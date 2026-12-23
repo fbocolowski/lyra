@@ -121,7 +121,12 @@ pub(crate) fn search_suggestions(
         &[
             ("term", query),
             ("kinds", SUGGESTION_KINDS),
-            ("types", "songs,albums,artists,playlists"),
+            ("types", "songs,albums,artists,playlists,stations"),
+            ("limit", "10"),
+            ("platform", "web"),
+            ("include[songs]", "albums,artists,library"),
+            ("include[albums]", "library"),
+            ("include[playlists]", "library"),
         ],
     )?;
     Ok(into_search_suggestions(env))

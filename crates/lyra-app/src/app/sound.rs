@@ -1,8 +1,8 @@
 //! Audio quality, output device picker, equalizer, and Song "Get Info" sheet.
 
 use lyra_core::{
-    EqualizerPreset, LoudnessSettings, QualityPref, SingAlongSettings, SpatialMode, Track,
-    TransitionMode,
+    DEFAULT_VOCAL_LEVEL, EqualizerPreset, LoudnessSettings, QualityPref, SingAlongSettings,
+    SpatialMode, Track, TransitionMode,
 };
 
 use super::{Load, Lyra};
@@ -141,8 +141,12 @@ impl Lyra {
     }
 
     pub fn toggle_sing_along(&mut self) {
-        self.sing_along.enabled = !self.sing_along.enabled;
-        let settings = self.sing_along.normalized();
+        let mut settings = self.sing_along.normalized();
+        settings.enabled = !settings.enabled;
+        // Full vocals leave the song untouched, so switching on would do nothing audible.
+        if settings.enabled && settings.vocal_level >= 1.0 {
+            settings.vocal_level = DEFAULT_VOCAL_LEVEL;
+        }
         self.sing_along = settings;
         self.save_soon();
         self.spawn(
@@ -327,6 +331,7 @@ impl Lyra {
         };
         self.output_device = saved_id;
         self.output_error = None;
+        self.end_mix();
         if let Load::Ready(devices) = &mut self.output_devices {
             for d in devices.iter_mut() {
                 d.active = if device_id.is_empty() {
@@ -774,6 +779,16 @@ mod tests {
         s.toggle_sing_along();
         assert!(!s.sing_along.enabled);
         assert!(!mock_pb.sing_along().enabled);
+
+        // Switching on keeps a chosen level, but never starts at full vocals.
+        s.toggle_sing_along();
+        assert_eq!(mock_pb.sing_along().vocal_level, 0.0);
+        s.set_sing_along_vocal_level(1.0);
+        s.toggle_sing_along();
+        s.toggle_sing_along();
+        assert!(mock_pb.sing_along().enabled);
+        assert_eq!(s.sing_along.vocal_level, DEFAULT_VOCAL_LEVEL);
+        assert_eq!(mock_pb.sing_along().vocal_level, DEFAULT_VOCAL_LEVEL);
     }
 
     #[test]

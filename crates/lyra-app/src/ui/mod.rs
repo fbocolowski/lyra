@@ -3,6 +3,7 @@
 
 pub mod add_playlist;
 mod artist;
+mod automix;
 mod browse;
 pub mod caption;
 mod downloads;
@@ -12,6 +13,7 @@ mod info;
 mod kit;
 mod library;
 pub mod lyrics;
+mod lyrics_options;
 pub mod menu;
 pub mod mini;
 pub mod new_playlist;
@@ -31,7 +33,7 @@ use rune::{Align, Color, Cursor, Cx, El, Side, Transition, col, el, memo, row, t
 
 use crate::app::{LibTab, Lyra, Page, Panel, SidebarLogo};
 use crate::icons;
-use crate::theme::{self, Palette, Theme};
+use crate::theme::{self, Theme};
 use kit::{ChildOpt, Tint, button_box, glass, glass_btn, ic, icon_btn, pin_fill};
 
 pub const SIDEBAR_W: f32 = 228.0;
@@ -97,13 +99,14 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     if s.reduce_transparency || cx.system_reduced_transparency() {
         t = t.solid_chrome();
     }
+    t.reduced_motion = cx.is_reduced_motion();
     cx.focus_ring(2.0, 2.0, t.accent.alpha(0.60));
     if s.focus_preview {
         cx.force_focus_rings();
     }
     let (w, h) = cx.window_size();
     let insets = frame_insets(s, cx);
-    let chrome_lead = insets.leading.max(cx.titlebar_inset());
+    let chrome_lead = leading_inset(insets.leading, cx.titlebar_inset());
     // Rune drew its own frame for this window (`Titlebar::own_frame`, or a compositor that draws
     // none), not the desktop's titlebar. On KDE Plasma, Breeze buttons stand in for Rune's
     // (`Titlebar::controls(false)` zeroes its insets).
@@ -178,7 +181,6 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     }
 
     let sh = shell_layout(w, s.sidebar_open, s.sidebar_overlay);
-    let sidebar_lead = sidebar_leading_inset(insets.leading, chrome_lead);
     let show_inspector = s.panel != Panel::None && !(sh.overlay_mode && sh.sidebar_visible);
     let panel_w = if show_inspector {
         inspector_width(w, sh.sidebar_docked)
@@ -245,7 +247,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     if sh.sidebar_visible {
         let ver = sidebar_version(
             s,
-            sidebar_lead,
+            chrome_lead,
             sh.sidebar_w,
             sh.overlay_mode,
             sh.bar_lead == 0.0,
@@ -254,7 +256,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         root = root.child(memo("sidebar", ver, || {
             sidebar(
                 s,
-                sidebar_lead,
+                chrome_lead,
                 sh.sidebar_w,
                 sh.overlay_mode,
                 sh.bar_lead == 0.0,
@@ -342,10 +344,12 @@ fn sidebar_version(
         kit::color_bits(t.glass.opaque),
     )
         .hash(&mut h);
+    let inline_ghost = s.inline_completion_suffix();
     (
         s.page.key(),
         &s.query,
         s.search_focused,
+        inline_ghost.as_deref(),
         &s.smart_playlists,
         &s.pinned_playlists,
         &s.playlist_order,
@@ -376,28 +380,27 @@ fn sidebar_version(
 }
 
 fn search_overlay(s: &Lyra, win_w: f32, sidebar_docked: bool, t: Theme) -> Option<El> {
-    if s.page != Page::Search || !s.search_focused || s.fullscreen || s.mini.active {
+    if s.page != Page::Search
+        || !s.search_focused
+        || s.fullscreen
+        || s.mini.active
+        || s.has_open_modal()
+        || !s.suggestions_visible()
+    {
         return None;
     }
-    let query = s.query.text.trim();
     let anchor = if sidebar_docked {
         "sidebar-search-box"
     } else {
         "search-field"
     };
     let panel_w = if sidebar_docked {
-        340.0_f32.min((win_w - INSET * 2.0).max(200.0))
+        368.0_f32.min((win_w - INSET * 2.0).max(220.0))
     } else {
-        540.0_f32.min((win_w - 40.0).max(200.0))
+        540.0_f32.min((win_w - 40.0).max(220.0))
     };
-    let panel = if query.is_empty() {
-        (!s.recent_searches.is_empty()).then(|| browse::recent_searches_panel(s, t))
-    } else {
-        (!s.suggestions_dismissed && browse::has_visible_suggestions(s))
-            .then(|| browse::suggestion_panel(s, t))
-    }?;
     Some(
-        panel
+        browse::suggestion_panel(s, t)
             .w(panel_w)
             .anchored(anchor.to_string(), Side::Bottom, Align::Start, 6.0)
             .raise(),
@@ -433,6 +436,7 @@ fn overlays(
             s.output_picker_open
                 .then(|| sound::output_popover(s, t).raise()),
         )
+        .child_opt(lyrics_options::popover(s, t).map(El::raise))
         .child_opt(show_quality_popover.then(|| sound::quality_popover(s, t).raise()))
         .child_opt(
             s.eq_open
@@ -490,25 +494,17 @@ fn overlays(
         }))
 }
 
-pub fn now_palette(s: &Lyra) -> Palette {
-    s.now
-        .as_ref()
-        .map(|tr| s.art.palette(tr.artwork.as_ref()))
-        .unwrap_or_default()
-}
-
-/// Leading traffic-light inset for the floating sidebar.
+/// Room for the window buttons at the top left.
 ///
-/// Native macOS reports `insets.leading > 0.0`; native Linux reports `0.0` so the
-/// wordmark sits flush-left. Under Rune's headless `--chrome` macOS traffic-light
-/// simulator on Linux, `insets.leading` remains `0.0` while `cx.titlebar_inset()`
-/// carries the simulated traffic-light trailing edge (`chrome_lead`), so we honor
-/// `chrome_lead` there too.
-fn sidebar_leading_inset(insets_leading: f32, chrome_lead: f32) -> f32 {
+/// Native macOS reports `insets.leading > 0.0`; native Linux reports `0.0`, so the sidebar and
+/// the top bars start at the window's edge. Headless Rune simulates macOS traffic lights in
+/// `cx.titlebar_inset()` on every platform. Only `--chrome` draws them, so without it a
+/// screenshot keeps the spacing of a real Linux window.
+fn leading_inset(insets_leading: f32, simulated: f32) -> f32 {
     if insets_leading > 0.0 {
         insets_leading
     } else if rune::is_headless() && std::env::args().any(|a| a == "--chrome") {
-        chrome_lead
+        simulated
     } else {
         0.0
     }
@@ -802,32 +798,40 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
         s.go(Page::Search);
         s.on_query_changed();
     })
-    .on_submit(|s: &mut Lyra, _| {
+    .on_submit(|s: &mut Lyra, tx: &mut rune::Tx| {
         s.go(Page::Search);
         s.search_now(true);
+        tx.blur();
     })
     .on_focus_change(move |s: &mut Lyra, f: bool, tx: &mut rune::Tx| {
         if f {
             let from_overlay = !primary_key && s.sidebar_overlay;
             s.go(Page::Search);
-            if s.query.text.trim().is_empty() {
-                s.suggestions_dismissed = false;
-            }
-            s.search_focused = true;
+            s.on_search_focus_change(true);
             if from_overlay {
                 // Closing the narrow sidebar overlay unmounts `"sidebar-search"`;
                 // move focus straight into the Search page's `"search-input"`.
                 tx.focus("search-input", false);
             }
         } else if primary_key || s.page != Page::Search {
-            s.search_focused = false;
+            s.on_search_focus_change(false);
         }
     });
+    let ghost = primary_key.then(|| s.inline_completion_suffix()).flatten();
+    let wrapped_input = kit::ghost_input(input, &s.query.text, ghost.as_deref(), theme::SMALL, t);
     let clear = has_query.then(|| {
         button_box("sidebar-search-clear", 24.0, 24.0, 0.0, "Clear search")
             .focusable(false)
+            .preserve_focus_on_press(true)
             .cursor(Cursor::Pointer)
-            .on_press(|s: &mut Lyra| s.clear_search_query())
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| {
+                let stay_focused = s.page == Page::Search;
+                s.clear_search_query();
+                if stay_focused {
+                    s.on_search_focus_change(true);
+                    tx.focus("search-input", false);
+                }
+            })
             .child(
                 el().size(18.0, 18.0)
                     .radius(9.0)
@@ -850,9 +854,10 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
         } else {
             t.text3
         },
-        input,
+        wrapped_input,
         clear,
     )
+    .on_key_preview(|s: &mut Lyra, e, tx| s.on_search_input_key(e, tx))
     .continuous_corners()
     .motion(theme::SNAP)
 }

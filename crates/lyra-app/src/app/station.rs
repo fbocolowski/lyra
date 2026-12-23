@@ -676,7 +676,7 @@ fn live_song_recommendations() {
     let mut queue = crate::queue::Queue::default();
     queue.set(vec![selected], Start::Track(0));
     let station = catalog
-        .autoplay_station(&queue.autoplay_seeds())
+        .autoplay_station(&queue.autoplay_seeds(), None)
         .expect("continuous station");
     let page = catalog
         .autoplay_tracks(&station, 0, 10)

@@ -391,7 +391,7 @@ pub fn quality_popover(s: &Lyra, t: Theme) -> El {
         );
 
     let (anchor, side, align, gap) = if s.fullscreen {
-        ("fs-quality".to_string(), Side::Bottom, Align::Start, 8.0)
+        ("fs-quality".to_string(), Side::Top, Align::Center, 8.0)
     } else {
         ("bar-quality".to_string(), Side::Top, Align::Center, 10.0)
     };
@@ -592,9 +592,7 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
     let subtitle = match s.transition_mode {
         TransitionMode::Gapless => "No gap between tracks.",
         TransitionMode::Crossfade { .. } => "Smooth equal-power blend between consecutive songs.",
-        TransitionMode::AutoMix => {
-            "Picks a transition point and blends the bass. Results vary by song."
-        }
+        TransitionMode::AutoMix => "Blends songs on the beat, as Apple Music does.",
     };
     let title_el = if is_automix {
         row()
@@ -678,7 +676,7 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
                     .fill(t.surface_alt)
                     .border(1.0, t.sep_subtle)
                     .child(kit::label_wrap(
-                        "Picks a transition point and blends the bass over 3–10 s, falling back to a smooth crossfade when tracks diverge. Results vary by song.",
+                        "Uses Apple Music's analysis of both songs to match their tempo and swap the bass on the beat. Songs that do not fit keep their ending. Albums play without a gap.",
                         theme::SMALL,
                         t.text3,
                     )),

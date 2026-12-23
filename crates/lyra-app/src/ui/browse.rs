@@ -1,14 +1,14 @@
-//! New (charts + genres) and a genre page. Search's empty state uses the same tiles.
+//! New (charts + genres), genre pages, and the floating Search suggestions popover.
 //!
 //! Tiles are flat storefront colours. No glow, no gradient blobs.
 
 use lyra_core::{Genre, Item, Shelf};
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, Cursor, El, col, el, row, text};
 
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::ui::kit::{self, ItemRef, Tint, artwork, ic, rise, section_title};
+use crate::ui::kit::{self, ChildOpt, ItemRef, Tint, artwork, ic, rise, section_title};
 use crate::ui::pages::{self, page_header};
 
 const TILES: [u32; 8] = [
@@ -101,37 +101,46 @@ pub fn categories(s: &Lyra, w: f32, t: Theme) -> El {
         .child(body)
 }
 
-fn visible_suggestion_terms(s: &Lyra) -> Vec<&str> {
-    let current = s.query.text.trim();
-    s.suggestions
-        .terms
-        .iter()
-        .map(String::as_str)
-        .filter(|term| !term.trim().eq_ignore_ascii_case(current))
-        .take(6)
-        .collect()
-}
-
-/// True when there is at least one non-redundant suggestion term or top hit to display.
-pub fn has_visible_suggestions(s: &Lyra) -> bool {
-    !visible_suggestion_terms(s).is_empty() || !s.suggestions.top.is_empty()
-}
-
 fn floating_search_card(list: El, t: Theme) -> El {
-    let mut panel = kit::glass(list.clip_rounded(10.0), 10.0, Tint::Panel, t);
+    let mut panel = kit::glass(list.clip_rounded(12.0), 12.0, Tint::Panel, t);
     if !t.glass.solid {
-        panel = panel.fill(t.glass.bar.alpha((t.glass.bar.a + 0.08).min(0.96)));
+        panel = panel.fill(t.glass.bar.alpha((t.glass.bar.a + 0.10).min(0.96)));
     }
     panel
+        .role("listbox")
+        .label("Search suggestions")
+        // Keep focus on the search field during pointer-down inside the popover so clicks on
+        // suggestion rows and action buttons always reach `on_press` without dismissing first.
+        .preserve_focus_on_press(true)
+        .key_layer(|s: &mut Lyra, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            s.on_suggestion_key(ev, tx)
+        })
+        .on_escape(|s: &mut Lyra, _| s.dismiss_suggestions())
 }
 
-/// Terms and top results under the search field, rendered as a floating overlay.
+/// Live search terms and direct top hits rendered as a clickable, keyboard-navigable
+/// Liquid Glass dialog anchored below the search field.
 pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
-    let terms = visible_suggestion_terms(s);
-    let mut list = col().key("suggestions").w_full().max_w(540.0);
-    let split = !terms.is_empty() && !s.suggestions.top.is_empty();
+    let terms = s.visible_suggestion_terms();
+    let hits = s.visible_suggestion_hits();
+    let term_count = terms.len();
+    let split = !terms.is_empty() && !hits.is_empty();
+    let active_fill = if t.dark {
+        Color::WHITE.alpha(0.11)
+    } else {
+        Color::BLACK.alpha(0.075)
+    };
+
+    let mut list = col()
+        .key("suggestions")
+        .w_full()
+        .max_w(540.0)
+        .padding(6.0)
+        .gap(2.0);
+
     for (index, term) in terms.into_iter().enumerate() {
         let query = term.to_string();
+        let selected = s.suggestion_cursor == Some(index);
         let is_recent = s
             .recent_searches
             .iter()
@@ -141,158 +150,177 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
         } else {
             &icons::SEARCH
         };
-        list = list.child(
-            row()
-                .key(format!("sug-term-{index}"))
-                .w_full()
-                .h(36.0)
-                .px(12.0)
-                .gap(8.0)
-                .center_y()
-                .hover(t.glass.hover)
-                .role("button")
-                .label(term)
-                .focusable(true)
-                .on_press(move |s: &mut Lyra| s.pick_suggestion(&query))
-                .child(ic(icon, 13.0, t.text3))
-                .child(
-                    text(term)
-                        .font(theme::BODY)
-                        .color(t.text)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink(),
-                ),
-        );
+        let mut r = row()
+            .key(format!("sug-term-{index}"))
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .gap(9.0)
+            .center_y()
+            .radius(7.0)
+            .continuous_corners()
+            .hover(t.glass.hover)
+            .press(t.press)
+            .motion(theme::SNAP)
+            .cursor(Cursor::Pointer)
+            .role("option")
+            .label(term)
+            .a11y_selected(selected)
+            .focusable(true)
+            .preserve_focus_on_press(true)
+            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.pick_suggestion_tx(&query, tx))
+            .child(ic(
+                icon,
+                13.0,
+                if selected { t.accent_text } else { t.text3 },
+            ))
+            .child(
+                text(term)
+                    .font(if selected {
+                        theme::BODY_STRONG
+                    } else {
+                        theme::BODY
+                    })
+                    .color(t.text)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink(),
+            );
+        if selected {
+            r = r.fill(active_fill);
+        }
+        list = list.child(r);
     }
+
     if split {
-        list = list.child(el().key("sug-rule").w_full().h(1.0).fill(t.sep));
+        list = list.child(kit::padded_divider(8.0, 4.0, t.sep, t).key("sug-rule"));
     }
-    for (index, item) in s.suggestions.top.iter().take(5).enumerate() {
+
+    for (index, item) in hits.iter().enumerate() {
+        let flat_idx = term_count + index;
+        let selected = s.suggestion_cursor == Some(flat_idx);
         let saved = item.clone();
-        let radius = if matches!(item, Item::Artist(_)) {
-            16.0
-        } else {
-            4.0
+        let disabled = ItemRef::from(item).disabled();
+        let round = matches!(item, Item::Artist(_));
+        let radius = if round { 18.0 } else { 6.0 };
+        let explicit = match item {
+            Item::Track(tr) => tr.explicit,
+            Item::Album(al) => al.explicit,
+            _ => false,
         };
-        let hit = row()
+        let play_btn = (!disabled).then(|| {
+            let play_item = item.clone();
+            el().key(format!("sug-hit-play-{index}"))
+                .size(26.0, 26.0)
+                .radius(13.0)
+                .center()
+                .fill(t.accent)
+                .group_opacity(if selected { 1.0 } else { 0.0 }, 1.0)
+                .hover_scale(1.06)
+                .press_scale(0.94)
+                .motion(theme::SNAP)
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label(format!("Play {}", item.title()))
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                    s.play_suggestion_tx(&play_item, tx)
+                })
+                .child(ic(&icons::PLAY, 10.5, Color::WHITE).offset(0.5, 0.0))
+        });
+
+        let mut hit = row()
             .key(format!("sug-hit-{index}"))
             .w_full()
-            .h(48.0)
-            .px(10.0)
+            .h(50.0)
+            .px(8.0)
             .gap(10.0)
             .center_y()
+            .radius(8.0)
+            .continuous_corners()
+            .hover_group()
             .hover(t.glass.hover)
-            .child(artwork(s, item.artwork(), 32.0, 32.0, radius, t))
+            .press(t.press)
+            .motion(theme::SNAP)
+            .role("option")
+            .label(item.title())
+            .a11y_selected(selected)
+            .preserve_focus_on_press(true)
+            .child(artwork(s, item.artwork(), 36.0, 36.0, radius, t))
             .child(
                 col()
                     .gap(1.0)
                     .grow(1.0)
                     .shrink()
-                    .child(
-                        text(item.title())
-                            .font(theme::BODY_STRONG)
-                            .color(t.text)
-                            .truncate(),
-                    )
+                    .min_w(0.0)
+                    .child(kit::title_with_explicit(
+                        item.title(),
+                        theme::BODY_STRONG,
+                        t.text,
+                        5.0,
+                        explicit,
+                        false,
+                        t,
+                    ))
                     .child(
                         text(hit_meta(s, item))
                             .font(theme::SMALL)
                             .color(t.text3)
+                            .w_full()
                             .truncate(),
                     ),
-            );
-        list = list.child(ItemRef::from(item).action(hit, move |s| s.open_suggestion(&saved)));
+            )
+            .child_opt(play_btn);
+        if selected {
+            hit = hit.fill(active_fill);
+        }
+        hit = if disabled {
+            hit.disabled(true).opacity(0.5)
+        } else {
+            hit.cursor(Cursor::Pointer)
+                .focusable(true)
+                .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.open_suggestion_tx(&saved, tx))
+        };
+        list = list.child(hit);
     }
+
     floating_search_card(list, t)
 }
 
-/// Recent searches dropdown shown when the search field is focused and empty.
-pub fn recent_searches_panel(s: &Lyra, t: Theme) -> El {
-    let mut list = col()
-        .key("recent-suggestions")
-        .w_full()
-        .max_w(540.0)
-        .child(
-            row()
-                .key("recent-suggestions-head")
-                .w_full()
-                .h(36.0)
-                .pl(12.0)
-                .pr(8.0)
-                .center_y()
-                .child(
-                    text("Recent searches")
-                        .font(theme::SMALL_STRONG)
-                        .color(t.text2)
-                        .grow(1.0),
-                )
-                .child(
-                    row()
-                        .key("recent-suggestions-clear")
-                        .h(24.0)
-                        .px(8.0)
-                        .center()
-                        .radius(6.0)
-                        .hover(t.glass.hover)
-                        .press(t.press)
-                        .motion(theme::SNAP)
-                        .role("button")
-                        .label("Clear recent searches")
-                        .focusable(true)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(|s: &mut Lyra| s.clear_recent_searches())
-                        .child(kit::label("Clear", theme::SMALL_STRONG, t.accent_text)),
-                ),
-        )
-        .child(el().key("recent-sug-rule").w_full().h(1.0).fill(t.sep));
-    for (index, term) in s
-        .recent_searches
-        .iter()
-        .take(crate::recommend::RECENT_SEARCH_LIMIT)
-        .enumerate()
-    {
-        let query = term.clone();
-        let remove_q = term.clone();
-        list = list.child(
-            row()
-                .key(format!("recent-sug-{index}"))
-                .w_full()
-                .h(36.0)
-                .pl(12.0)
-                .pr(8.0)
-                .gap(8.0)
-                .center_y()
-                .hover(t.glass.hover)
-                .hover_group()
-                .role("button")
-                .label(term.as_str())
-                .focusable(true)
-                .on_press(move |s: &mut Lyra| s.pick_suggestion(&query))
-                .child(ic(&icons::CLOCK, 13.0, t.text3))
-                .child(
-                    text(term.as_str())
-                        .font(theme::BODY)
-                        .color(t.text)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(
-                    el().key(format!("recent-sug-remove-{index}"))
-                        .size(22.0, 22.0)
-                        .radius(11.0)
-                        .center()
-                        .group_opacity(0.35, 1.0)
-                        .hover(t.press)
-                        .role("button")
-                        .label(format!("Remove {term} from recent searches"))
-                        .on_press(move |s: &mut Lyra| s.remove_recent_search(&remove_q))
-                        .child(ic(&icons::CLOSE, 10.0, t.text2)),
-                ),
-        );
+fn item_in_library(s: &Lyra, item: &Item) -> bool {
+    match item {
+        Item::Track(track) => s.track_in_library(track),
+        Item::Album(album) => s.album_in_library(album),
+        Item::Playlist(playlist) => s.playlist_in_library(playlist),
+        Item::Artist(artist) => s
+            .lib_artists
+            .ready()
+            .is_some_and(|list| list.iter().any(|entry| entry.id == artist.id)),
+        Item::Station(_) => false,
     }
-    floating_search_card(list, t)
+}
+
+fn hit_meta(s: &Lyra, item: &Item) -> String {
+    let kind = match item {
+        Item::Track(track) if track.is_music_video => "Music Video",
+        Item::Track(_) => "Song",
+        Item::Album(_) => "Album",
+        Item::Artist(_) => "Artist",
+        Item::Playlist(_) => "Playlist",
+        Item::Station(st) if st.is_live => "Live Radio",
+        Item::Station(_) => "Station",
+    };
+    let subtitle = item.subtitle();
+    let mut meta = if subtitle.is_empty() || subtitle.eq_ignore_ascii_case(kind) {
+        kind.to_string()
+    } else {
+        format!("{kind} · {subtitle}")
+    };
+    if item_in_library(s, item) {
+        meta.push_str(" · Library");
+    }
+    meta
 }
 
 fn genre_row(genres: &[Genre], t: Theme) -> El {
@@ -366,41 +394,6 @@ fn chart_shelf(s: &Lyra, shelf: &Shelf, width: f32, index: usize, t: Theme) -> E
         index,
         t,
     )
-}
-
-fn item_in_library(s: &Lyra, item: &Item) -> bool {
-    match item {
-        Item::Track(track) => s.track_in_library(track),
-        Item::Album(album) => s.album_in_library(album),
-        Item::Playlist(playlist) => s.playlist_in_library(playlist),
-        Item::Artist(artist) => s
-            .lib_artists
-            .ready()
-            .is_some_and(|list| list.iter().any(|entry| entry.id == artist.id)),
-        Item::Station(_) => false,
-    }
-}
-
-fn hit_meta(s: &Lyra, item: &Item) -> String {
-    let kind = match item {
-        Item::Track(track) if track.is_music_video => "Music Video",
-        Item::Track(_) => "Song",
-        Item::Album(_) => "Album",
-        Item::Artist(_) => "Artist",
-        Item::Playlist(_) => "Playlist",
-        Item::Station(s) if s.is_live => "Live Radio",
-        Item::Station(_) => "Station",
-    };
-    let subtitle = item.subtitle();
-    let mut meta = if subtitle.is_empty() || subtitle.eq_ignore_ascii_case(kind) {
-        kind.to_string()
-    } else {
-        format!("{kind} · {subtitle}")
-    };
-    if item_in_library(s, item) {
-        meta.push_str(" · Library");
-    }
-    meta
 }
 
 fn loading(key: &str, t: Theme) -> El {

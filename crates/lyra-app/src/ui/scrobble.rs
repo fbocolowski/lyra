@@ -269,7 +269,7 @@ mod tests {
         app.go(Page::Settings);
 
         // Tall viewport so the entire Settings page renders without scrolling in tests.
-        let mut rt = settings_runtime(app, (1060.0, 3000.0));
+        let mut rt = settings_runtime(app, (1060.0, 3600.0));
 
         // 1. Disconnected state
         assert!(rt.find("lastfm").is_some());

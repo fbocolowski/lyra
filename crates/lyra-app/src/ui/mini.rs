@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::app::{Lyra, Panel};
 use crate::icons;
 use crate::theme::{self, Theme};
+use crate::ui::automix;
 use crate::ui::kit::{
-    self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill, toggle_btn,
+    self, ChildOpt, Tint, button_box, flex_col, glass, ic, icon_btn, pin_fill, toggle_btn,
 };
 use crate::ui::player::{
     clock_label, clock_sample, drawer_body, live_progress_fill, play_pause_btn, scrub_drag,
@@ -145,6 +146,14 @@ fn square_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .clip_rounded(0.0)
         .hover_group()
         .child(full_bleed_artwork(s, w, art_h, t))
+        .child_opt(automix::cover_notice(s).map(|notice| {
+            // The control card says it while it is up.
+            pin_fill(el().key("mini-mix"))
+                .inert()
+                .group_opacity(1.0 - rest_op, 0.0)
+                .motion(theme::SNAP)
+                .child(notice)
+        }))
         .child(pin_fill(el().key("mini-drag")).window_drag())
         .child(
             progress_bar(
@@ -375,11 +384,9 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .fill(t.glass.rim_top)
         .a11y_hidden();
     let thumb = match &s.now {
-        Some(tr) => artwork(s, tr.artwork.as_ref(), art_side, art_side, 8.0, t).shadow(
-            1.0,
-            4.0,
-            t.shadow_soft,
-        ),
+        Some(_) => {
+            automix::cover(s, art_side, art_side, 8.0, true, t).shadow(1.0, 4.0, t.shadow_soft)
+        }
         None => el()
             .size(art_side, art_side)
             .radius(8.0)
@@ -550,16 +557,24 @@ fn strip_meta_block(s: &Lyra, t: Theme) -> El {
     flex_col()
         .key("mini-meta")
         .gap(2.0)
-        .child(kit::title_with_explicit(
-            &tr.title,
-            theme::BODY_STRONG,
-            t.text,
-            5.0,
-            tr.explicit,
-            false,
-            t,
+        .child(automix::handover(
+            s,
+            kit::title_with_explicit(
+                &tr.title,
+                theme::BODY_STRONG,
+                t.text,
+                5.0,
+                tr.explicit,
+                false,
+                t,
+            ),
         ))
-        .child(kit::label_trunc(sub, theme::SMALL, t.text2))
+        .child(automix::subtitle(
+            s,
+            kit::label_trunc(sub, theme::SMALL, t.text2),
+            theme::SMALL,
+            t.text2,
+        ))
 }
 
 fn strip_edge_scrubber(s: &Lyra, t: Theme) -> El {
@@ -605,8 +620,7 @@ fn strip_edge_scrubber(s: &Lyra, t: Theme) -> El {
 // ── Shared MiniPlayer building blocks ────────────────────────────────────────
 
 fn full_bleed_artwork(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
-    let art = s.now.as_ref().and_then(|tr| tr.artwork.as_ref());
-    kit::artwork_surface(s, art, w, h, 0.0, false, t).key("mini-art")
+    automix::cover(s, w, h, 0.0, false, t).key("mini-art")
 }
 
 fn track_meta_block(s: &Lyra, t: Theme) -> El {
@@ -634,16 +648,24 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
         .w_full()
         .min_w(0.0)
         .gap(2.0)
-        .child(kit::title_with_explicit(
-            &tr.title,
-            theme::BODY_STRONG,
-            t.text,
-            5.0,
-            tr.explicit,
-            false,
-            t,
+        .child(automix::handover(
+            s,
+            kit::title_with_explicit(
+                &tr.title,
+                theme::BODY_STRONG,
+                t.text,
+                5.0,
+                tr.explicit,
+                false,
+                t,
+            ),
         ))
-        .child(kit::label_trunc(subtitle, theme::SMALL, t.text2))
+        .child(automix::subtitle(
+            s,
+            kit::label_trunc(subtitle, theme::SMALL, t.text2),
+            theme::SMALL,
+            t.text2,
+        ))
 }
 
 fn progress_bar(s: &Lyra, key: &str, fill_key: &str, radius: f32, track: Color, t: Theme) -> El {
@@ -714,6 +736,9 @@ fn mini_drawer_inner(s: &Lyra, w: f32, t: Theme) -> El {
         .center_y()
         .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
         .child(kit::label(title, theme::BODY_STRONG, t.text).grow(1.0))
+        .child_opt((s.mini.panel == Panel::Lyrics).then(|| {
+            crate::ui::lyrics_options::button("mini-lyrics-options", s, t.text2, t.accent_text, t)
+        }))
         .child(
             icon_btn(
                 "mini-close-drawer",

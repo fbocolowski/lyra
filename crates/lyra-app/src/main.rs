@@ -6,6 +6,7 @@
 mod account;
 mod app;
 mod art;
+mod automix;
 mod backend;
 mod custom_fonts;
 mod custom_theme;
@@ -21,6 +22,7 @@ mod queue;
 mod recommend;
 mod scenes;
 mod scrobble_store;
+mod search;
 mod setup;
 mod share;
 mod smart_playlist;
@@ -77,7 +79,9 @@ fn main() {
         })
     };
 
+    let (sans, mono) = saved.interface_font.families();
     let spec = AppSpec {
+        families: (sans.leak(), mono),
         min_size: Some(min_size),
         scenes: scenes::SCENES,
         setup: Some(setup),

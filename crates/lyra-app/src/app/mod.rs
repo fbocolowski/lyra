@@ -26,6 +26,7 @@ use crate::ui::mini::MiniState;
 use crate::ui::new_playlist::NewPlaylistEditor;
 
 mod account;
+mod automix;
 mod autoplay;
 mod catalog;
 mod desktop;
@@ -334,10 +335,21 @@ pub struct Lyra {
     pub suggestions: SearchSuggestions,
     pub results: Load<SearchResults>,
     pub results_for: String,
-    pub suggest: Latest<(u64, String, SearchSuggestions)>,
+    pub suggest: Latest<(u64, String, Result<SearchSuggestions, String>)>,
     pub searcher: Latest<(u64, String, Result<SearchResults, String>)>,
     pub search_focused: bool,
+    /// Optional floating suggestions dialog while typing (persisted in Settings; off by default).
+    pub search_suggestions_popup: bool,
     pub suggestions_dismissed: bool,
+    /// Highlighted row index inside the open suggestions dialog (terms first, then top hits).
+    pub suggestion_cursor: Option<usize>,
+    /// Active corpus on the Search page (Apple Music catalog vs instant local Library).
+    pub search_scope: crate::search::SearchScope,
+    /// Active category filter on the Search results page.
+    pub search_filter: crate::search::SearchFilter,
+    pub(super) search_cache: VecDeque<(String, SearchResults)>,
+    pub(super) suggest_cache: VecDeque<(String, SearchSuggestions)>,
+    search_eval_cache: RefCell<search::SearchEvalCache>,
 
     pub queue: Queue,
     pub now: Option<Track>,
@@ -347,9 +359,15 @@ pub struct Lyra {
     pub dolby_atmos: bool,
     pub spatial_audio: SpatialMode,
     pub progress: Progress,
+    /// The AutoMix overlap being heard, while it lasts.
+    pub mix: Option<crate::automix::Mix>,
+    /// The status poll in flight left before the overlap was cut short.
+    mix_stale: bool,
     pub volume: f32,
     pub output_picker_open: bool,
     pub quality_popover_open: bool,
+    /// Sing-Along and text options of the lyrics view.
+    pub lyrics_options_open: bool,
     pub output_devices: Load<Vec<AudioOutputDevice>>,
     pub output_device: Option<String>,
     pub output_error: Option<String>,
@@ -449,10 +467,14 @@ pub struct Lyra {
     pub sidebar_logo: SidebarLogo,
     pub playbar_style: PlaybarStyle,
     pub lyrics_font: crate::theme::LyricsFont,
-    pub lyrics_font_input: TextEdit,
-    pub lyrics_font_error: Option<String>,
+    pub lyrics_size: crate::theme::LyricsSize,
+    pub lyrics_weight: crate::theme::LyricsWeight,
+    pub interface_font: crate::theme::InterfaceFont,
+    /// Font name typed in Settings, used for the interface or for lyrics.
+    pub custom_font_input: TextEdit,
+    pub custom_font_error: Option<String>,
     /// Custom font families registered at runtime from `~/.config/lyra/fonts/`.
-    pub custom_lyrics_fonts: Vec<&'static str>,
+    pub custom_font_families: Vec<&'static str>,
     /// Most recently applied custom lyrics font (kept in quick-cycle rotation).
     pub last_custom_lyrics_font: Option<&'static str>,
     pub(crate) custom_fonts_loaded: bool,
@@ -640,10 +662,17 @@ impl Lyra {
             suggestions: SearchSuggestions::default(),
             results: Load::Idle,
             results_for: String::new(),
-            suggest: Latest::default().debounce(Duration::from_millis(90)),
-            searcher: Latest::default().debounce(Duration::from_millis(260)),
+            suggest: Latest::default().debounce(Duration::from_millis(75)),
+            searcher: Latest::default().debounce(Duration::from_millis(180)),
             search_focused: false,
+            search_suggestions_popup: saved.search_suggestions_popup,
             suggestions_dismissed: false,
+            suggestion_cursor: None,
+            search_scope: crate::search::SearchScope::AppleMusic,
+            search_filter: crate::search::SearchFilter::All,
+            search_cache: VecDeque::new(),
+            suggest_cache: VecDeque::new(),
+            search_eval_cache: RefCell::new(search::SearchEvalCache::default()),
             queue: Queue::default(),
             now: None,
             status: PlayerStatus::default(),
@@ -652,9 +681,12 @@ impl Lyra {
             dolby_atmos: saved.dolby_atmos,
             spatial_audio: saved.spatial_audio,
             progress: Progress::default(),
+            mix: None,
+            mix_stale: false,
             volume: saved.volume.clamp(0.0, 1.0),
             output_picker_open: false,
             quality_popover_open: false,
+            lyrics_options_open: false,
             output_devices: Load::Idle,
             output_device: saved.output_device.clone(),
             output_error: None,
@@ -718,9 +750,18 @@ impl Lyra {
             sidebar_logo: saved.sidebar_logo,
             playbar_style: saved.playbar_style,
             lyrics_font: saved.lyrics_font,
-            lyrics_font_input: TextEdit::new(saved.lyrics_font.custom_name().unwrap_or("")),
-            lyrics_font_error: None,
-            custom_lyrics_fonts: Vec::new(),
+            lyrics_size: saved.lyrics_size,
+            lyrics_weight: saved.lyrics_weight,
+            interface_font: saved.interface_font,
+            custom_font_input: TextEdit::new(
+                saved
+                    .lyrics_font
+                    .custom_name()
+                    .or(saved.interface_font.custom_name())
+                    .unwrap_or(""),
+            ),
+            custom_font_error: None,
+            custom_font_families: Vec::new(),
             last_custom_lyrics_font: saved.lyrics_font.custom_name(),
             custom_fonts_loaded: false,
             window: saved.window,
@@ -784,11 +825,54 @@ impl Lyra {
         self.save_soon();
     }
 
+    /// The lyrics font, size and weight together.
+    pub fn lyrics_type(&self) -> crate::theme::LyricsType {
+        crate::theme::LyricsType {
+            font: self.lyrics_font,
+            size: self.lyrics_size,
+            weight: self.lyrics_weight,
+        }
+    }
+
+    pub fn set_lyrics_size(&mut self, size: crate::theme::LyricsSize, tx: &mut rune::Tx) {
+        self.lyrics_size = size;
+        self.lyric_scroll_pending = true;
+        self.save_soon();
+        self.follow_lyrics(tx);
+    }
+
+    pub fn set_lyrics_weight(&mut self, weight: crate::theme::LyricsWeight, tx: &mut rune::Tx) {
+        self.lyrics_weight = weight;
+        self.lyric_scroll_pending = true;
+        self.save_soon();
+        self.follow_lyrics(tx);
+    }
+
+    /// Redraws the whole interface in `font`.
+    pub fn set_interface_font(&mut self, font: crate::theme::InterfaceFont, tx: &mut rune::Tx) {
+        self.custom_font_error = None;
+        if let Some(name) = font.custom_name() {
+            self.custom_font_input = TextEdit::new(name);
+        }
+        self.interface_font = font;
+        let (sans, mono) = font.families();
+        tx.set_font_families(sans, mono);
+        self.save_soon();
+    }
+
+    /// Uses the font named in [`Self::custom_font_input`] for the interface.
+    pub fn apply_custom_interface_font(&mut self, tx: &mut rune::Tx) {
+        match crate::theme::InterfaceFont::custom(&self.custom_font_input.text) {
+            Ok(font) => self.set_interface_font(font, tx),
+            Err(msg) => self.custom_font_error = Some(msg.to_string()),
+        }
+    }
+
     /// Sets the font preset or custom family used for synced and plain lyrics.
     pub fn set_lyrics_font(&mut self, font: crate::theme::LyricsFont) {
-        self.lyrics_font_error = None;
+        self.custom_font_error = None;
         if let Some(name) = font.custom_name() {
-            self.lyrics_font_input = TextEdit::new(name);
+            self.custom_font_input = TextEdit::new(name);
             self.last_custom_lyrics_font = Some(name);
         }
         if self.lyrics_font == font {
@@ -801,21 +885,21 @@ impl Lyra {
 
     /// Sets the lyrics font preset/custom family and immediately recalculates auto-follow scroll.
     pub fn set_lyrics_font_tx(&mut self, font: crate::theme::LyricsFont, tx: &mut rune::Tx) {
-        if self.lyrics_font == font && self.lyrics_font_error.is_none() {
+        if self.lyrics_font == font && self.custom_font_error.is_none() {
             return;
         }
         self.set_lyrics_font(font);
         self.follow_lyrics(tx);
     }
 
-    /// Parses [`Self::lyrics_font_input`] and activates it as a custom lyrics font family.
+    /// Parses [`Self::custom_font_input`] and activates it as a custom lyrics font family.
     pub fn apply_custom_lyrics_font(&mut self, tx: &mut rune::Tx) {
-        match crate::theme::LyricsFont::custom(&self.lyrics_font_input.text) {
+        match crate::theme::LyricsFont::custom(&self.custom_font_input.text) {
             Ok(font) => {
                 self.set_lyrics_font_tx(font, tx);
             }
             Err(msg) => {
-                self.lyrics_font_error = Some(msg.to_string());
+                self.custom_font_error = Some(msg.to_string());
             }
         }
     }
@@ -878,14 +962,14 @@ impl Lyra {
         }
         families.sort_unstable();
         let count = families.len();
-        self.custom_lyrics_fonts = families;
+        self.custom_font_families = families;
         (count, skipped)
     }
 
-    /// Cycles to the next lyrics font (all built-in presets plus any loaded/active custom fonts).
-    pub fn cycle_lyrics_font(&mut self, tx: &mut rune::Tx) {
+    /// Moves `step` places through the lyrics fonts (all built-in presets plus any loaded/active custom fonts).
+    pub fn cycle_lyrics_font(&mut self, step: isize, tx: &mut rune::Tx) {
         let mut ring: Vec<crate::theme::LyricsFont> = crate::theme::LyricsFont::OPTIONS.to_vec();
-        for &fam in &self.custom_lyrics_fonts {
+        for &fam in &self.custom_font_families {
             let f = crate::theme::LyricsFont::Custom(fam);
             if !ring.contains(&f) {
                 ring.push(f);
@@ -900,7 +984,7 @@ impl Lyra {
         let next = ring
             .iter()
             .position(|&f| f == self.lyrics_font)
-            .map(|i| ring[(i + 1) % ring.len()])
+            .map(|i| ring[(i as isize + step).rem_euclid(ring.len() as isize) as usize])
             .unwrap_or(crate::theme::LyricsFont::Sans);
         self.set_lyrics_font_tx(next, tx);
     }
@@ -1234,9 +1318,10 @@ impl Lyra {
         self.sort_menu = None;
         self.playlist_sort_open = false;
         self.quality_popover_open = false;
+        self.lyrics_options_open = false;
         if *entering != Page::Search {
             self.search_focused = false;
-            self.suggestions_dismissed = true;
+            self.suggestion_cursor = None;
         }
         if *entering != Page::Library(LibTab::Artists) {
             self.lib_artist_detail_open = false;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lyra_core::{Credentials, DrmAuthStep, LosslessStatus, PlayerState, SearchSuggestions};
+use lyra_core::{Credentials, DrmAuthStep, LosslessStatus, PlayerState};
 use rune::TextEdit;
 use rune::edit::SecretInput;
 
@@ -840,9 +840,12 @@ impl Lyra {
         self.popular_track_keys.clear();
         self.popular_artists_fetched.clear();
         self.library_epoch = self.library_epoch.wrapping_add(1);
+        self.suggestions = lyra_core::SearchSuggestions::default();
+        self.suggestion_cursor = None;
         self.results = Load::Idle;
         self.results_for.clear();
-        self.suggestions = SearchSuggestions::default();
+        self.search_cache.clear();
+        self.suggest_cache.clear();
         self.suggest.cancel();
         self.searcher.cancel();
         self.load_home();
@@ -850,7 +853,11 @@ impl Lyra {
         let page = self.page.clone();
         self.ensure_page(&page);
         if !self.query.text.trim().is_empty() {
-            self.search_now(true);
+            if self.search_focused {
+                self.on_query_changed();
+            } else {
+                self.search_now(true);
+            }
         }
     }
 }

@@ -15,11 +15,13 @@ use crate::icons;
 use crate::progress::Bar;
 use crate::queue::Repeat;
 use crate::theme::{self, Theme};
+use crate::ui::automix;
 use crate::ui::kit::{
     self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill,
 };
+use crate::ui::lyrics_options;
 use crate::ui::menu::{self, MenuTarget};
-use crate::ui::{BAR_H, INSET, PANEL_R, TOP, now_palette};
+use crate::ui::{BAR_H, INSET, PANEL_R, TOP};
 
 const NP_ART: &str = "np-art";
 /// Shared label for live stream radio stations across all player chrome surfaces.
@@ -225,20 +227,7 @@ pub(super) fn drawer_body(
                 app.note_drawer_lyric_box(rect[2], rect[3], tx)
             });
     }
-    let content = scroll.child(body);
-    if panel == Panel::Lyrics {
-        return (
-            title,
-            col()
-                .key("lyrics-drawer-wrap")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(super::lyrics::drawer_controls(s, t))
-                .child(content),
-        );
-    }
-    (title, content)
+    (title, scroll.child(body))
 }
 
 // ── Player capsule ───────────────────────────────────────────────────────────
@@ -695,16 +684,9 @@ fn tahoe_now_playing(
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(
-            artwork(
-                s,
-                tr.artwork.as_ref(),
-                TAHOE_ART_SIDE,
-                TAHOE_ART_SIDE,
-                TAHOE_ART_R,
-                t,
-            )
-            .matched(NP_ART)
-            .matched_motion(theme::FLIGHT),
+            automix::cover(s, TAHOE_ART_SIDE, TAHOE_ART_SIDE, TAHOE_ART_R, true, t)
+                .matched(NP_ART)
+                .matched_motion(theme::FLIGHT),
         )
         .child(
             pin_fill(el())
@@ -754,7 +736,8 @@ fn tahoe_now_playing(
         .label("Open Now Playing")
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
-        .child(
+        .child(automix::handover(
+            s,
             kit::title_with_explicit(
                 &tr.title,
                 theme::SMALL_STRONG,
@@ -765,8 +748,13 @@ fn tahoe_now_playing(
                 t,
             )
             .key("bar-title"),
-        )
-        .child(bar_subtitle_styled(s, tr, theme::TINY, false, t));
+        ))
+        .child(automix::subtitle(
+            s,
+            bar_subtitle_styled(s, tr, theme::TINY, false, t),
+            theme::TINY,
+            t.text2,
+        ));
 
     let top_row = row()
         .key("tahoe-top-row")
@@ -963,7 +951,7 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(
-            artwork(s, tr.artwork.as_ref(), side, side, BAR_ART_R, t)
+            automix::cover(s, side, side, BAR_ART_R, true, t)
                 .matched(NP_ART)
                 .matched_motion(theme::FLIGHT),
         )
@@ -993,20 +981,29 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
                 .label("Open Now Playing")
                 .focusable(true)
                 .on_press(|s: &mut Lyra| s.open_fullscreen())
-                .child(kit::title_with_explicit(
-                    &tr.title,
-                    theme::SMALL_STRONG,
-                    t.text,
-                    6.0,
-                    tr.explicit,
-                    false,
-                    t,
+                .child(automix::handover(
+                    s,
+                    kit::title_with_explicit(
+                        &tr.title,
+                        theme::SMALL_STRONG,
+                        t.text,
+                        6.0,
+                        tr.explicit,
+                        false,
+                        t,
+                    ),
                 ))
-                .child(bar_subtitle(s, tr, t)),
+                .child(automix::subtitle(
+                    s,
+                    bar_subtitle(s, tr, t),
+                    theme::CARD_SUB,
+                    t.text2,
+                )),
         );
     left.gap(4.0)
         .child(track_info)
-        .child_opt(can_fav.then(|| bar_favorite_btn(s, tr, t)))
+        // Sits after the title, so it changes place with it.
+        .child_opt(can_fav.then(|| automix::handover(s, bar_favorite_btn(s, tr, t))))
 }
 
 fn station_subtitle(s: &Lyra) -> Option<String> {
@@ -1399,8 +1396,8 @@ pub(super) fn volume_slider(
 
 // ── Inspector (Lyrics / Playing next) ────────────────────────────────────────
 
-/// The inspector header's close button, and the least room its title needs.
-const INSPECTOR_CLOSE: f32 = 32.0;
+/// The inspector header's options and close buttons, and the least room its title needs.
+const INSPECTOR_BUTTONS: f32 = 60.0;
 const INSPECTOR_TITLE: f32 = 120.0;
 
 /// A floating glass inspector on the right, full height above the player capsule, as Music's side
@@ -1411,7 +1408,7 @@ pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
     // Clear of the window buttons by the header's own 10-point margin. Where that leaves too
     // little room for the title, the header moves down below the buttons instead.
     let clear = (trail - INSET).max(0.0);
-    let header_below = clear > 0.0 && w - 18.0 - 10.0 - clear - INSPECTOR_CLOSE < INSPECTOR_TITLE;
+    let header_below = clear > 0.0 && w - 18.0 - 10.0 - clear - INSPECTOR_BUTTONS < INSPECTOR_TITLE;
     let head_pr = if header_below { 10.0 } else { 10.0 + clear };
     glass(
         el().key(format!("inspector-{title}"))
@@ -1441,6 +1438,16 @@ pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
                             .center_y()
                             .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
                             .child(text(title).font(theme::H3).color(t.text).grow(1.0))
+                            .child_opt((s.panel == Panel::Lyrics).then(|| {
+                                lyrics_options::button(
+                                    "lyrics-options",
+                                    s,
+                                    t.text2,
+                                    t.accent_text,
+                                    t,
+                                )
+                                .hover(t.glass.hover)
+                            }))
                             .child(
                                 icon_btn("close-drawer", &icons::CLOSE, 13.5, t.text2, "Close", t)
                                     .radius(14.0)
@@ -1892,52 +1899,75 @@ static FS_ART_DRIFT: [Beat; 3] = [
 ];
 
 fn fullscreen_backdrop(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
-    let base = now_palette(s).fs_base();
-    let key = s
-        .now
+    let album = |tr: Option<&Track>| -> String {
+        tr.and_then(|t| t.album_id.as_deref())
+            .unwrap_or("idle")
+            .into()
+    };
+    // During an AutoMix overlap the incoming song's backdrop arrives over the outgoing one's.
+    let mix = s
+        .mix
         .as_ref()
-        .and_then(|t| t.album_id.as_deref())
-        .unwrap_or("idle");
-    let art_url = s
-        .now
-        .as_ref()
-        .and_then(|tr| tr.artwork.as_ref())
-        .map(|a| a.url_template.as_str());
-    let art = s.now.as_ref().and_then(|tr| s.art.get(tr.artwork.as_ref()));
+        .filter(|m| album(Some(&m.from)) != album(Some(&m.to)));
+    let songs = match mix {
+        Some(m) => [Some(Some(&m.from)), Some(Some(&m.to))],
+        None => [Some(s.now.as_ref()), None],
+    };
+    let layers = songs.map(|song| {
+        song.map(|tr| {
+            let artwork = tr.and_then(|tr| tr.artwork.as_ref());
+            let base = tr
+                .map(|_| s.art.palette(artwork))
+                .unwrap_or_default()
+                .fs_base();
+            (album(tr), artwork, s.art.get(artwork), base)
+        })
+    });
     let playing = s.is_playing();
     let ver = (
-        key,
-        art_url,
-        art.map(|a| a.px.size()),
+        layers.each_ref().map(|layer| {
+            layer.as_ref().map(|(key, artwork, art, base)| {
+                (
+                    key.clone(),
+                    artwork.map(|a| a.url_template.as_str()),
+                    art.map(|a| a.px.size()),
+                    kit::color_bits(*base),
+                )
+            })
+        }),
+        mix.map(crate::automix::Mix::rev),
         w.to_bits(),
         h.to_bits(),
         reduced,
         playing,
-        kit::color_bits(base),
     );
     memo("fs-backdrop", ver, || {
-        let mut wash = pin_fill(el().key(format!("fs-wash-{key}")))
-            .fill(base)
-            .transition(Transition::opacity())
-            .transition_motion(theme::WASH, theme::WASH);
-        if let Some(a) = art {
-            let mut art_bg = el()
-                .key("fs-art-blur")
-                .absolute(-w * 0.18, -h * 0.18)
-                .size(w * 1.36, h * 1.36)
-                .pixels_fit(&a.px, SurfaceFit::Fill)
-                .blur(72.0)
-                .opacity(0.72);
-            if !reduced && playing {
-                art_bg =
-                    art_bg.looping(LoopSpec::sequence(Sequence::new(&FS_ART_DRIFT).repeating()));
+        let mut washes = layers.into_iter().flatten().map(|(key, _, art, base)| {
+            let mut wash = pin_fill(el().key(format!("fs-wash-{key}")))
+                .fill(base)
+                .transition(Transition::opacity())
+                .transition_motion(theme::WASH, theme::WASH);
+            if let Some(a) = art {
+                let mut art_bg = el()
+                    .key("fs-art-blur")
+                    .absolute(-w * 0.18, -h * 0.18)
+                    .size(w * 1.36, h * 1.36)
+                    .pixels_fit(&a.px, SurfaceFit::Fill)
+                    .blur(72.0)
+                    .opacity(0.72);
+                if !reduced && playing {
+                    art_bg = art_bg
+                        .looping(LoopSpec::sequence(Sequence::new(&FS_ART_DRIFT).repeating()));
+                }
+                wash = wash.child(art_bg);
             }
-            wash = wash.child(art_bg);
-        }
+            wash
+        });
         pin_fill(el())
             .clip_rounded(0.0)
             .a11y_hidden()
-            .child(wash)
+            .child_opt(washes.next())
+            .child_opt(washes.next().map(|wash| automix::arrive(s, wash)))
             .child(pin_fill(el().key("fs-scrim")).linear_gradient(
                 PI,
                 [
@@ -1968,13 +1998,13 @@ fn fs_live(s: &Lyra, station: &lyra_core::Station, w: f32, h: f32, t: Theme) -> 
         ))
 }
 
-fn fs_art(s: &Lyra, tr: &Track, side: f32, compact: bool, reduced: bool, t: Theme) -> El {
+fn fs_art(s: &Lyra, side: f32, compact: bool, reduced: bool, t: Theme) -> El {
     let (radius, sy, sb, sa) = if compact {
         (10.0, 10.0, 28.0, 0.45)
     } else {
         (12.0, 22.0, 60.0, 0.48)
     };
-    artwork(s, tr.artwork.as_ref(), side, side, radius, t)
+    automix::cover(s, side, side, radius, true, t)
         .key("fs-art")
         .matched(NP_ART)
         .matched_motion(if reduced {
@@ -1989,13 +2019,12 @@ fn fs_art(s: &Lyra, tr: &Track, side: f32, compact: bool, reduced: bool, t: Them
 }
 
 fn fs_meta(s: &Lyra, tr: &Track, compact: bool, t: Theme) -> El {
-    let (sub_font, gap, qual_pt) = if compact {
-        (theme::BODY, 3.0, 2.0)
+    let (sub_font, gap) = if compact {
+        (theme::BODY, 3.0)
     } else {
-        (theme::H3, 4.0, 4.0)
+        (theme::H3, 4.0)
     };
-    col()
-        .key("fs-meta")
+    automix::handover(s, col().key("fs-meta"))
         .min_w(0.0)
         .gap(gap)
         .child(kit::title_with_explicit(
@@ -2008,47 +2037,46 @@ fn fs_meta(s: &Lyra, tr: &Track, compact: bool, t: Theme) -> El {
             t,
         ))
         .child(fs_subtitle(s, tr, sub_font))
-        .child_opt(s.quality.as_ref().map(|q| {
-            let title = kit::format_stream_quality(q);
-            let glyph = if q.is_lossless() {
-                Some(&icons::WAVE)
-            } else if q.is_atmos() {
-                Some(&icons::DOLBY)
-            } else {
-                None
-            };
-            let ink = if s.quality_popover_open {
-                Color::WHITE
-            } else {
-                Color::WHITE.alpha(0.60)
-            };
-            el().pt(qual_pt).child(
-                row()
-                    .key("fs-quality")
-                    .h(20.0)
-                    .px(6.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(5.0)
-                    .continuous_corners()
-                    .fill(if s.quality_popover_open {
-                        Color::WHITE.alpha(0.16)
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .role("button")
-                    .label(format!("Audio quality: {title}"))
-                    .checked(s.quality_popover_open)
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .hover(Color::WHITE.alpha(0.12))
-                    .press(Color::WHITE.alpha(0.20))
-                    .motion(theme::SNAP)
-                    .on_press(|s: &mut Lyra| s.toggle_quality_popover())
-                    .child_opt(glyph.map(|i| ic(i, 11.0, ink)))
-                    .child(kit::label(title, theme::NUM_TINY, ink)),
-            )
-        }))
+}
+
+const FS_QUALITY_H: f32 = 20.0;
+
+/// The stream quality, between the elapsed and the remaining time.
+fn fs_quality(s: &Lyra, q: &StreamQuality) -> El {
+    let title = kit::format_stream_quality(q);
+    let glyph = if q.is_lossless() {
+        Some(&icons::WAVE)
+    } else if q.is_atmos() {
+        Some(&icons::DOLBY)
+    } else {
+        None
+    };
+    let open = s.quality_popover_open;
+    let ink = Color::WHITE.alpha(if open { 1.0 } else { 0.60 });
+    row()
+        .key("fs-quality")
+        .h(FS_QUALITY_H)
+        .px(6.0)
+        .gap(4.0)
+        .center_y()
+        .radius(5.0)
+        .continuous_corners()
+        .fill(if open {
+            Color::WHITE.alpha(0.16)
+        } else {
+            Color::TRANSPARENT
+        })
+        .role("button")
+        .label(format!("Audio quality: {title}"))
+        .checked(open)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(Color::WHITE.alpha(0.12))
+        .press(Color::WHITE.alpha(0.20))
+        .motion(theme::SNAP)
+        .on_press(|s: &mut Lyra| s.toggle_quality_popover())
+        .child_opt(glyph.map(|i| ic(i, 11.0, ink)))
+        .child(kit::label(title, theme::TINY, ink))
 }
 
 fn fs_times(s: &Lyra, w: f32) -> El {
@@ -2058,9 +2086,7 @@ fn fs_times(s: &Lyra, w: f32) -> El {
     let rem_live = s.progress.remaining.get();
     let elapsed = clock_sample(&el_live, dur, false);
     let remaining = clock_sample(&rem_live, dur, true);
-    row()
-        .key("fs-times")
-        .w(w)
+    let times = pin_fill(row())
         .center_y()
         .child(clock_label(
             "fs-elapsed",
@@ -2074,7 +2100,14 @@ fn fs_times(s: &Lyra, w: f32) -> El {
             &remaining,
             &s.progress.remaining,
             ink,
-        ))
+        ));
+    // Pinned times keep the badge at the exact centre, however wide each time is.
+    let badge = s.quality.as_ref().map(|q| fs_quality(s, q));
+    el().key("fs-times")
+        .w(w)
+        .h(FS_QUALITY_H)
+        .child(times)
+        .child(automix::quality(s, badge, theme::TINY))
 }
 
 fn fs_volume(s: &Lyra, vol_w: f32) -> El {
@@ -2143,7 +2176,7 @@ pub fn fullscreen(
             .w(content_w)
             .gap(14.0)
             .center_y()
-            .child(fs_art(s, tr, art_side, true, reduced, t))
+            .child(fs_art(s, art_side, true, reduced, t))
             .child(fs_meta(s, tr, true, t).grow(1.0).shrink());
 
         let controls_h = if compact_h { 126.0 } else { 134.0 };
@@ -2185,7 +2218,7 @@ pub fn fullscreen(
         .w(left_w)
         .gap(18.0)
         .items_center()
-        .child(fs_art(s, tr, art_side, false, reduced, t))
+        .child(fs_art(s, art_side, false, reduced, t))
         .child(fs_meta(s, tr, false, t).w(left_w))
         .child(fs_progress_block(s, left_w, 5.0))
         .child(fs_transport(s))
@@ -2232,6 +2265,11 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
         chrome_lead.to_bits(),
         chrome_trail.to_bits(),
         s.fs_panel as u8,
+        (
+            s.lyrics_options_open,
+            s.sing_along.enabled,
+            s.status.sing_along_bypassed,
+        ),
         s.accent,
         t.hair.to_bits(),
         t.glass.solid,
@@ -2275,11 +2313,18 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
                 g,
             ))
             .child(el().grow(1.0))
-            .child(glass(fs_tabs(s, &g), 17.0, Tint::Button, g))
+            .child(
+                // Tabs last, so the options button can come and go without moving them.
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child_opt(fs_actions(s, &g).map(|a| glass(a, 17.0, Tint::Button, g)))
+                    .child(glass(fs_tabs(s), 17.0, Tint::Button, g)),
+            )
     })
 }
 
-fn fs_tabs(s: &Lyra, g: &Theme) -> El {
+fn fs_tabs(s: &Lyra) -> El {
     let tab = |key: &str, label: &str, target: Panel| {
         let active = s.fs_panel == target;
         el().key(key)
@@ -2305,34 +2350,52 @@ fn fs_tabs(s: &Lyra, g: &Theme) -> El {
                 Color::WHITE.alpha(0.65)
             }))
     };
-    let mut tabs = row()
+    row()
         .key("fs-tabs")
         .gap(2.0)
         .padding(3.0)
         .center_y()
         .child(tab("fs-tab-lyrics", "Lyrics", Panel::Lyrics))
-        .child(tab("fs-tab-queue", "Playing next", Panel::Queue));
-    if let Some(tr) = s.now.as_ref() {
-        let target = MenuTarget::Track {
-            track: Box::new(tr.clone()),
-            playlist: None,
-        };
-        tabs = tabs
-            .child(kit::v_sep(16.0, Color::WHITE.alpha(0.18), *g))
-            .child(
-                menu::more_button(
-                    "fs-more".into(),
-                    "Track options",
-                    28.0,
-                    target,
-                    Color::WHITE.alpha(0.82),
+        .child(tab("fs-tab-queue", "Playing next", Panel::Queue))
+}
+
+/// The current song's buttons: lyrics options on the lyrics tab, and the track menu.
+fn fs_actions(s: &Lyra, g: &Theme) -> Option<El> {
+    let tr = s.now.as_ref()?;
+    let ink = Color::WHITE.alpha(0.82);
+    let over_art = |button: El| {
+        button
+            .hover(Color::WHITE.alpha(0.10))
+            .press(Color::WHITE.alpha(0.18))
+    };
+    let target = MenuTarget::Track {
+        track: Box::new(tr.clone()),
+        playlist: None,
+    };
+    Some(
+        row()
+            .key("fs-actions")
+            .gap(2.0)
+            .padding(3.0)
+            .center_y()
+            .child_opt((s.fs_panel == Panel::Lyrics).then(|| {
+                over_art(lyrics_options::button(
+                    "fs-lyrics-options",
+                    s,
+                    ink,
+                    g.accent_text,
                     *g,
-                )
-                .hover(Color::WHITE.alpha(0.10))
-                .press(Color::WHITE.alpha(0.18)),
-            );
-    }
-    tabs
+                ))
+            }))
+            .child(over_art(menu::more_button(
+                "fs-more".into(),
+                "Track options",
+                28.0,
+                target,
+                ink,
+                *g,
+            ))),
+    )
 }
 
 fn fs_transport(s: &Lyra) -> El {
@@ -2578,6 +2641,28 @@ mod tests {
         rt.click("fs-artist-link");
         rt.frame(0.1);
         assert_eq!(rt.state.page, Page::Artist("artist-2".into()));
+    }
+
+    #[test]
+    fn now_playing_tabs_stay_put_and_the_song_buttons_have_even_margins() {
+        let mut s = fullscreen_player();
+        s.fs_panel = Panel::Lyrics;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        let rect = |rt: &Runtime<Lyra>, key: &str| rt.presented(key).unwrap().0;
+        let tabs = rect(&rt, "fs-tabs");
+        let group = rect(&rt, "fs-actions");
+        let options = rect(&rt, "fs-lyrics-options");
+        let more = rect(&rt, "fs-more");
+        assert_eq!(options[2], more[2]);
+        let left = options[0] - group[0];
+        let right = group[0] + group[2] - more[0] - more[2];
+        assert!((left - right).abs() < 0.5, "{left} and {right}");
+
+        rt.click("fs-tab-queue");
+        rt.frame(0.5);
+        assert!(rt.find("fs-lyrics-options").is_none());
+        assert_eq!(rect(&rt, "fs-tabs"), tabs);
     }
 
     #[test]
@@ -2899,6 +2984,46 @@ mod tests {
 
         let mask = floating_bottom_mask(238.0, Theme::resolve(true, 1.0, Default::default()));
         let _ = mask;
+    }
+
+    #[test]
+    fn full_screen_quality_sits_centred_between_the_times() {
+        let rect = |rt: &Runtime<Lyra>, key: &str| rt.presented(key).unwrap().0;
+        for (w, h) in [
+            (1440.0, 900.0),
+            (1024.0, 700.0),
+            (700.0, 800.0),
+            (420.0, 640.0),
+        ] {
+            let mut s = fullscreen_player();
+            s.quality = Some(StreamQuality {
+                codec: "alac".into(),
+                bit_depth: Some(24),
+                sample_rate: Some(192_000),
+                bitrate_kbps: None,
+                channels: Some(2),
+                spatial: false,
+            });
+            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
+            for _ in 0..90 {
+                rt.frame(1.0 / 60.0);
+            }
+            let [x, y, bw, bh] = rect(&rt, "fs-quality");
+            let [tx, ty, tw, th] = rect(&rt, "fs-times");
+            assert!(
+                (x + bw / 2.0 - tx - tw / 2.0).abs() < 1.0,
+                "centred at {w}x{h}"
+            );
+            assert!(
+                (y + bh / 2.0 - ty - th / 2.0).abs() < 1.0,
+                "in line at {w}x{h}"
+            );
+            let [ex, _, ew, _] = rect(&rt, "fs-elapsed");
+            let [rx, ..] = rect(&rt, "fs-remaining");
+            assert!(ex + ew < x && x + bw < rx, "clear of the times at {w}x{h}");
+            rt.click("fs-quality");
+            assert!(rt.state.quality_popover_open);
+        }
     }
 
     #[test]

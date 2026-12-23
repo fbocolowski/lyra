@@ -35,6 +35,12 @@ pub static SCENES: &[Scene] = &[
         s.go(Page::Search);
     }),
     ("search-results", search_res),
+    ("search-tab-complete", search_tab_complete),
+    ("search-tab-complete-light", |s| {
+        light(s, search_tab_complete)
+    }),
+    ("search-suggestions", search_sug),
+    ("search-suggestions-light", |s| light(s, search_sug)),
     ("album", |s| play72(s, Some(album0()))),
     ("album-unavailable", |s| on_page(s, album0())),
     ("playlist", |s| on_page(s, Page::Playlist("pl-1".into()))),
@@ -142,6 +148,17 @@ pub static SCENES: &[Scene] = &[
     ("now-playing-light", |s| light(s, np13)),
     ("search-results-light", |s| light(s, search_res)),
     ("settings-light", |s| light(s, settings_playing)),
+    // Sing-Along and text options, open over the drawer and full-screen lyrics.
+    ("lyrics-options", |s| {
+        ly_drawer(s);
+        s.toggle_sing_along();
+        s.lyrics_options_open = true;
+    }),
+    ("now-playing-lyrics-options", |s| {
+        now_playing(s, 17_700.0, Some(Panel::Lyrics));
+        s.toggle_sing_along();
+        s.lyrics_options_open = true;
+    }),
     ("playlist-light", |s| light(s, |s| on_page(s, pl1()))),
     ("queue-drawer-light", |s| light(s, q_drawer)),
     ("lyrics-drawer-light", |s| light(s, ly_drawer)),
@@ -259,7 +276,46 @@ pub static SCENES: &[Scene] = &[
     }),
     ("browse", |s| on_page(s, Page::Browse)),
     ("genre", |s| on_page(s, Page::Genre("14".into()))),
-    ("search-suggestions", |s| search_ne(s, true)),
+    // An AutoMix overlap held at 20%, 54% (just after the title changes) and 80%.
+    ("automix-20", |s| now_mixing(s, 0.20)),
+    ("automix-50", |s| now_mixing(s, 0.54)),
+    ("automix-80", |s| now_mixing(s, 0.80)),
+    ("automix-lyrics", |s| {
+        now_mixing(s, 0.35);
+        s.fs_panel = Panel::Lyrics;
+    }),
+    ("automix-reduced-motion", |s| {
+        s.reduce_motion = true;
+        now_mixing(s, 0.54);
+    }),
+    ("automix-bar-20", |s| mixing(s, 0.20)),
+    ("automix-bar-50", |s| mixing(s, 0.54)),
+    ("automix-bar-80", |s| mixing(s, 0.80)),
+    ("automix-bar-light", |s| light(s, |s| mixing(s, 0.35))),
+    ("automix-macos-20", |s| mixing_macos(s, 0.20)),
+    ("automix-macos-50", |s| mixing_macos(s, 0.54)),
+    ("automix-macos-80", |s| mixing_macos(s, 0.80)),
+    ("automix-mini-20", |s| {
+        mini_mixing(s, 0.20, MiniStyle::Square, false)
+    }),
+    ("automix-mini-50", |s| {
+        mini_mixing(s, 0.54, MiniStyle::Square, false)
+    }),
+    ("automix-mini-80", |s| {
+        mini_mixing(s, 0.80, MiniStyle::Square, false)
+    }),
+    ("automix-mini-controls", |s| {
+        mini_mixing(s, 0.35, MiniStyle::Square, true)
+    }),
+    ("automix-strip-20", |s| {
+        mini_mixing(s, 0.20, MiniStyle::Strip, false)
+    }),
+    ("automix-strip-50", |s| {
+        mini_mixing(s, 0.54, MiniStyle::Strip, false)
+    }),
+    ("automix-strip-80", |s| {
+        mini_mixing(s, 0.80, MiniStyle::Strip, false)
+    }),
     // README images (`scripts/readme-shots.sh`), with Lyra's logo in the sidebar.
     ("readme-home", |s| {
         s.sidebar_logo = SidebarLogo::Lyra;
@@ -322,7 +378,36 @@ fn np13(s: &mut Lyra) {
 }
 
 fn search_res(s: &mut Lyra) {
-    search_ne(s, false);
+    on_page(s, Page::Search);
+    s.query = rune::TextEdit::new("Ne");
+    s.on_query_changed();
+}
+
+fn search_tab_complete(s: &mut Lyra) {
+    on_page(s, Page::Search);
+    s.recent_searches = vec!["Neon Tides".into(), "Daft Punk".into()];
+    s.search_suggestions_popup = false;
+    let mut edit = rune::TextEdit::new("Ne");
+    edit.focused = true;
+    edit.set_caret(2);
+    s.query = edit;
+    s.on_query_changed();
+    s.search_focused = true;
+    s.suggestions_dismissed = false;
+}
+
+fn search_sug(s: &mut Lyra) {
+    on_page(s, Page::Search);
+    s.recent_searches = vec!["Neon Tides".into(), "Daft Punk".into()];
+    s.search_suggestions_popup = true;
+    let mut edit = rune::TextEdit::new("Ne");
+    edit.focused = true;
+    edit.set_caret(2);
+    s.query = edit;
+    s.on_query_changed();
+    s.search_focused = true;
+    s.suggestions_dismissed = false;
+    s.suggestion_cursor = Some(0);
 }
 
 fn settings_playing(s: &mut Lyra) {
@@ -388,16 +473,6 @@ fn now_playing(s: &mut Lyra, at_ms: f64, panel: Option<Panel>) {
 fn drawer(s: &mut Lyra, at_ms: f64, page: Option<Page>, panel: Panel) {
     on_playing(s, at_ms, page);
     s.panel = panel;
-}
-
-fn search_ne(s: &mut Lyra, clear_results: bool) {
-    on_page(s, Page::Search);
-    s.query = rune::TextEdit::new("Ne");
-    s.on_query_changed();
-    if clear_results {
-        s.results = Load::Idle;
-    }
-    s.results_for.clear();
 }
 
 fn mini(s: &mut Lyra, at_ms: f64, style: MiniStyle, pinned: bool, on_top: bool, panel: Panel) {
@@ -499,6 +574,69 @@ fn first_album(s: &Lyra) -> Option<String> {
             lyra_core::Item::Album(a) => Some(a.id.clone()),
             _ => None,
         })
+}
+
+/// Holds a six-second AutoMix overlap between two albums at `progress`.
+fn mixing(s: &mut Lyra, progress: f64) {
+    const LENGTH: f64 = 6_000.0;
+    s.boot();
+    s.transition_mode = lyra_core::TransitionMode::AutoMix;
+    let songs: Vec<_> = ["album-0", "album-3"]
+        .iter()
+        .filter_map(|id| {
+            s.load_album(id);
+            let album = s.albums.get(*id)?.ready()?;
+            album.tracks.get(1).cloned()
+        })
+        .collect();
+    let [from, to] = songs.as_slice() else {
+        return;
+    };
+    let (from, to) = (from.clone(), to.clone());
+    let handed_over = progress >= 0.5;
+    s.play_tracks(songs, Start::Track(usize::from(handed_over)));
+    let into = progress * LENGTH;
+    s.seek_ms(if handed_over {
+        into
+    } else {
+        from.duration_ms as f64 - LENGTH + into
+    });
+    s.want_art(to.artwork.as_ref(), crate::art::LARGE);
+    s.want_art(from.artwork.as_ref(), crate::art::LARGE);
+    let blend = lyra_core::Blend {
+        from_id: from.id.clone(),
+        to_id: to.id.clone(),
+        mode: s.transition_mode,
+        elapsed: std::time::Duration::from_millis(into as u64),
+        length: std::time::Duration::from_millis(LENGTH as u64),
+        transition_seq: 1,
+    };
+    let clock = s.clock;
+    s.mix = Some(crate::automix::Mix::new(
+        from,
+        to,
+        &blend,
+        handed_over,
+        false,
+        clock,
+    ));
+}
+
+fn now_mixing(s: &mut Lyra, progress: f64) {
+    mixing(s, progress);
+    s.fullscreen = true;
+}
+
+fn mixing_macos(s: &mut Lyra, progress: f64) {
+    mixing(s, progress);
+    s.set_playbar_style(crate::app::PlaybarStyle::MacOs);
+}
+
+fn mini_mixing(s: &mut Lyra, progress: f64, style: MiniStyle, pinned: bool) {
+    mixing(s, progress);
+    s.mini.active = true;
+    s.mini.style = style;
+    s.mini.controls_pinned = pinned;
 }
 
 /// Plays the first album at `at_ms` (headless runs these inline).

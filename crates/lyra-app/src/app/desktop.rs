@@ -281,6 +281,7 @@ impl Lyra {
             self.eq_preset_menu_open = false;
             self.output_picker_open = false;
             self.quality_popover_open = false;
+            self.lyrics_options_open = false;
             self.playlist_menu = None;
             if tx.window_maximized() {
                 tx.toggle_maximized();

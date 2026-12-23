@@ -412,6 +412,8 @@ pub struct Theme {
     pub red: Color,
     /// Liquid Glass chrome (sidebar, player capsule, floating buttons, inspector).
     pub glass: Glass,
+    /// The app or the system asks for less motion.
+    pub reduced_motion: bool,
 }
 
 /// Tokens for the Liquid Glass chrome. `solid` is set under Reduce Transparency: panels then
@@ -508,6 +510,7 @@ impl Theme {
                 sel: ink.alpha(pick!(0.12, 0.075)),
                 hover: ink.alpha(pick!(0.07, 0.045)),
             },
+            reduced_motion: false,
         }
     }
 
@@ -582,6 +585,7 @@ impl Theme {
                 sel: ink.alpha(pick!(0.13, 0.08)),
                 hover: ink.alpha(pick!(0.075, 0.05)),
             },
+            reduced_motion: false,
         }
     }
 }
@@ -605,8 +609,21 @@ pub const SMALL_STRONG: TextStyle = TextStyle::new(12.0, 600.0);
 pub const TINY: TextStyle = TextStyle::new(10.5, 520.0);
 pub const NUM: TextStyle = TextStyle::new(12.0, 460.0).features("'tnum' 1");
 pub const NUM_TINY: TextStyle = TextStyle::new(10.5, 500.0).features("'tnum' 1");
-pub const LYRIC: TextStyle = TextStyle::new(32.0, 750.0).tracking(-0.5).lh(42.0);
-pub const LYRIC_DRAWER: TextStyle = TextStyle::new(18.0, 680.0).tracking(-0.25).lh(24.0);
+pub const LYRIC: TextStyle = TextStyle::new(32.0, 750.0)
+    .family(LYRICS_SANS)
+    .tracking(-0.5)
+    .lh(42.0);
+pub const LYRIC_DRAWER: TextStyle = TextStyle::new(18.0, 680.0)
+    .family(LYRICS_SANS)
+    .tracking(-0.25)
+    .lh(24.0);
+
+/// Lyra's bundled interface typeface.
+const DEFAULT_SANS: &str = "Inter";
+/// Families behind Rune's mono slot. The interface font setting leaves them alone.
+const DEFAULT_MONO: &str = "ui-monospace";
+/// Sans lyrics name their typeface, so changing the interface font leaves them alone.
+const LYRICS_SANS: Family = Family::Named(DEFAULT_SANS);
 
 /// Serif fallback stack covering macOS (`New York`, `Charter`, `Georgia`) and Linux desktops
 /// (`Playfair Display`, `Lora`, `Merriweather`, `Source Serif 4`, `Noto Serif`, `DejaVu Serif`).
@@ -694,53 +711,43 @@ pub enum LyricsFont {
     Custom(&'static str),
 }
 
+/// How a font setting is stored: a preset's name, or `{"Custom": "Family Name"}`.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum FontWire {
+    Preset(String),
+    Custom {
+        #[serde(rename = "Custom")]
+        custom: String,
+    },
+}
+
+impl FontWire {
+    fn new(preset: &str, custom: Option<&str>) -> Self {
+        match custom {
+            Some(name) => Self::Custom {
+                custom: name.to_owned(),
+            },
+            None => Self::Preset(preset.to_owned()),
+        }
+    }
+}
+
 impl Serialize for LyricsFont {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Sans => serializer.serialize_str("Sans"),
-            Self::Serif => serializer.serialize_str("Serif"),
-            Self::Italic => serializer.serialize_str("Italic"),
-            Self::Editorial => serializer.serialize_str("Editorial"),
-            Self::Display => serializer.serialize_str("Display"),
-            Self::Script => serializer.serialize_str("Script"),
-            Self::Rounded => serializer.serialize_str("Rounded"),
-            Self::Mono => serializer.serialize_str("Mono"),
-            Self::Custom(name) => {
-                use serde::ser::SerializeMap;
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("Custom", name)?;
-                map.end()
-            }
-        }
+        FontWire::new(self.key_suffix(), self.custom_name()).serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for LyricsFont {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Preset(String),
-            CustomObj {
-                #[serde(rename = "Custom")]
-                custom: String,
-            },
-        }
-        match Wire::deserialize(deserializer)? {
-            Wire::Preset(s) => match s.as_str() {
-                "Sans" => Ok(Self::Sans),
-                "Serif" => Ok(Self::Serif),
-                "Italic" => Ok(Self::Italic),
-                "Editorial" => Ok(Self::Editorial),
-                "Display" => Ok(Self::Display),
-                "Script" => Ok(Self::Script),
-                "Rounded" => Ok(Self::Rounded),
-                "Mono" => Ok(Self::Mono),
-                other => Err(serde::de::Error::custom(format!(
-                    "unknown lyrics font preset: {other}"
-                ))),
-            },
-            Wire::CustomObj { custom } => Self::custom(&custom).map_err(serde::de::Error::custom),
+        use serde::de::Error;
+        match FontWire::deserialize(deserializer)? {
+            FontWire::Preset(name) => Self::OPTIONS
+                .into_iter()
+                .find(|f| f.key_suffix() == name)
+                .ok_or_else(|| D::Error::custom(format!("unknown lyrics font preset: {name}"))),
+            FontWire::Custom { custom } => Self::custom(&custom).map_err(D::Error::custom),
         }
     }
 }
@@ -814,7 +821,10 @@ impl LyricsFont {
     /// Style for the `Aa` specimen glyph in Settings.
     pub const fn specimen_style(self) -> TextStyle {
         match self {
-            Self::Sans => TextStyle::new(19.0, 700.0).tracking(-0.3).lh(22.0),
+            Self::Sans => TextStyle::new(19.0, 700.0)
+                .family(LYRICS_SANS)
+                .tracking(-0.3)
+                .lh(22.0),
             Self::Serif => TextStyle::new(20.0, 650.0)
                 .family(Family::Named(LYRICS_SERIF_FAMILIES))
                 .tracking(-0.15)
@@ -855,7 +865,10 @@ impl LyricsFont {
     /// Style for the live sample lyric line inside Settings → Appearance.
     pub const fn preview_style(self) -> TextStyle {
         match self {
-            Self::Sans => TextStyle::new(15.0, 650.0).tracking(-0.2).lh(21.0),
+            Self::Sans => TextStyle::new(15.0, 650.0)
+                .family(LYRICS_SANS)
+                .tracking(-0.2)
+                .lh(21.0),
             Self::Serif => TextStyle::new(15.5, 600.0)
                 .family(Family::Named(LYRICS_SERIF_FAMILIES))
                 .tracking(-0.05)
@@ -937,7 +950,10 @@ impl LyricsFont {
     pub const fn fullscreen_style(self, compact: bool) -> TextStyle {
         if compact {
             match self {
-                Self::Sans => TextStyle::new(24.0, 750.0).tracking(-0.4).lh(32.0),
+                Self::Sans => TextStyle::new(24.0, 750.0)
+                    .family(LYRICS_SANS)
+                    .tracking(-0.4)
+                    .lh(32.0),
                 Self::Serif => TextStyle::new(25.0, 660.0)
                     .family(Family::Named(LYRICS_SERIF_FAMILIES))
                     .tracking(-0.2)
@@ -1012,6 +1028,185 @@ impl LyricsFont {
                     .lh(43.5),
             }
         }
+    }
+}
+
+/// Lyrics text size, relative to the chosen font's own size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LyricsSize {
+    Small,
+    #[default]
+    Default,
+    Large,
+    Larger,
+}
+
+impl LyricsSize {
+    pub const OPTIONS: [Self; 4] = [Self::Small, Self::Default, Self::Large, Self::Larger];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Default => "Default",
+            Self::Large => "Large",
+            Self::Larger => "Larger",
+        }
+    }
+
+    /// The size `by` steps larger, stopping at the ends.
+    pub fn step(self, by: isize) -> Self {
+        let last = Self::OPTIONS.len() - 1;
+        Self::OPTIONS[(self as usize).saturating_add_signed(by).min(last)]
+    }
+
+    const fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.85,
+            Self::Default => 1.0,
+            Self::Large => 1.15,
+            Self::Larger => 1.3,
+        }
+    }
+}
+
+/// Lyrics stroke weight, relative to the chosen font's own weight.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LyricsWeight {
+    Light,
+    #[default]
+    Default,
+    Bold,
+}
+
+/// Everything the user picks about how lyrics are set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LyricsType {
+    pub font: LyricsFont,
+    pub size: LyricsSize,
+    pub weight: LyricsWeight,
+}
+
+impl LyricsType {
+    fn apply(self, style: TextStyle) -> TextStyle {
+        let k = self.size.scale();
+        TextStyle {
+            size: style.size * k,
+            line_height: style.line_height * k,
+            tracking: style.tracking * k,
+            weight: match self.weight {
+                LyricsWeight::Light => (style.weight - 220.0).max(300.0),
+                LyricsWeight::Default => style.weight,
+                LyricsWeight::Bold => (style.weight + 160.0).min(900.0),
+            },
+            ..style
+        }
+    }
+
+    pub fn preview_style(self) -> TextStyle {
+        self.apply(self.font.preview_style())
+    }
+
+    pub fn drawer_style(self) -> TextStyle {
+        self.apply(self.font.drawer_style())
+    }
+
+    pub fn fullscreen_style(self, compact: bool) -> TextStyle {
+        self.apply(self.font.fullscreen_style(compact))
+    }
+}
+
+/// Typeface for everything except lyrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InterfaceFont {
+    /// Inter, bundled with Lyra.
+    #[default]
+    Default,
+    /// The desktop's own sans-serif font.
+    System,
+    Rounded,
+    Serif,
+    Mono,
+    /// An installed family, or one loaded from `~/.config/lyra/fonts/`.
+    Custom(&'static str),
+}
+
+impl Serialize for InterfaceFont {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FontWire::new(self.label(), self.custom_name()).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InterfaceFont {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match FontWire::deserialize(deserializer)? {
+            FontWire::Preset(name) => Self::OPTIONS
+                .into_iter()
+                .find(|f| f.label() == name)
+                .ok_or_else(|| D::Error::custom(format!("unknown interface font: {name}"))),
+            FontWire::Custom { custom } => Self::custom(&custom).map_err(D::Error::custom),
+        }
+    }
+}
+
+impl InterfaceFont {
+    pub const OPTIONS: [Self; 5] = [
+        Self::Default,
+        Self::System,
+        Self::Rounded,
+        Self::Serif,
+        Self::Mono,
+    ];
+
+    pub fn custom(name: &str) -> Result<Self, &'static str> {
+        intern_custom_font_family(name).map(Self::Custom)
+    }
+
+    pub const fn custom_name(self) -> Option<&'static str> {
+        match self {
+            Self::Custom(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Name shown in Settings, and stored in prefs for the presets.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::System => "System",
+            Self::Rounded => "Rounded",
+            Self::Serif => "Serif",
+            Self::Mono => "Mono",
+            Self::Custom(name) => name,
+        }
+    }
+
+    const fn family_list(self) -> &'static str {
+        match self {
+            Self::Default => DEFAULT_SANS,
+            Self::System => "sans-serif",
+            Self::Rounded => LYRICS_ROUNDED_FAMILIES,
+            Self::Serif => LYRICS_SERIF_FAMILIES,
+            Self::Mono => LYRICS_MONO_FAMILIES,
+            Self::Custom(name) => name,
+        }
+    }
+
+    /// Family lists for Rune's sans and mono slots. Inter stands in for a missing font.
+    pub fn families(self) -> (String, &'static str) {
+        let sans = match self {
+            Self::Default => DEFAULT_SANS.to_owned(),
+            _ => format!("{}, {DEFAULT_SANS}", self.family_list()),
+        };
+        (sans, DEFAULT_MONO)
+    }
+
+    /// Style for the `Aa` specimen glyph in Settings.
+    pub const fn specimen_style(self) -> TextStyle {
+        TextStyle::new(19.0, 600.0)
+            .family(Family::Named(self.family_list()))
+            .tracking(-0.2)
+            .lh(22.0)
     }
 }
 
@@ -1376,6 +1571,41 @@ mod tests {
         assert_eq!(custom_back, custom);
         assert!(LyricsFont::custom("").is_err());
         assert!(LyricsFont::custom("Bad;Font").is_err());
+    }
+
+    #[test]
+    fn lyrics_size_and_weight_scale_every_preset_and_default_changes_nothing() {
+        for font in LyricsFont::OPTIONS {
+            let base = LyricsType {
+                font,
+                ..Default::default()
+            };
+            assert_eq!(base.drawer_style(), font.drawer_style());
+            assert_eq!(base.fullscreen_style(false), font.fullscreen_style(false));
+            let big = LyricsType {
+                size: LyricsSize::Larger,
+                ..base
+            };
+            assert!(big.drawer_style().size > base.drawer_style().size);
+            assert!(big.drawer_style().line_height > big.drawer_style().size);
+            let weight = |weight| LyricsType { weight, ..base }.drawer_style().weight;
+            assert!(weight(LyricsWeight::Light) < weight(LyricsWeight::Default));
+            assert!(weight(LyricsWeight::Default) < weight(LyricsWeight::Bold));
+            assert!(weight(LyricsWeight::Bold) <= 900.0);
+        }
+    }
+
+    #[test]
+    fn interface_fonts_round_trip_and_fall_back_to_the_bundled_font() {
+        assert_eq!(InterfaceFont::Default.families().0, "Inter");
+        let custom = InterfaceFont::custom("Fira Sans").unwrap();
+        for font in InterfaceFont::OPTIONS.into_iter().chain([custom]) {
+            let json = serde_json::to_string(&font).unwrap();
+            assert_eq!(serde_json::from_str::<InterfaceFont>(&json).unwrap(), font);
+            assert!(font.families().0.ends_with("Inter"));
+        }
+        assert!(serde_json::from_str::<InterfaceFont>(r#""Nope""#).is_err());
+        assert!(serde_json::from_str::<InterfaceFont>(r#"{"Custom":"Bad;Font"}"#).is_err());
     }
 
     #[test]

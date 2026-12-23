@@ -88,6 +88,14 @@ impl Lyra {
             .and_then(Load::ready)
     }
 
+    /// The current song's lyrics are on their way, so it is too early to say it has none.
+    pub fn lyrics_loading(&self) -> bool {
+        self.now
+            .as_ref()
+            .and_then(|t| self.lyrics.get(&t.id))
+            .is_some_and(|load| matches!(load, Load::Loading))
+    }
+
     pub(super) fn lyrics_on_screen(&self) -> bool {
         if self.mini.active {
             self.mini.panel == Panel::Lyrics
@@ -144,6 +152,7 @@ impl Lyra {
 
     pub fn set_fs_panel(&mut self, panel: Panel) {
         self.fs_panel = panel;
+        self.lyrics_options_open = false;
         if panel == Panel::Lyrics {
             self.lyric_hand.clear();
             self.lyric_scroll_pending = true;
@@ -278,7 +287,7 @@ impl Lyra {
                 self.fs_lyric_w,
                 self.fs_lyric_h,
                 n,
-                self.lyrics_font,
+                self.lyrics_type(),
             )
         });
         self.scroll_lyrics(tx, ly::FS_SCROLL, y);
@@ -302,7 +311,7 @@ impl Lyra {
         };
         let w = (drawer_w - 2.0 * ly::DRAWER_PAD_X).max(120.0);
         let y = self.lyric_target(i, |n| {
-            ly::drawer_scroll_y(lyrics, w, self.drawer_lyric_h, n, self.lyrics_font)
+            ly::drawer_scroll_y(lyrics, w, self.drawer_lyric_h, n, self.lyrics_type())
         });
         self.scroll_lyrics(tx, "drawer-scroll", y);
         true

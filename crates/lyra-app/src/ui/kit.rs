@@ -477,6 +477,35 @@ pub fn search_input(
         .on_edit(on_edit)
 }
 
+/// Wraps a single-line [`search_input`] in a stable-keyed container so an optional inline
+/// Tab-complete ghost suffix renders subpixel-aligned behind the caret without changing the
+/// input's tree path (preserving focus across ghost show/hide).
+pub fn ghost_input(input: El, typed: &str, suffix: Option<&str>, font: TextStyle, t: Theme) -> El {
+    let ghost = suffix.filter(|s| !s.is_empty()).map(|suffix| {
+        let full = format!("{typed}{suffix}");
+        let ghost_color = t.text3.alpha(if t.dark { 0.62 } else { 0.58 });
+        pin_fill(el().key("search-ghost-clip"))
+            .clip_fade_x_edges(0.0, 14.0)
+            .a11y_hidden()
+            .child(
+                text(full.clone())
+                    .key("search-ghost")
+                    .font(font)
+                    .color(Color::TRANSPARENT)
+                    .spans(vec![
+                        rune::Span::new(typed.len(), full.len()).color(ghost_color),
+                    ])
+                    .a11y_hidden(),
+            )
+    });
+    el().key("search-input-wrap")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child_opt(ghost)
+        .child(input.w_full())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn search_box(
     key: &str,
@@ -682,17 +711,6 @@ pub fn beta_badge(key: &str, t: Theme) -> El {
     beta_pill(key, t.control, t.badge_border, t.text, t)
 }
 
-/// High-contrast Beta badge for accent fills and dark full-screen Now Playing surfaces.
-pub fn beta_badge_on_color(key: &str, t: Theme) -> El {
-    beta_pill(
-        key,
-        Color::BLACK.alpha(0.28),
-        Color::WHITE.alpha(0.24),
-        Color::WHITE,
-        t,
-    )
-}
-
 pub fn trait_badges(key: &str, traits: AudioTraits, t: Theme) -> El {
     let lossless = if traits.hi_res_lossless {
         Some(("hires", "Hi-Res Lossless"))
@@ -855,15 +873,18 @@ pub fn artwork_surface(
             .child(ic(&icons::NOTE, note_size, note_color))
     };
     if bordered {
-        content.child(
-            pin_fill(el())
-                .radius(radius)
-                .border(t.hair, t.art_border)
-                .a11y_hidden(),
-        )
+        content.child(artwork_border(radius, t))
     } else {
         content
     }
+}
+
+/// The hairline drawn over a cover's edge.
+pub fn artwork_border(radius: f32, t: Theme) -> El {
+    pin_fill(el())
+        .radius(radius)
+        .border(t.hair, t.art_border)
+        .a11y_hidden()
 }
 
 pub fn artwork(s: &Lyra, art: Option<&Artwork>, w: f32, h: f32, radius: f32, t: Theme) -> El {

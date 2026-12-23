@@ -2,7 +2,9 @@
 
 use crate::station::StationSession;
 use lyra_core::Track;
-use std::collections::{HashSet, VecDeque};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -420,6 +422,16 @@ impl Queue {
             .collect()
     }
 
+    /// The last song in play order that AutoPlay did not pick. Apple marks its own picks with
+    /// the station they came from.
+    pub fn last_added(&self) -> Option<&Track> {
+        self.order
+            .iter()
+            .rev()
+            .map(|&i| &self.tracks[i])
+            .find(|track| !matches!(track.source, Some(lyra_core::PlaySource::Station(_))))
+    }
+
     pub fn suggestion_count(&self) -> usize {
         self.suggested.len()
     }
@@ -428,29 +440,16 @@ impl Queue {
         self.suggested.clear();
     }
 
+    /// Adds Apple's picks in Apple's order, repeats included. Only songs that cannot play are
+    /// left out.
     pub fn suggest(&mut self, tracks: Vec<Track>) -> usize {
-        let known: HashSet<&str> = self
-            .tracks
-            .iter()
-            .chain(&self.suggested)
-            .map(|t| t.id.as_str())
-            .collect();
-        let mut fresh = Vec::with_capacity(tracks.len());
-        let mut seen = HashSet::with_capacity(tracks.len());
-        for t in tracks {
-            if t.playable()
-                && !t.id.trim().is_empty()
-                && !t.is_music_video
-                && !known.contains(t.id.as_str())
-                && seen.insert(t.id.clone())
-            {
-                fresh.push(t);
-            }
-        }
-        drop(known);
-        let n = fresh.len();
-        self.suggested.extend(fresh);
-        n
+        let before = self.suggested.len();
+        self.suggested.extend(
+            tracks
+                .into_iter()
+                .filter(|t| t.playable() && !t.id.trim().is_empty() && !t.is_music_video),
+        );
+        self.suggested.len() - before
     }
 
     pub fn can_next(&self) -> bool {
@@ -884,7 +883,7 @@ mod tests {
     fn adjacent_moves_stay_within_their_section() {
         let mut q = Queue::default();
         q.set(tracks(3), Start::Play);
-        q.suggest(tracks(5));
+        q.suggest(tracks(5).split_off(3));
         assert!(q.edit_upcoming(0, "t1", QueueEdit::Down));
         assert!(!q.edit_upcoming(1, "t1", QueueEdit::Down));
         assert!(q.edit_upcoming(3, "t4", QueueEdit::Up));
@@ -959,8 +958,9 @@ mod tests {
         page[1].availability = lyra_core::Availability::Unavailable;
         q.play_last(vec![page[1].clone(), page[3].clone()]);
         q.play_next(page[1..3].to_vec());
-        assert_eq!(q.suggest(page.clone()), 1);
-        assert_eq!(q.upcoming(5), page[2..]);
+        assert_eq!(q.suggest(page.clone()), 4);
+        let up = ["t2", "t3", "t0", "t2", "t3", "t4"];
+        assert_eq!(up_ids(&q, 9), up);
         q.set_station(
             StationSession {
                 station: Default::default(),

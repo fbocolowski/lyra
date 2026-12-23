@@ -65,8 +65,12 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
                 ed.open_picker = None;
                 return true;
             }
+            if s.search_focused && s.suggestions_visible() {
+                s.dismiss_suggestions();
+                return true;
+            }
             s.search_focused = false;
-            s.suggestions_dismissed = true;
+            s.suggestion_cursor = None;
             s.sort_menu = None;
             s.playlist_sort_open = false;
         }
@@ -106,6 +110,7 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if s.search_focused => {
             s.search_focused = false;
             s.suggestions_dismissed = true;
+            s.suggestion_cursor = None;
         }
         Key::Escape if s.smart_playlist_editor.is_some() => {
             if let Some(ed) = &mut s.smart_playlist_editor
@@ -121,6 +126,7 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if s.eq_preset_menu_open => s.eq_preset_menu_open = false,
         Key::Escape if s.eq_open => s.close_equalizer(),
         Key::Escape if s.output_picker_open => s.close_output_picker(),
+        Key::Escape if s.lyrics_options_open => s.lyrics_options_open = false,
         Key::Escape if s.quality_popover_open => s.close_quality_popover(),
         Key::Escape if s.mini.active && s.mini.panel != Panel::None => {
             s.toggle_mini_panel(Panel::None, tx);

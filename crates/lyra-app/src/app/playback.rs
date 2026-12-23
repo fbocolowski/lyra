@@ -171,14 +171,11 @@ impl Lyra {
         if let Some((prev_track, listened_ms)) = prev
             && listened_ms >= 3_000
         {
-            self.note_playback_outcome(&prev_track, listened_ms, true, false);
+            self.note_playback_outcome(&prev_track, listened_ms, true);
         }
         self.note_search_in_use();
         self.station_notice = None;
         self.reset_recommendations();
-        if let Some(cur) = self.queue.current().cloned() {
-            self.recommender.note_explicit_play(&cur);
-        }
         self.start_current(EndReason::SkipForward);
     }
 
@@ -302,6 +299,7 @@ impl Lyra {
         self.play_seq += 1;
         let seq = self.play_seq;
         self.last_transition_seq = None;
+        self.end_mix();
         self.last_prefetched_ids.clear();
         self.status_failures = 0;
         self.ended_handled = false;
@@ -421,11 +419,7 @@ impl Lyra {
             Err(e @ lyra_core::Error::SongUnavailable) => {
                 self.show_error_toast(e.to_string());
                 let paused = self.status.state == PlayerState::Paused;
-                let next_from_autoplay = self.next_is_autoplay();
                 let next = self.queue.skip_unavailable().cloned();
-                if let Some(ref tr) = next {
-                    self.set_current_autoplay(tr, next_from_autoplay);
-                }
                 if next.is_some() && !paused {
                     self.start_current(EndReason::SkipForward);
                     self.maybe_refill_station();
@@ -538,21 +532,15 @@ impl Lyra {
         }
         let prev = (self.status.state != PlayerState::Ended)
             .then(|| {
-                self.now.clone().map(|tr| {
-                    (
-                        tr,
-                        self.progress.position_ms(self.clock).max(0.0) as u64,
-                        self.current_from_autoplay(),
-                    )
-                })
+                self.now
+                    .clone()
+                    .map(|tr| (tr, self.progress.position_ms(self.clock).max(0.0) as u64))
             })
             .flatten();
-        if let Some((track, listened_ms, from_autoplay)) = prev {
-            self.note_playback_outcome(&track, listened_ms, true, from_autoplay);
+        if let Some((track, listened_ms)) = prev {
+            self.note_playback_outcome(&track, listened_ms, true);
         }
-        let next_from_autoplay = self.next_is_autoplay();
-        if let Some(track) = self.queue.next().cloned() {
-            self.set_current_autoplay(&track, next_from_autoplay);
+        if self.queue.next().is_some() {
             self.start_current(EndReason::SkipForward);
             self.maybe_refill_station();
         } else if self.recommendations.loading {
@@ -569,8 +557,7 @@ impl Lyra {
             self.seek_ms(0.0);
             return;
         }
-        if let Some(track) = self.queue.prev().cloned() {
-            self.restore_current_autoplay(&track);
+        if self.queue.prev().is_some() {
             self.start_current(EndReason::SkipBackward);
         } else if self.progress.position_ms(self.clock) > 0.0 {
             // First song, or repeat does not wrap: restart in place. Reopening the session
@@ -608,6 +595,9 @@ impl Lyra {
         let pos = self.progress.position_ms(self.clock);
         self.progress
             .sync(pos, self.progress.duration_ms(), running, self.clock);
+        if let Some(mix) = &mut self.mix {
+            mix.set_playing(running, self.clock);
+        }
         self.sync_mpris();
     }
 
@@ -623,20 +613,14 @@ impl Lyra {
         }
         let prev = (self.status.state != PlayerState::Ended)
             .then(|| {
-                self.now.clone().map(|tr| {
-                    (
-                        tr,
-                        self.progress.position_ms(self.clock).max(0.0) as u64,
-                        self.current_from_autoplay(),
-                    )
-                })
+                self.now
+                    .clone()
+                    .map(|tr| (tr, self.progress.position_ms(self.clock).max(0.0) as u64))
             })
             .flatten();
-        let target_from_autoplay = self.upcoming_index_is_autoplay(k);
-        if let Some(track) = self.queue.jump_upcoming(k).cloned() {
-            self.set_current_autoplay(&track, target_from_autoplay);
-            if let Some((prev_track, listened_ms, from_autoplay)) = prev {
-                self.note_playback_outcome(&prev_track, listened_ms, true, from_autoplay);
+        if self.queue.jump_upcoming(k).is_some() {
+            if let Some((prev_track, listened_ms)) = prev {
+                self.note_playback_outcome(&prev_track, listened_ms, true);
             }
             self.start_current(EndReason::SkipForward);
         }
@@ -665,6 +649,7 @@ impl Lyra {
         self.status.position = Duration::from_millis(ms as u64);
         self.progress.sync(ms, d, playing, self.clock);
         self.progress.pin_seek(ms);
+        self.end_mix();
         self.ended_handled = false;
         self.lyric_glide = None;
         self.lyric_line = self.lyric_index(ms);
@@ -798,6 +783,7 @@ impl Lyra {
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
         self.play_seq += 1;
         self.last_transition_seq = None;
+        self.end_mix();
         self.last_prefetched_ids.clear();
         self.status_failures = 0;
         self.status_wake = false;
@@ -821,7 +807,6 @@ impl Lyra {
             return;
         }
         let on = !self.queue.shuffle();
-        self.reset_recommendations();
         self.queue.set_shuffle(on);
         self.after_queue_change();
     }
@@ -830,8 +815,11 @@ impl Lyra {
         if self.queue.station().is_some() {
             return;
         }
-        self.reset_recommendations();
         self.queue.repeat = self.queue.repeat.cycle();
+        // Repeat drops the waiting picks but keeps the station, which carries on afterwards.
+        if self.repeat() != Repeat::Off {
+            self.queue.clear_suggestions();
+        }
         self.after_queue_change();
     }
 
@@ -883,6 +871,7 @@ impl Lyra {
     pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
         self.clock = t;
         let mut changed = self.follow_current_row(tx);
+        changed |= self.retry_recommendations(tx);
         // Redraw the setup progress bar while the libraries download.
         if self.settings.installing {
             tx.wake_after(Duration::from_millis(150));
@@ -983,6 +972,7 @@ impl Lyra {
         let pos = self.progress.position_ms(self.clock);
         self.progress
             .sync(pos, self.progress.duration_ms(), false, self.clock);
+        self.end_mix();
         self.finish_history(EndReason::Other);
         self.status.state = PlayerState::Error;
         if let Some(msg) = toast {
@@ -1036,12 +1026,10 @@ impl Lyra {
             self.queue_drag = None;
             self.finish_history(EndReason::Natural);
             let prev = self.now.clone();
-            let prev_from_autoplay = self.current_from_autoplay();
-            let next_from_autoplay = self.next_is_autoplay();
             let Some(track) = self.queue.on_ended().cloned() else {
                 return TransitionOutcome::None;
             };
-            self.apply_seamless_track(st, prev, prev_from_autoplay, track, next_from_autoplay);
+            self.apply_seamless_track(st, prev, track);
             return TransitionOutcome::Accepted;
         }
 
@@ -1062,13 +1050,12 @@ impl Lyra {
         // already committed to an older prefetched track: adopt it if still queued (outside
         // Repeat One), otherwise cleanly start the intended next track instead of desyncing.
         if self.repeat() != Repeat::One
-            && let Some((adopted, from_autoplay)) = self.queue.adopt_upcoming(engine_id)
+            && let Some((adopted, _)) = self.queue.adopt_upcoming(engine_id)
         {
             self.queue_drag = None;
             self.finish_history(EndReason::Natural);
             let prev = self.now.clone();
-            let prev_from_autoplay = self.current_from_autoplay();
-            self.apply_seamless_track(st, prev, prev_from_autoplay, adopted, from_autoplay);
+            self.apply_seamless_track(st, prev, adopted);
             return TransitionOutcome::Accepted;
         }
 
@@ -1076,12 +1063,9 @@ impl Lyra {
             let listened_ms = prev_track
                 .duration_ms
                 .max(self.progress.position_ms(self.clock).max(0.0) as u64);
-            let from_autoplay = self.current_from_autoplay();
-            self.note_playback_outcome(&prev_track, listened_ms, false, from_autoplay);
+            self.note_playback_outcome(&prev_track, listened_ms, false);
         }
-        let next_from_autoplay = self.next_is_autoplay();
-        if let Some(intended) = self.queue.on_ended().cloned() {
-            self.set_current_autoplay(&intended, next_from_autoplay);
+        if self.queue.on_ended().is_some() {
             self.start_current(EndReason::Natural);
             self.maybe_refill_station();
         } else {
@@ -1102,23 +1086,15 @@ impl Lyra {
         TransitionOutcome::Replaced
     }
 
-    fn apply_seamless_track(
-        &mut self,
-        st: &PlayerStatus,
-        prev: Option<Track>,
-        prev_from_autoplay: bool,
-        mut track: Track,
-        next_from_autoplay: bool,
-    ) {
+    fn apply_seamless_track(&mut self, st: &PlayerStatus, prev: Option<Track>, mut track: Track) {
         self.last_transition_seq = Some(st.transition_seq);
         self.last_prefetched_ids.clear();
         if let Some(prev_track) = prev {
             let listened_ms = prev_track
                 .duration_ms
                 .max(self.progress.position_ms(self.clock).max(0.0) as u64);
-            self.note_playback_outcome(&prev_track, listened_ms, false, prev_from_autoplay);
+            self.note_playback_outcome(&prev_track, listened_ms, false);
         }
-        self.set_current_autoplay(&track, next_from_autoplay);
         self.apply_cached_track_ids(&mut track);
         self.ended_handled = false;
         self.status_failures = 0;
@@ -1178,7 +1154,7 @@ impl Lyra {
         self.prefetch();
     }
 
-    fn on_status(&mut self, seq: u64, r: lyra_core::Result<PlayerStatus>) -> bool {
+    pub(super) fn on_status(&mut self, seq: u64, r: lyra_core::Result<PlayerStatus>) -> bool {
         self.status_in_flight = false;
         if self.status_wake && self.now.is_some() && !self.sync {
             self.poll_status(self.clock);
@@ -1186,7 +1162,7 @@ impl Lyra {
         if seq != self.play_seq {
             return false;
         }
-        let st = match r {
+        let mut st = match r {
             Ok(st) => {
                 self.status_failures = 0;
                 st
@@ -1221,11 +1197,19 @@ impl Lyra {
             return false;
         }
         self.progress.clear_seek_pin();
+        if std::mem::take(&mut self.mix_stale) {
+            st.blend = None;
+        }
+        let before = st.blend.as_ref().and_then(|_| self.now.clone());
         let mut changed = match self.maybe_accept_seamless_transition(&st) {
             TransitionOutcome::None => false,
             TransitionOutcome::Accepted => true,
-            TransitionOutcome::Replaced => return true,
+            TransitionOutcome::Replaced => {
+                self.end_mix();
+                return true;
+            }
         };
+        changed |= self.sync_mix(&st, before);
         changed |= st.state != self.status.state;
         let dur = if st.duration.is_zero() {
             self.progress.duration_ms()
@@ -1271,12 +1255,9 @@ impl Lyra {
             self.ended_handled = true;
             if let Some(prev_track) = self.now.clone() {
                 let listened_ms = prev_track.duration_ms.max(pos.max(0.0) as u64);
-                let from_autoplay = self.current_from_autoplay();
-                self.note_playback_outcome(&prev_track, listened_ms, false, from_autoplay);
+                self.note_playback_outcome(&prev_track, listened_ms, false);
             }
-            let next_from_autoplay = self.next_is_autoplay();
-            if let Some(track) = self.queue.on_ended().cloned() {
-                self.set_current_autoplay(&track, next_from_autoplay);
+            if self.queue.on_ended().is_some() {
                 self.start_current(EndReason::Natural);
                 self.maybe_refill_station();
             } else {

@@ -133,6 +133,13 @@ pub struct Saved {
     /// Typography preset for Lyrics sidebar and full-screen Now Playing.
     #[serde(default)]
     pub lyrics_font: crate::theme::LyricsFont,
+    #[serde(default)]
+    pub lyrics_size: crate::theme::LyricsSize,
+    #[serde(default)]
+    pub lyrics_weight: crate::theme::LyricsWeight,
+    /// Typeface for everything except lyrics.
+    #[serde(default)]
+    pub interface_font: crate::theme::InterfaceFont,
     /// Window frame: position (x, y) and content size (w, h) in physical pixels, maximized.
     pub window: Option<(i32, i32, u32, u32, bool)>,
     /// Pinned playlist ids, in pin-section order. Missing ids are ignored until they load.
@@ -145,6 +152,10 @@ pub struct Saved {
     pub track_order: BTreeMap<String, Vec<String>>,
     /// Search terms the user submitted, newest first. Not Apple's server history.
     pub recent_searches: Vec<String>,
+    /// Show the floating search suggestions dialog while typing (off by default; inline Tab
+    /// autocomplete remains active in the search box either way).
+    #[serde(default)]
+    pub search_suggestions_popup: bool,
     /// Library sort for Albums, Songs and Artists. Older prefs omit it.
     #[serde(default)]
     pub library_sort: LibrarySort,
@@ -195,11 +206,15 @@ impl Default for Saved {
             sidebar_logo: SidebarLogo::default(),
             playbar_style: PlaybarStyle::default(),
             lyrics_font: crate::theme::LyricsFont::default(),
+            lyrics_size: Default::default(),
+            lyrics_weight: Default::default(),
+            interface_font: Default::default(),
             window: None,
             pinned_playlists: Vec::new(),
             playlist_order: Vec::new(),
             track_order: BTreeMap::new(),
             recent_searches: Vec::new(),
+            search_suggestions_popup: false,
             library_sort: LibrarySort::default(),
             output_device: None,
             equalizer: EqualizerSettings::default(),
@@ -248,11 +263,15 @@ impl Lyra {
             sidebar_logo: self.sidebar_logo,
             playbar_style: self.playbar_style,
             lyrics_font: self.lyrics_font,
+            lyrics_size: self.lyrics_size,
+            lyrics_weight: self.lyrics_weight,
+            interface_font: self.interface_font,
             window: self.window,
             pinned_playlists: self.pinned_playlists.clone(),
             playlist_order: self.playlist_order.clone(),
             track_order: self.track_order.clone(),
             recent_searches: self.recent_searches.clone(),
+            search_suggestions_popup: self.search_suggestions_popup,
             library_sort: self.library_sort,
             output_device: self.output_device.clone(),
             equalizer: self.equalizer.clone(),
@@ -363,11 +382,15 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         sidebar_logo: json_field(value, "sidebar_logo", default_logo),
         playbar_style: field!(playbar_style),
         lyrics_font: field!(lyrics_font),
+        lyrics_size: field!(lyrics_size),
+        lyrics_weight: field!(lyrics_weight),
+        interface_font: field!(interface_font),
         window: field!(window),
         pinned_playlists: field!(pinned_playlists),
         playlist_order: field!(playlist_order),
         track_order: field!(track_order),
         recent_searches: field!(recent_searches),
+        search_suggestions_popup: field!(search_suggestions_popup),
         library_sort: field!(library_sort),
         output_device: field!(output_device),
         equalizer: field!(equalizer),
@@ -789,6 +812,24 @@ mod tests {
             let from_val = saved_from_value(&serde_json::to_value(&saved).unwrap());
             assert_eq!(from_val.playbar_style, playbar_style);
         }
+    }
+
+    #[test]
+    fn font_settings_round_trip_and_one_bad_value_keeps_the_rest() {
+        use crate::theme::{InterfaceFont, LyricsSize, LyricsWeight};
+        let saved = Saved {
+            lyrics_size: LyricsSize::Large,
+            lyrics_weight: LyricsWeight::Bold,
+            interface_font: InterfaceFont::custom("Fira Sans").unwrap(),
+            ..Saved::default()
+        };
+        let mut value = serde_json::to_value(&saved).unwrap();
+        assert!(saved_from_value(&value) == saved);
+        value["interface_font"] = "unknown".into();
+        let back = saved_from_value(&value);
+        assert_eq!(back.interface_font, InterfaceFont::Default);
+        assert_eq!(back.lyrics_size, LyricsSize::Large);
+        assert_eq!(back.lyrics_weight, LyricsWeight::Bold);
     }
 
     #[test]

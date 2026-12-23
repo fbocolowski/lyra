@@ -723,7 +723,7 @@ mod tests {
     fn offline_mode_suppresses_remote_catalog_search_autoplay_scrobble_and_update_spawns() {
         use lyra_core::{
             Album, Artist, BrowseHome, Catalog, Genre, GenreDetail, Item, LibraryAdd, Lyrics,
-            Playlist, RadioHome, SearchResults, SearchSuggestions, Shelf, StationTracks,
+            Playlist, RadioHome, SearchResults, Shelf, StationTracks,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -760,10 +760,6 @@ mod tests {
             fn suggestions(&self, _: &str) -> lyra_core::Result<Vec<String>> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(Vec::new())
-            }
-            fn suggest(&self, _: &str) -> lyra_core::Result<SearchSuggestions> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(SearchSuggestions::default())
             }
             fn album(&self, _: &str) -> lyra_core::Result<Album> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -821,7 +817,11 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Err(lyra_core::Error::NotFound)
             }
-            fn autoplay_station(&self, _: &[String]) -> lyra_core::Result<String> {
+            fn autoplay_station(
+                &self,
+                _: &[String],
+                _: Option<&lyra_core::AutoplayContainer>,
+            ) -> lyra_core::Result<String> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok("st".into())
             }
@@ -867,13 +867,10 @@ mod tests {
         app.load_made_for_you();
         app.load_recent();
 
-        // Search returns instant local suggestions without calling remote suggest/search.
+        // Search says why it stays empty, without asking Apple.
         app.query = rune::TextEdit::new("Neon");
         app.on_query_changed();
-        assert!(
-            !app.suggestions.top.is_empty(),
-            "local suggestions must still work offline"
-        );
+        assert!(matches!(app.results, Load::Failed(_)));
         app.search_now(true);
 
         // AutoPlay and Apple play-history reporting must be suppressed offline.
